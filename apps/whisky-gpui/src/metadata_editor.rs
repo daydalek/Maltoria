@@ -1,10 +1,10 @@
 //! A per-entry draft. Search results never write storage: only explicit Save
-//! commits the selected platform IDs, category policy and manual text.
+//! commits the selected platform IDs, category policy and manual overrides.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use gpui_kit::component::input::InputState;
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::{prelude::*, *};
 use serde_json::{Value, json};
 
@@ -13,6 +13,28 @@ use crate::state::WhiskyApp;
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) const PROVIDERS: [&str; 5] = ["steam", "bangumi", "vndb", "ymgal", "nextmoe"];
+
+pub(crate) const MANUAL_FIELDS: [&str; 9] = [
+    "manualTitle",
+    "manualOriginalTitle",
+    "manualDeveloper",
+    "manualReleaseDate",
+    "manualAlternateTitles",
+    "manualSummary",
+    "manualSeries",
+    "manualSortTitle",
+    "manualNotes",
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum GameInfoTab {
+    #[default]
+    Details,
+    Artwork,
+    Sources,
+    Organize,
+}
+
 #[cfg(test)]
 pub(crate) const CATEGORIES: &[(&str, &str)] = &[
     ("basic", "基本信息"),
@@ -44,6 +66,27 @@ pub(crate) fn categories() -> [(&'static str, &'static str); 4] {
         ("cover", m.cat_cover),
         ("characters", m.cat_characters),
     ]
+}
+
+/// Split comma/newline-separated alternate titles, trimming and deduplicating
+/// case-insensitively while preserving user order.
+pub(crate) fn parse_alternate_titles(raw: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for piece in raw.split([',', '，', '、', ';', '；', '\n']) {
+        let trimmed = piece.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_lowercase()) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
+pub(crate) fn format_alternate_titles(items: &[String]) -> String {
+    items.join(", ")
 }
 
 /// Accept only a provider's known work URL or stable ID, never search text or
@@ -90,6 +133,7 @@ pub(crate) struct MetadataEditor {
     pub(crate) search_source: String,
     pub(crate) search_queries: BTreeMap<String, String>,
     pub(crate) inputs: BTreeMap<&'static str, Entity<InputState>>,
+    pub(crate) textareas: BTreeMap<&'static str, Entity<TextareaState>>,
     pub(crate) message: Option<String>,
     pub(crate) characters_expanded: bool,
 }
@@ -107,6 +151,7 @@ impl Default for MetadataEditor {
             search_source: "steam".into(),
             search_queries: BTreeMap::new(),
             inputs: BTreeMap::new(),
+            textareas: BTreeMap::new(),
             message: None,
             characters_expanded: false,
         }
@@ -135,19 +180,162 @@ impl MetadataEditor {
     }
 
     pub(crate) fn manual_enabled(&self, field: &str) -> bool {
-        self.record[field].is_string()
+        if field == "manualAlternateTitles" {
+            self.record[field].is_array()
+        } else {
+            self.record[field].is_string()
+        }
+    }
+
+    pub(crate) fn override_count(&self) -> usize {
+        MANUAL_FIELDS
+            .iter()
+            .filter(|&&field| self.manual_enabled(field))
+            .count()
     }
 
     /// Empty is an intentional local override, not "inherit".
     pub(crate) fn set_manual(&mut self, field: &str, value: Option<&str>) {
         match value {
-            Some(value) => self.record[field] = json!(value),
+            Some(value) => {
+                if field == "manualAlternateTitles" {
+                    self.record[field] = json!(parse_alternate_titles(value));
+                } else {
+                    self.record[field] = json!(value);
+                }
+            }
             None => {
                 if let Some(record) = self.record.as_object_mut() {
                     record.remove(field);
                 }
             }
         }
+    }
+
+    pub(crate) fn bound_snapshot(&self, category: &str) -> Option<&Value> {
+        let source = self.effective_source(category);
+        let id = self.record["bindings"][source].as_str()?;
+        let snap = self.record["snapshots"].get(source)?;
+        (snap["source"].as_str() == Some(source) && snap["sourceID"].as_str() == Some(id))
+            .then_some(snap)
+    }
+
+    /// The scraped default value for a manual-overridable field, before any
+    /// manual override is applied.
+    pub(crate) fn scraped_default(&self, field: &str) -> String {
+        match field {
+            "manualTitle" => self
+                .bound_snapshot("basic")
+                .and_then(|s| s["title"].as_str())
+                .unwrap_or("")
+                .to_owned(),
+            "manualOriginalTitle" => self
+                .bound_snapshot("basic")
+                .and_then(|s| s["originalTitle"].as_str())
+                .unwrap_or("")
+                .to_owned(),
+            "manualDeveloper" => self
+                .bound_snapshot("basic")
+                .and_then(|s| s["developer"].as_str())
+                .unwrap_or("")
+                .to_owned(),
+            "manualReleaseDate" => self
+                .bound_snapshot("basic")
+                .and_then(|s| s["releaseDate"].as_str())
+                .unwrap_or("")
+                .to_owned(),
+            "manualAlternateTitles" => self
+                .bound_snapshot("basic")
+                .and_then(|s| s["alternateTitles"].as_array())
+                .map(|items| {
+                    let list: Vec<String> = items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect();
+                    format_alternate_titles(&list)
+                })
+                .unwrap_or_default(),
+            "manualSummary" => self
+                .bound_snapshot("summary")
+                .and_then(|s| s["summary"].as_str())
+                .unwrap_or("")
+                .to_owned(),
+            _ => String::new(),
+        }
+    }
+
+    /// Effective text shown in an editor field: manual override if present,
+    /// otherwise the scraped default from the bound source snapshot.
+    pub(crate) fn effective_value(&self, field: &str) -> String {
+        if self.manual_enabled(field) {
+            if field == "manualAlternateTitles" {
+                self.record[field]
+                    .as_array()
+                    .map(|items| {
+                        let list: Vec<String> = items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(ToOwned::to_owned)
+                            .collect();
+                        format_alternate_titles(&list)
+                    })
+                    .unwrap_or_default()
+            } else {
+                self.record[field].as_str().unwrap_or("").to_owned()
+            }
+        } else {
+            self.scraped_default(field)
+        }
+    }
+
+    /// Synchronize a live text edit into `record`: matching the scraped default
+    /// clears the manual override; diverging from it records an explicit override.
+    pub(crate) fn sync_field_input(&mut self, field: &str, text: &str) {
+        let default = self.scraped_default(field);
+        if field == "manualAlternateTitles" {
+            let parsed = parse_alternate_titles(text);
+            let default_list = parse_alternate_titles(&default);
+            if parsed == default_list {
+                self.set_manual(field, None);
+            } else {
+                self.record[field] = json!(parsed);
+            }
+        } else if text == default {
+            self.set_manual(field, None);
+        } else {
+            self.record[field] = json!(text);
+        }
+    }
+
+    /// Clear a single manual override and return the scraped default value.
+    pub(crate) fn reset_manual_field(&mut self, field: &str) -> String {
+        self.set_manual(field, None);
+        self.scraped_default(field)
+    }
+
+    /// Clear all manual overrides in the draft.
+    pub(crate) fn reset_all_manual(&mut self) {
+        for &field in &MANUAL_FIELDS {
+            self.set_manual(field, None);
+        }
+    }
+
+    /// Drop mounted inputs for fields that inherit from scraped sources so they
+    /// pick up new defaults after binding or source policy changes.
+    pub(crate) fn clear_non_overridden_inputs(&mut self) {
+        let record = &self.record;
+        let is_overridden = |field: &&str| {
+            if *field == "manualAlternateTitles" {
+                record[*field].is_array()
+            } else {
+                record[*field].is_string()
+            }
+        };
+        self.inputs.retain(|field, _| is_overridden(field));
+        self.textareas.retain(|field, _| is_overridden(field));
     }
 
     pub(crate) fn effective_source(&self, category: &str) -> &str {
@@ -165,6 +353,7 @@ impl MetadataEditor {
         self.saved = self.record.clone();
         self.loaded = true;
         self.inputs.clear();
+        self.textareas.clear();
         Ok(())
     }
 
@@ -186,6 +375,7 @@ impl MetadataEditor {
         } else {
             self.record["categorySources"][category] = json!(source);
         }
+        self.clear_non_overridden_inputs();
     }
 
     /// IDs, not translated/display titles, define the remote work.
@@ -204,6 +394,7 @@ impl MetadataEditor {
         }
         self.record["bindings"][source] = json!(id);
         self.record["snapshots"][source] = snapshot;
+        self.clear_non_overridden_inputs();
         Ok(())
     }
 }
@@ -223,18 +414,6 @@ impl WhiskyApp {
         input
     }
 
-    pub(crate) fn toggle_metadata_manual(
-        &mut self, field: &'static str, enabled: bool, cx: &mut Context<Self>,
-    ) {
-        let Some(page) = self.game_info.as_mut() else { return; };
-        if !page.editor.loaded || page.editor.busy { return; }
-        let value = page.editor.inputs.get(field)
-            .map(|input| input.read(cx).value().to_string())
-            .unwrap_or_default();
-        page.editor.set_manual(field, enabled.then_some(value.as_str()));
-        cx.notify();
-    }
-
     pub(crate) fn bind_metadata_id(&mut self, cx: &mut Context<Self>) {
         let Some(page) = self.game_info.as_mut() else { return; };
         if !page.editor.loaded || page.editor.busy || page.searching { return; }
@@ -251,25 +430,149 @@ impl WhiskyApp {
             }
         }
         page.editor.record["bindings"][&source] = json!(id);
+        page.editor.clear_non_overridden_inputs();
         page.error = None;
         page.editor.message = Some(crate::i18n::s().metadata.msg_id_staged.into());
         cx.notify();
     }
 
     pub(crate) fn metadata_editor_input(
-        &mut self, field: &'static str, window: &mut Window, cx: &mut Context<Self>,
+        &mut self,
+        field: &'static str,
+        placeholder: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Entity<InputState> {
         let page = self.game_info.as_mut().expect("game info is open");
         if let Some(input) = page.editor.inputs.get(field) {
             return input.clone();
         }
-        let value = page.editor.record[field].as_str().unwrap_or("").to_owned();
-        let input = cx.new(|cx| InputState::new(window, cx)
-            .placeholder(crate::i18n::s().metadata.manual_placeholder)
-            .default_value(value));
-        cx.observe(&input, |_, _, cx| cx.notify()).detach();
+        let value = page.editor.effective_value(field);
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(placeholder)
+                .default_value(value)
+        });
+        cx.subscribe(&input, move |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                let text = input.read(cx).value().to_string();
+                if let Some(page) = this.game_info.as_mut() {
+                    if page.editor.loaded && !page.editor.busy {
+                        page.editor.sync_field_input(field, &text);
+                    }
+                }
+                cx.notify();
+            }
+        })
+        .detach();
         page.editor.inputs.insert(field, input.clone());
         input
+    }
+
+    pub(crate) fn metadata_editor_textarea(
+        &mut self,
+        field: &'static str,
+        placeholder: String,
+        min_rows: usize,
+        max_rows: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextareaState> {
+        let page = self.game_info.as_mut().expect("game info is open");
+        if let Some(area) = page.editor.textareas.get(field) {
+            return area.clone();
+        }
+        let value = page.editor.effective_value(field);
+        let area = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder(placeholder)
+                .default_value(value)
+                .auto_grow(min_rows, max_rows)
+        });
+        cx.subscribe(&area, move |this, area, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                let text = area.read(cx).value().to_string();
+                if let Some(page) = this.game_info.as_mut() {
+                    if page.editor.loaded && !page.editor.busy {
+                        page.editor.sync_field_input(field, &text);
+                    }
+                }
+                cx.notify();
+            }
+        })
+        .detach();
+        page.editor.textareas.insert(field, area.clone());
+        area
+    }
+
+    pub(crate) fn reset_metadata_field(
+        &mut self,
+        field: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(page) = self.game_info.as_mut() else { return; };
+        if !page.editor.loaded || page.editor.busy { return; }
+        let default_val = page.editor.reset_manual_field(field);
+        let input = page.editor.inputs.get(field).cloned();
+        let textarea = page.editor.textareas.get(field).cloned();
+        if let Some(input) = input {
+            input.update(cx, |state, cx| state.set_value(default_val.clone(), window, cx));
+        }
+        if let Some(textarea) = textarea {
+            textarea.update(cx, |state, cx| state.set_value(default_val, window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_metadata_field_value(
+        &mut self,
+        field: &'static str,
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(page) = self.game_info.as_mut() else { return; };
+        if !page.editor.loaded || page.editor.busy { return; }
+        page.editor.sync_field_input(field, &value);
+        let input = page.editor.inputs.get(field).cloned();
+        let textarea = page.editor.textareas.get(field).cloned();
+        if let Some(input) = input {
+            input.update(cx, |state, cx| state.set_value(value.clone(), window, cx));
+        }
+        if let Some(textarea) = textarea {
+            textarea.update(cx, |state, cx| state.set_value(value, window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn reset_all_metadata_manual(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(page) = self.game_info.as_mut() else { return; };
+        if !page.editor.loaded || page.editor.busy { return; }
+        page.editor.reset_all_manual();
+        let input_updates: Vec<(Entity<InputState>, String)> = page
+            .editor
+            .inputs
+            .iter()
+            .map(|(&field, input)| (input.clone(), page.editor.scraped_default(field)))
+            .collect();
+        let area_updates: Vec<(Entity<TextareaState>, String)> = page
+            .editor
+            .textareas
+            .iter()
+            .map(|(&field, area)| (area.clone(), page.editor.scraped_default(field)))
+            .collect();
+        for (input, default_val) in input_updates {
+            input.update(cx, |state, cx| state.set_value(default_val, window, cx));
+        }
+        for (area, default_val) in area_updates {
+            area.update(cx, |state, cx| state.set_value(default_val, window, cx));
+        }
+        cx.notify();
     }
 
     pub(crate) fn set_metadata_source(&mut self, category: &str, source: &str, cx: &mut Context<Self>) {
@@ -301,6 +604,7 @@ impl WhiskyApp {
                 if let Some(snapshots) = page.editor.record["snapshots"].as_object_mut() {
                     snapshots.remove(source);
                 }
+                page.editor.clear_non_overridden_inputs();
             }
         }
         cx.notify();
@@ -311,10 +615,23 @@ impl WhiskyApp {
         let sources = if self.flag("offline") { Vec::new() } else { self.metadata_sources() };
         let Some(page) = self.game_info.as_mut() else { return; };
         if !page.editor.loaded || page.editor.busy { return; }
-        for (&field, input) in &page.editor.inputs {
-            if page.editor.manual_enabled(field) {
-                page.editor.record[field] = json!(input.read(cx).value().to_string());
-            }
+        let input_values: Vec<(&'static str, String)> = page
+            .editor
+            .inputs
+            .iter()
+            .map(|(&field, input)| (field, input.read(cx).value().to_string()))
+            .collect();
+        let area_values: Vec<(&'static str, String)> = page
+            .editor
+            .textareas
+            .iter()
+            .map(|(&field, area)| (field, area.read(cx).value().to_string()))
+            .collect();
+        for (field, value) in input_values {
+            page.editor.sync_field_input(field, &value);
+        }
+        for (field, value) in area_values {
+            page.editor.sync_field_input(field, &value);
         }
         page.editor.busy = true;
         page.error = None;
@@ -338,9 +655,19 @@ impl WhiskyApp {
 
     pub(crate) fn metadata_editor_dirty(&self, cx: &Context<Self>) -> bool {
         self.game_info.as_ref().is_some_and(|page| {
-            page.editor.record != page.editor.saved || page.editor.inputs.iter().any(|(field, input)| {
-                page.editor.manual_enabled(field) && input.read(cx).value().as_ref()
-                    != page.editor.saved[*field].as_str().unwrap_or("")
+            if page.editor.record != page.editor.saved {
+                return true;
+            }
+            let input_dirty = page.editor.inputs.iter().any(|(&field, input)| {
+                let current = input.read(cx).value();
+                current.as_ref() != page.editor.effective_value(field)
+            });
+            if input_dirty {
+                return true;
+            }
+            page.editor.textareas.iter().any(|(&field, area)| {
+                let current = area.read(cx).value();
+                current.as_ref() != page.editor.effective_value(field)
             })
         })
     }
@@ -406,7 +733,7 @@ impl WhiskyApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{MetadataEditor, PROVIDERS, platform_id};
+    use super::{MetadataEditor, PROVIDERS, parse_alternate_titles, platform_id};
     use serde_json::json;
 
     #[test]
@@ -523,12 +850,72 @@ mod tests {
     #[test]
     fn opening_preserves_existing_empty_and_nonempty_overrides() {
         let mut draft = MetadataEditor::default();
-        let record = json!({"defaultSource":"vndb","manualTitle":"","manualSummary":"Existing summary"});
+        let record = json!({"defaultSource":"vndb","manualTitle":"","manualSummary":"Existing summary","manualDeveloper":"Custom Studio"});
         draft.accept_reply(&json!({"record":record})).unwrap();
         assert_eq!(draft.record, record);
         assert_eq!(draft.saved, record);
         assert!(draft.manual_enabled("manualTitle"));
         assert!(draft.manual_enabled("manualSummary"));
+        assert!(draft.manual_enabled("manualDeveloper"));
+        assert_eq!(draft.override_count(), 3);
+    }
+
+    #[test]
+    fn direct_editing_uses_scraped_defaults_and_resets_cleanly() {
+        let mut draft = MetadataEditor::default();
+        let reply = json!({
+            "record": {
+                "version": 1,
+                "defaultSource": "bangumi",
+                "bindings": {"bangumi": "42"},
+                "snapshots": {
+                    "bangumi": {
+                        "source": "bangumi",
+                        "sourceID": "42",
+                        "title": "千恋＊万花",
+                        "originalTitle": "千恋＊万花",
+                        "developer": "ゆずソフト",
+                        "releaseDate": "2016-07-29",
+                        "summary": "Scraped summary",
+                        "alternateTitles": ["Senren*Banka", "千恋万花"]
+                    }
+                }
+            }
+        });
+        draft.accept_reply(&reply).unwrap();
+        assert_eq!(draft.scraped_default("manualDeveloper"), "ゆずソフト");
+        assert_eq!(draft.effective_value("manualDeveloper"), "ゆずソフト");
+        assert_eq!(draft.override_count(), 0);
+
+        // Editing developer creates an override; reverting text clears it.
+        draft.sync_field_input("manualDeveloper", "Yuzusoft");
+        assert!(draft.manual_enabled("manualDeveloper"));
+        assert_eq!(draft.effective_value("manualDeveloper"), "Yuzusoft");
+        assert_eq!(draft.override_count(), 1);
+
+        draft.sync_field_input("manualDeveloper", "ゆずソフト");
+        assert!(!draft.manual_enabled("manualDeveloper"));
+        assert_eq!(draft.override_count(), 0);
+
+        // Alternate titles parse multiple separators and deduplicate.
+        assert_eq!(
+            parse_alternate_titles("Alias A, 别名B、alias a；Alias C"),
+            vec!["Alias A", "别名B", "Alias C"]
+        );
+        draft.sync_field_input("manualAlternateTitles", "Senren*Banka, 千恋万花, 柚子社");
+        assert!(draft.manual_enabled("manualAlternateTitles"));
+        assert_eq!(draft.record["manualAlternateTitles"], json!(["Senren*Banka", "千恋万花", "柚子社"]));
+
+        // Reset restores the scraped default.
+        let restored = draft.reset_manual_field("manualAlternateTitles");
+        assert_eq!(restored, "Senren*Banka, 千恋万花");
+        assert!(!draft.manual_enabled("manualAlternateTitles"));
+
+        // Personal fields clear when emptied.
+        draft.sync_field_input("manualSeries", "Yuzusoft Works");
+        assert!(draft.manual_enabled("manualSeries"));
+        draft.sync_field_input("manualSeries", "");
+        assert!(!draft.manual_enabled("manualSeries"));
     }
 
     #[test]

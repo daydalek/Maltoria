@@ -2669,6 +2669,9 @@ impl WhiskyApp {
             if let Some(year) = g.year() {
                 badges = badges.child(badge("calendar", year));
             }
+            if let Some(series) = g.series.as_deref() {
+                badges = badges.child(badge("tag", series));
+            }
             if let Some(rating) = g.rating {
                 badges = badges.child(badge("star", format!("{rating} / 10")));
             }
@@ -2813,6 +2816,19 @@ impl WhiskyApp {
                                                             .line_height(relative(1.2))
                                                             .child(g.title.clone()),
                                                     )
+                                                    .when_some(
+                                                        g.original_title
+                                                            .as_deref()
+                                                            .filter(|orig| *orig != g.title)
+                                                            .map(ToOwned::to_owned),
+                                                        |d, orig| {
+                                                            d.child(
+                                                                muted(orig)
+                                                                    .text_size(px(13.))
+                                                                    .line_height(relative(1.3)),
+                                                            )
+                                                        },
+                                                    )
                                                     .when_some(g.studio_name(), |d, studio_name| {
                                                         let active =
                                                             self.studio_filter.is_studio(&studio_name);
@@ -2927,7 +2943,11 @@ impl WhiskyApp {
                                                                         .label(crate::i18n::s().library.gamedb_recommended_ellipsis)
                                                                         .on_click(cx.listener(
                                                                             move |this, _, _, cx| {
-                                                                                this.open_game_info(index, cx);
+                                                                                this.open_game_info_tab(
+                                                                                    index,
+                                                                                    crate::metadata_editor::GameInfoTab::Organize,
+                                                                                    cx,
+                                                                                );
                                                                             },
                                                                         )),
                                                                 )
@@ -2967,6 +2987,30 @@ impl WhiskyApp {
                                                         .text_color(rgb(subtext()))
                                                         .line_height(relative(1.65))
                                                         .child(description),
+                                                ),
+                                        )
+                                    })
+                                    .when_some(g.notes.clone(), |d, notes| {
+                                        d.child(
+                                            col()
+                                                .flex_shrink_0()
+                                                .gap(px(10.))
+                                                .p(px(20.))
+                                                .rounded(px(12.))
+                                                .bg(rgba(card_bg()))
+                                                .border_1()
+                                                .border_color(rgba(card_border()))
+                                                .child(
+                                                    div()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child(crate::i18n::s().metadata.detail_notes_title),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.))
+                                                        .text_color(rgb(subtext()))
+                                                        .line_height(relative(1.65))
+                                                        .child(notes),
                                                 ),
                                         )
                                     })

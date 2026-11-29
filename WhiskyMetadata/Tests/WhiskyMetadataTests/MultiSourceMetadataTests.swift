@@ -40,8 +40,14 @@ import FoundationNetworking
 }
 
 private class CharacterFixtureProtocol: URLProtocol, @unchecked Sendable {
-    override class func canInit(with request: URLRequest) -> Bool { true }
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override class func canInit(with request: URLRequest) -> Bool {
+        true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
     override func startLoading() {
         guard let url = request.url else { return }
         let body: String
@@ -76,7 +82,7 @@ private class CharacterFixtureProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
-@Test func metadataResolutionRequiresConfirmedBindingsAndPreservesProvenance() throws {
+@Test func metadataResolutionRequiresConfirmedBindingsAndPreservesProvenance() {
     let basic = GameMetadata(source: .bangumi, sourceID: "1", title: "Basic", summary: "Original")
     let other = GameMetadata(source: .vndb, sourceID: "v2", title: "Other", summary: "Summary")
     var record = GameMetadataRecord(legacy: basic)
@@ -173,4 +179,88 @@ private class CharacterFixtureProtocol: URLProtocol, @unchecked Sendable {
     #expect(try await destination.loadRecord(for: "copy")?.manualTitle == "Custom")
     try await store.saveRecord(GameMetadataRecord(), for: "empty")
     #expect(try await store.allowsAutomaticMatch(for: "empty") == false)
+}
+
+private func makeManualMetadataRecord() -> GameMetadataRecord {
+    let basic = GameMetadata(
+        source: .bangumi,
+        sourceID: "42",
+        title: "Scraped Title",
+        originalTitle: "原題",
+        summary: "Scraped summary",
+        developer: "Scraped Studio",
+        releaseDate: "2024-01-01",
+        alternateTitles: ["Alias A"]
+    )
+    var record = GameMetadataRecord(legacy: basic)
+    record.manualDeveloper = "Custom Studio"
+    record.manualOriginalTitle = "Manual Original"
+    record.manualReleaseDate = "2024-05-20"
+    record.manualAlternateTitles = ["Alias B", "Alias C"]
+    record.manualSeries = "Main Series"
+    record.manualSortTitle = "01 Scraped Title"
+    record.manualNotes = "Great route order"
+    return record
+}
+
+@Test func manualMetadataOverridesResolveAndResetToScrapedValues() {
+    var record = makeManualMetadataRecord()
+    let resolved = record.resolved()
+    #expect(resolved.metadata?.title == "Scraped Title")
+    #expect(resolved.metadata?.developer == "Custom Studio")
+    #expect(resolved.metadata?.originalTitle == "Manual Original")
+    #expect(resolved.metadata?.releaseDate == "2024-05-20")
+    #expect(resolved.metadata?.alternateTitles == ["Alias B", "Alias C"])
+    #expect(resolved.metadata?.series == "Main Series")
+    #expect(resolved.metadata?.sortTitle == "01 Scraped Title")
+    #expect(resolved.metadata?.notes == "Great route order")
+    #expect(resolved.provenance["developer"]?.manual == true)
+    #expect(resolved.provenance["series"]?.manual == true)
+    #expect(resolved.provenance["title"]?.source == .bangumi)
+
+    // Clearing manual developer falls back to the scraped snapshot value.
+    record.manualDeveloper = nil
+    #expect(record.resolved().metadata?.developer == "Scraped Studio")
+    #expect(record.resolved().provenance["developer"] == nil)
+}
+
+@Test func manualMetadataResolvesLocalOnlyWorks() {
+    var localOnly = GameMetadataRecord(defaultSource: .vndb)
+    localOnly.manualTitle = "Doujin Game"
+    localOnly.manualDeveloper = "Indie Circle"
+    localOnly.manualSeries = "Doujin Anthology"
+    let localResolved = localOnly.resolved()
+    #expect(localResolved.metadata?.title == "Doujin Game")
+    #expect(localResolved.metadata?.developer == "Indie Circle")
+    #expect(localResolved.metadata?.series == "Doujin Anthology")
+    #expect(localResolved.metadata?.sourceID == "")
+    #expect(localResolved.provenance["title"]?.manual == true)
+    #expect(localResolved.provenance["developer"]?.manual == true)
+}
+
+@Test func manualMetadataOverridesSurviveProviderRefresh() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = GameMetadataStore(directory: root, networkAccess: {})
+    let record = makeManualMetadataRecord()
+    try await store.saveRecord(record, for: "work")
+    let refreshed = GameMetadata(
+        source: .bangumi,
+        sourceID: "42",
+        title: "Updated Remote Title",
+        originalTitle: "原題改",
+        summary: "Updated remote summary",
+        developer: "Remote Studio v2",
+        releaseDate: "2024-02-02"
+    )
+    #expect(try await store.updateSnapshot(refreshed, for: "work"))
+    let loaded = try #require(await store.load(for: "work"))
+    #expect(loaded.title == "Updated Remote Title")
+    #expect(loaded.developer == "Custom Studio")
+    #expect(loaded.originalTitle == "Manual Original")
+    #expect(loaded.releaseDate == "2024-05-20")
+    #expect(loaded.alternateTitles == ["Alias B", "Alias C"])
+    #expect(loaded.series == "Main Series")
+    #expect(loaded.sortTitle == "01 Scraped Title")
+    #expect(loaded.notes == "Great route order")
 }

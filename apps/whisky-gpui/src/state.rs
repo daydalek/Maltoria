@@ -460,6 +460,7 @@ pub(crate) const METADATA_SOURCES: [(&str, &str); 5] = [
 /// one library card.
 pub(crate) struct GameInfoPage {
     pub(crate) editor: crate::metadata_editor::MetadataEditor,
+    pub(crate) active_tab: crate::metadata_editor::GameInfoTab,
     pub(crate) container: String,
     pub(crate) entry_id: String,
     pub(crate) title: String,
@@ -544,6 +545,7 @@ mod metadata_search_tests {
                 search_request: 1,
                 ..MetadataEditor::default()
             },
+            active_tab: crate::metadata_editor::GameInfoTab::Details,
             container: "bottle".into(),
             entry_id: "entry".into(),
             title: "Game".into(),
@@ -6394,6 +6396,15 @@ impl WhiskyApp {
 
     /// Open the metadata/cover/GameDB sheet for one library card.
     pub(crate) fn open_game_info(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.open_game_info_tab(index, crate::metadata_editor::GameInfoTab::Details, cx);
+    }
+
+    pub(crate) fn open_game_info_tab(
+        &mut self,
+        index: usize,
+        tab: crate::metadata_editor::GameInfoTab,
+        cx: &mut Context<Self>,
+    ) {
         if self.demo {
             self.show_notice(demo_notice(), cx);
             return;
@@ -6409,6 +6420,7 @@ impl WhiskyApp {
         }
         self.game_info = Some(GameInfoPage {
             editor: crate::metadata_editor::MetadataEditor::default(),
+            active_tab: tab,
             container: container.clone(),
             entry_id: entry_id.clone(),
             title,
@@ -6431,10 +6443,22 @@ impl WhiskyApp {
             .find(|game| game.container == container && game.id == entry_id)
             .and_then(|game| game.metadata.as_ref())
             .is_some_and(|metadata| metadata.characters.is_none()
+                && metadata.extra.get("sourceID").and_then(|v| v.as_str()).is_some_and(|id| !id.is_empty())
                 && matches!(metadata.extra.get("source").and_then(|value| value.as_str()), Some("vndb" | "bangumi")));
         if needs_characters && self.preview.toggles.get("scrape-characters").copied().unwrap_or(true) && !self.offline() {
             self.refresh_game_characters(cx);
         }
+    }
+
+    pub(crate) fn game_info_entry_index(&self) -> Option<usize> {
+        let page = self.game_info.as_ref()?;
+        self.games()
+            .iter()
+            .position(|g| g.container == page.container && g.id == page.entry_id)
+            .or_else(|| match self.preview.sheet {
+                Some(PreviewSheet::GameInfo(idx)) if self.game(idx).is_some() => Some(idx),
+                _ => None,
+            })
     }
 
     pub(crate) fn game_info_input(
@@ -9636,6 +9660,7 @@ impl WhiskyApp {
     ) {
         let target_index = match self.preview.sheet {
             Some(PreviewSheet::GameTags(idx)) => Some(idx),
+            Some(PreviewSheet::GameInfo(_)) => self.game_info_entry_index(),
             _ if self.detail_open => self.detail,
             _ => None,
         };

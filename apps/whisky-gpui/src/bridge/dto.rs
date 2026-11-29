@@ -861,12 +861,22 @@ pub(crate) struct MetadataDto {
     #[serde(default)]
     pub(crate) title: Option<String>,
     #[serde(default)]
+    pub(crate) original_title: Option<String>,
+    #[serde(default)]
     pub(crate) summary: Option<String>,
     #[serde(default)]
     pub(crate) developer: Option<String>,
     /// `YYYY-MM-DD`; the Swift type keeps it as a string.
     #[serde(default)]
     pub(crate) release_date: Option<String>,
+    #[serde(default)]
+    pub(crate) alternate_titles: Option<Vec<String>>,
+    #[serde(default)]
+    pub(crate) series: Option<String>,
+    #[serde(default)]
+    pub(crate) sort_title: Option<String>,
+    #[serde(default)]
+    pub(crate) notes: Option<String>,
     #[serde(default)]
     pub(crate) characters: Option<Vec<CharacterDto>>,
     #[serde(default)]
@@ -983,14 +993,27 @@ impl EntryDto {
         } else {
             None
         };
+        let alternate_titles = metadata
+            .alternate_titles
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+            .collect();
         Game {
             metadata: Some(metadata.clone()),
             character_images: self.character_images,
             id: self.id,
             art,
             title,
+            original_title: non_empty(metadata.original_title),
             studio: non_empty(metadata.developer),
             description: non_empty(metadata.summary),
+            alternate_titles,
+            series: non_empty(metadata.series),
+            sort_title: non_empty(metadata.sort_title),
+            notes: non_empty(metadata.notes),
             characters: metadata.characters.unwrap_or_default(),
             metadata_sources: metadata.provenance.into_iter().filter_map(|(category, origin)| {
                 let label = if origin.manual {

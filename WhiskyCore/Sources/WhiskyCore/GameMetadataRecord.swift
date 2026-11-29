@@ -38,7 +38,20 @@ public struct GameMetadataRecord: Codable, Sendable {
     public var bindings: [String: String] = [:]
     public var snapshots: [String: GameMetadata] = [:]
     public var manualTitle: String?
+    public var manualOriginalTitle: String?
+    public var manualDeveloper: String?
+    public var manualReleaseDate: String?
+    public var manualAlternateTitles: [String]?
     public var manualSummary: String?
+    public var manualSeries: String?
+    public var manualSortTitle: String?
+    public var manualNotes: String?
+
+    public var hasManualOverrides: Bool {
+        manualTitle != nil || manualOriginalTitle != nil || manualDeveloper != nil
+            || manualReleaseDate != nil || manualAlternateTitles != nil || manualSummary != nil
+            || manualSeries != nil || manualSortTitle != nil || manualNotes != nil
+    }
 
     public init(defaultSource: GameMetadataSource = .bangumi) {
         self.defaultSource = defaultSource
@@ -85,28 +98,73 @@ public struct GameMetadataRecord: Codable, Sendable {
         var provenance: [String: MetadataProvenance] = [:]
         for category in ["basic", "summary", "cover", "characters"] {
             if let snapshot = snapshot(for: category) {
-                if category == "characters", snapshot.characters == nil { continue }
+                if category == "characters", snapshot.characters == nil {
+                    continue
+                }
                 provenance[category] = MetadataProvenance(source: snapshot.source, sourceID: snapshot.sourceID)
             }
         }
         provenance["title"] = provenance["basic"]
-        // A missing basic binding must not borrow identity from an unrelated source.
+        // Local works with manual overrides resolve without a provider binding.
         var metadata = snapshot(for: "basic")
+        if metadata == nil, hasManualOverrides {
+            metadata = GameMetadata(
+                source: defaultSource,
+                sourceID: "",
+                title: "",
+                fetchedAt: Date(timeIntervalSince1970: 0)
+            )
+        }
         if metadata != nil {
             metadata?.summary = snapshot(for: "summary")?.summary ?? ""
             metadata?.coverURL = snapshot(for: "cover")?.coverURL
             metadata?.thumbnailURL = snapshot(for: "cover")?.thumbnailURL
             metadata?.characters = snapshot(for: "characters")?.characters
         }
+        applyManualOverrides(to: &metadata, provenance: &provenance)
+        metadata?.provenance = provenance
+        return ResolvedGameMetadata(metadata: metadata, provenance: provenance)
+    }
+
+    private func applyManualOverrides(
+        to metadata: inout GameMetadata?,
+        provenance: inout [String: MetadataProvenance]
+    ) {
         if let manualTitle {
             metadata?.title = manualTitle
             provenance["title"] = MetadataProvenance(manual: true)
+        }
+        if let manualOriginalTitle {
+            metadata?.originalTitle = manualOriginalTitle
+            provenance["originalTitle"] = MetadataProvenance(manual: true)
+        }
+        if let manualDeveloper {
+            metadata?.developer = manualDeveloper
+            provenance["developer"] = MetadataProvenance(manual: true)
+        }
+        if let manualReleaseDate {
+            metadata?.releaseDate = manualReleaseDate
+            provenance["releaseDate"] = MetadataProvenance(manual: true)
+        }
+        if let manualAlternateTitles {
+            metadata?.alternateTitles = manualAlternateTitles
+            provenance["alternateTitles"] = MetadataProvenance(manual: true)
         }
         if let manualSummary {
             metadata?.summary = manualSummary
             provenance["summary"] = MetadataProvenance(manual: true)
         }
-        metadata?.provenance = provenance
-        return ResolvedGameMetadata(metadata: metadata, provenance: provenance)
+        if let manualSeries {
+            metadata?.series = manualSeries
+            provenance["series"] = MetadataProvenance(manual: true)
+        }
+        if let manualSortTitle {
+            metadata?.sortTitle = manualSortTitle
+            provenance["sortTitle"] = MetadataProvenance(manual: true)
+        }
+        if let manualNotes {
+            metadata?.notes = manualNotes
+            provenance["notes"] = MetadataProvenance(manual: true)
+        }
     }
 }

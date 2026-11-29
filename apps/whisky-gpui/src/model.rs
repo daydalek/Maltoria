@@ -17,9 +17,14 @@ pub(crate) struct Game {
     /// Existing artwork file, or `None` to use the placeholder treatment.
     pub(crate) art: Option<PathBuf>,
     pub(crate) title: String,
+    pub(crate) original_title: Option<String>,
     /// Developer from `GameMetadata.developer`; the bridge exposes no publisher.
     pub(crate) studio: Option<String>,
     pub(crate) description: Option<String>,
+    pub(crate) alternate_titles: Vec<String>,
+    pub(crate) series: Option<String>,
+    pub(crate) sort_title: Option<String>,
+    pub(crate) notes: Option<String>,
     pub(crate) characters: Vec<Character>,
     pub(crate) metadata_sources: std::collections::BTreeMap<String, String>,
     /// Release date as the bridge reports it (`YYYY-MM-DD`).
@@ -86,8 +91,13 @@ impl Game {
             id: format!("demo:{index}"),
             art: Some(art(index)),
             title: demo.title.to_owned(),
+            original_title: None,
             studio: (!demo.studio.is_empty()).then(|| demo.studio.to_owned()),
             description: (!demo.description.is_empty()).then(|| demo.description.to_owned()),
+            alternate_titles: Vec::new(),
+            series: None,
+            sort_title: None,
+            notes: None,
             characters: Vec::new(),
             metadata_sources: Default::default(),
             release: (!demo.release.is_empty()).then(|| demo.release.to_owned()),
@@ -159,6 +169,14 @@ impl Game {
 
     pub(crate) fn studio(&self) -> &str {
         self.studio.as_deref().unwrap_or("")
+    }
+
+    pub(crate) fn sort_key(&self) -> &str {
+        self.sort_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .unwrap_or(&self.title)
     }
 
     pub(crate) fn studio_name(&self) -> Option<String> {

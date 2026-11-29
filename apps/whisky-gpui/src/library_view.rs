@@ -189,14 +189,30 @@ impl TagFilter {
     }
 }
 
-/// Case-insensitive match over the name, developer, release year, and tags.
+/// Case-insensitive match over the name, original title, aliases, developer, series, release year, notes, and tags.
 pub(crate) fn matches_query(game: &Game, query: &str) -> bool {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
         return true;
     }
     game.title.to_lowercase().contains(&query)
+        || game
+            .original_title
+            .as_deref()
+            .is_some_and(|t| t.to_lowercase().contains(&query))
+        || game
+            .alternate_titles
+            .iter()
+            .any(|t| t.to_lowercase().contains(&query))
         || game.studio().to_lowercase().contains(&query)
+        || game
+            .series
+            .as_deref()
+            .is_some_and(|s| s.to_lowercase().contains(&query))
+        || game
+            .notes
+            .as_deref()
+            .is_some_and(|n| n.to_lowercase().contains(&query))
         || game
             .year()
             .is_some_and(|year| year.to_lowercase().contains(&query))
@@ -309,6 +325,28 @@ pub(crate) fn collect_studio_counts(
             .entry(key)
             .and_modify(|(_, count)| *count += 1)
             .or_insert((studio, 1));
+    }
+    let mut list: Vec<(String, usize)> = counts.into_values().collect();
+    list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| natural_cmp(&a.0, &b.0)));
+    list
+}
+
+/// Collect series counts across games, ordered by count desc then natural name asc.
+pub(crate) fn collect_series_counts(games: &[Game]) -> Vec<(String, usize)> {
+    let mut counts: std::collections::HashMap<String, (String, usize)> =
+        std::collections::HashMap::new();
+    for game in games {
+        if game.is_launcher {
+            continue;
+        }
+        let Some(series) = game.series.as_deref().and_then(normalize_studio) else {
+            continue;
+        };
+        let key = series.to_lowercase();
+        counts
+            .entry(key)
+            .and_modify(|(_, count)| *count += 1)
+            .or_insert((series, 1));
     }
     let mut list: Vec<(String, usize)> = counts.into_values().collect();
     list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| natural_cmp(&a.0, &b.0)));
@@ -666,9 +704,12 @@ fn compare(
     if primary != Ordering::Equal {
         return primary;
     }
-    match natural_cmp(&first_game.title, &second_game.title) {
-        Ordering::Equal => match first_game.container.cmp(&second_game.container) {
-            Ordering::Equal => first_game.id.cmp(&second_game.id),
+    match natural_cmp(first_game.sort_key(), second_game.sort_key()) {
+        Ordering::Equal => match natural_cmp(&first_game.title, &second_game.title) {
+            Ordering::Equal => match first_game.container.cmp(&second_game.container) {
+                Ordering::Equal => first_game.id.cmp(&second_game.id),
+                ordering => ordering,
+            },
             ordering => ordering,
         },
         ordering => ordering,
@@ -752,8 +793,13 @@ mod tests {
             identity: id.into(),
             art: Some(std::path::PathBuf::from(format!("/covers/{title}.jpg"))),
             title: title.into(),
+            original_title: None,
             studio: (!studio.is_empty()).then(|| studio.into()),
             description: None,
+            alternate_titles: Vec::new(),
+            series: None,
+            sort_title: None,
+            notes: None,
             characters: Vec::new(),
             metadata_sources: Default::default(),
             release: (!release.is_empty()).then(|| release.into()),
@@ -1179,5 +1225,30 @@ mod tests {
         let notch2 = pull.on_wheel(22.0, 0.0, PullWheelPhase::Moved, t2 + Duration::from_millis(40), false);
         assert!(notch2.opened);
         assert!(pull.is_open());
+    }
+
+    #[test]
+    fn manual_metadata_fields_drive_search_series_and_sort_title() {
+        let mut first = game("g1", "Zebra Chronicles", "Studio A", "2024-01-01", 1, "/bottles/a");
+        first.original_title = Some("原題ゼブラ".into());
+        first.alternate_titles = vec!["ZC".into(), "斑马编年史".into()];
+        first.series = Some("Chronicles".into());
+        first.sort_title = Some("01 Chronicles".into());
+        first.notes = Some("Play true route last".into());
+
+        let mut second = game("g2", "Alpha Story", "Studio B", "2023-01-01", 1, "/bottles/a");
+        second.series = Some("Chronicles".into());
+        second.sort_title = Some("02 Chronicles".into());
+
+        assert!(matches_query(&first, "原題"));
+        assert!(matches_query(&first, "斑马"));
+        assert!(matches_query(&first, "chronicles"));
+        assert!(matches_query(&first, "true route"));
+
+        let games = [first, second];
+        let mut indices = vec![1, 0];
+        sort_indices(&games, &mut indices, Sort::Name, &[bottle("a")], true);
+        assert_eq!(indices, vec![0, 1]);
+        assert_eq!(collect_series_counts(&games), vec![("Chronicles".into(), 2)]);
     }
 }

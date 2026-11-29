@@ -1,7 +1,7 @@
 //! Modal sheets: run settings, scan folders, winetricks, create bottle, and diagnostics.
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputState, Textarea};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
@@ -3036,184 +3036,872 @@ impl WhiskyApp {
         )
     }
 
-    /// Metadata search, cover choice and local GameDB recommendations for the
-    /// card that opened the sheet.
+    /// iTunes-inspired 4-tab Game Info & Metadata Inspector sheet:
+    /// fixed summary header + segmented tabs (Details / Artwork / Sources / Organize).
     fn game_info_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(page) = self.game_info.as_ref() else {
             return div().into_any_element();
         };
+        let active_tab = page.active_tab;
         let container = page.container.clone();
         let entry_id = page.entry_id.clone();
-        let title = page.title.clone();
-        let searching = page.searching;
-        let applying = page.applying;
-        let error = page.error.clone();
-        let groups = page.groups.clone();
-        let matches = page.matches.clone();
-        let config_message = page.config_message.clone();
-        let editable = page.editor.loaded && !page.editor.busy;
+        let fallback_title = page.title.clone();
         let loaded = page.editor.loaded;
+        let error = page.error.clone();
         let message = page.editor.message.clone();
         let bindings = page.editor.record["bindings"].clone();
-        let snapshots = page.editor.record["snapshots"].clone();
-        let default_source = page.editor.source("default").to_owned();
-        let basic_source = page.editor.effective_source("basic").to_owned();
-        let allowed = self.metadata_sources();
+        let override_count = page.editor.override_count();
+        let live_title = {
+            let eff = page.editor.effective_value("manualTitle");
+            if eff.trim().is_empty() { fallback_title } else { eff }
+        };
+        let live_original = page.editor.effective_value("manualOriginalTitle");
+        let live_developer = page.editor.effective_value("manualDeveloper");
+        let live_release = page.editor.effective_value("manualReleaseDate");
         let dirty = self.metadata_editor_dirty(cx);
+        let entry_index = self.game_info_entry_index();
 
-        let game_entry = self
-            .entries
-            .iter()
-            .find(|g| g.container == container && g.id == entry_id);
+        let game_entry = entry_index
+            .and_then(|idx| self.game(idx))
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .find(|g| g.container == container && g.id == entry_id)
+            });
         let game_art = game_entry.and_then(|g| g.art.clone());
-        let game_meta_line = game_entry.map(|g| {
-            [g.studio.as_deref(), g.release.as_deref()]
-                .into_iter()
-                .flatten()
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(" · ")
-        }).filter(|s| !s.is_empty());
+        let game_rating = game_entry.and_then(|g| g.rating);
 
-        let input = self.metadata_search_input(window, cx);
+        let subtitle_parts: Vec<String> = [
+            (!live_original.trim().is_empty() && live_original.trim() != live_title.trim())
+                .then(|| live_original.trim().to_owned()),
+            (!live_developer.trim().is_empty())
+                .then(|| live_developer.trim().to_owned())
+                .or_else(|| game_entry.and_then(|g| g.studio.clone())),
+            (!live_release.trim().is_empty())
+                .then(|| live_release.trim().to_owned())
+                .or_else(|| game_entry.and_then(|g| g.release.clone())),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let game_meta_line = (!subtitle_parts.is_empty()).then(|| subtitle_parts.join(" · "));
 
-        // Hero summary card: brings title, cover, binding status, and unsaved indicator into focus.
-        let mut bound_pills: Vec<AnyElement> = crate::metadata_editor::PROVIDERS
+        let bound_count = crate::metadata_editor::PROVIDERS
             .iter()
-            .filter_map(|&source| {
-                let label = crate::onboarding::source_label(source);
+            .filter(|&&source| !bindings[source].as_str().unwrap_or("").is_empty())
+            .count();
+
+        let m = &crate::i18n::s().metadata;
+        let d = &crate::i18n::s().dialogs;
+
+        let mut status_pills: Vec<AnyElement> = Vec::new();
+        if loaded && bound_count == 0 {
+            status_pills.push(
+                div()
+                    .id("game-info-unlinked-pill")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(page) = this.game_info.as_mut() {
+                            page.active_tab = crate::metadata_editor::GameInfoTab::Sources;
+                        }
+                        cx.notify();
+                    }))
+                    .child(info_pill(
+                        d.not_linked_to_an_online_source,
+                        crate::theme::badge_bg(),
+                        crate::theme::warning_fg(),
+                    ))
+                    .into_any_element(),
+            );
+        } else if loaded {
+            for &source in &crate::metadata_editor::PROVIDERS {
                 let id = bindings[source].as_str().unwrap_or("");
-                (!id.is_empty()).then(|| {
-                    info_pill(
+                if !id.is_empty() {
+                    let label = crate::onboarding::source_label(source);
+                    status_pills.push(info_pill(
                         format!("{label} · {id}"),
                         crate::theme::installed_bg(),
                         crate::theme::installed_fg(),
-                    )
-                })
-            })
-            .collect();
-        if bound_pills.is_empty() && loaded {
-            bound_pills.push(info_pill(
-                crate::i18n::s().dialogs.not_linked_to_an_online_source,
-                crate::theme::badge_bg(),
-                crate::theme::warning_fg(),
+                    ));
+                }
+            }
+        }
+        if loaded && override_count > 0 {
+            status_pills.push(info_pill(
+                m.manual_overrides_badge(override_count),
+                crate::theme::accent_subtle_bg(),
+                crate::theme::accent_fg(),
             ));
         }
-        if loaded {
-            bound_pills.push(info_pill(
-                crate::i18n::s().dialogs.default_source(source_label(&default_source)),
-                crate::theme::badge_bg(),
-                crate::theme::badge_text(),
+        if dirty {
+            status_pills.push(info_pill(
+                d.unsaved_changes,
+                crate::theme::accent_subtle_bg(),
+                crate::theme::accent_fg(),
             ));
         }
 
-        let hero_warning = if loaded && allowed.is_empty() {
-            Some(crate::i18n::s().dialogs.no_metadata_sources.to_owned())
-        } else if loaded && bindings[&basic_source].as_str().is_none_or(str::is_empty) {
-            Some({
-                let src = source_label(&basic_source);
-                crate::i18n::s().dialogs.basic_source_unlinked(src)
-            })
-        } else {
-            None
-        };
-
-        let hero_cover = match game_art {
-            Some(path) => self
-                .artwork_image(path)
-                .w(px(54.))
-                .h(px(76.))
-                .flex_shrink_0()
-                .rounded(px(7.))
-                .object_fit(ObjectFit::Cover)
-                .into_any_element(),
-            None => div()
-                .w(px(54.))
-                .h(px(76.))
-                .flex_shrink_0()
-                .rounded(px(7.))
-                .bg(gradient(
-                    crate::theme::placeholder_gradient().0,
-                    crate::theme::placeholder_gradient().1,
-                ))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon("package", 20.).text_color(rgb(crate::theme::muted_color())))
-                .into_any_element(),
-        };
-
-        let mut hero_card = col()
+        // Clickable cover thumbnail in the fixed top header (jumps to Artwork tab).
+        let hero_cover = div()
+            .id("game-info-header-cover")
+            .w(px(54.))
+            .h(px(74.))
             .flex_shrink_0()
-            .gap(px(10.))
-            .p(px(16.))
-            .rounded(px(10.))
-            .bg(rgba(crate::theme::section_bg()))
+            .rounded(px(7.))
+            .overflow_hidden()
             .border_1()
-            .border_color(rgba(crate::theme::section_border()))
+            .border_color(rgba(crate::theme::card_border()))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Some(page) = this.game_info.as_mut() {
+                    page.active_tab = crate::metadata_editor::GameInfoTab::Artwork;
+                }
+                cx.notify();
+            }))
+            .child(match game_art.clone() {
+                Some(path) => self
+                    .artwork_image(path)
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element(),
+                None => div()
+                    .size_full()
+                    .bg(gradient(
+                        crate::theme::placeholder_gradient().0,
+                        crate::theme::placeholder_gradient().1,
+                    ))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon("package", 20.).text_color(rgb(crate::theme::muted_color())))
+                    .into_any_element(),
+            });
+
+        // Fixed iTunes-style top header band.
+        let header_band = row()
+            .flex_shrink_0()
+            .gap(px(14.))
+            .px(px(20.))
+            .py(px(14.))
+            .items_center()
+            .bg(rgba(crate::theme::section_bg()))
+            .border_b_1()
+            .border_color(rgba(crate::theme::divider()))
+            .child(hero_cover)
             .child(
-                row()
-                    .gap(px(14.))
-                    .items_start()
-                    .child(hero_cover)
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(5.))
                     .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(6.))
-                            .child(
-                                row()
-                                    .justify_between()
-                                    .gap(px(8.))
-                                    .flex_wrap()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(px(16.))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(crate::theme::text()))
-                                            .child(title),
-                                    )
-                                    .when(dirty, |d| {
-                                        d.child(info_pill(
-                                            crate::i18n::s().dialogs.unsaved_changes,
-                                            crate::theme::accent_subtle_bg(),
-                                            crate::theme::accent_fg(),
-                                        ))
-                                    }),
-                            )
-                            .when_some(game_meta_line, |d, line| {
-                                d.child(muted(line).text_size(px(12.)).truncate())
+                        div()
+                            .truncate()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(crate::theme::text()))
+                            .child(live_title),
+                    )
+                    .when_some(game_meta_line, |el, line| {
+                        el.child(muted(line).text_size(px(12.)).truncate())
+                    })
+                    .when(!status_pills.is_empty(), |el| {
+                        el.child(row().gap(px(6.)).flex_wrap().children(status_pills))
+                    }),
+            )
+            .when_some(entry_index, |el, idx| {
+                el.child(
+                    col()
+                        .flex_shrink_0()
+                        .items_end()
+                        .gap(px(3.))
+                        .child(self.rating_stars(idx, 15., cx))
+                        .child(
+                            muted(game_rating.map_or_else(
+                                || crate::i18n::s().library.unrated.to_owned(),
+                                |r| format!("{r} / 10"),
+                            ))
+                            .text_size(px(11.)),
+                        ),
+                )
+            });
+
+        // Centered iTunes-style segmented control tab bar.
+        let tabs = [
+            (crate::metadata_editor::GameInfoTab::Details, "game-info-tab-details", m.tab_details),
+            (crate::metadata_editor::GameInfoTab::Artwork, "game-info-tab-artwork", m.tab_artwork),
+            (crate::metadata_editor::GameInfoTab::Sources, "game-info-tab-sources", m.tab_sources),
+            (crate::metadata_editor::GameInfoTab::Organize, "game-info-tab-organize", m.tab_organize),
+        ];
+        let mut segmented = row()
+            .p(px(3.))
+            .gap(px(2.))
+            .rounded(px(9.))
+            .bg(rgba(crate::theme::card_bg()))
+            .border_1()
+            .border_color(rgba(crate::theme::card_border()));
+        for (tab, id, label) in tabs {
+            let active = active_tab == tab;
+            segmented = segmented.child(
+                div()
+                    .id(id)
+                    .px(px(16.))
+                    .py(px(5.))
+                    .rounded(px(6.5))
+                    .cursor_pointer()
+                    .bg(if active {
+                        Hsla::from(rgb(crate::theme::ACCENT))
+                    } else {
+                        Hsla::transparent_black()
+                    })
+                    .when(!active, |s| s.hover(|h| h.bg(rgba(crate::theme::hover()))))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(page) = this.game_info.as_mut() {
+                            page.active_tab = tab;
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
                             })
-                            .child(row().gap(px(6.)).flex_wrap().children(bound_pills)),
+                            .text_color(if active {
+                                rgb(0xffffff)
+                            } else {
+                                rgb(crate::theme::subtext())
+                            })
+                            .child(label),
                     ),
             );
-        if let Some(warning) = hero_warning {
-            hero_card = hero_card.child(
+        }
+        let tab_bar = row()
+            .flex_shrink_0()
+            .justify_center()
+            .px(px(20.))
+            .py(px(10.))
+            .border_b_1()
+            .border_color(rgba(crate::theme::divider()))
+            .child(segmented);
+
+        // Optional status banner shared across tabs.
+        let mut banners: Vec<AnyElement> = Vec::new();
+        if let Some(error) = error {
+            banners.push(
                 row()
+                    .flex_shrink_0()
                     .gap(px(8.))
+                    .mx(px(20.))
+                    .mt(px(10.))
                     .px(px(10.))
                     .py(px(8.))
                     .rounded(px(8.))
-                    .bg(rgba(0xf5a62318))
+                    .bg(rgba(0xff5f571a))
                     .border_1()
-                    .border_color(rgba(0xf5a62344))
-                    .child(icon("triangle-alert", 13.).text_color(rgb(crate::theme::warning_fg())))
+                    .border_color(rgba(0xff5f574d))
+                    .child(icon("triangle-alert", 13.).text_color(rgb(crate::theme::danger_fg())))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(11.5))
-                            .line_height(relative(1.4))
-                            .text_color(rgb(crate::theme::warning_fg()))
-                            .child(warning),
-                    ),
+                            .text_size(px(12.))
+                            .text_color(rgb(crate::theme::danger_fg()))
+                            .child(error),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if let Some(message) = message {
+            banners.push(
+                row()
+                    .flex_shrink_0()
+                    .gap(px(8.))
+                    .mx(px(20.))
+                    .mt(px(10.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(8.))
+                    .bg(rgba(crate::theme::installed_bg()))
+                    .border_1()
+                    .border_color(rgba(crate::theme::card_border()))
+                    .child(icon("check", 13.).text_color(rgb(crate::theme::installed_fg())))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .text_color(rgb(crate::theme::installed_fg()))
+                            .child(message),
+                    )
+                    .into_any_element(),
             );
         }
 
-        // Section 1: Online Search & Bindings
+        let tab_body = match active_tab {
+            crate::metadata_editor::GameInfoTab::Details => {
+                self.game_info_details_tab(entry_index, window, cx)
+            }
+            crate::metadata_editor::GameInfoTab::Artwork => {
+                self.game_info_artwork_tab(game_art, cx)
+            }
+            crate::metadata_editor::GameInfoTab::Sources => {
+                self.game_info_sources_tab(window, cx)
+            }
+            crate::metadata_editor::GameInfoTab::Organize => {
+                self.game_info_organize_tab(entry_index, window, cx)
+            }
+        };
+
+        col()
+            .size_full()
+            .min_h_0()
+            .child(header_band)
+            .child(tab_bar)
+            .children(banners)
+            .child(div().flex_1().min_h_0().child(tab_body))
+            .into_any_element()
+    }
+
+    fn itunes_field_row(
+        &self,
+        label: &'static str,
+        field: &'static str,
+        overridden: bool,
+        editable: bool,
+        align_top: bool,
+        control: AnyElement,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let mut r = row().gap(px(10.)).py(px(if align_top { 6. } else { 4. }));
+        r = if align_top { r.items_start() } else { r.items_center() };
+        r.child(
+            row()
+                .w(px(92.))
+                .flex_shrink_0()
+                .justify_end()
+                .items_center()
+                .gap(px(5.))
+                .when(align_top, |d| d.pt(px(6.)))
+                .when(overridden, |d| {
+                    d.child(
+                        div()
+                            .w(px(6.))
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(rgb(crate::theme::ACCENT)),
+                    )
+                })
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(if overridden {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(rgb(if overridden {
+                            crate::theme::text()
+                        } else {
+                            crate::theme::subtext()
+                        }))
+                        .child(label),
+                ),
+        )
+        .child(div().flex_1().min_w_0().child(control))
+        .child(
+            div()
+                .w(px(28.))
+                .flex_shrink_0()
+                .flex()
+                .justify_center()
+                .when(align_top, |d| d.pt(px(2.)))
+                .when(overridden, |d| {
+                    d.child(
+                        Button::new(format!("metadata-reset-{field}"))
+                            .ghost()
+                            .small()
+                            .icon(icon("x", 12.))
+                            .tooltip(crate::i18n::s().metadata.reset_field_tip)
+                            .disabled(!editable)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.reset_metadata_field(field, window, cx);
+                            })),
+                    )
+                }),
+        )
+        .into_any_element()
+    }
+
+    fn itunes_static_row(
+        &self,
+        label: &'static str,
+        content: AnyElement,
+    ) -> AnyElement {
+        row()
+            .gap(px(10.))
+            .py(px(4.))
+            .items_center()
+            .child(
+                row()
+                    .w(px(92.))
+                    .flex_shrink_0()
+                    .justify_end()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(rgb(crate::theme::subtext()))
+                            .child(label),
+                    ),
+            )
+            .child(div().flex_1().min_w_0().child(content))
+            .child(div().w(px(28.)).flex_shrink_0())
+            .into_any_element()
+    }
+
+    fn game_info_details_tab(
+        &mut self,
+        entry_index: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(page) = self.game_info.as_ref() else {
+            return div().into_any_element();
+        };
+        if !page.editor.loaded {
+            return self.form(
+                "game-info-details-scroll",
+                vec![self.section(
+                    "game-info-details-loading",
+                    crate::i18n::s().metadata.tab_details,
+                    vec![
+                        row()
+                            .gap(px(8.))
+                            .py(px(12.))
+                            .child(Spinner::new().with_size(px(14.)))
+                            .child(muted(crate::i18n::s().dialogs.loading_local_metadata_config))
+                            .into_any_element(),
+                    ],
+                    cx,
+                )],
+            );
+        }
+
+        let editable = !page.editor.busy;
+        let fallback_title = page.title.clone();
+        let override_count = page.editor.override_count();
+        let title_mod = page.editor.manual_enabled("manualTitle");
+        let orig_mod = page.editor.manual_enabled("manualOriginalTitle");
+        let dev_mod = page.editor.manual_enabled("manualDeveloper");
+        let date_mod = page.editor.manual_enabled("manualReleaseDate");
+        let alias_mod = page.editor.manual_enabled("manualAlternateTitles");
+        let summary_mod = page.editor.manual_enabled("manualSummary");
+        let notes_mod = page.editor.manual_enabled("manualNotes");
+
+        let m = &crate::i18n::s().metadata;
+        let title_placeholder = if fallback_title.is_empty() {
+            m.placeholder_title.to_owned()
+        } else {
+            fallback_title
+        };
+        let title_input = self.metadata_editor_input("manualTitle", title_placeholder, window, cx);
+        let orig_input = self.metadata_editor_input(
+            "manualOriginalTitle",
+            m.placeholder_original_title.to_owned(),
+            window,
+            cx,
+        );
+        let dev_input = self.metadata_editor_input(
+            "manualDeveloper",
+            m.placeholder_developer.to_owned(),
+            window,
+            cx,
+        );
+        let date_input = self.metadata_editor_input(
+            "manualReleaseDate",
+            m.placeholder_release_date.to_owned(),
+            window,
+            cx,
+        );
+        let alias_input = self.metadata_editor_input(
+            "manualAlternateTitles",
+            m.placeholder_alternate_titles.to_owned(),
+            window,
+            cx,
+        );
+        let summary_area = self.metadata_editor_textarea(
+            "manualSummary",
+            m.placeholder_summary.to_owned(),
+            4,
+            8,
+            window,
+            cx,
+        );
+        let notes_area = self.metadata_editor_textarea(
+            "manualNotes",
+            m.placeholder_notes.to_owned(),
+            3,
+            6,
+            window,
+            cx,
+        );
+
+        let existing_studios = crate::library_view::collect_studio_counts(self.games(), 0, true);
+        let view = cx.entity().downgrade();
+        let dev_control = if existing_studios.is_empty() {
+            Input::new(&dev_input).disabled(!editable).into_any_element()
+        } else {
+            row()
+                .gap(px(6.))
+                .items_center()
+                .child(div().flex_1().min_w_0().child(Input::new(&dev_input).disabled(!editable)))
+                .child(
+                    Button::new("metadata-pick-studio")
+                        .icon(icon("chevron-down", 13.))
+                        .tooltip(m.pick_existing_developer)
+                        .disabled(!editable)
+                        .dropdown_menu(move |mut menu, _, _| {
+                            menu = menu.scrollable(true);
+                            for (studio, count) in &existing_studios {
+                                let studio_click = studio.clone();
+                                let view = view.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(format!("{studio} ({count})")).on_click(
+                                        move |_, window, cx| {
+                                            let _ = view.update(cx, |this, cx| {
+                                                this.set_metadata_field_value(
+                                                    "manualDeveloper",
+                                                    studio_click.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    ),
+                                );
+                            }
+                            menu
+                        }),
+                )
+                .into_any_element()
+        };
+
+        let game_snapshot = entry_index.and_then(|idx| self.game(idx)).cloned();
+        let mut rows: Vec<AnyElement> = vec![
+            self.itunes_field_row(
+                m.field_title,
+                "manualTitle",
+                title_mod,
+                editable,
+                false,
+                Input::new(&title_input).disabled(!editable).into_any_element(),
+                cx,
+            ),
+            self.itunes_field_row(
+                m.field_original_title,
+                "manualOriginalTitle",
+                orig_mod,
+                editable,
+                false,
+                Input::new(&orig_input).disabled(!editable).into_any_element(),
+                cx,
+            ),
+            self.itunes_field_row(
+                m.field_developer,
+                "manualDeveloper",
+                dev_mod,
+                editable,
+                false,
+                dev_control,
+                cx,
+            ),
+            self.itunes_field_row(
+                m.field_release_date,
+                "manualReleaseDate",
+                date_mod,
+                editable,
+                false,
+                Input::new(&date_input).disabled(!editable).into_any_element(),
+                cx,
+            ),
+            self.itunes_field_row(
+                m.field_alternate_titles,
+                "manualAlternateTitles",
+                alias_mod,
+                editable,
+                false,
+                Input::new(&alias_input).disabled(!editable).into_any_element(),
+                cx,
+            ),
+        ];
+
+        if let Some(idx) = entry_index {
+            let rating = game_snapshot.as_ref().and_then(|g| g.rating);
+            let play_time_text = game_snapshot
+                .as_ref()
+                .and_then(|g| crate::model::format_play_time(g.play_time))
+                .unwrap_or_else(|| m.never_played.to_owned());
+            let last_played_text = game_snapshot
+                .as_ref()
+                .and_then(|g| crate::model::format_last_played(g.last_played))
+                .map(|date| m.last_played_on(date));
+
+            rows.push(
+                div()
+                    .w_full()
+                    .h(px(1.))
+                    .my(px(6.))
+                    .bg(rgba(crate::theme::divider()))
+                    .into_any_element(),
+            );
+            rows.push(self.itunes_static_row(
+                m.field_rating,
+                row()
+                    .gap(px(10.))
+                    .items_center()
+                    .child(self.rating_stars(idx, 18., cx))
+                    .child(
+                        muted(rating.map_or_else(
+                            || crate::i18n::s().library.unrated.to_owned(),
+                            |r| format!("{r} / 10"),
+                        ))
+                        .text_size(px(12.)),
+                    )
+                    .into_any_element(),
+            ));
+            rows.push(self.itunes_static_row(
+                m.field_play_time,
+                row()
+                    .gap(px(10.))
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(rgb(crate::theme::text()))
+                            .child(play_time_text),
+                    )
+                    .when_some(last_played_text, |r, text| {
+                        r.child(muted(text).text_size(px(11.5)))
+                    })
+                    .into_any_element(),
+            ));
+        }
+
+        rows.push(
+            div()
+                .w_full()
+                .h(px(1.))
+                .my(px(6.))
+                .bg(rgba(crate::theme::divider()))
+                .into_any_element(),
+        );
+        rows.push(self.itunes_field_row(
+            m.field_summary,
+            "manualSummary",
+            summary_mod,
+            editable,
+            true,
+            Textarea::new(&summary_area)
+                .w_full()
+                .disabled(!editable)
+                .into_any_element(),
+            cx,
+        ));
+        rows.push(self.itunes_field_row(
+            m.field_notes,
+            "manualNotes",
+            notes_mod,
+            editable,
+            true,
+            Textarea::new(&notes_area)
+                .w_full()
+                .disabled(!editable)
+                .into_any_element(),
+            cx,
+        ));
+
+        let footer_row = row()
+            .gap(px(10.))
+            .pt(px(8.))
+            .items_center()
+            .justify_between()
+            .child(
+                muted(m.direct_edit_tip)
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(11.))
+                    .line_height(relative(1.4)),
+            )
+            .when(override_count > 0, |r| {
+                r.child(
+                    Button::new("metadata-reset-all-manual")
+                        .ghost()
+                        .label(m.reset_all_manual_btn)
+                        .disabled(!editable)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.reset_all_metadata_manual(window, cx);
+                        })),
+                )
+            })
+            .into_any_element();
+        rows.push(footer_row);
+
+        self.form(
+            "game-info-details-scroll",
+            vec![
+                col()
+                    .flex_shrink_0()
+                    .gap(px(4.))
+                    .p(px(16.))
+                    .rounded(px(10.))
+                    .bg(rgba(crate::theme::section_bg()))
+                    .border_1()
+                    .border_color(rgba(crate::theme::section_border()))
+                    .children(rows)
+                    .into_any_element(),
+            ],
+        )
+    }
+
+    fn game_info_artwork_tab(
+        &self,
+        game_art: Option<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(page) = self.game_info.as_ref() else {
+            return div().into_any_element();
+        };
+        let applying = page.applying;
+        let m = &crate::i18n::s().metadata;
+        let d = &crate::i18n::s().dialogs;
+
+        let is_custom_cover = game_art
+            .as_ref()
+            .is_some_and(|path| path.to_string_lossy().contains("Custom Covers"));
+        let cover_badge_label = if game_art.is_none() {
+            m.artwork_source_none
+        } else if is_custom_cover {
+            m.artwork_source_custom
+        } else {
+            m.artwork_source_scraped
+        };
+
+        let preview_frame = div()
+            .w(px(210.))
+            .h(px(280.))
+            .rounded(px(10.))
+            .overflow_hidden()
+            .bg(rgba(crate::theme::card_bg()))
+            .border_1()
+            .border_color(rgba(crate::theme::card_border()))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(match game_art {
+                Some(path) => self
+                    .artwork_image(path)
+                    .size_full()
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element(),
+                None => col()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(icon("package", 34.).text_color(rgb(crate::theme::muted_color())))
+                    .child(muted(m.artwork_source_none).text_size(px(12.)))
+                    .into_any_element(),
+            });
+
+        let showcase = col()
+            .items_center()
+            .gap(px(14.))
+            .py(px(12.))
+            .child(preview_frame)
+            .child(info_pill(
+                cover_badge_label,
+                if is_custom_cover {
+                    crate::theme::accent_subtle_bg()
+                } else {
+                    crate::theme::badge_bg()
+                },
+                if is_custom_cover {
+                    crate::theme::accent_fg()
+                } else {
+                    crate::theme::badge_text()
+                },
+            ))
+            .child(
+                row()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(
+                        Button::new("cover-import")
+                            .primary()
+                            .label(d.choose_local_image)
+                            .disabled(applying)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.command(Command::MetadataCover, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("cover-reset")
+                            .label(d.reset_to_default_cover)
+                            .disabled(applying)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.command(Command::MetadataCoverReset, cx);
+                            })),
+                    )
+                    .when(applying, |r| r.child(Spinner::new().with_size(px(14.)))),
+            )
+            .child(
+                muted(d.local_image_priority_tip)
+                    .text_size(px(11.5))
+                    .line_height(relative(1.4)),
+            )
+            .into_any_element();
+
+        let cover_policy_rows = vec![
+            self.metadata_policy_row("cover", m.artwork_cover_source, true, cx),
+        ];
+
+        self.form(
+            "game-info-artwork-scroll",
+            vec![
+                self.section("game-artwork-preview", d.custom_cover, vec![showcase], cx),
+                self.section("game-artwork-policy", m.artwork_cover_source, cover_policy_rows, cx),
+            ],
+        )
+    }
+
+    fn game_info_sources_tab(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(page) = self.game_info.as_ref() else {
+            return div().into_any_element();
+        };
+        let searching = page.searching;
+        let groups = page.groups.clone();
+        let editable = page.editor.loaded && !page.editor.busy;
+        let loaded = page.editor.loaded;
+        let bindings = page.editor.record["bindings"].clone();
+        let snapshots = page.editor.record["snapshots"].clone();
+        let basic_source = page.editor.effective_source("basic").to_owned();
+        let allowed = self.metadata_sources();
+
+        let input = self.metadata_search_input(window, cx);
+        let d = &crate::i18n::s().dialogs;
+
+        let warning_text = if loaded && allowed.is_empty() {
+            Some(d.no_metadata_sources.to_owned())
+        } else if loaded && bindings[&basic_source].as_str().is_none_or(str::is_empty) {
+            Some(d.basic_source_unlinked(source_label(&basic_source)))
+        } else {
+            None
+        };
+
         let search_row = row()
             .id("metadata-search-row")
             .gap(px(8.))
@@ -3232,13 +3920,17 @@ impl WhiskyApp {
             )
             .child(
                 Button::new("metadata-bind-id")
-                    .label(crate::i18n::s().dialogs.link_by_id_url)
+                    .label(d.link_by_id_url)
                     .disabled(!editable || searching)
                     .on_click(cx.listener(|this, _, _, cx| this.bind_metadata_id(cx))),
             )
             .child(
                 Button::new("metadata-search")
-                    .label(if searching { crate::i18n::s().common.searching } else { crate::i18n::s().common.search })
+                    .label(if searching {
+                        crate::i18n::s().common.searching
+                    } else {
+                        crate::i18n::s().common.search
+                    })
                     .primary()
                     .disabled(
                         searching
@@ -3254,6 +3946,31 @@ impl WhiskyApp {
             .into_any_element();
 
         let mut search_rows: Vec<AnyElement> = Vec::new();
+        if let Some(warning) = warning_text {
+            search_rows.push(
+                row()
+                    .gap(px(8.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .mb(px(4.))
+                    .rounded(px(8.))
+                    .bg(rgba(0xf5a62318))
+                    .border_1()
+                    .border_color(rgba(0xf5a62344))
+                    .child(icon("triangle-alert", 13.).text_color(rgb(crate::theme::warning_fg())))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.5))
+                            .line_height(relative(1.4))
+                            .text_color(rgb(crate::theme::warning_fg()))
+                            .child(warning),
+                    )
+                    .into_any_element(),
+            );
+        }
+
         let mut bound_cards: Vec<AnyElement> = Vec::new();
         for &source in &crate::metadata_editor::PROVIDERS {
             let label = crate::onboarding::source_label(source);
@@ -3261,7 +3978,7 @@ impl WhiskyApp {
             if !id.is_empty() {
                 let snap_title = snapshots[source]["title"].as_str().unwrap_or("");
                 let snap_title = if snap_title.is_empty() {
-                    crate::i18n::s().dialogs.no_snapshot_save_refresh
+                    d.no_snapshot_save_refresh
                 } else {
                     snap_title
                 };
@@ -3296,7 +4013,7 @@ impl WhiskyApp {
                         .child(
                             Button::new(format!("metadata-unbind-{source}"))
                                 .ghost()
-                                .label(crate::i18n::s().dialogs.unlink)
+                                .label(d.unlink)
                                 .disabled(!editable)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.unbind_metadata_source(source, cx)
@@ -3312,14 +4029,21 @@ impl WhiskyApp {
                     .gap(px(6.))
                     .py(px(4.))
                     .child(
-                        muted(crate::i18n::s().dialogs.currently_linked_draft)
+                        muted(d.currently_linked_draft)
                             .text_size(px(11.))
                             .font_weight(FontWeight::SEMIBOLD),
                     )
                     .children(bound_cards)
                     .into_any_element(),
             );
-            search_rows.push(div().w_full().h(px(1.)).my(px(4.)).bg(rgba(crate::theme::divider())).into_any_element());
+            search_rows.push(
+                div()
+                    .w_full()
+                    .h(px(1.))
+                    .my(px(4.))
+                    .bg(rgba(crate::theme::divider()))
+                    .into_any_element(),
+            );
         }
 
         search_rows.push(self.metadata_source_row(cx));
@@ -3330,51 +4054,7 @@ impl WhiskyApp {
                     .gap(px(8.))
                     .py(px(8.))
                     .child(Spinner::new().with_size(px(14.)))
-                    .child(muted(crate::i18n::s().dialogs.querying_selected_sources))
-                    .into_any_element(),
-            );
-        }
-        if let Some(error) = &error {
-            search_rows.push(
-                row()
-                    .gap(px(8.))
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(8.))
-                    .bg(rgba(0xff5f571a))
-                    .border_1()
-                    .border_color(rgba(0xff5f574d))
-                    .child(icon("triangle-alert", 13.).text_color(rgb(crate::theme::danger_fg())))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(12.))
-                            .text_color(rgb(crate::theme::danger_fg()))
-                            .child(error.clone()),
-                    )
-                    .into_any_element(),
-            );
-        }
-        if let Some(message) = message {
-            search_rows.push(
-                row()
-                    .gap(px(8.))
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(8.))
-                    .bg(rgba(crate::theme::installed_bg()))
-                    .border_1()
-                    .border_color(rgba(crate::theme::card_border()))
-                    .child(icon("check", 13.).text_color(rgb(crate::theme::installed_fg())))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(12.))
-                            .text_color(rgb(crate::theme::installed_fg()))
-                            .child(message),
-                    )
+                    .child(muted(d.querying_selected_sources))
                     .into_any_element(),
             );
         }
@@ -3388,7 +4068,7 @@ impl WhiskyApp {
             );
             if let Some(provider_error) = &group.error {
                 search_rows.push(
-                    muted(crate::i18n::s().dialogs.query_failed(provider_error))
+                    muted(d.query_failed(provider_error))
                         .text_size(px(11.))
                         .into_any_element(),
                 );
@@ -3429,9 +4109,6 @@ impl WhiskyApp {
                             crate::theme::card_border()
                         }))
                         .child(match &candidate.thumbnail {
-                            // Narrow fixed-size thumbnail: the row stays
-                            // compact, and a placeholder keeps the height
-                            // consistent when a provider has no image.
                             Some(path) => self
                                 .artwork_image(path.clone())
                                 .w(px(34.))
@@ -3469,11 +4146,11 @@ impl WhiskyApp {
                                         .truncate()
                                         .child(candidate.title.clone()),
                                 )
-                                .when(!details.is_empty(), |d| {
-                                    d.child(muted(details).text_size(px(11.)))
+                                .when(!details.is_empty(), |el| {
+                                    el.child(muted(details).text_size(px(11.)))
                                 })
-                                .when(!candidate.summary.is_empty(), |d| {
-                                    d.child(
+                                .when(!candidate.summary.is_empty(), |el| {
+                                    el.child(
                                         muted(candidate.summary.clone())
                                             .text_size(px(11.))
                                             .line_clamp(2),
@@ -3483,9 +4160,9 @@ impl WhiskyApp {
                         .child(
                             Button::new(format!("metadata-apply:{group_index}:{game_index}"))
                                 .label(if already_bound {
-                                    crate::i18n::s().dialogs.in_draft
+                                    d.in_draft
                                 } else {
-                                    crate::i18n::s().dialogs.link_to_draft
+                                    d.link_to_draft
                                 })
                                 .disabled(!editable || already_bound)
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -3501,67 +4178,269 @@ impl WhiskyApp {
         }
         if groups.is_empty() && !searching {
             search_rows.push(
-                muted(crate::i18n::s().dialogs.search_or_link_tip)
+                muted(d.search_or_link_tip)
                     .text_size(px(11.))
                     .line_height(relative(1.4))
                     .into_any_element(),
             );
         }
 
-        // Section 2: Manual Editing & Custom Cover
-        let mut edit_rows = self.metadata_manual_rows(window, cx);
-        if !edit_rows.is_empty() {
-            edit_rows.push(div().w_full().h(px(1.)).my(px(4.)).bg(rgba(crate::theme::divider())).into_any_element());
-        }
-        edit_rows.push(
-            row()
-                .gap(px(12.))
-                .py(px(6.))
-                .items_center()
-                .flex_wrap()
-                .child(
-                    col()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(2.))
-                        .child(crate::i18n::s().dialogs.custom_cover)
-                        .child(
-                            muted(crate::i18n::s().dialogs.local_image_priority_tip)
-                                .text_size(px(11.)),
-                        ),
-                )
-                .child(
-                    row()
-                        .gap(px(8.))
-                        .child(self.action(
-                            "cover-import",
-                            crate::i18n::s().dialogs.choose_local_image,
-                            Command::MetadataCover,
-                            cx,
-                        ))
-                        .child(self.action(
-                            "cover-reset",
-                            crate::i18n::s().dialogs.reset_to_default_cover,
-                            Command::MetadataCoverReset,
-                            cx,
-                        ))
-                        .when(applying, |d| d.child(Spinner::new().with_size(px(14.)))),
-                )
-                .into_any_element(),
-        );
-
-        // Section 3: Source Policy & Characters Preview
         let source_rows = self.metadata_policy_and_character_rows(cx);
 
+        self.form(
+            "game-info-sources-scroll",
+            vec![
+                self.section("game-metadata-search", d.online_match_link, search_rows, cx),
+                self.section("game-metadata-sources", d.sources_character_preview, source_rows, cx),
+            ],
+        )
+    }
+
+    fn game_info_organize_tab(
+        &mut self,
+        entry_index: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(page) = self.game_info.as_ref() else {
+            return div().into_any_element();
+        };
+        let editable = page.editor.loaded && !page.editor.busy;
+        let loaded = page.editor.loaded;
+        let applying = page.applying;
+        let matches = page.matches.clone();
+        let config_message = page.config_message.clone();
+        let config_error = page.config_error.clone();
+        let series_mod = page.editor.manual_enabled("manualSeries");
+        let sort_mod = page.editor.manual_enabled("manualSortTitle");
+        let eff_title = {
+            let t = page.editor.effective_value("manualTitle");
+            if t.trim().is_empty() { page.title.clone() } else { t }
+        };
+
+        let m = &crate::i18n::s().metadata;
+        let d = &crate::i18n::s().dialogs;
+
+        let mut sections: Vec<AnyElement> = Vec::new();
+
+        // 1. Classification & Sorting (Series + Sort Name)
+        if loaded {
+            let series_input = self.metadata_editor_input(
+                "manualSeries",
+                m.placeholder_series.to_owned(),
+                window,
+                cx,
+            );
+            let sort_placeholder = if eff_title.is_empty() {
+                m.placeholder_sort_title.to_owned()
+            } else {
+                eff_title
+            };
+            let sort_input = self.metadata_editor_input(
+                "manualSortTitle",
+                sort_placeholder,
+                window,
+                cx,
+            );
+
+            let existing_series = crate::library_view::collect_series_counts(self.games());
+            let view = cx.entity().downgrade();
+            let series_control = if existing_series.is_empty() {
+                Input::new(&series_input).disabled(!editable).into_any_element()
+            } else {
+                row()
+                    .gap(px(6.))
+                    .items_center()
+                    .child(div().flex_1().min_w_0().child(Input::new(&series_input).disabled(!editable)))
+                    .child(
+                        Button::new("metadata-pick-series")
+                            .icon(icon("chevron-down", 13.))
+                            .tooltip(m.pick_existing_series)
+                            .disabled(!editable)
+                            .dropdown_menu(move |mut menu, _, _| {
+                                menu = menu.scrollable(true);
+                                for (series, count) in &existing_series {
+                                    let series_click = series.clone();
+                                    let view = view.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(format!("{series} ({count})")).on_click(
+                                            move |_, window, cx| {
+                                                let _ = view.update(cx, |this, cx| {
+                                                    this.set_metadata_field_value(
+                                                        "manualSeries",
+                                                        series_click.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            },
+                                        ),
+                                    );
+                                }
+                                menu
+                            }),
+                    )
+                    .into_any_element()
+            };
+
+            sections.push(self.section(
+                "game-organize-classification",
+                m.organize_classification,
+                vec![
+                    self.itunes_field_row(
+                        m.field_series,
+                        "manualSeries",
+                        series_mod,
+                        editable,
+                        false,
+                        series_control,
+                        cx,
+                    ),
+                    self.itunes_field_row(
+                        m.field_sort_title,
+                        "manualSortTitle",
+                        sort_mod,
+                        editable,
+                        false,
+                        Input::new(&sort_input).disabled(!editable).into_any_element(),
+                        cx,
+                    ),
+                ],
+                cx,
+            ));
+        }
+
+        // 2. Inline Tags Management
+        if let Some(idx) = entry_index {
+            if let Some(game) = self.game(idx).cloned() {
+                let mut tag_rows: Vec<AnyElement> = Vec::new();
+                if game.tags.is_empty() {
+                    tag_rows.push(
+                        muted(d.tags_empty_hint)
+                            .py(px(4.))
+                            .text_size(px(12.))
+                            .into_any_element(),
+                    );
+                } else {
+                    let mut pills = row().flex_wrap().gap(px(6.)).py(px(4.));
+                    for (ti, tag) in game.tags.iter().enumerate() {
+                        let tag_remove = tag.clone();
+                        pills = pills.child(
+                            row()
+                                .id(("game-info-tag", ti))
+                                .items_center()
+                                .gap(px(6.))
+                                .h(px(26.))
+                                .pl(px(10.))
+                                .pr(px(7.))
+                                .rounded_full()
+                                .bg(rgba(crate::theme::accent_subtle_bg()))
+                                .border_1()
+                                .border_color(rgba(crate::theme::accent_subtle_border()))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(crate::theme::accent_subtle_hover())))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_game_tag(idx, &tag_remove, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(crate::theme::accent_fg()))
+                                        .child(tag.clone()),
+                                )
+                                .child(icon("x", 11.).text_color(rgb(crate::theme::accent_fg()))),
+                        );
+                    }
+                    tag_rows.push(pills.into_any_element());
+                }
+                tag_rows.push(
+                    row()
+                        .gap(px(8.))
+                        .py(px(4.))
+                        .items_center()
+                        .child(div().flex_1().min_w_0().child(Input::new(&self.tag_input)))
+                        .child(
+                            Button::new("game-info-tag-add-btn")
+                                .label(crate::i18n::s().common.add)
+                                .primary()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_tag_input(Some(window), cx);
+                                })),
+                        )
+                        .into_any_element(),
+                );
+                let existing_tags = crate::library_view::collect_tag_counts(self.games(), true);
+                if !existing_tags.is_empty() {
+                    let mut quick = row().flex_wrap().gap(px(6.)).pt(px(4.));
+                    for (ti, (tag, count)) in existing_tags.into_iter().enumerate() {
+                        let active = game.has_tag(&tag);
+                        let tag_toggle = tag.clone();
+                        quick = quick.child(crate::controls::tag_chip(
+                            ("game-info-existing-tag", ti),
+                            tag,
+                            active,
+                            Some(count),
+                            cx.listener(move |this, _, _, cx| {
+                                this.toggle_game_tag(idx, &tag_toggle, cx);
+                            }),
+                        ));
+                    }
+                    tag_rows.push(quick.into_any_element());
+                }
+                sections.push(self.section(
+                    "game-organize-tags",
+                    d.current_tags_section,
+                    tag_rows,
+                    cx,
+                ));
+
+                // 3. Visibility (Hide in Library)
+                let hidden = game.hidden;
+                sections.push(self.section(
+                    "game-organize-visibility",
+                    m.organize_visibility,
+                    vec![
+                        col()
+                            .gap(px(4.))
+                            .py(px(4.))
+                            .child(
+                                Switch::new("game-info-hidden-switch")
+                                    .label(m.hide_in_library)
+                                    .checked(hidden)
+                                    .on_change(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_hidden(idx, cx);
+                                    })),
+                            )
+                            .child(
+                                muted(m.hide_in_library_tip)
+                                    .text_size(px(11.))
+                                    .line_height(relative(1.4)),
+                            )
+                            .into_any_element(),
+                    ],
+                    cx,
+                ));
+            }
+        }
+
+        // 4. Local GameDB Recommended Config
         let mut config_rows: Vec<AnyElement> = Vec::new();
         match matches {
-            None if self.game_info.as_ref().is_some_and(|page| page.config_error.is_some()) => {
-                let reason = self.game_info.as_ref().and_then(|page| page.config_error.clone()).unwrap_or_default();
-                config_rows.push(row().gap(px(12.)).py(px(10.))
-                    .child(div().flex_1().child(muted(reason)))
-                    .child(Button::new("gamedb-retry").label(crate::i18n::s().dialogs.reload)
-                        .on_click(cx.listener(|this, _, _, cx| this.retry_game_db(cx))))
-                    .into_any_element());
+            None if config_error.is_some() => {
+                let reason = config_error.unwrap_or_default();
+                config_rows.push(
+                    row()
+                        .gap(px(12.))
+                        .py(px(10.))
+                        .child(div().flex_1().child(muted(reason)))
+                        .child(
+                            Button::new("gamedb-retry")
+                                .label(d.reload)
+                                .on_click(cx.listener(|this, _, _, cx| this.retry_game_db(cx))),
+                        )
+                        .into_any_element(),
+                );
             }
             None => {
                 config_rows.push(
@@ -3569,15 +4448,12 @@ impl WhiskyApp {
                         .gap(px(8.))
                         .py(px(8.))
                         .child(Spinner::new().with_size(px(14.)))
-                        .child(muted(crate::i18n::s().dialogs.matching_local_gamedb))
+                        .child(muted(d.matching_local_gamedb))
                         .into_any_element(),
                 );
             }
             Some(matches) if matches.is_empty() => {
-                config_rows.push(
-                    muted(crate::i18n::s().dialogs.no_gamedb_match)
-                        .into_any_element(),
-                );
+                config_rows.push(muted(d.no_gamedb_match).into_any_element());
             }
             Some(matches) => {
                 for (index, matched) in matches.iter().enumerate() {
@@ -3585,15 +4461,16 @@ impl WhiskyApp {
                         .entry
                         .get("title")
                         .and_then(|value| value.as_str())
-                        .unwrap_or(crate::i18n::s().dialogs.gamedb_entry);
+                        .unwrap_or(d.gamedb_entry);
                     let rating = matched
                         .entry
                         .get("rating")
                         .and_then(|value| value.as_str())
                         .unwrap_or("");
-                    let pct = matched.confidence * 100.; let mut detail = crate::i18n::s().dialogs.match_pct(format!("{:.0}", pct));
+                    let pct = matched.confidence * 100.;
+                    let mut detail = d.match_pct(format!("{:.0}", pct));
                     if matched.reference_platform == "macos" {
-                        detail.push_str(crate::i18n::s().dialogs.macos_reference);
+                        detail.push_str(d.macos_reference);
                     }
                     if !rating.is_empty() {
                         detail.push_str(" · ");
@@ -3607,19 +4484,36 @@ impl WhiskyApp {
                                     .flex_1()
                                     .min_w_0()
                                     .gap(px(3.))
-                                    .child(div().font_weight(FontWeight::MEDIUM).child(entry_title.to_owned()))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(entry_title.to_owned()),
+                                    )
                                     .child(muted(detail).text_size(px(11.)))
-                                    .when(!matched.explanation.is_empty(), |d| {
-                                        d.child(muted(matched.explanation.clone()).text_size(px(11.)))
+                                    .when(!matched.explanation.is_empty(), |el| {
+                                        el.child(
+                                            muted(matched.explanation.clone()).text_size(px(11.)),
+                                        )
                                     }),
                             )
                             .child(
                                 Button::new(format!("gamedb-apply:{index}"))
-                                    .label(if matched.apply_available(self.service_available("gameConfig.apply")) {
-                                        crate::i18n::s().dialogs.apply_recommended
-                                    } else { crate::i18n::s().dialogs.config_reference })
+                                    .label(
+                                        if matched
+                                            .apply_available(self.service_available("gameConfig.apply"))
+                                        {
+                                            d.apply_recommended
+                                        } else {
+                                            d.config_reference
+                                        },
+                                    )
                                     .primary()
-                                    .disabled(applying || !matched.apply_available(self.service_available("gameConfig.apply")))
+                                    .disabled(
+                                        applying
+                                            || !matched.apply_available(
+                                                self.service_available("gameConfig.apply"),
+                                            ),
+                                    )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.command(Command::GameDbApply(index), cx);
                                     })),
@@ -3627,7 +4521,11 @@ impl WhiskyApp {
                             .into_any_element(),
                     ];
                     if !matched.availability_reason.is_empty() {
-                        rows.push(muted(matched.availability_reason.clone()).text_size(px(11.)).into_any_element());
+                        rows.push(
+                            muted(matched.availability_reason.clone())
+                                .text_size(px(11.))
+                                .into_any_element(),
+                        );
                     }
                     for change in &matched.changes {
                         rows.push(
@@ -3661,26 +4559,18 @@ impl WhiskyApp {
         if let Some(message) = config_message {
             config_rows.push(muted(message).into_any_element());
         }
+        sections.push(self.section(
+            "game-gamedb",
+            if self.service_available("gameConfig.apply") {
+                d.gamedb_recommended_config
+            } else {
+                d.gamedb_config_reference
+            },
+            config_rows,
+            cx,
+        ));
 
-        self.form(
-            "game-info-scroll",
-            vec![
-                hero_card.into_any_element(),
-                self.section("game-metadata-search", crate::i18n::s().dialogs.online_match_link, search_rows, cx),
-                self.section("game-metadata-edit", crate::i18n::s().dialogs.manual_edit_cover, edit_rows, cx),
-                self.section("game-metadata-sources", crate::i18n::s().dialogs.sources_character_preview, source_rows, cx),
-                self.section(
-                    "game-gamedb",
-                    if self.service_available("gameConfig.apply") {
-                        crate::i18n::s().dialogs.gamedb_recommended_config
-                    } else {
-                        crate::i18n::s().dialogs.gamedb_config_reference
-                    },
-                    config_rows,
-                    cx,
-                ),
-            ],
-        )
+        self.form("game-info-organize-scroll", sections)
     }
 
     pub(crate) fn preview_sheet(
@@ -5603,58 +6493,6 @@ impl WhiskyApp {
 }
 
 impl WhiskyApp {
-    fn metadata_manual_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let Some(page) = self.game_info.as_ref() else {
-            return Vec::new();
-        };
-        if !page.editor.loaded {
-            return vec![muted(crate::i18n::s().dialogs.loading_local_metadata_config).text_size(px(11.)).into_any_element()];
-        }
-        let editable = !page.editor.busy;
-        let title = self.metadata_editor_input("manualTitle", window, cx);
-        let summary = self.metadata_editor_input("manualSummary", window, cx);
-        let Some((title_enabled, summary_enabled)) = self.game_info.as_ref().map(|page| {
-            (
-                page.editor.manual_enabled("manualTitle"),
-                page.editor.manual_enabled("manualSummary"),
-            )
-        }) else {
-            return Vec::new();
-        };
-
-        vec![
-            col()
-                .gap(px(8.))
-                .py(px(4.))
-                .child(
-                    Switch::new("metadata-manual-title")
-                        .label(crate::i18n::s().dialogs.manually_edit_title)
-                        .checked(title_enabled)
-                        .disabled(!editable)
-                        .on_change(cx.listener(|this, enabled, _, cx| {
-                            this.toggle_metadata_manual("manualTitle", *enabled, cx)
-                        })),
-                )
-                .when(title_enabled, |d| d.child(Input::new(&title).disabled(!editable)))
-                .child(
-                    Switch::new("metadata-manual-summary")
-                        .label(crate::i18n::s().dialogs.manually_edit_summary)
-                        .checked(summary_enabled)
-                        .disabled(!editable)
-                        .on_change(cx.listener(|this, enabled, _, cx| {
-                            this.toggle_metadata_manual("manualSummary", *enabled, cx)
-                        })),
-                )
-                .when(summary_enabled, |d| d.child(Input::new(&summary).disabled(!editable)))
-                .child(
-                    muted(crate::i18n::s().dialogs.manual_override_tip)
-                        .text_size(px(11.))
-                        .line_height(relative(1.4)),
-                )
-                .into_any_element(),
-        ]
-    }
-
     fn metadata_policy_and_character_rows(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let Some(page) = self.game_info.as_ref() else {
             return Vec::new();

@@ -581,7 +581,8 @@ fn capture_preview(handle: AnyWindowHandle, view: Entity<WhiskyApp>, cx: &mut Ap
                                     }
                                 })).unwrap();
                                 this.game_info = Some(state::GameInfoPage {
-                                    editor, container: "visual-fixture".into(), entry_id: "demo:0".into(),
+                                    editor, active_tab: crate::metadata_editor::GameInfoTab::Details,
+                                    container: "visual-fixture".into(), entry_id: "demo:0".into(),
                                     title: "作品的中文名称".into(), input: None, searching: false,
                                     searching_sources: Vec::new(), sources_expanded: false,
                                     selected_character: None,

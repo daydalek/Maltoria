@@ -470,6 +470,18 @@ reason = "zoom loanword in es/fr/it"
 [identical."metadata.cat_cover"]
 reason = "cover loanword in de"
 
+[identical."metadata.field_notes"]
+reason = "identical cognate in fr"
+
+[identical."metadata.placeholder_release_date"]
+reason = "ISO 8601 date format placeholder YYYY-MM-DD"
+
+[identical."metadata.tab_details"]
+reason = "identical cognate in de"
+
+[identical."metadata.tab_sources"]
+reason = "identical cognate in fr"
+
 [identical."program_settings.launch_arguments"]
 reason = "identical word in fr"
 
