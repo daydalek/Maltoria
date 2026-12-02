@@ -173,26 +173,57 @@ struct GameMetadataTests {
         }
     }
 
-    @Test(arguments: ["zh-Hans", "zh-Hant", "ja"])
+    @Test(arguments: ["zh-Hans", "ja", "en", "ko", "fr", "de", "ru"])
     func vndbPreservesNamesAndChoosesDisplayLanguage(_ language: String) async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [VNDBNamesProtocol.self]
         let session = URLSession(configuration: configuration)
         defer { session.invalidateAndCancel() }
-        let game = try #require(try await PublicGameMetadataProvider(source: .vndb, session: session)
-            .search(language).first)
+        let provider = PublicGameMetadataProvider(
+            source: .vndb,
+            session: session,
+            networkAccess: {},
+            displayLanguage: MetadataDisplayLanguage.resolve(language)
+        )
+        let game = try #require(try await provider.search("natsu").first)
         #expect(game.originalTitle == "夏の物語")
-        #expect(game.titleLanguage == language)
-        #expect(game.title == (language == "zh-Hans" ? "夏日物语" : language == "zh-Hant" ? "夏日物語" : "夏の物語"))
-        for title in ["Natsu no Monogatari", "夏の物語", "夏日故事", "Summer Story"] {
+        let expectedTitle = switch language {
+        case "zh-Hans": "夏日物语"
+        case "en": "Summer Story"
+        case "fr": "Histoire d'été"
+        case "de": "Sommergeschichte"
+        case "ru": "Летняя история"
+        default: "夏の物語"
+        }
+        let expectedLanguage = switch language {
+        case "zh-Hans": "zh-Hans"
+        case "en": "en"
+        case "fr": "fr"
+        case "de": "de"
+        case "ru": "ru"
+        default: "ja"
+        }
+        #expect(game.title == expectedTitle)
+        #expect(game.titleLanguage == expectedLanguage)
+        for title in ["Natsu no Monogatari", "夏の物語", "夏日物语", "夏日物語", "夏日故事", "Summer Story"] {
             #expect(game.matchingTitles.contains(title))
         }
+        // The folder overlay stays available for Simplified Chinese scrapes.
+        // Other locales keep the language-chosen title in the snapshot itself.
         let displayed = game.usingLibraryTitle("夏日故事 汉化版 v1.2")
-        #expect(displayed.title == (language == "ja" ? "夏日故事" : game.title))
+        if language == "zh-Hans" {
+            #expect(displayed.title == game.title)
+        } else {
+            #expect(displayed.title == "夏日故事")
+        }
         #expect(displayed.originalTitle == "夏の物語")
         #expect(displayed.sourceID == game.sourceID)
         #expect(displayed.matchingTitles.contains(game.title))
         #expect(game.usingLibraryTitle("夏の物語").title == game.title)
+        let historical = try #require(try await PublicGameMetadataProvider(source: .vndb, session: session)
+            .search("natsu").first)
+        #expect(historical.title == "夏日物语")
+        #expect(historical.originalTitle == "夏の物語")
     }
 
     @Test func olderMetadataSnapshotsRemainReadable() throws {
@@ -317,6 +348,29 @@ struct GameMetadataTests {
         #expect(FolderGameMatching.candidate(
             query: "Senren＊Banka", results: [result], sources: [.steam]
         ) == senren)
+    }
+
+    @Test(arguments: [
+        ("en", "english"), ("zh-Hans", "schinese"), ("ja", "japanese"), ("ko", "koreana"),
+        ("fr", "french"), ("es", "spanish"), ("it", "italian"), ("de", "german"), ("ru", "russian")
+    ])
+    func steamStoreLanguageFollowsTheAppLocale(language: String, steam: String) async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [SteamLanguageProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let provider = PublicGameMetadataProvider(
+            source: .steam,
+            session: session,
+            networkAccess: {},
+            displayLanguage: MetadataDisplayLanguage.resolve(language)
+        )
+        let game = try #require(try await provider.search("query").first)
+        #expect(game.title == steam)
+        let detail = try await provider.details(for: game)
+        #expect(detail.title == steam)
+        #expect(detail.summary == steam)
+        #expect(detail.originalTitle.isEmpty)
     }
 
     @Test func ymgalDecodesExtensionNameStringsObjectsAndUnknownValues() async throws {
@@ -708,17 +762,15 @@ private class VNDBNamesProtocol: URLProtocol {
             else {
                 throw URLError(.badServerResponse)
             }
-            let language = filters[2]
-            var titles: [[String: Any]] = [
+            let titles: [[String: Any]] = [
                 ["lang": "ja", "title": "夏の物語", "latin": "Natsu no Monogatari", "main": true],
-                ["lang": "en", "title": "Summer Story", "latin": NSNull(), "main": false]
+                ["lang": "en", "title": "Summer Story", "latin": NSNull(), "main": false],
+                ["lang": "zh-Hant", "title": "夏日物語", "main": false],
+                ["lang": "zh-Hans", "title": "夏日物语", "main": false],
+                ["lang": "fr", "title": "Histoire d'été", "main": false],
+                ["lang": "de", "title": "Sommergeschichte", "main": false],
+                ["lang": "ru", "title": "Летняя история", "main": false]
             ]
-            if language != "ja" {
-                titles.append(["lang": "zh-Hant", "title": "夏日物語", "main": false])
-            }
-            if language == "zh-Hans" {
-                titles.append(["lang": "zh-Hans", "title": "夏日物语", "main": false])
-            }
             let result: [String: Any] = ["results": [[
                 "id": "v123", "title": "Natsu no Monogatari", "alttitle": "夏の物語",
                 "aliases": ["夏日故事"], "titles": titles
@@ -784,6 +836,29 @@ private class CharacterTimeoutProtocol: URLProtocol {
     }
 
     override func stopLoading() {}
+}
+
+private final class SteamLanguageProtocol: URLProtocol, @unchecked Sendable {
+    override static func canInit(with request: URLRequest) -> Bool { true }
+    override static func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        guard let url = request.url,
+              let language = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?.first(where: { $0.name == "l" })?.value,
+              let response = HTTPURLResponse(
+                url: url, statusCode: 200, httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+              )
+        else { return }
+        let body = url.path.contains("appdetails")
+            ? #"{"1":{"success":true,"data":{"name":"\#(language)","short_description":"\#(language)"}}}"#
+            : #"{"items":[{"id":1,"name":"\#(language)"}]}"#
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
 }
 
 private final class BilingualMetadataProtocol: URLProtocol {

@@ -58,6 +58,28 @@ struct NextMoeTests {
         #expect(characters[1].name == "无配音角色")
         #expect(characters[1].voiceActor == nil)
         #expect(characters[1].imageURL == nil)
+        let japaneseProvider = PublicGameMetadataProvider(
+            source: .nextmoe, session: session, networkAccess: {},
+            displayLanguage: MetadataDisplayLanguage.resolve("ja")
+        )
+        let japanese = try #require(try await japaneseProvider.search("测试 & 日本語").first)
+        #expect(japanese.title == "日本語タイトル")
+        #expect(japanese.originalTitle == "原題")
+        #expect(japanese.summary == "日本語の紹介")
+        let japaneseDetail = try await japaneseProvider.details(for: japanese, includeCharacters: true)
+        #expect(japaneseDetail.characters?.first?.name == "鳴瀬しろは")
+        #expect(japaneseDetail.characters?.first?.originalName == "鳴瀬しろは")
+        let englishProvider = PublicGameMetadataProvider(
+            source: .nextmoe, session: session, networkAccess: {},
+            displayLanguage: MetadataDisplayLanguage.resolve("en")
+        )
+        let english = try #require(try await englishProvider.search("测试 & 日本語").first)
+        #expect(english.title == "English Title")
+        #expect(english.originalTitle == "原題")
+        #expect(english.summary == "English introduction")
+        let englishDetail = try await englishProvider.details(for: english, includeCharacters: true)
+        #expect(englishDetail.characters?.first?.name == "Shiroha Naruse")
+        #expect(englishDetail.characters?.first?.originalName == "鳴瀬しろは")
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = GameMetadataStore(directory: directory, networkAccess: {})
@@ -171,14 +193,28 @@ private final class NextMoeFixtureProtocol: URLProtocol, @unchecked Sendable {
     }
 
     static var work: [String: Any] { [
-        "object": "work", "id": "4", "display_name": "原題", "localized": ["zh-Hans": ["value": "中文标题"]],
+        "object": "work", "id": "4", "display_name": "原題",
+        "localized": [
+            "zh-Hans": ["value": "中文标题"],
+            "ja": ["value": "日本語タイトル"],
+            "en": ["value": "English Title"]
+        ],
         "release_date": "2026-01-01", "cover": ["url": "https://fixture.example/cover.webp"],
-        "titles": [["title": "别名"]], "intros": [["lang": "zh-Hans", "value": "中文简介"]],
+        "titles": [["title": "别名"]],
+        "intros": [
+            ["lang": "zh-Hans", "value": "中文简介"],
+            ["lang": "ja", "value": "日本語の紹介"],
+            ["lang": "en", "value": "English introduction"]
+        ],
         "characters": [
             [
                 "id": "7935",
                 "display_name": "鳴瀬しろは",
-                "localized": ["zh-Hans": ["value": "鸣濑白羽"]],
+                "localized": [
+                    "zh-Hans": ["value": "鸣濑白羽"],
+                    "ja": ["value": "鳴瀬しろは"],
+                    "en": ["value": "Shiroha Naruse"]
+                ],
                 "roster_role": "main",
                 "image": ["url": "https://fixture.example/character.webp"],
                 "voices": [["display_name": "小原好美"], ["display_name": "第二声优"]]

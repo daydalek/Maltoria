@@ -33,21 +33,28 @@ public struct NextMoeProvider: Sendable {
         self.networkAccess = networkAccess
     }
 
-    public func search(_ query: String) async throws -> [GameMetadata] {
+    public func search(
+        _ query: String,
+        language: MetadataDisplayLanguage = .simplifiedChinese
+    ) async throws -> [GameMetadata] {
         let page: Page<Work> = try await get("works", [
             "q": query, "limit": "8", "include": "titles,intros,companies", "content_limit": "sfw"
         ])
-        return page.items.map { $0.metadata() }
+        return page.items.map { $0.metadata(language: language) }
     }
 
-    public func details(_ candidate: GameMetadata, includeCharacters: Bool = true) async throws -> GameMetadata {
+    public func details(
+        _ candidate: GameMetadata,
+        includeCharacters: Bool = true,
+        language: MetadataDisplayLanguage = .simplifiedChinese
+    ) async throws -> GameMetadata {
         guard candidate.source == .nextmoe, Self.validID(candidate.sourceID) else { throw URLError(.badURL) }
         var includes = "titles,intros,companies"
         if includeCharacters {
             includes += ",characters"
         }
         let work: Work = try await get("works/\(candidate.sourceID)", ["include": includes])
-        return work.metadata()
+        return work.metadata(language: language)
     }
 
     private static func validID(_ id: String) -> Bool {
@@ -122,18 +129,66 @@ private struct Work: Decodable, Sendable {
         case displayName = "display_name", releaseDate = "release_date"
     }
 
-    func metadata() -> GameMetadata {
-        let intro = intros?.first { $0.lang == "zh-Hans" } ?? intros?.first { $0.lang == "ja" } ?? intros?.first
+    func metadata(language: MetadataDisplayLanguage) -> GameMetadata {
         return GameMetadata(
             source: .nextmoe, sourceID: id,
-            title: localized["zh-Hans"]?.value ?? localized["zh"]?.value ?? displayName,
-            originalTitle: displayName, summary: intro?.value ?? "",
+            title: Self.preferredText(localized, fallback: displayName, language: language),
+            originalTitle: displayName, summary: preferredIntro(language: language),
             developer: (companies ?? []).filter { $0.attributionRole == "developer" }.map(\.displayName)
                 .joined(separator: ", "),
             releaseDate: releaseDate ?? "", coverURL: cover?.url,
             alternateTitles: (titles ?? []).map(\.title) + localized.values.map(\.value),
-            characters: characters?.map { $0.metadata() }
+            characters: characters?.map { $0.metadata(language: language) }
         )
+    }
+
+    /// Requested language, then (for Simplified Chinese) Japanese, then the
+    /// first intro. Other locales try English and Japanese before a Chinese
+    /// intro so a missing translation does not surface Chinese by default.
+    private func preferredIntro(language: MetadataDisplayLanguage) -> String {
+        let intros = intros ?? []
+        if let match = Self.firstText(intros.map { ($0.lang, $0.value) }, language: language) {
+            return match
+        }
+        let fallbacks = language.prefersSimplifiedChinese ? ["ja"] : ["en", "ja"]
+        for code in fallbacks {
+            if let match = intros.first(where: { $0.lang == code })?.value.nilIfBlank {
+                return match
+            }
+        }
+        if !language.prefersSimplifiedChinese,
+           let other = intros.first(where: { $0.lang != "zh-Hans" && $0.lang != "zh" && $0.lang != "zh-Hant" })?
+            .value.nilIfBlank {
+            return other
+        }
+        return intros.first?.value ?? ""
+    }
+
+    fileprivate static func preferredText(
+        _ localized: [String: Text],
+        fallback: String,
+        language: MetadataDisplayLanguage
+    ) -> String {
+        firstText(localized.map { ($0.key, $0.value.value) }, language: language) ?? fallback
+    }
+
+    private static func firstText(
+        _ pairs: [(String, String)],
+        language: MetadataDisplayLanguage
+    ) -> String? {
+        for code in language.catalogLanguageCodes {
+            if let match = pairs.first(where: { $0.0 == code })?.1.nilIfBlank {
+                return match
+            }
+        }
+        return nil
+    }
+}
+
+private extension String {
+    var nilIfBlank: String? {
+        let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 }
 
@@ -170,7 +225,7 @@ private struct WorkCharacter: Decodable, Sendable {
         case rosterRole = "roster_role"
     }
 
-    func metadata() -> GameCharacter {
+    func metadata(language: MetadataDisplayLanguage) -> GameCharacter {
         let names = (voices ?? []).map(\.displayName).filter { !$0.isEmpty }
         let role = rosterRole.map { role in
             switch role {
@@ -182,7 +237,7 @@ private struct WorkCharacter: Decodable, Sendable {
         }
         return GameCharacter(
             id: id,
-            name: localized?["zh-Hans"]?.value ?? localized?["zh"]?.value ?? displayName,
+            name: Work.preferredText(localized ?? [:], fallback: displayName, language: language),
             originalName: displayName,
             role: role,
             imageURL: image?.url ?? figure?.url,

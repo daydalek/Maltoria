@@ -40,13 +40,10 @@ extension LibraryMetadataService {
         let baseRecord = try defaultRecord()
         let preferred = baseRecord.defaultSource
         let includeCharacters = try includeCharacters(params)
+        let language = metadataLanguage(params)
         let enabled = try enabledSources(params).filter { $0 != .hikarinagi }
         let sources = enabled.filter { $0 == preferred } + enabled.filter { $0 != preferred }
-        let providers = sources.map { PublicGameMetadataProvider(
-            source: $0,
-            session: session,
-            networkAccess: networkAccess
-        ) }
+        let providers = sources.map { metadataProvider($0, language: language) }
         let automatic = params["automatic"]?.bool ?? false
         return try jobs.start(name: "metadata.sync") { [self] progress in
             guard !providers.isEmpty else {
@@ -67,6 +64,7 @@ extension LibraryMetadataService {
                 baseRecord: baseRecord,
                 visibility: visibility,
                 includeCharacters: includeCharacters,
+                language: language,
                 automatic: automatic,
                 progress: progress
             )
@@ -86,6 +84,9 @@ extension LibraryMetadataService {
         let entry: LibraryEntry
         let store: GameMetadataStore
         let folderKey: String?
+        /// Manual resync refreshes display text on an existing snapshot.
+        /// Automatic matching still skips entries that already have metadata.
+        let refreshExisting: Bool
     }
 
     private struct SyncFilterResult: Sendable {
@@ -143,6 +144,13 @@ extension LibraryMetadataService {
             if hasMetadata {
                 if automatic, let folderKey {
                     completedKeys.insert(folderKey)
+                } else if !automatic {
+                    candidates.append(SyncCandidate(
+                        entry: candidateEntry,
+                        store: candidateStore,
+                        folderKey: folderKey,
+                        refreshExisting: true
+                    ))
                 }
                 continue
             }
@@ -150,7 +158,12 @@ extension LibraryMetadataService {
                 for: candidateEntry.metadataIdentity
             )) == true
             else { continue }
-            candidates.append(SyncCandidate(entry: candidateEntry, store: candidateStore, folderKey: folderKey))
+            candidates.append(SyncCandidate(
+                entry: candidateEntry,
+                store: candidateStore,
+                folderKey: folderKey,
+                refreshExisting: false
+            ))
         }
         return SyncFilterResult(candidates: candidates, completedKeys: completedKeys, scanned: scanned)
     }
@@ -161,6 +174,7 @@ extension LibraryMetadataService {
         baseRecord: GameMetadataRecord,
         visibility: LibraryVisibility?,
         includeCharacters: Bool,
+        language: MetadataDisplayLanguage,
         automatic: Bool,
         progress: @escaping BridgeJobStore.Progress
     ) async -> SyncBatchOutcome {
@@ -178,14 +192,15 @@ extension LibraryMetadataService {
                     let candidate = candidates[nextIndex]
                     nextIndex += 1
                     matchGroup.addTask {
-                        await Self.matchCandidate(
+                        await Self.processCandidate(
                             candidate,
                             providers: providers,
                             baseRecord: baseRecord,
                             session: session,
                             networkAccess: networkAccess,
                             visibility: visibility,
-                            includeCharacters: includeCharacters
+                            includeCharacters: includeCharacters,
+                            language: language
                         )
                     }
                 }
@@ -222,14 +237,15 @@ extension LibraryMetadataService {
                         let candidate = candidates[nextIndex]
                         nextIndex += 1
                         matchGroup.addTask {
-                            await Self.matchCandidate(
+                            await Self.processCandidate(
                                 candidate,
                                 providers: providers,
                                 baseRecord: baseRecord,
                                 session: session,
                                 networkAccess: networkAccess,
                                 visibility: visibility,
-                                includeCharacters: includeCharacters
+                                includeCharacters: includeCharacters,
+                                language: language
                             )
                         }
                     } else if Task.isCancelled {
@@ -244,6 +260,144 @@ extension LibraryMetadataService {
         return SyncBatchOutcome(matched: matched, failed: failed, completedKeys: completedKeys)
     }
 
+    private nonisolated static func processCandidate(
+        _ candidate: SyncCandidate,
+        providers: [PublicGameMetadataProvider],
+        baseRecord: GameMetadataRecord,
+        session: URLSession,
+        networkAccess: @escaping MetadataNetworkAccess,
+        visibility: LibraryVisibility?,
+        includeCharacters: Bool,
+        language: MetadataDisplayLanguage
+    ) async -> MatchResult {
+        if candidate.refreshExisting {
+            return await refreshLocalizedSnapshots(
+                candidate,
+                providers: providers,
+                session: session,
+                visibility: visibility,
+                includeCharacters: includeCharacters,
+                language: language
+            )
+        }
+        return await matchCandidate(
+            candidate,
+            providers: providers,
+            baseRecord: baseRecord,
+            session: session,
+            networkAccess: networkAccess,
+            visibility: visibility,
+            includeCharacters: includeCharacters,
+            language: language
+        )
+    }
+
+    /// Re-fetch display text for sources that actually vary by language.
+    /// Bangumi and 月幕 snapshots stay as stored. A manual title is kept unless
+    /// it is the automatic Chinese folder overlay and the UI language is not
+    /// Simplified Chinese.
+    private nonisolated static func refreshLocalizedSnapshots(
+        _ candidateItem: SyncCandidate,
+        providers: [PublicGameMetadataProvider],
+        session: URLSession,
+        visibility: LibraryVisibility?,
+        includeCharacters: Bool,
+        language: MetadataDisplayLanguage
+    ) async -> MatchResult {
+        guard var record = try? await candidateItem.store.loadRecord(for: candidateItem.entry.metadataIdentity)
+        else {
+            return MatchResult(
+                entry: candidateItem.entry,
+                store: candidateItem.store,
+                folderKey: candidateItem.folderKey,
+                matched: 0,
+                failed: 0,
+                record: nil,
+                details: nil,
+                allProvidersFailed: false
+            )
+        }
+        var refreshed = false
+        var attempted = 0
+        var failures = 0
+        for provider in providers where MetadataDisplayLanguage.multilingualSources.contains(provider.source) {
+            guard let id = record.bindings[provider.source.rawValue] else { continue }
+            attempted += 1
+            do {
+                var snapshot = try await provider.refresh(sourceID: id, includeCharacters: includeCharacters)
+                guard snapshot.sourceID == id else { throw URLError(.badServerResponse) }
+                if !includeCharacters {
+                    snapshot.characters = record.snapshots[provider.source.rawValue]?.characters
+                }
+                record.snapshots[provider.source.rawValue] = snapshot
+                if let cover = snapshot.coverURL {
+                    try? await candidateItem.store.cacheCover(from: cover, session: session)
+                }
+                refreshed = true
+            } catch {
+                failures += 1
+            }
+        }
+        guard refreshed else {
+            return MatchResult(
+                entry: candidateItem.entry,
+                store: candidateItem.store,
+                folderKey: candidateItem.folderKey,
+                matched: 0,
+                failed: attempted > 0 && failures == attempted ? 1 : 0,
+                record: nil,
+                details: nil,
+                allProvidersFailed: false
+            )
+        }
+        if let vndb = record.snapshots[GameMetadataSource.vndb.rawValue] {
+            applyFolderTitle(&record, details: vndb, entryName: candidateItem.entry.name, language: language)
+        }
+        do {
+            try await candidateItem.store.saveRecord(record, for: candidateItem.entry.metadataIdentity)
+        } catch {
+            return MatchResult(
+                entry: candidateItem.entry,
+                store: candidateItem.store,
+                folderKey: candidateItem.folderKey,
+                matched: 0,
+                failed: 1,
+                record: nil,
+                details: nil,
+                allProvidersFailed: false
+            )
+        }
+        let recordValue = visibility.flatMap { try? EntryRecord(candidateItem.entry, visibility: $0) }
+        return MatchResult(
+            entry: candidateItem.entry,
+            store: candidateItem.store,
+            folderKey: candidateItem.folderKey,
+            matched: 1,
+            failed: 0,
+            record: recordValue.flatMap { try? .encoded($0) },
+            details: record.resolved().metadata,
+            allProvidersFailed: false
+        )
+    }
+
+    private nonisolated static func applyFolderTitle(
+        _ record: inout GameMetadataRecord,
+        details: GameMetadata,
+        entryName: String,
+        language: MetadataDisplayLanguage
+    ) {
+        guard details.source == .vndb else { return }
+        let overlay = details.usingLibraryTitle(entryName)
+        let automatic = overlay.title != details.title ? overlay.title : nil
+        if language.prefersSimplifiedChinese {
+            if let automatic, record.manualTitle == nil {
+                record.manualTitle = automatic
+            }
+        } else if let manual = record.manualTitle, manual == automatic {
+            record.manualTitle = nil
+        }
+    }
+
     private nonisolated static func matchCandidate(
         _ candidateItem: SyncCandidate,
         providers: [PublicGameMetadataProvider],
@@ -251,7 +405,8 @@ extension LibraryMetadataService {
         session: URLSession,
         networkAccess: @escaping MetadataNetworkAccess,
         visibility: LibraryVisibility?,
-        includeCharacters: Bool
+        includeCharacters: Bool,
+        language: MetadataDisplayLanguage
     ) async -> MatchResult {
         let outcome = await GameMetadataSearch.automaticMatch(
             candidateItem.entry.name,
@@ -273,16 +428,19 @@ extension LibraryMetadataService {
             let details = try await PublicGameMetadataProvider(
                 source: candidate.source,
                 session: session,
-                networkAccess: networkAccess
+                networkAccess: networkAccess,
+                displayLanguage: language
             ).details(for: candidate, includeCharacters: includeCharacters)
             var metadataRecord = baseRecord
             metadataRecord.defaultSource = details.source
             metadataRecord.bindings[details.source.rawValue] = details.sourceID
             metadataRecord.snapshots[details.source.rawValue] = details
-            let display = details.usingLibraryTitle(candidateItem.entry.name)
-            if display.title != details.title {
-                metadataRecord.manualTitle = display.title
-            }
+            applyFolderTitle(
+                &metadataRecord,
+                details: details,
+                entryName: candidateItem.entry.name,
+                language: language
+            )
             try await candidateItem.store.saveAutomaticRecord(
                 metadataRecord,
                 for: candidateItem.entry.metadataIdentity

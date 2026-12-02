@@ -4838,6 +4838,7 @@ fn run_with_spawner_and_backoff<F, B>(
                                     "sources": sources,
                                     "automatic": automatic,
                                     "includeCharacters": include_characters,
+                                    "language": crate::i18n::locale().code(),
                                 }),
                             )
                             .map_err(classify)
@@ -4933,7 +4934,11 @@ fn run_with_spawner_and_backoff<F, B>(
                     record,
                     sources,
                 }) => {
-                    let mut params = json!({"container": container, "entryID": entry_id});
+                    let mut params = json!({
+                        "container": container,
+                        "entryID": entry_id,
+                        "language": crate::i18n::locale().code(),
+                    });
                     if let Some(record) = record {
                         params["record"] = record;
                     }
@@ -5014,6 +5019,7 @@ fn run_with_spawner_and_backoff<F, B>(
                                 "container": container,
                                 "entryID": entry_id,
                                 "metadata": metadata,
+                                "language": crate::i18n::locale().code(),
                             }),
                         )
                         .map_err(classify)
@@ -5799,6 +5805,7 @@ fn start_metadata_search(
                 "entryID": entry_id,
                 "query": query,
                 "sources": sources,
+                "language": crate::i18n::locale().code(),
             }),
         )
         .map_err(classify)

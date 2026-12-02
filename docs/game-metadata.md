@@ -86,8 +86,10 @@ untouched; shared cached images are retained.
 
 Source selections are a global preference stored in UserDefaults under
 `libraryMetadataEnabledSources`. They survive sheet dismissal and app restarts,
-including an explicitly empty selection. New users default to Bangumi, VNDB,
-and Steam. Source identifiers and pending initial matches are
+including an explicitly empty selection. New users on Simplified Chinese default
+to Bangumi, VNDB, Steam, 月幕, and NextMoe. Every other UI language defaults to
+VNDB, Steam, and NextMoe. Bangumi and 月幕 stay available when the user has
+explicitly enabled them. Source identifiers and pending initial matches are
 saved locally; no separate search history is stored. Legacy automatic-attempt
 timestamps are no longer consulted.
 
@@ -145,10 +147,17 @@ Source and terms: https://www.ymgal.games/developer .
 ## VNDB multilingual matching
 
 VNDB snapshots retain all language titles, romanizations, original title and
-aliases. Display prefers Simplified Chinese, Traditional Chinese, then the
-original script. A local Chinese folder title is retained when VNDB supplies
-another language; the remote identity and names remain stored. Older snapshots
-remain readable.
+aliases. The display title is chosen when the entry is scraped or the library
+is synced, from the app language (`en`, `ja`, `ko`, `fr`, `es`, `it`, `de`,
+`ru`, or `zh-Hans`), then the main/original title. Simplified Chinese keeps
+the zh-Hans, zh, zh-Hant chain. `originalTitle` stays the main title. A local
+Chinese folder title is retained only for a Simplified Chinese scrape when
+VNDB supplies another language; the remote identity and names remain stored.
+Switching the UI language does not rewrite a saved snapshot. Older snapshots
+remain readable. Steam store text uses the matching `l` code (`english`,
+`schinese`, `japanese`, `koreana`, `french`, `spanish`, `italian`, `german`,
+`russian`). NextMoe uses the same BCP-47 tag on `localized` and intro `lang`.
+Bangumi and 月幕 have no language parameter; their display text stays Chinese.
 
 Matching compares all names after case/width/punctuation, Traditional to
 Simplified Chinese, and Japanese Shinjitai normalization. Exact matches across

@@ -29,6 +29,7 @@ extension LibraryMetadataService {
         var record = try existing ?? defaultRecord()
         var errors: [String: JSONValue] = [:]
         let includeCharacters = try includeCharacters(params)
+        let language = metadataLanguage(params)
         if method == "metadata.configuration.save" {
             guard let value = params["record"] else {
                 throw BridgeFailure("invalid_params", "Missing metadata record")
@@ -60,9 +61,8 @@ extension LibraryMetadataService {
                     let unchanged = existing?.bindings[key] == id
                         && previous?.sourceID == id && previous?.source == source
                     guard !unchanged else { continue }
-                    let snapshot = try await PublicGameMetadataProvider(
-                        source: source, session: session, networkAccess: networkAccess
-                    ).refresh(sourceID: id, includeCharacters: includeCharacters)
+                    let snapshot = try await metadataProvider(source, language: language)
+                        .refresh(sourceID: id, includeCharacters: includeCharacters)
                     guard snapshot.sourceID == id else { throw URLError(.badServerResponse) }
                     record.snapshots[key] = snapshot
                     if let cover = snapshot.coverURL { hydratedCovers.append(cover) }
@@ -80,9 +80,8 @@ extension LibraryMetadataService {
             for source in Self.requestedSources(params) {
                 guard let id = record.bindings[source.rawValue] else { continue }
                 do {
-                    let snapshot = try await PublicGameMetadataProvider(
-                        source: source, session: session, networkAccess: networkAccess
-                    ).refresh(sourceID: id, includeCharacters: includeCharacters)
+                    let snapshot = try await metadataProvider(source, language: language)
+                        .refresh(sourceID: id, includeCharacters: includeCharacters)
                     guard snapshot.sourceID == id else { throw URLError(.badServerResponse) }
                     // Re-read after network suspension: don't resurrect an old binding
                     // or overwrite another editor's manual changes.

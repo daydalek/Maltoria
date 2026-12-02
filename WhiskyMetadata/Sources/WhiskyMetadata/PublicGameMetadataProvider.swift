@@ -27,6 +27,7 @@ public struct PublicGameMetadataProvider: GameMetadataProvider {
     public let source: GameMetadataSource
     let session: URLSession
     let networkAccess: MetadataNetworkAccess
+    let displayLanguage: MetadataDisplayLanguage
     private let ymgalClient: YMGalClient
     let gatekeeper: SourceGatekeeper
     let transportGate: SourceGatekeeper
@@ -35,11 +36,13 @@ public struct PublicGameMetadataProvider: GameMetadataProvider {
         source: GameMetadataSource,
         session: URLSession = .shared,
         networkAccess: @escaping MetadataNetworkAccess,
-        transportMinimumInterval: TimeInterval? = nil
+        transportMinimumInterval: TimeInterval? = nil,
+        displayLanguage: MetadataDisplayLanguage = .simplifiedChinese
     ) {
         self.source = source
         self.networkAccess = networkAccess
         self.session = session
+        self.displayLanguage = displayLanguage
         let isShared = session === URLSession.shared
         self.ymgalClient = isShared ? .shared : YMGalClient(session: session, minInterval: 0)
         self.gatekeeper = isShared ? SourceGatekeeper.shared(for: source) : SourceGatekeeper(minInterval: 0)
@@ -50,11 +53,23 @@ public struct PublicGameMetadataProvider: GameMetadataProvider {
         }
     }
 
+    /// Language-sensitive sources must not reuse a Simplified Chinese payload
+    /// after the app language changes. Bangumi and 月幕 ignore the locale.
+    func searchCacheKey(for query: String) -> String {
+        let base = Self.cacheKey(for: query)
+        switch source {
+        case .vndb, .steam, .nextmoe:
+            return "\(displayLanguage.code)\u{1f}\(base)"
+        case .bangumi, .ymgal, .hikarinagi:
+            return base
+        }
+    }
+
     public func search(_ query: String) async throws -> [GameMetadata] {
         try await networkAccess()
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return [] }
-        let cacheKey = Self.cacheKey(for: query)
+        let cacheKey = searchCacheKey(for: query)
         switch source {
         case .bangumi:
             return try await gatekeeper.search(cacheKey) { try await bangumi(query) }
@@ -66,7 +81,8 @@ public struct PublicGameMetadataProvider: GameMetadataProvider {
             return try await ymgalClient.search(query, networkAccess: networkAccess)
         case .nextmoe:
             return try await gatekeeper.search(cacheKey) {
-                try await NextMoeProvider(session: session, networkAccess: networkAccess).search(query)
+                try await NextMoeProvider(session: session, networkAccess: networkAccess)
+                    .search(query, language: displayLanguage)
             }
         case .hikarinagi:
             throw ProviderError.directAPIUnavailable
@@ -79,10 +95,10 @@ public struct PublicGameMetadataProvider: GameMetadataProvider {
         try await networkAccess()
         guard candidate.source == source else { throw URLError(.badURL) }
         if source == .nextmoe {
-            let cacheID = "\(candidate.sourceID):characters=\(includeCharacters)"
+            let cacheID = "\(candidate.sourceID):characters=\(includeCharacters):\(displayLanguage.code)"
             return try await gatekeeper.details(cacheID) {
                 try await NextMoeProvider(session: session, networkAccess: networkAccess)
-                    .details(candidate, includeCharacters: includeCharacters)
+                    .details(candidate, includeCharacters: includeCharacters, language: displayLanguage)
             }
         }
         if source == .ymgal {
@@ -97,13 +113,13 @@ public struct PublicGameMetadataProvider: GameMetadataProvider {
         }
         guard source == .steam else { return candidate }
         guard Int(candidate.sourceID) != nil else { throw URLError(.badURL) }
-        return try await gatekeeper.details(candidate.sourceID) {
+        return try await gatekeeper.details("\(candidate.sourceID)|\(displayLanguage.code)") {
             guard var components = URLComponents(string: "https://store.steampowered.com/api/appdetails") else {
                 throw URLError(.badURL)
             }
             components.queryItems = [
                 URLQueryItem(name: "appids", value: candidate.sourceID),
-                URLQueryItem(name: "l", value: "schinese")
+                URLQueryItem(name: "l", value: displayLanguage.steamStoreLanguage)
             ]
             guard let requestURL = components.url else { throw URLError(.badURL) }
             let response = try await request(requestURL, as: [String: SteamDetailResponse].self)
@@ -168,7 +184,9 @@ public struct PublicGameMetadataProvider: GameMetadataProvider {
         guard sourceID.range(of: #"^v[0-9]+$"#, options: .regularExpression) != nil else {
             throw URLError(.badURL)
         }
-        return try await gatekeeper.details("\(sourceID):characters=\(includeCharacters)") {
+        return try await gatekeeper.details(
+            "\(sourceID):characters=\(includeCharacters):\(displayLanguage.code)"
+        ) {
             guard var game = try await vndb(sourceID).first(where: { $0.sourceID == sourceID }) else {
                 throw URLError(.resourceUnavailable)
             }

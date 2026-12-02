@@ -6732,13 +6732,24 @@ impl WhiskyApp {
         let mut line = row().gap(px(6.)).py(px(4.)).items_center().flex_wrap().child(
             muted(crate::i18n::s().dialogs.search_sources).text_size(px(11.5)).mr(px(4.)),
         );
+        let hide_chinese_only = crate::i18n::locale() != crate::i18n::Locale::ZhHans;
         for &source in &crate::metadata_editor::PROVIDERS {
-            let label = crate::onboarding::source_label(source);
+            let enabled = allowed.iter().any(|item| item == source);
             let active = page.editor.search_source == source;
+            // Bangumi and 月幕 stay listed for Simplified Chinese, and for any
+            // locale once the user has enabled that source.
+            if hide_chinese_only
+                && crate::onboarding::chinese_only_source(source)
+                && !enabled
+                && !active
+            {
+                continue;
+            }
+            let label = crate::onboarding::source_label(source);
             let disabled = page.searching
                 || page.editor.busy
                 || !page.editor.loaded
-                || !allowed.iter().any(|enabled| enabled == source);
+                || !enabled;
             line = line.child(selectable_pill(
                 format!("metadata-search-source-{source}"),
                 label,

@@ -162,6 +162,7 @@ private class MetadataHydrationProtocol: URLProtocol, @unchecked Sendable {
     )
     let defaults = try preferences.call("preferences.read", params: [:])
     #expect(defaults.object?["libraryMetadataEnabledSources"]?.string?.contains("nextmoe") == true)
+    #expect(defaults.object?["libraryMetadataEnabledSourcesExplicit"] == .bool(false))
     _ = try preferences.call("preferences.setMany", params: ["values": .object([
         "libraryMetadataDefaultSource": .string("nextmoe"),
         "libraryMetadataSummarySource": .string("nextmoe"),
@@ -171,6 +172,7 @@ private class MetadataHydrationProtocol: URLProtocol, @unchecked Sendable {
     #expect(saved.object?["libraryMetadataDefaultSource"] == .string("nextmoe"))
     #expect(saved.object?["libraryMetadataSummarySource"] == .string("nextmoe"))
     #expect(saved.object?["libraryMetadataEnabledSources"] == .string("vndb,nextmoe"))
+    #expect(saved.object?["libraryMetadataEnabledSourcesExplicit"] == .bool(true))
 }
 
 @Test @MainActor func metadataConfigurationDraftRefreshFailureAndPresentation() async throws {
