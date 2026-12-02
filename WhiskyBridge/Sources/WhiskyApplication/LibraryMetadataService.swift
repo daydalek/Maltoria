@@ -116,16 +116,13 @@ public final class LibraryMetadataService {
             metadata.characters = nil
         }
         let includeCharacters = refreshCharacters || value.object?["includeCharacters"] != .bool(false)
+        let language = metadataLanguage(params)
         if refreshCharacters {
-            metadata.characters = try await PublicGameMetadataProvider(
-                source: metadata.source, session: session, networkAccess: networkAccess
-            ).fetchCharacters(for: metadata)
+            metadata.characters = try await metadataProvider(metadata.source, language: language)
+                .fetchCharacters(for: metadata)
         } else if metadata.source == .steam || metadata.source == .nextmoe || includeCharacters {
-            metadata = try await PublicGameMetadataProvider(
-                source: metadata.source,
-                session: session,
-                networkAccess: networkAccess
-            ).details(for: metadata, includeCharacters: includeCharacters)
+            metadata = try await metadataProvider(metadata.source, language: language)
+                .details(for: metadata, includeCharacters: includeCharacters)
         }
         if refreshCharacters {
             guard var current = try await store.load(for: entry.metadataIdentity),
@@ -136,7 +133,7 @@ public final class LibraryMetadataService {
             current.characters = metadata.characters
             metadata = current
         }
-        var record = try await store.loadRecord(for: entry.metadataIdentity) ?? defaultRecord()
+        var record = try await store.loadRecord(for: entry.metadataIdentity) ?? defaultRecord(language: language)
         record.bindings[metadata.source.rawValue] = metadata.sourceID
         record.snapshots[metadata.source.rawValue] = metadata
         if let category = params["category"]?.string {
@@ -220,8 +217,9 @@ public final class LibraryMetadataService {
         let cleaned = FolderGameMatching.query(rawQuery)
         let searchQuery = cleaned.isEmpty ? rawQuery : cleaned
         let sources = try enabledSources(params)
+        let language = metadataLanguage(params)
         let providers = sources.filter { $0 != .hikarinagi }
-            .map { PublicGameMetadataProvider(source: $0, session: session, networkAccess: networkAccess) }
+            .map { metadataProvider($0, language: language) }
         return try jobs.start(name: "metadata.search") { progress in
             progress(.object(["stage": .string("searching")]))
             let results = await GameMetadataSearch.search(searchQuery, providers: providers)
@@ -259,6 +257,22 @@ public final class LibraryMetadataService {
             return items.compactMap { $0.string.flatMap(GameMetadataSource.init(rawValue:)) }
         }
         return GameMetadataSource.allCases
+    }
+
+    func metadataLanguage(_ params: [String: JSONValue]) -> MetadataDisplayLanguage {
+        MetadataDisplayLanguage.resolve(params["language"]?.string)
+    }
+
+    func metadataProvider(
+        _ source: GameMetadataSource,
+        language: MetadataDisplayLanguage
+    ) -> PublicGameMetadataProvider {
+        PublicGameMetadataProvider(
+            source: source,
+            session: session,
+            networkAccess: networkAccess,
+            displayLanguage: language
+        )
     }
 
     func enabledSources(_ params: [String: JSONValue]) throws -> [GameMetadataSource] {

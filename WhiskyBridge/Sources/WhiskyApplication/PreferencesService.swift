@@ -116,6 +116,12 @@ public final class PreferencesService {
         let storedLocation = defaults.url(forKey: "defaultBottleLocation")?.path
             ?? defaults.string(forKey: "defaultBottleLocation")
         values["defaultBottleLocation"] = .string(storedLocation ?? defaultBottleDirectory.path)
+        values["libraryMetadataEnabledSourcesExplicit"] = .bool(
+            defaults.object(forKey: "libraryMetadataEnabledSources") != nil
+        )
+        values["libraryMetadataDefaultSourceExplicit"] = .bool(
+            defaults.object(forKey: "libraryMetadataDefaultSource") != nil
+        )
         return .object(values)
     }
 
@@ -153,6 +159,8 @@ public final class PreferencesService {
             values["defaultBottleLocation"] = .string(
                 stored["defaultBottleLocation"] as? String ?? defaultBottleDirectory.path
             )
+            values["libraryMetadataEnabledSourcesExplicit"] = .bool(stored["libraryMetadataEnabledSources"] != nil)
+            values["libraryMetadataDefaultSourceExplicit"] = .bool(stored["libraryMetadataDefaultSource"] != nil)
             return .object(values)
         }
     }

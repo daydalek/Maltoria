@@ -8,7 +8,7 @@ use gpui_kit::{prelude::*, *};
 use serde_json::json;
 
 use crate::controls::{AutoFocusButton, col, muted, row};
-use crate::onboarding::{CATEGORIES, COMPLETED, Onboarding, SOURCES, category_label, source_label};
+use crate::onboarding::{CATEGORIES, COMPLETED, Onboarding, category_label, source_label};
 use crate::state::WhiskyApp;
 use crate::theme::{surface, surface_border};
 
@@ -37,6 +37,7 @@ impl WhiskyApp {
         }
         state.saving = true;
         state.error = None;
+        self.metadata_sources_explicit = true;
         self.bridge.save_metadata_preferences(values, true);
         cx.notify();
     }
@@ -58,7 +59,14 @@ impl WhiskyApp {
             })
             .unwrap_or(&state.draft.default_source);
         let strings = crate::i18n::s();
-        let label = SOURCES
+        let persisted = self.metadata_preferences.enabled_sources.clone();
+        let selected = selected.to_owned();
+        let listed = crate::onboarding::listed_sources(
+            crate::i18n::locale(),
+            &persisted,
+            Some(&selected),
+        );
+        let label = listed
             .iter()
             .find(|id| **id == selected)
             .map(|id| source_label(id))
@@ -72,11 +80,16 @@ impl WhiskyApp {
         .disabled(state.saving)
         .dropdown_menu(move |mut menu, _, _| {
             let follow_default = crate::i18n::s().onboarding.follow_default;
+            let listed = crate::onboarding::listed_sources(
+                crate::i18n::locale(),
+                &persisted,
+                Some(&selected),
+            );
             let choices = category
                 .map(|_| vec![("inherit", follow_default)])
                 .unwrap_or_default()
                 .into_iter()
-                .chain(SOURCES.iter().map(|id| (*id, source_label(id))));
+                .chain(listed.into_iter().map(|id| (id, source_label(id))));
             for (id, label) in choices {
                 // Only providers with a character endpoint may be selected.
                 if category == Some("characters") && !["inherit", "bangumi", "vndb", "nextmoe"].contains(&id) {
@@ -179,7 +192,12 @@ impl WhiskyApp {
                 );
             }
             let mut sources = row().gap(px(8.)).flex_wrap();
-            for id in SOURCES {
+            let listed = crate::onboarding::listed_sources(
+                crate::i18n::locale(),
+                &self.metadata_preferences.enabled_sources,
+                None,
+            );
+            for id in listed {
                 let label = source_label(id);
                 let selected = state
                     .draft

@@ -65,6 +65,28 @@ struct NextMoeTests {
         #expect(try await store.load(for: "game") == GameMetadataRecord(legacy: detail).resolved().metadata)
     }
 
+    @Test(arguments: [
+        ("ja", "日本語タイトル", "日本語の紹介", "鳴瀬しろは"),
+        ("en", "English Title", "English introduction", "Shiroha Naruse")
+    ])
+    func searchFollowsTheRequestedDisplayLanguage(
+        language: String, title: String, summary: String, character: String
+    ) async throws {
+        let session = session()
+        defer { session.invalidateAndCancel() }
+        let provider = PublicGameMetadataProvider(
+            source: .nextmoe, session: session, networkAccess: {},
+            displayLanguage: MetadataDisplayLanguage.resolve(language)
+        )
+        let game = try #require(try await provider.search("测试 & 日本語").first)
+        #expect(game.title == title)
+        #expect(game.originalTitle == "原題")
+        #expect(game.summary == summary)
+        let detail = try await provider.details(for: game, includeCharacters: true)
+        #expect(detail.characters?.first?.name == character)
+        #expect(detail.characters?.first?.originalName == "鳴瀬しろは")
+    }
+
     @Test func rateLimitCarriesRetryAfterForTheSharedGate() async throws {
         let session = session()
         defer { session.invalidateAndCancel() }
@@ -171,14 +193,28 @@ private final class NextMoeFixtureProtocol: URLProtocol, @unchecked Sendable {
     }
 
     static var work: [String: Any] { [
-        "object": "work", "id": "4", "display_name": "原題", "localized": ["zh-Hans": ["value": "中文标题"]],
+        "object": "work", "id": "4", "display_name": "原題",
+        "localized": [
+            "zh-Hans": ["value": "中文标题"],
+            "ja": ["value": "日本語タイトル"],
+            "en": ["value": "English Title"]
+        ],
         "release_date": "2026-01-01", "cover": ["url": "https://fixture.example/cover.webp"],
-        "titles": [["title": "别名"]], "intros": [["lang": "zh-Hans", "value": "中文简介"]],
+        "titles": [["title": "别名"]],
+        "intros": [
+            ["lang": "zh-Hans", "value": "中文简介"],
+            ["lang": "ja", "value": "日本語の紹介"],
+            ["lang": "en", "value": "English introduction"]
+        ],
         "characters": [
             [
                 "id": "7935",
                 "display_name": "鳴瀬しろは",
-                "localized": ["zh-Hans": ["value": "鸣濑白羽"]],
+                "localized": [
+                    "zh-Hans": ["value": "鸣濑白羽"],
+                    "ja": ["value": "鳴瀬しろは"],
+                    "en": ["value": "Shiroha Naruse"]
+                ],
                 "roster_role": "main",
                 "image": ["url": "https://fixture.example/character.webp"],
                 "voices": [["display_name": "小原好美"], ["display_name": "第二声优"]]

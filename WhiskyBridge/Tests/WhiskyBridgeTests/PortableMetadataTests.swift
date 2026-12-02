@@ -162,6 +162,8 @@ private class MetadataHydrationProtocol: URLProtocol, @unchecked Sendable {
     )
     let defaults = try preferences.call("preferences.read", params: [:])
     #expect(defaults.object?["libraryMetadataEnabledSources"]?.string?.contains("nextmoe") == true)
+    #expect(defaults.object?["libraryMetadataEnabledSourcesExplicit"] == .bool(false))
+    #expect(defaults.object?["libraryMetadataDefaultSourceExplicit"] == .bool(false))
     _ = try preferences.call("preferences.setMany", params: ["values": .object([
         "libraryMetadataDefaultSource": .string("nextmoe"),
         "libraryMetadataSummarySource": .string("nextmoe"),
@@ -171,6 +173,36 @@ private class MetadataHydrationProtocol: URLProtocol, @unchecked Sendable {
     #expect(saved.object?["libraryMetadataDefaultSource"] == .string("nextmoe"))
     #expect(saved.object?["libraryMetadataSummarySource"] == .string("nextmoe"))
     #expect(saved.object?["libraryMetadataEnabledSources"] == .string("vndb,nextmoe"))
+    #expect(saved.object?["libraryMetadataEnabledSourcesExplicit"] == .bool(true))
+    #expect(saved.object?["libraryMetadataDefaultSourceExplicit"] == .bool(true))
+}
+
+@Test @MainActor func unsavedLocaleUsesVNDBUntilADefaultSourceIsSaved() async throws {
+    let fixture = try MetadataFixture()
+    defer { fixture.remove() }
+    let preferences = PreferencesService(
+        fileURL: fixture.root.appendingPathComponent("preferences.plist"),
+        defaultBottleDirectory: fixture.root
+    )
+    let service = LibraryMetadataService(jobs: BridgeJobStore(), preferences: preferences, networkAccess: {})
+    func freshRecord(_ language: String?) async throws -> GameMetadataRecord {
+        var params = fixture.params
+        if let language { params["language"] = .string(language) }
+        let reply = try await service.call("metadata.configuration.get", params: params, workspace: fixture.workspace)
+        return try #require(reply.object?["record"]).decoded(GameMetadataRecord.self)
+    }
+    #expect(try await freshRecord("en").defaultSource == .vndb)
+    #expect(try await freshRecord("ja").defaultSource == .vndb)
+    #expect(try await freshRecord("zh-Hans").defaultSource == .bangumi)
+    #expect(try await freshRecord(nil).defaultSource == .bangumi)
+    _ = try preferences.call("preferences.setMany", params: ["values": .object([
+        "libraryMetadataDefaultSource": .string("bangumi")
+    ])])
+    #expect(try await freshRecord("en").defaultSource == .bangumi)
+    _ = try preferences.call("preferences.setMany", params: ["values": .object([
+        "libraryMetadataDefaultSource": .string("steam")
+    ])])
+    #expect(try await freshRecord("en").defaultSource == .steam)
 }
 
 @Test @MainActor func metadataConfigurationDraftRefreshFailureAndPresentation() async throws {

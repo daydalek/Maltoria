@@ -632,6 +632,8 @@ impl PreviewState {
                 cx.new(|cx| InputState::new(window, cx).placeholder(placeholder)),
             );
         }
+        let sources = crate::onboarding::MetadataPreferences::implicit(crate::i18n::locale());
+        let source_enabled = |id: &str| sources.enabled_sources.iter().any(|source| source == id);
         Self {
             page: PreviewPage::Library,
             statistics_day: None,
@@ -654,11 +656,11 @@ impl PreviewState {
                 ("appnap", true),
                 ("kill", preferences::DEFAULT_KILL_ON_TERMINATE),
                 ("menubar", preferences::DEFAULT_SHOW_MENU_BAR_EXTRA),
-                ("src-steam", true),
-                ("src-bangumi", true),
-                ("src-vndb", true),
-                ("src-ymgal", true),
-                ("src-nextmoe", true),
+                ("src-steam", source_enabled("steam")),
+                ("src-bangumi", source_enabled("bangumi")),
+                ("src-vndb", source_enabled("vndb")),
+                ("src-ymgal", source_enabled("ymgal")),
+                ("src-nextmoe", source_enabled("nextmoe")),
                 ("offline", preferences::DEFAULT_OFFLINE_MODE),
                 ("updates", preferences::DEFAULT_CHECK_UPDATES),
                 ("app-updates", preferences::DEFAULT_CHECK_APP_UPDATES),
@@ -756,6 +758,9 @@ pub(crate) struct WhiskyApp {
     prefs_pending: BTreeMap<String, serde_json::Value>,
     prefs_generation: u64,
     pub(crate) metadata_preferences: crate::onboarding::MetadataPreferences,
+    /// False until the user saves a source list. Language changes may then
+    /// adjust the in-memory default without rewriting a stored choice.
+    pub(crate) metadata_sources_explicit: bool,
     pub(crate) onboarding: Option<crate::onboarding::Onboarding>,
     onboarding_checked: bool,
     onboarding_completed: bool,
@@ -1144,7 +1149,8 @@ impl WhiskyApp {
             update_preferences_loaded: false,
             prefs_pending: BTreeMap::new(),
             prefs_generation: 0,
-            metadata_preferences: crate::onboarding::MetadataPreferences::default(),
+            metadata_preferences: crate::onboarding::MetadataPreferences::implicit(rendered_locale),
+            metadata_sources_explicit: false,
             onboarding: None,
             onboarding_checked: false,
             onboarding_completed: false,
@@ -5099,6 +5105,7 @@ impl WhiskyApp {
             }
         }
         if METADATA_SOURCES.iter().any(|(toggle, _)| *toggle == key) {
+            self.metadata_sources_explicit = true;
             self.metadata_preferences.enabled_sources = METADATA_SOURCES.iter()
                 .filter(|(toggle, _)| self.flag(toggle))
                 .map(|(_, source)| (*source).to_owned()).collect();
@@ -5181,15 +5188,49 @@ impl WhiskyApp {
         mode: crate::i18n::LanguageMode,
         cx: &mut Context<Self>,
     ) {
+        let previous_locale = crate::i18n::locale();
         self.language = mode;
         self.preview.choices.insert("language", mode.wire().into());
         crate::ui_state::save_language(mode);
         let _ = crate::i18n::set_language(mode);
+        self.apply_implicit_metadata_defaults(previous_locale);
         self.localize_native_capture_popup();
         #[cfg(not(test))]
         crate::install_menus(cx);
         self.show_notice(crate::i18n::s().settings.language_changed(mode.label()), cx);
         cx.notify();
+    }
+
+    /// An unsaved source list follows the UI language. A stored choice, including
+    /// an explicit enable of Bangumi or 月幕, is left alone and no snapshot is
+    /// fetched from here.
+    fn apply_implicit_metadata_defaults(&mut self, previous_locale: crate::i18n::Locale) {
+        if self.metadata_sources_explicit {
+            return;
+        }
+        let previous = crate::onboarding::MetadataPreferences::implicit(previous_locale);
+        let implicit = crate::onboarding::MetadataPreferences::implicit(crate::i18n::locale());
+        let draft_was_implicit = self.onboarding.as_ref().is_some_and(|state| {
+            state.draft.enabled_sources == previous.enabled_sources
+                && state.draft.default_source == previous.default_source
+        });
+        self.metadata_preferences.enabled_sources = implicit.enabled_sources.clone();
+        self.metadata_preferences.default_source = implicit.default_source.clone();
+        if draft_was_implicit
+            && let Some(state) = self.onboarding.as_mut()
+        {
+            state.draft.enabled_sources = implicit.enabled_sources;
+            state.draft.default_source = implicit.default_source;
+        }
+        for (toggle, source) in METADATA_SOURCES {
+            self.preview.toggles.insert(
+                toggle,
+                self.metadata_preferences
+                    .enabled_sources
+                    .iter()
+                    .any(|id| id == source),
+            );
+        }
     }
 
     /// Rebuilds static `InputState` instances when the resolved locale changes so
@@ -5735,7 +5776,16 @@ impl WhiskyApp {
     fn apply_preferences(&mut self, values: &serde_json::Value) {
         self.onboarding_completed = values.get(crate::onboarding::COMPLETED)
             .and_then(serde_json::Value::as_bool).unwrap_or(false);
+        self.metadata_sources_explicit = values
+            .get("libraryMetadataEnabledSourcesExplicit")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
         self.metadata_preferences = crate::onboarding::MetadataPreferences::read(values);
+        if !self.metadata_sources_explicit {
+            let implicit = crate::onboarding::MetadataPreferences::implicit(crate::i18n::locale());
+            self.metadata_preferences.enabled_sources = implicit.enabled_sources;
+            self.metadata_preferences.default_source = implicit.default_source;
+        }
         for (toggle, source) in METADATA_SOURCES {
             self.preview.toggles.insert(toggle,
                 self.metadata_preferences.enabled_sources.iter().any(|id| id == source));

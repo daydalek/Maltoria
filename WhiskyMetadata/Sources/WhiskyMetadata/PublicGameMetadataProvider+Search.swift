@@ -67,7 +67,7 @@ extension PublicGameMetadataProvider {
             let titles = (game.titles ?? []).filter {
                 !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             }
-            let preferred = ["zh-Hans", "zh", "zh-Hant"].compactMap { language in
+            let preferred = displayLanguage.vndbTitleLanguages.compactMap { language in
                 titles.first { $0.lang == language }
             }.first ?? titles.first { $0.main == true }
             let original = titles.first { $0.main == true }?.title
@@ -91,7 +91,8 @@ extension PublicGameMetadataProvider {
             throw URLError(.badURL)
         }
         components.queryItems = [
-            URLQueryItem(name: "term", value: query), URLQueryItem(name: "l", value: "schinese"),
+            URLQueryItem(name: "term", value: query),
+            URLQueryItem(name: "l", value: displayLanguage.steamStoreLanguage),
             URLQueryItem(name: "cc", value: "us")
         ]
         guard let requestURL = components.url else { throw URLError(.badURL) }

@@ -26,7 +26,8 @@ extension LibraryMetadataService {
         _ method: String, params: [String: JSONValue], entry: LibraryEntry, store: GameMetadataStore
     ) async throws -> JSONValue {
         let existing = try await store.loadRecord(for: entry.metadataIdentity)
-        var record = try existing ?? defaultRecord()
+        let language = metadataLanguage(params)
+        var record = try existing ?? defaultRecord(language: language)
         var errors: [String: JSONValue] = [:]
         let includeCharacters = try includeCharacters(params)
         if method == "metadata.configuration.save" {
@@ -60,9 +61,8 @@ extension LibraryMetadataService {
                     let unchanged = existing?.bindings[key] == id
                         && previous?.sourceID == id && previous?.source == source
                     guard !unchanged else { continue }
-                    let snapshot = try await PublicGameMetadataProvider(
-                        source: source, session: session, networkAccess: networkAccess
-                    ).refresh(sourceID: id, includeCharacters: includeCharacters)
+                    let snapshot = try await metadataProvider(source, language: language)
+                        .refresh(sourceID: id, includeCharacters: includeCharacters)
                     guard snapshot.sourceID == id else { throw URLError(.badServerResponse) }
                     record.snapshots[key] = snapshot
                     if let cover = snapshot.coverURL { hydratedCovers.append(cover) }
@@ -80,9 +80,8 @@ extension LibraryMetadataService {
             for source in Self.requestedSources(params) {
                 guard let id = record.bindings[source.rawValue] else { continue }
                 do {
-                    let snapshot = try await PublicGameMetadataProvider(
-                        source: source, session: session, networkAccess: networkAccess
-                    ).refresh(sourceID: id, includeCharacters: includeCharacters)
+                    let snapshot = try await metadataProvider(source, language: language)
+                        .refresh(sourceID: id, includeCharacters: includeCharacters)
                     guard snapshot.sourceID == id else { throw URLError(.badServerResponse) }
                     // Re-read after network suspension: don't resurrect an old binding
                     // or overwrite another editor's manual changes.
@@ -135,10 +134,17 @@ extension LibraryMetadataService {
         }
     }
 
-    func defaultRecord() throws -> GameMetadataRecord {
+    /// A saved default source wins. Otherwise Simplified Chinese keeps Bangumi
+    /// and every other locale starts on VNDB, matching the unsaved source list.
+    func defaultRecord(language: MetadataDisplayLanguage = .simplifiedChinese) throws -> GameMetadataRecord {
         let values = try preferences?.call("preferences.read", params: [:]).object ?? [:]
-        var record = GameMetadataRecord(defaultSource:
-            values["libraryMetadataDefaultSource"]?.string.flatMap(GameMetadataSource.init(rawValue:)) ?? .bangumi)
+        let stored = values["libraryMetadataDefaultSource"]?.string.flatMap(GameMetadataSource.init(rawValue:))
+        let chosen: GameMetadataSource = if values["libraryMetadataDefaultSourceExplicit"] == .bool(true) {
+            stored ?? .bangumi
+        } else {
+            language.prefersSimplifiedChinese ? .bangumi : .vndb
+        }
+        var record = GameMetadataRecord(defaultSource: chosen)
         for category in ["basic", "summary", "cover", "characters"] {
             let key = "libraryMetadata" + category.prefix(1).uppercased() + category.dropFirst() + "Source"
             if let value = values[key]?.string.flatMap(GameMetadataSource.init(rawValue:)) {
