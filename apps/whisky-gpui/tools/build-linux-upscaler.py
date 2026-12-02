@@ -163,7 +163,7 @@ def build(args):
         cmake_args = [
             'cmake', '-S', source_root / 'src', '-B', build_dir, '-G', 'Ninja',
             '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_C_FLAGS=-O3',
-            '-DCMAKE_CXX_FLAGS=-O3', '-DUSE_SYSTEM_WEBP=ON', '-DNCNN_VULKAN=ON',
+            '-DCMAKE_CXX_FLAGS=-O3 -include cstdint', '-DUSE_SYSTEM_WEBP=ON', '-DNCNN_VULKAN=ON',
             '-DNCNN_VULKAN_ONLINE_SPIRV=ON', '-DNCNN_SHARED_LIB=OFF',
             '-DNCNN_BUILD_TESTS=OFF', '-DNCNN_BUILD_TOOLS=OFF',
             '-DNCNN_BUILD_EXAMPLES=OFF', '-DNCNN_BUILD_BENCHMARK=OFF',
