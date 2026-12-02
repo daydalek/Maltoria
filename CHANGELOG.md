@@ -7,8 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-02
+
 ### Added
-- Tencent Hy-MT3 1.8B (Q4_K_M) as a downloadable built-in local translation model alongside PLaMo 3, with its own chat-template prompt path and Apache-2.0 license labeling.
+- Tencent Hy-MT3 1.8B (Q4_K_M) as a downloadable built-in local translation model alongside PLaMo 3, with its own chat-template prompt path, per-model context window handling, and Apache-2.0 license labeling.
+- Expanded game metadata editing and library organization, with app-language-aware display text selection for scraped metadata.
+- Bottle-level `disableMouseCapture` toggle and promoted `emulateModeset` configuration for visual novel display and cursor compatibility.
+
+### Changed
+- Migrated Wine runtime downloads to the full-source `daydalek/ge-proton-macos-wine` repository.
+- Refreshed the Maltoria GitHub Pages introduction site and multilingual user guide.
+
+### Build
+- Lowered the Linux packaged baseline to glibc 2.34 (RHEL 9 family compatibility).
+- Split GitHub Pages upload and deploy jobs to prevent deployment races.
 
 ## [0.7.0] - 2026-11-24
 
