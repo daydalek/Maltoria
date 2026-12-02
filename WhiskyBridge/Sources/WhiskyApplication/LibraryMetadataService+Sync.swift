@@ -37,10 +37,10 @@ extension LibraryMetadataService {
         workspace: ApplicationWorkspace
     ) throws -> JSONValue {
         let container = try workspace.resolve(params)
-        let baseRecord = try defaultRecord()
+        let language = metadataLanguage(params)
+        let baseRecord = try defaultRecord(language: language)
         let preferred = baseRecord.defaultSource
         let includeCharacters = try includeCharacters(params)
-        let language = metadataLanguage(params)
         let enabled = try enabledSources(params).filter { $0 != .hikarinagi }
         let sources = enabled.filter { $0 == preferred } + enabled.filter { $0 != preferred }
         let providers = sources.map { metadataProvider($0, language: language) }

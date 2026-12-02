@@ -133,7 +133,7 @@ public final class LibraryMetadataService {
             current.characters = metadata.characters
             metadata = current
         }
-        var record = try await store.loadRecord(for: entry.metadataIdentity) ?? defaultRecord()
+        var record = try await store.loadRecord(for: entry.metadataIdentity) ?? defaultRecord(language: language)
         record.bindings[metadata.source.rawValue] = metadata.sourceID
         record.snapshots[metadata.source.rawValue] = metadata
         if let category = params["category"]?.string {

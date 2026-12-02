@@ -89,7 +89,9 @@ Source selections are a global preference stored in UserDefaults under
 including an explicitly empty selection. New users on Simplified Chinese default
 to Bangumi, VNDB, Steam, 月幕, and NextMoe. Every other UI language defaults to
 VNDB, Steam, and NextMoe. Bangumi and 月幕 stay available when the user has
-explicitly enabled them. Source identifiers and pending initial matches are
+explicitly enabled them. A new metadata record uses a saved default source;
+without one, Simplified Chinese starts on Bangumi and every other language
+starts on VNDB. Source identifiers and pending initial matches are
 saved locally; no separate search history is stored. Legacy automatic-attempt
 timestamps are no longer consulted.
 

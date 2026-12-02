@@ -26,10 +26,10 @@ extension LibraryMetadataService {
         _ method: String, params: [String: JSONValue], entry: LibraryEntry, store: GameMetadataStore
     ) async throws -> JSONValue {
         let existing = try await store.loadRecord(for: entry.metadataIdentity)
-        var record = try existing ?? defaultRecord()
+        let language = metadataLanguage(params)
+        var record = try existing ?? defaultRecord(language: language)
         var errors: [String: JSONValue] = [:]
         let includeCharacters = try includeCharacters(params)
-        let language = metadataLanguage(params)
         if method == "metadata.configuration.save" {
             guard let value = params["record"] else {
                 throw BridgeFailure("invalid_params", "Missing metadata record")
@@ -134,10 +134,17 @@ extension LibraryMetadataService {
         }
     }
 
-    func defaultRecord() throws -> GameMetadataRecord {
+    /// A saved default source wins. Otherwise Simplified Chinese keeps Bangumi
+    /// and every other locale starts on VNDB, matching the unsaved source list.
+    func defaultRecord(language: MetadataDisplayLanguage = .simplifiedChinese) throws -> GameMetadataRecord {
         let values = try preferences?.call("preferences.read", params: [:]).object ?? [:]
-        var record = GameMetadataRecord(defaultSource:
-            values["libraryMetadataDefaultSource"]?.string.flatMap(GameMetadataSource.init(rawValue:)) ?? .bangumi)
+        let stored = values["libraryMetadataDefaultSource"]?.string.flatMap(GameMetadataSource.init(rawValue:))
+        let chosen: GameMetadataSource = if values["libraryMetadataDefaultSourceExplicit"] == .bool(true) {
+            stored ?? .bangumi
+        } else {
+            language.prefersSimplifiedChinese ? .bangumi : .vndb
+        }
+        var record = GameMetadataRecord(defaultSource: chosen)
         for category in ["basic", "summary", "cover", "characters"] {
             let key = "libraryMetadata" + category.prefix(1).uppercased() + category.dropFirst() + "Source"
             if let value = values[key]?.string.flatMap(GameMetadataSource.init(rawValue:)) {
