@@ -187,24 +187,9 @@ struct GameMetadataTests {
         )
         let game = try #require(try await provider.search("natsu").first)
         #expect(game.originalTitle == "夏の物語")
-        let expectedTitle = switch language {
-        case "zh-Hans": "夏日物语"
-        case "en": "Summer Story"
-        case "fr": "Histoire d'été"
-        case "de": "Sommergeschichte"
-        case "ru": "Летняя история"
-        default: "夏の物語"
-        }
-        let expectedLanguage = switch language {
-        case "zh-Hans": "zh-Hans"
-        case "en": "en"
-        case "fr": "fr"
-        case "de": "de"
-        case "ru": "ru"
-        default: "ja"
-        }
-        #expect(game.title == expectedTitle)
-        #expect(game.titleLanguage == expectedLanguage)
+        let expected = expectedVNDBDisplay(for: language)
+        #expect(game.title == expected.title)
+        #expect(game.titleLanguage == expected.language)
         for title in ["Natsu no Monogatari", "夏の物語", "夏日物语", "夏日物語", "夏日故事", "Summer Story"] {
             #expect(game.matchingTitles.contains(title))
         }
@@ -224,6 +209,17 @@ struct GameMetadataTests {
             .search("natsu").first)
         #expect(historical.title == "夏日物语")
         #expect(historical.originalTitle == "夏の物語")
+    }
+
+    private func expectedVNDBDisplay(for language: String) -> (title: String, language: String) {
+        switch language {
+        case "zh-Hans": ("夏日物语", "zh-Hans")
+        case "en": ("Summer Story", "en")
+        case "fr": ("Histoire d'été", "fr")
+        case "de": ("Sommergeschichte", "de")
+        case "ru": ("Летняя история", "ru")
+        default: ("夏の物語", "ja")
+        }
     }
 
     @Test func olderMetadataSnapshotsRemainReadable() throws {
@@ -846,10 +842,10 @@ private final class SteamLanguageProtocol: URLProtocol, @unchecked Sendable {
     override func startLoading() {
         guard let url = request.url,
               let language = URLComponents(url: url, resolvingAgainstBaseURL: false)?
-                .queryItems?.first(where: { $0.name == "l" })?.value,
+              .queryItems?.first(where: { $0.name == "l" })?.value,
               let response = HTTPURLResponse(
-                url: url, statusCode: 200, httpVersion: nil,
-                headerFields: ["Content-Type": "application/json"]
+                  url: url, statusCode: 200, httpVersion: nil,
+                  headerFields: ["Content-Type": "application/json"]
               )
         else { return }
         let body = url.path.contains("appdetails")

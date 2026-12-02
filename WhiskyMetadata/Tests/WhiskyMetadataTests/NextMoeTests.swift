@@ -58,33 +58,33 @@ struct NextMoeTests {
         #expect(characters[1].name == "无配音角色")
         #expect(characters[1].voiceActor == nil)
         #expect(characters[1].imageURL == nil)
-        let japaneseProvider = PublicGameMetadataProvider(
-            source: .nextmoe, session: session, networkAccess: {},
-            displayLanguage: MetadataDisplayLanguage.resolve("ja")
-        )
-        let japanese = try #require(try await japaneseProvider.search("测试 & 日本語").first)
-        #expect(japanese.title == "日本語タイトル")
-        #expect(japanese.originalTitle == "原題")
-        #expect(japanese.summary == "日本語の紹介")
-        let japaneseDetail = try await japaneseProvider.details(for: japanese, includeCharacters: true)
-        #expect(japaneseDetail.characters?.first?.name == "鳴瀬しろは")
-        #expect(japaneseDetail.characters?.first?.originalName == "鳴瀬しろは")
-        let englishProvider = PublicGameMetadataProvider(
-            source: .nextmoe, session: session, networkAccess: {},
-            displayLanguage: MetadataDisplayLanguage.resolve("en")
-        )
-        let english = try #require(try await englishProvider.search("测试 & 日本語").first)
-        #expect(english.title == "English Title")
-        #expect(english.originalTitle == "原題")
-        #expect(english.summary == "English introduction")
-        let englishDetail = try await englishProvider.details(for: english, includeCharacters: true)
-        #expect(englishDetail.characters?.first?.name == "Shiroha Naruse")
-        #expect(englishDetail.characters?.first?.originalName == "鳴瀬しろは")
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = GameMetadataStore(directory: directory, networkAccess: {})
         try await store.save(detail, for: "game")
         #expect(try await store.load(for: "game") == GameMetadataRecord(legacy: detail).resolved().metadata)
+    }
+
+    @Test(arguments: [
+        ("ja", "日本語タイトル", "日本語の紹介", "鳴瀬しろは"),
+        ("en", "English Title", "English introduction", "Shiroha Naruse")
+    ])
+    func searchFollowsTheRequestedDisplayLanguage(
+        language: String, title: String, summary: String, character: String
+    ) async throws {
+        let session = session()
+        defer { session.invalidateAndCancel() }
+        let provider = PublicGameMetadataProvider(
+            source: .nextmoe, session: session, networkAccess: {},
+            displayLanguage: MetadataDisplayLanguage.resolve(language)
+        )
+        let game = try #require(try await provider.search("测试 & 日本語").first)
+        #expect(game.title == title)
+        #expect(game.originalTitle == "原題")
+        #expect(game.summary == summary)
+        let detail = try await provider.details(for: game, includeCharacters: true)
+        #expect(detail.characters?.first?.name == character)
+        #expect(detail.characters?.first?.originalName == "鳴瀬しろは")
     }
 
     @Test func rateLimitCarriesRetryAfterForTheSharedGate() async throws {

@@ -46,42 +46,36 @@ public struct MetadataDisplayLanguage: Sendable, Hashable {
     /// NextMoe `localized` keys and intro `lang` are BCP-47 tags.
     public static let multilingualSources: Set<GameMetadataSource> = [.vndb, .steam, .nextmoe]
 
+    /// Exact tags first, then a prefix so `en-NZ` or `zh-Hant-TW` still resolve.
+    /// Unknown tags stay on Simplified Chinese, the historical caller default.
+    private static let localeCodes: [String: String] = [
+        "en": "en", "en-us": "en", "en-gb": "en", "en-au": "en", "en-ca": "en",
+        "zh": "zh-Hans", "zh-hans": "zh-Hans", "zh-cn": "zh-Hans", "zh-sg": "zh-Hans",
+        "zh-hant": "zh-Hans", "zh-tw": "zh-Hans", "zh-hk": "zh-Hans",
+        "ja": "ja", "ja-jp": "ja",
+        "ko": "ko", "ko-kr": "ko",
+        "fr": "fr", "fr-fr": "fr", "fr-be": "fr", "fr-ca": "fr", "fr-ch": "fr",
+        "es": "es", "es-es": "es", "es-mx": "es", "es-ar": "es", "es-419": "es",
+        "it": "it", "it-it": "it", "it-ch": "it",
+        "de": "de", "de-de": "de", "de-at": "de", "de-ch": "de",
+        "ru": "ru", "ru-ru": "ru", "ru-by": "ru", "ru-kz": "ru"
+    ]
+
+    private static let localePrefixes: [(prefix: String, code: String)] = [
+        ("en", "en"), ("zh", "zh-Hans"), ("ja", "ja"), ("ko", "ko"),
+        ("fr", "fr"), ("es", "es"), ("it", "it"), ("de", "de"), ("ru", "ru")
+    ]
+
     public static func resolve(_ raw: String?) -> MetadataDisplayLanguage {
         guard let raw else { return .simplifiedChinese }
         let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "_", with: "-")
             .lowercased()
-        switch normalized {
-        case "en", "en-us", "en-gb", "en-au", "en-ca":
-            return MetadataDisplayLanguage(code: "en")
-        case "zh", "zh-hans", "zh-cn", "zh-sg", "zh-hant", "zh-tw", "zh-hk":
-            return MetadataDisplayLanguage(code: "zh-Hans")
-        case "ja", "ja-jp":
-            return MetadataDisplayLanguage(code: "ja")
-        case "ko", "ko-kr":
-            return MetadataDisplayLanguage(code: "ko")
-        case "fr", "fr-fr", "fr-be", "fr-ca", "fr-ch":
-            return MetadataDisplayLanguage(code: "fr")
-        case "es", "es-es", "es-mx", "es-ar", "es-419":
-            return MetadataDisplayLanguage(code: "es")
-        case "it", "it-it", "it-ch":
-            return MetadataDisplayLanguage(code: "it")
-        case "de", "de-de", "de-at", "de-ch":
-            return MetadataDisplayLanguage(code: "de")
-        case "ru", "ru-ru", "ru-by", "ru-kz":
-            return MetadataDisplayLanguage(code: "ru")
-        default:
-            if normalized.hasPrefix("en") { return MetadataDisplayLanguage(code: "en") }
-            if normalized.hasPrefix("zh") { return MetadataDisplayLanguage(code: "zh-Hans") }
-            if normalized.hasPrefix("ja") { return MetadataDisplayLanguage(code: "ja") }
-            if normalized.hasPrefix("ko") { return MetadataDisplayLanguage(code: "ko") }
-            if normalized.hasPrefix("fr") { return MetadataDisplayLanguage(code: "fr") }
-            if normalized.hasPrefix("es") { return MetadataDisplayLanguage(code: "es") }
-            if normalized.hasPrefix("it") { return MetadataDisplayLanguage(code: "it") }
-            if normalized.hasPrefix("de") { return MetadataDisplayLanguage(code: "de") }
-            if normalized.hasPrefix("ru") { return MetadataDisplayLanguage(code: "ru") }
-            return .simplifiedChinese
+        let prefixed = localePrefixes.first { normalized.hasPrefix($0.prefix) }?.code
+        if let code = localeCodes[normalized] ?? prefixed {
+            return MetadataDisplayLanguage(code: code)
         }
+        return .simplifiedChinese
     }
 
     /// VNDB `titles.lang` values, most preferred first. Simplified Chinese keeps

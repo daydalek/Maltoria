@@ -130,7 +130,7 @@ private struct Work: Decodable, Sendable {
     }
 
     func metadata(language: MetadataDisplayLanguage) -> GameMetadata {
-        return GameMetadata(
+        GameMetadata(
             source: .nextmoe, sourceID: id,
             title: Self.preferredText(localized, fallback: displayName, language: language),
             originalTitle: displayName, summary: preferredIntro(language: language),
@@ -157,8 +157,9 @@ private struct Work: Decodable, Sendable {
             }
         }
         if !language.prefersSimplifiedChinese,
-           let other = intros.first(where: { $0.lang != "zh-Hans" && $0.lang != "zh" && $0.lang != "zh-Hant" })?
-            .value.nilIfBlank {
+           let other = intros.first(where: { intro in
+               intro.lang != "zh-Hans" && intro.lang != "zh" && intro.lang != "zh-Hant"
+           })?.value.nilIfBlank {
             return other
         }
         return intros.first?.value ?? ""
