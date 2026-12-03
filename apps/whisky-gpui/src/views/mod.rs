@@ -61,6 +61,8 @@ pub(crate) enum Command {
     OpenDrive,
     /// Re-read the bottle catalogue and every bottle's entries.
     RefreshLibrary,
+    /// Refresh local library entries and also sync online metadata when available.
+    RefreshAndSync,
     /// Terminate all running processes in the selected bottle.
     StopAllProcesses,
     /// Sidebar bottle actions.
@@ -267,12 +269,13 @@ impl WhiskyApp {
             strings.library.sort_name,
             strings.library.sort_bottle,
         ];
+        let current_sort = sort_names
+            .get(self.preview.sort)
+            .copied()
+            .unwrap_or(strings.library.sort_recent);
         let mut items = vec![];
+        let mut sort_submenu: Option<(SharedString, Vec<MenuEntry>)> = None;
         let tooltip = if is_library {
-            let current_sort = sort_names
-                .get(self.preview.sort)
-                .copied()
-                .unwrap_or(strings.library.sort_recent);
             SharedString::from(crate::i18n::fmt::sort_tooltip(current_sort, self.reversed))
         } else {
             SharedString::from(strings.common.more_actions)
@@ -280,16 +283,29 @@ impl WhiskyApp {
         if is_library {
             // Library view actions only; appearance, motion and layout
             // preferences live in the settings page's library section.
+            let sort_label = if self.reversed {
+                SharedString::from(format!(
+                    "{}{}",
+                    strings.library.sort_by(current_sort),
+                    strings.library.sort_order_desc
+                ))
+            } else {
+                SharedString::from(strings.library.sort_by(current_sort))
+            };
+            let mut sort_items = Vec::with_capacity(sort_names.len() + 2);
             for (i, label) in sort_names.into_iter().enumerate() {
-                items.push(
-                    self.menu_item(crate::i18n::s().library.sort_by(label), Command::Sort(i), cx)
+                sort_items.push(
+                    self.menu_item(label, Command::Sort(i), cx)
                         .checked(self.preview.sort == i),
                 );
             }
-            items.push(
+            sort_items.push(MenuEntry::separator(cx.entity().downgrade()));
+            sort_items.push(
                 self.menu_item(strings.library.sort_reverse, Command::Toggle("reverse-sort"), cx)
                     .checked(self.reversed),
             );
+            sort_submenu = Some((sort_label, sort_items));
+
             items.push(
                 self.menu_item(strings.library.group_by_studio, Command::Toggle("group-by-studio"), cx)
                     .checked(self.group_by_studio),
@@ -299,22 +315,6 @@ impl WhiskyApp {
             items.push(
                 self.menu_item(hidden_label, Command::Toggle("show-hidden"), cx)
                     .checked(self.show_hidden()),
-            );
-            items.push(MenuEntry::separator(cx.entity().downgrade()));
-            if self.mode == 0 && self.cover_width > f32::EPSILON {
-                items.push(self.menu_item(
-                    strings.library.reset_cover_size,
-                    Command::CoverSize(crate::library_layout::AUTOMATIC_COVER_WIDTH),
-                    cx,
-                ));
-                items.push(MenuEntry::separator(cx.entity().downgrade()));
-            }
-            items.push(self.menu_item(strings.library.sync_metadata, Command::SyncMetadata, cx));
-            items.push(self.menu_item(strings.library.manage_scan_folders_btn, Command::Sheet(PreviewSheet::Scan), cx));
-            items.push(self.menu_item(strings.library.manage_tags, Command::ManageTags, cx));
-            items.push(
-                self.menu_item(strings.library.tag_bar_pull_down_item, Command::Toggle("tag-bar-pull-down"), cx)
-                    .checked(self.tag_bar_mode == crate::ui_state::TagBarMode::PullDown),
             );
             if self.tag_bar_mode == crate::ui_state::TagBarMode::PullDown
                 && self.has_filter_bar_content()
@@ -329,8 +329,17 @@ impl WhiskyApp {
                     cx,
                 ));
             }
+            if self.mode == 0 && self.cover_width > f32::EPSILON {
+                items.push(self.menu_item(
+                    strings.library.reset_cover_size,
+                    Command::CoverSize(crate::library_layout::AUTOMATIC_COVER_WIDTH),
+                    cx,
+                ));
+            }
             items.push(MenuEntry::separator(cx.entity().downgrade()));
-            items.push(self.menu_item(strings.menus.refresh_library, Command::RefreshLibrary, cx));
+            items.push(self.menu_item(strings.library.refresh_and_sync, Command::RefreshAndSync, cx));
+            items.push(self.menu_item(strings.library.manage_scan_folders_btn, Command::Sheet(PreviewSheet::Scan), cx));
+            items.push(self.menu_item(strings.library.manage_tags, Command::ManageTags, cx));
         } else if has_bottle {
             items.push(self.menu_item(
                 strings.bottle.configure_bottle,
@@ -356,7 +365,15 @@ impl WhiskyApp {
             .w(px(34.))
             .h(px(34.))
             .tooltip(tooltip)
-            .dropdown_menu(move |mut menu, _, _| {
+            .dropdown_menu(move |mut menu, window, cx| {
+                if let Some((sort_label, sort_items)) = sort_submenu.clone() {
+                    menu = menu.submenu(sort_label, window, cx, move |mut sub, _, _| {
+                        for item in &sort_items {
+                            sub = sub.item(item.build());
+                        }
+                        sub
+                    });
+                }
                 for item in &items {
                     menu = menu.item(item.build());
                 }

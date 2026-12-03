@@ -193,12 +193,31 @@ pub(crate) fn sync_theme(
                 theme.colors.list_active_border = tonal_border;
                 theme.colors.ring = gpui_kit::rgba(0xa78bfa99).into();
                 theme.colors.selection = gpui_kit::rgba(0xff891b38).into();
+                theme.colors.popover = gpui_kit::rgb(0x23212d).into();
             } else {
+                // Soft Solarized-inspired warm alabaster/linen light palette
+                // (low-glare neutral warmth without a heavy yellow cast).
                 let primary: gpui_kit::Hsla = gpui_kit::rgb(0xe8770f).into();
                 let primary_hover: gpui_kit::Hsla = gpui_kit::rgb(0xf4841b).into();
                 let primary_active: gpui_kit::Hsla = gpui_kit::rgb(0xd16808).into();
-                let tonal_container: gpui_kit::Hsla = gpui_kit::rgb(0xebe5f5).into();
-                let tonal_border: gpui_kit::Hsla = gpui_kit::rgb(0xd6cde6).into();
+                let tonal_container: gpui_kit::Hsla = gpui_kit::rgb(0xe6e1d7).into();
+                let tonal_border: gpui_kit::Hsla = gpui_kit::rgb(0xd4cec2).into();
+                let soft_bg: gpui_kit::Hsla = gpui_kit::rgb(0xf4f1ea).into();
+                let soft_popover: gpui_kit::Hsla = gpui_kit::rgb(0xf8f6f0).into();
+                let soft_secondary: gpui_kit::Hsla = gpui_kit::rgb(0xebe6dc).into();
+                let soft_secondary_hover: gpui_kit::Hsla = gpui_kit::rgb(0xe3ddd1).into();
+                let soft_secondary_active: gpui_kit::Hsla = gpui_kit::rgb(0xdad3c6).into();
+                let soft_border: gpui_kit::Hsla = gpui_kit::rgb(0xdcd6ca).into();
+                theme.colors.background = soft_bg;
+                theme.colors.popover = soft_popover;
+                theme.colors.secondary = soft_secondary;
+                theme.colors.secondary_hover = soft_secondary_hover;
+                theme.colors.secondary_active = soft_secondary_active;
+                theme.colors.muted = soft_secondary;
+                theme.colors.border = soft_border;
+                theme.colors.input = soft_border;
+                theme.colors.list = soft_popover;
+                theme.colors.list_hover = gpui_kit::rgb(0xede8df).into();
                 theme.colors.primary = primary;
                 theme.colors.primary_hover = primary_hover;
                 theme.colors.primary_active = primary_active;
@@ -228,40 +247,40 @@ pub(crate) fn sync_theme(
 // MARK: - Material Design 3 Tonal Surface Hierarchy
 
 pub(crate) fn bg() -> u32 {
-    if is_dark() { BG } else { 0xfbf9fe }
+    if is_dark() { BG } else { 0xf4f1ea }
 }
 
 pub(crate) fn surface() -> u32 {
-    if is_dark() { SURFACE } else { 0xf6f2fc }
+    if is_dark() { SURFACE } else { 0xeeeae1 }
 }
 
 /// M3 `surfaceContainerLowest` — deepest recessed container.
 #[allow(dead_code)]
 pub(crate) fn surface_container_lowest() -> u32 {
-    if is_dark() { 0x111015 } else { 0xffffff }
+    if is_dark() { 0x131218 } else { 0xf9f7f2 }
 }
 
 /// M3 `surfaceContainerLow` — primary section & card surface (replaces heavy borders).
 pub(crate) fn surface_container_low() -> u32 {
-    if is_dark() { 0x1c1a24 } else { 0xf5f1fb }
+    if is_dark() { 0x1c1a24 } else { 0xeeeae0 }
 }
 
 /// M3 `surfaceContainer` — default elevated panel surface.
 #[allow(dead_code)]
 pub(crate) fn surface_container() -> u32 {
-    if is_dark() { 0x22202c } else { 0xefeaf7 }
+    if is_dark() { 0x22202c } else { 0xe8e3d8 }
 }
 
 /// M3 `surfaceContainerHigh` — interactive chips, cards on hover, dialogs.
 #[allow(dead_code)]
 pub(crate) fn surface_container_high() -> u32 {
-    if is_dark() { 0x2b2837 } else { 0xe9e2f4 }
+    if is_dark() { 0x2b2837 } else { 0xe1dbd0 }
 }
 
 /// M3 `surfaceContainerHighest` — prominent switches, active pills, snackbars.
 #[allow(dead_code)]
 pub(crate) fn surface_container_highest() -> u32 {
-    if is_dark() { 0x353244 } else { 0xe1d8ef }
+    if is_dark() { 0x353244 } else { 0xd8d1c4 }
 }
 
 pub(crate) fn surface_border() -> u32 {
@@ -273,15 +292,15 @@ pub(crate) fn divider() -> u32 {
 }
 
 pub(crate) fn text() -> u32 {
-    if is_dark() { TEXT } else { 0x1c1b20 }
+    if is_dark() { TEXT } else { 0x262522 }
 }
 
 pub(crate) fn subtext() -> u32 {
-    if is_dark() { 0xc9c4d4 } else { 0x49454f }
+    if is_dark() { 0xc9c4d4 } else { 0x535049 }
 }
 
 pub(crate) fn muted_color() -> u32 {
-    if is_dark() { MUTED } else { 0x75707d }
+    if is_dark() { MUTED } else { 0x7a766e }
 }
 
 pub(crate) fn hover() -> u32 {
@@ -318,14 +337,14 @@ pub(crate) fn section_border() -> u32 {
 }
 
 pub(crate) fn toolbar_bg() -> u32 {
-    if is_dark() { 0x1b1922f5 } else { 0xf8f5fcf2 }
+    if is_dark() { 0x1b1922f5 } else { 0xf3f0e8f2 }
 }
 
 pub(crate) fn sidebar_gradient() -> (u32, u32) {
     if is_dark() {
         (0x1f1d28ff, 0x181620ff)
     } else {
-        (0xf3effaff, 0xebe6f5ff)
+        (0xede9e0ff, 0xe6e1d6ff)
     }
 }
 
@@ -362,7 +381,7 @@ pub(crate) fn round_btn_hover() -> u32 {
 }
 
 pub(crate) fn toast_bg() -> u32 {
-    if is_dark() { 0x2e2b38 } else { 0xf4effa }
+    if is_dark() { 0x2e2b38 } else { 0xede9e0 }
 }
 
 pub(crate) fn toast_border() -> u32 {
@@ -386,7 +405,7 @@ pub(crate) fn code_bg() -> u32 {
 }
 
 pub(crate) fn pill_selected_text() -> u32 {
-    if is_dark() { 0xffffff } else { 0x1c1b20 }
+    if is_dark() { 0xffffff } else { 0x262522 }
 }
 
 // MARK: - Google AI Era "Energy" Palette (Hue-Shifted + "1 + 1 = 3" Activation)

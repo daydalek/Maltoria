@@ -3867,6 +3867,31 @@ impl WhiskyApp {
                     self.refresh_library(cx);
                 }
             }
+            Command::RefreshAndSync => {
+                if self.demo {
+                    self.show_notice(demo_notice(), cx);
+                } else {
+                    self.refresh_library(cx);
+                    if !self.offline() {
+                        if let Some(container) = self.scan_container() {
+                            let sources = self.metadata_sources();
+                            if !sources.is_empty() {
+                                self.show_notice(crate::i18n::s().state.scanning_and_syncing, cx);
+                                self.bridge.sync_metadata(
+                                    &container,
+                                    sources,
+                                    false,
+                                    self.preview
+                                        .toggles
+                                        .get("scrape-characters")
+                                        .copied()
+                                        .unwrap_or(true),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             Command::StopAllProcesses => {
                 if self.demo {
                     self.show_notice(demo_notice(), cx);
