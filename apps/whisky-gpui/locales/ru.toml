@@ -1152,6 +1152,13 @@ statistics_progress_aria = "Доля {title} в дневном времени и
 play_time_minutes = "{minutes} мин"
 play_time_hours = "{hours} ч"
 play_time_hours_minutes = "{hours} ч {minutes} мин"
+weekly_trend = "Тренд за 7 дней"
+current_streak = "Текущая серия"
+daily_average = "В среднем в день"
+peak_day = "Пиковый день"
+most_played = "Самые популярные"
+most_played_sub = "По общему времени игры"
+most_played_empty = "Время игры ещё не записано"
 [dialogs]
 sheet_run_settings = "Настройки запуска"
 sheet_scan = "Управление папками сканирования"

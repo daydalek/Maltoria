@@ -1,4 +1,5 @@
-//! Daily play journal. Cumulative legacy time is never assigned to invented dates.
+//! Daily play journal & Bento activity dashboard.
+//! Cumulative legacy time is never assigned to invented dates.
 
 use std::collections::BTreeMap;
 use chrono::{Datelike, Duration, Local, NaiveDate};
@@ -43,6 +44,46 @@ impl Journal {
     fn seconds(&self, date: NaiveDate) -> f64 {
         self.days.get(&date).map_or(0., |games| games.iter().map(|(_, seconds)| seconds).sum())
     }
+
+    /// Consecutive active days ending today (or yesterday if today has no playtime yet).
+    fn current_streak(&self, today: NaiveDate) -> usize {
+        let mut cursor = if self.seconds(today) > 0. {
+            today
+        } else if self.seconds(today - Duration::days(1)) > 0. {
+            today - Duration::days(1)
+        } else {
+            return 0;
+        };
+        let mut streak = 0usize;
+        while self.seconds(cursor) > 0. {
+            streak += 1;
+            cursor -= Duration::days(1);
+        }
+        streak
+    }
+}
+
+/// Top non-launcher games ranked by cumulative playtime (seconds).
+fn top_games(games: &[Game], limit: usize) -> Vec<(usize, u64)> {
+    let mut ranked: Vec<(usize, u64)> = games
+        .iter()
+        .enumerate()
+        .filter(|(_, game)| !game.is_launcher)
+        .filter_map(|(index, game)| {
+            let daily_sum = game
+                .daily_play_time
+                .values()
+                .copied()
+                .filter(|s| s.is_finite() && *s > 0.)
+                .sum::<f64>()
+                .floor() as u64;
+            let total = game.play_time.unwrap_or(0).max(daily_sum);
+            (total > 0).then_some((index, total))
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    ranked.truncate(limit);
+    ranked
 }
 
 fn duration(seconds: f64) -> String {
@@ -56,8 +97,8 @@ fn duration(seconds: f64) -> String {
 
 fn panel() -> Div {
     col()
-        .gap(px(16.))
-        .p(px(22.))
+        .gap(px(14.))
+        .p(px(20.))
         .rounded(px(theme::RADIUS_LG))
         .bg(rgb(theme::surface_container_low()))
         .border_1()
@@ -66,22 +107,24 @@ fn panel() -> Div {
 
 fn heading(text: impl Into<SharedString>) -> Div {
     div()
-        .text_size(px(17.))
+        .text_size(px(16.5))
         .font_weight(FontWeight::SEMIBOLD)
         .child(text.into())
 }
 
-fn intensity(seconds: f64) -> f32 {
+/// Google AI Era hue-shifted 5-level heatmap ramp:
+/// empty -> indigo -> violet -> electric cyan -> warm malt peak.
+fn heat_color(seconds: f64) -> Rgba {
     if seconds <= 0. {
-        0.07
+        rgb(theme::surface_container_high())
     } else if seconds < 1800. {
-        0.26
+        rgb(theme::energy_indigo()).opacity(0.45)
     } else if seconds < 3600. {
-        0.48
+        rgb(theme::energy_violet()).opacity(0.76)
     } else if seconds < 7200. {
-        0.74
+        rgb(theme::energy_cyan()).opacity(0.90)
     } else {
-        1.
+        rgb(theme::ACCENT)
     }
 }
 
@@ -92,24 +135,36 @@ impl WhiskyApp {
         let selected = self.preview.statistics_day.unwrap_or(today).min(today);
         // Monday-first calendar: 26 complete columns, with future cells disabled.
         let start = today - Duration::days(today.weekday().num_days_from_monday() as i64 + 25 * 7);
-        let week_start = today - Duration::days(6);
-        let weekly: f64 = journal
-            .days
-            .range(week_start..=today)
-            .flat_map(|(_, games)| games)
-            .map(|(_, seconds)| seconds)
-            .sum();
+        let week_days: Vec<NaiveDate> = (0..7)
+            .map(|offset| today - Duration::days(6 - offset))
+            .collect();
+        let week_seconds: Vec<(NaiveDate, f64)> = week_days
+            .iter()
+            .map(|&date| (date, journal.seconds(date)))
+            .collect();
+        let weekly: f64 = week_seconds.iter().map(|(_, s)| *s).sum();
+        let daily_avg = weekly / 7.;
+        let peak_7d = week_seconds
+            .iter()
+            .map(|(_, s)| *s)
+            .fold(0.0_f64, f64::max);
+        let streak = journal.current_streak(today);
         let active = journal.days.range(start..=today).count();
         let daily_games = journal.days.get(&selected).cloned().unwrap_or_default();
+        let ranked_games = top_games(self.games(), 5);
 
         let strings = crate::i18n::s();
+        let wide_middle = width >= 1060.;
+        let wide_bottom = width >= 960.;
+
+        // 26-week activity heatmap
         let mut calendar = row().items_start().gap(px(5.));
         calendar = calendar.child(
             col()
                 .gap(px(5.))
-                .pt(px(24.))
+                .pt(px(23.))
                 .children(strings.statistics.weekdays.map(|day| {
-                    muted(day).h(px(18.)).w(px(18.)).text_size(px(10.))
+                    muted(day).h(px(17.)).w(px(18.)).text_size(px(10.))
                 })),
         );
         for week in 0..26 {
@@ -121,23 +176,28 @@ impl WhiskyApp {
             };
             let mut column = col()
                 .gap(px(5.))
-                .child(muted(label).text_size(px(10.)).h(px(19.)));
+                .child(muted(label).text_size(px(10.)).h(px(18.)));
             for day in 0..7 {
                 let date = first + Duration::days(day);
                 let seconds = journal.seconds(date);
                 let count = journal.days.get(&date).map_or(0, Vec::len);
+                let is_selected = date == selected;
                 column = column.child(
                     Button::new(SharedString::from(format!("play-day-{date}")))
                         .ghost()
                         .label("")
                         .p_0()
-                        .w(px(18.))
-                        .h(px(18.))
+                        .w(px(17.))
+                        .h(px(17.))
                         .rounded(px(5.))
-                        .bg(rgb(theme::energy_cyan()).opacity(intensity(seconds)))
+                        .bg(heat_color(seconds))
                         .border_1()
-                        .border_color(if date == selected {
-                            rgb(theme::ACCENT).into()
+                        .border_color(if is_selected {
+                            if seconds >= 7200. {
+                                rgb(theme::energy_spark()).into()
+                            } else {
+                                rgb(theme::ACCENT).into()
+                            }
                         } else {
                             rgba(0x00000000)
                         })
@@ -156,8 +216,10 @@ impl WhiskyApp {
             calendar = calendar.child(column);
         }
 
+        // Compact, expressive 4-card KPI strip (Card 1 is the luminous Hero KPI)
         let summaries = [
             (
+                true,
                 "hourglass",
                 theme::accent_fg(),
                 strings.statistics.total_playtime,
@@ -165,6 +227,7 @@ impl WhiskyApp {
                 strings.statistics.total_playtime_sub,
             ),
             (
+                false,
                 "calendar-clock",
                 theme::energy_cyan(),
                 strings.statistics.last_7_days,
@@ -172,6 +235,7 @@ impl WhiskyApp {
                 strings.statistics.last_7_days_sub,
             ),
             (
+                false,
                 "sparkles",
                 theme::energy_violet(),
                 strings.statistics.active_days,
@@ -179,6 +243,7 @@ impl WhiskyApp {
                 strings.statistics.active_days_sub,
             ),
             (
+                false,
                 "clock-3",
                 theme::energy_coral(),
                 strings.statistics.today,
@@ -188,80 +253,374 @@ impl WhiskyApp {
         ];
         let summary = div()
             .grid()
-            .grid_cols(if width < 960. { 2 } else { 4 })
-            .gap(px(14.))
-            .children(
-                summaries
-                    .into_iter()
-                    .map(|(icon_name, hue, label, value, subtitle)| {
-                        panel()
-                            .min_w_0()
+            .grid_cols(if width < 920. { 2 } else { 4 })
+            .gap(px(12.))
+            .children(summaries.into_iter().map(
+                |(hero, icon_name, hue, label, value, subtitle)| {
+                    let mut card = col()
+                        .min_w_0()
+                        .gap(px(8.))
+                        .p(px(16.))
+                        .rounded(px(theme::RADIUS_LG))
+                        .bg(rgb(theme::surface_container_low()))
+                        .border_1()
+                        .border_color(rgba(if hero {
+                            theme::energy_surface_border()
+                        } else {
+                            theme::card_border()
+                        }));
+                    if hero {
+                        card = card.bg(energy_gradient(
+                            135.,
+                            theme::energy_surface_bg(),
+                            0x00000000,
+                        ));
+                    }
+                    card.child(
+                        row()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .size(px(26.))
+                                    .rounded_full()
+                                    .bg(rgb(hue).opacity(0.16))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon(icon_name, 13.).text_color(rgb(hue))),
+                            )
+                            .child(muted(label).text_size(px(12.)).font_weight(FontWeight::MEDIUM)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(23.))
+                            .font_weight(FontWeight::BOLD)
+                            .child(value),
+                    )
+                    .child(muted(subtitle).text_size(px(11.)))
+                },
+            ));
+
+        // Middle Left: Play Calendar Card
+        let calendar_card = col()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .rounded(px(theme::RADIUS_LG))
+            .bg(rgb(theme::surface_container_low()))
+            .border_1()
+            .border_color(rgba(theme::card_border()))
+            .child(energy_ribbon(3., true))
+            .child(
+                col()
+                    .gap(px(14.))
+                    .p(px(20.))
+                    .child(
+                        row()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .child(heading(strings.statistics.play_calendar))
+                            .child(
+                                div()
+                                    .px(px(10.))
+                                    .py(px(3.))
+                                    .rounded_full()
+                                    .bg(rgb(theme::surface_container()))
+                                    .border_1()
+                                    .border_color(rgba(theme::card_border()))
+                                    .child(
+                                        muted(format!(
+                                            "{} — {}",
+                                            start.format("%Y.%m.%d"),
+                                            today.format("%Y.%m.%d")
+                                        ))
+                                        .text_size(px(11.)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("statistics-calendar-scroll")
+                            .overflow_x_scroll()
+                            .restrict_scroll_to_axis()
+                            .on_scroll_wheel(|event: &ScrollWheelEvent, window, cx| {
+                                let delta = event.delta.pixel_delta(window.line_height());
+                                if delta.x.abs() > delta.y.abs() {
+                                    cx.stop_propagation();
+                                }
+                            })
+                            .child(calendar),
+                    )
+                    .child(
+                        row()
+                            .justify_between()
+                            .flex_wrap()
                             .gap(px(10.))
                             .child(
+                                muted(strings.statistics.calendar_legend).text_size(px(11.)),
+                            )
+                            .child(
                                 row()
-                                    .gap(px(8.))
-                                    .child(
+                                    .gap(px(5.))
+                                    .child(muted(strings.statistics.less).text_size(px(11.)))
+                                    .children([0., 600., 1800., 3600., 7200.].map(|seconds| {
                                         div()
-                                            .size(px(28.))
-                                            .rounded_full()
-                                            .bg(rgb(hue).opacity(0.16))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(icon(icon_name, 14.).text_color(rgb(hue))),
-                                    )
-                                    .child(muted(label).font_weight(FontWeight::MEDIUM)),
+                                            .size(px(11.))
+                                            .rounded(px(3.))
+                                            .bg(heat_color(seconds))
+                                    }))
+                                    .child(muted(strings.statistics.more).text_size(px(11.))),
+                            ),
+                    ),
+            );
+
+        // Middle Right: 7-Day Activity Bar Chart & Streak Bento Card
+        let max_bar_s = peak_7d.max(1.);
+        let (intel_a, intel_b) = theme::energy_intelligence_gradient();
+        let (malt_a, malt_b) = theme::energy_malt_gradient();
+        let trend_bars = row()
+            .w_full()
+            .justify_between()
+            .items_end()
+            .gap(px(8.))
+            .pt(px(4.))
+            .children(week_seconds.into_iter().map(|(date, seconds)| {
+                let is_selected = date == selected;
+                let count = journal.days.get(&date).map_or(0, Vec::len);
+                let ratio = if seconds > 0. {
+                    ((seconds / max_bar_s) as f32).clamp(0.10, 1.0)
+                } else {
+                    0.0
+                };
+                let bar_h = 104. * ratio;
+                let weekday_idx = date.weekday().num_days_from_monday() as usize;
+                let weekday_label = strings
+                    .statistics
+                    .weekdays
+                    .get(weekday_idx)
+                    .copied()
+                    .unwrap_or("");
+                let bar_fill = if is_selected {
+                    energy_gradient(0., malt_a, malt_b)
+                } else {
+                    energy_gradient(0., intel_a, intel_b)
+                };
+                Button::new(SharedString::from(format!("trend-day-{date}")))
+                    .ghost()
+                    .p_0()
+                    .flex_1()
+                    .h_auto()
+                    .tooltip(
+                        crate::i18n::s()
+                            .statistics
+                            .statistics_day_tooltip(count, date, &duration(seconds)),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.preview.statistics_day = Some(date);
+                        cx.notify();
+                    }))
+                    .child(
+                        col()
+                            .w_full()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .w(px(20.))
+                                    .h(px(104.))
+                                    .rounded_full()
+                                    .bg(rgb(theme::surface_container_high()))
+                                    .border_1()
+                                    .border_color(if is_selected {
+                                        rgb(theme::ACCENT).into()
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .flex()
+                                    .flex_col()
+                                    .justify_end()
+                                    .overflow_hidden()
+                                    .when(bar_h > 0., |d| {
+                                        d.child(
+                                            div()
+                                                .w_full()
+                                                .h(px(bar_h))
+                                                .rounded_full()
+                                                .bg(bar_fill),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
-                                    .text_size(px(27.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(value),
-                            )
-                            .child(muted(subtitle).text_size(px(11.)))
-                    }),
+                                    .text_size(px(10.5))
+                                    .font_weight(if is_selected {
+                                        FontWeight::BOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(rgb(if is_selected {
+                                        theme::accent_fg()
+                                    } else {
+                                        theme::muted_color()
+                                    }))
+                                    .child(weekday_label),
+                            ),
+                    )
+            }));
+
+        let streak_pill = row()
+            .gap(px(5.))
+            .px(px(10.))
+            .py(px(3.))
+            .rounded_full()
+            .bg(rgba(theme::energy_surface_bg()))
+            .border_1()
+            .border_color(rgba(theme::energy_surface_border()))
+            .child(icon("flame", 12.).text_color(rgb(theme::accent_fg())))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::text()))
+                    .child(format!(
+                        "{} · {}",
+                        strings.statistics.current_streak,
+                        crate::i18n::s().statistics.statistics_active_days(streak)
+                    )),
             );
 
-        let mut details = panel().child(
-            row()
-                .justify_between()
-                .gap(px(12.))
-                .child(
-                    col()
-                        .gap(px(5.))
-                        .child(heading(format!("{selected}")))
-                        .child(muted(
-                            crate::i18n::s().statistics.statistics_day_summary(
-                                daily_games.len(),
-                                &duration(journal.seconds(selected)),
+        let mut trend_card = col()
+            .overflow_hidden()
+            .rounded(px(theme::RADIUS_LG))
+            .bg(rgb(theme::surface_container_low()))
+            .border_1()
+            .border_color(rgba(theme::card_border()))
+            .child(energy_ribbon(3., false))
+            .child(
+                col()
+                    .flex_1()
+                    .justify_between()
+                    .gap(px(14.))
+                    .p(px(20.))
+                    .child(
+                        row()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .child(heading(strings.statistics.weekly_trend))
+                            .child(streak_pill),
+                    )
+                    .child(trend_bars)
+                    .child(
+                        row()
+                            .gap(px(10.))
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(3.))
+                                    .px(px(12.))
+                                    .py(px(9.))
+                                    .rounded(px(theme::RADIUS_MD))
+                                    .bg(rgb(theme::surface_container()))
+                                    .child(
+                                        muted(strings.statistics.daily_average).text_size(px(10.5)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .truncate()
+                                            .child(duration(daily_avg)),
+                                    ),
+                            )
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(3.))
+                                    .px(px(12.))
+                                    .py(px(9.))
+                                    .rounded(px(theme::RADIUS_MD))
+                                    .bg(rgb(theme::surface_container()))
+                                    .child(muted(strings.statistics.peak_day).text_size(px(10.5)))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .truncate()
+                                            .child(duration(peak_7d)),
+                                    ),
                             ),
-                        )),
-                )
-                .child(
-                    Button::new("statistics-today")
-                        .label(strings.statistics.back_to_today)
-                        .ghost()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.preview.statistics_day = None;
-                            cx.notify();
-                        })),
-                ),
-        );
+                    ),
+            );
+        if wide_middle {
+            trend_card = trend_card.w(px(340.)).flex_shrink_0();
+        } else {
+            trend_card = trend_card.w_full();
+        }
+
+        let middle_bento = if wide_middle {
+            row()
+                .w_full()
+                .items_stretch()
+                .gap(px(14.))
+                .child(calendar_card)
+                .child(trend_card)
+        } else {
+            col().w_full().gap(px(14.)).child(calendar_card).child(trend_card)
+        };
+
+        // Bottom Left: Selected Day Details
+        let mut details = panel()
+            .flex_1()
+            .min_w_0()
+            .child(
+                row()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        col()
+                            .gap(px(4.))
+                            .child(heading(format!("{selected}")))
+                            .child(muted(
+                                crate::i18n::s().statistics.statistics_day_summary(
+                                    daily_games.len(),
+                                    &duration(journal.seconds(selected)),
+                                ),
+                            )),
+                    )
+                    .child(
+                        Button::new("statistics-today")
+                            .label(strings.statistics.back_to_today)
+                            .rounded_full()
+                            .small()
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.preview.statistics_day = None;
+                                cx.notify();
+                            })),
+                    ),
+            );
         if daily_games.is_empty() {
             details = details.child(
                 col()
                     .items_center()
                     .gap(px(10.))
-                    .py(px(30.))
-                    .child(icon("package", 30.).text_color(rgb(theme::muted_color())))
+                    .py(px(28.))
+                    .child(icon("package", 28.).text_color(rgb(theme::muted_color())))
                     .child(heading(strings.statistics.empty_day_title))
                     .child(muted(strings.statistics.empty_day_desc))
-                    .child(self.action(
-                        "statistics-library",
-                        strings.statistics.go_to_library,
-                        Command::Page(PreviewPage::Library),
-                        cx,
-                    )),
+                    .child(
+                        Button::new("statistics-library")
+                            .label(strings.statistics.go_to_library)
+                            .rounded_full()
+                            .outline()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.command(Command::Page(PreviewPage::Library), cx);
+                            })),
+                    ),
             );
         }
         let total = journal.seconds(selected).max(1.);
@@ -269,9 +628,9 @@ impl WhiskyApp {
             let game = &self.games()[index];
             let primary = self.primary_action(index);
             let mut entry = row()
-                .gap(px(16.))
+                .gap(px(14.))
                 .px(px(14.))
-                .py(px(12.))
+                .py(px(11.))
                 .rounded(px(theme::RADIUS_MD))
                 .bg(rgb(theme::surface_container()))
                 .border_1()
@@ -279,20 +638,20 @@ impl WhiskyApp {
             entry = entry.child(match self.artwork(index) {
                 Some(path) => self
                     .artwork_image(path)
-                    .w(px(48.))
-                    .h(px(62.))
+                    .w(px(44.))
+                    .h(px(58.))
                     .rounded(px(theme::RADIUS_SM))
                     .object_fit(ObjectFit::Cover)
                     .into_any_element(),
                 None => div()
-                    .w(px(48.))
-                    .h(px(62.))
+                    .w(px(44.))
+                    .h(px(58.))
                     .rounded(px(theme::RADIUS_SM))
                     .bg(rgba(theme::badge_bg()))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon("package", 22.))
+                    .child(icon("package", 20.))
                     .into_any_element(),
             });
             details = details.child(
@@ -301,11 +660,11 @@ impl WhiskyApp {
                         col()
                             .flex_1()
                             .min_w_0()
-                            .gap(px(8.))
+                            .gap(px(7.))
                             .child(
                                 row()
                                     .justify_between()
-                                    .gap(px(12.))
+                                    .gap(px(10.))
                                     .child(
                                         div()
                                             .truncate()
@@ -349,6 +708,8 @@ impl WhiskyApp {
                             } else {
                                 primary.label
                             })
+                            .rounded_full()
+                            .small()
                             .primary()
                             .disabled(!self.demo && !primary.enabled)
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -357,12 +718,149 @@ impl WhiskyApp {
                     ),
             );
         }
+
+        // Bottom Right: Top 5 Most Played Games Leaderboard
+        let mut leaderboard = panel().child(
+            col()
+                .gap(px(4.))
+                .child(
+                    row()
+                        .gap(px(8.))
+                        .child(icon("trophy", 15.).text_color(rgb(theme::accent_fg())))
+                        .child(heading(strings.statistics.most_played)),
+                )
+                .child(muted(strings.statistics.most_played_sub)),
+        );
+        if wide_bottom {
+            leaderboard = leaderboard.w(px(380.)).flex_shrink_0();
+        } else {
+            leaderboard = leaderboard.w_full();
+        }
+        if ranked_games.is_empty() {
+            leaderboard = leaderboard.child(
+                col()
+                    .items_center()
+                    .gap(px(8.))
+                    .py(px(28.))
+                    .child(icon("hourglass", 26.).text_color(rgb(theme::muted_color())))
+                    .child(muted(strings.statistics.most_played_empty)),
+            );
+        } else {
+            let max_total = ranked_games[0].1.max(1) as f64;
+            for (rank, (index, total_secs)) in ranked_games.into_iter().enumerate() {
+                let game = &self.games()[index];
+                let rank_hue = match rank {
+                    0 => theme::accent_fg(),
+                    1 => theme::energy_cyan(),
+                    2 => theme::energy_violet(),
+                    _ => theme::muted_color(),
+                };
+                let thumb = match self.artwork(index) {
+                    Some(path) => self
+                        .artwork_image(path)
+                        .w(px(36.))
+                        .h(px(48.))
+                        .rounded(px(theme::RADIUS_XS))
+                        .object_fit(ObjectFit::Cover)
+                        .into_any_element(),
+                    None => div()
+                        .w(px(36.))
+                        .h(px(48.))
+                        .rounded(px(theme::RADIUS_XS))
+                        .bg(rgba(theme::badge_bg()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon("package", 16.))
+                        .into_any_element(),
+                };
+                leaderboard = leaderboard.child(
+                    div()
+                        .id(("statistics-top-game", index))
+                        .cursor_pointer()
+                        .rounded(px(theme::RADIUS_MD))
+                        .bg(rgb(theme::surface_container()))
+                        .border_1()
+                        .border_color(rgba(theme::card_border()))
+                        .hover(|s| s.bg(rgb(theme::surface_container_high())))
+                        .px(px(12.))
+                        .py(px(10.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.command(Command::Details(index), cx);
+                        }))
+                        .child(
+                            row()
+                                .gap(px(11.))
+                                .child(
+                                    div()
+                                        .w(px(24.))
+                                        .h(px(24.))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(rgb(rank_hue).opacity(0.16))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(rank_hue))
+                                        .child(format!("{}", rank + 1)),
+                                )
+                                .child(thumb)
+                                .child(
+                                    col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(5.))
+                                        .child(
+                                            row()
+                                                .justify_between()
+                                                .gap(px(8.))
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_size(px(13.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child(game.title.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_size(px(11.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(rank_hue))
+                                                        .child(duration(total_secs as f64)),
+                                                ),
+                                        )
+                                        .child(
+                                            Progress::new(("statistics-top-progress", index))
+                                                .value((total_secs as f64 / max_total * 100.) as f32)
+                                                .small()
+                                                .color(rgb(rank_hue)),
+                                        ),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        let bottom_bento = if wide_bottom {
+            row()
+                .w_full()
+                .items_start()
+                .gap(px(14.))
+                .child(details)
+                .child(leaderboard)
+        } else {
+            col().w_full().gap(px(14.)).child(details).child(leaderboard)
+        };
+
         self.preview_scroll(
             "statistics-scroll",
             col()
                 .w_full()
-                .p(px(26.))
-                .gap(px(22.))
+                .p(px(24.))
+                .gap(px(18.))
                 .child(
                     row()
                         .justify_between()
@@ -370,79 +868,30 @@ impl WhiskyApp {
                         .flex_wrap()
                         .child(
                             col()
-                                .gap(px(6.))
+                                .gap(px(4.))
                                 .child(
                                     div()
-                                        .text_size(px(28.))
+                                        .text_size(px(26.))
                                         .font_weight(FontWeight::BOLD)
                                         .child(strings.statistics.page_title),
                                 )
                                 .child(muted(strings.statistics.page_subtitle)),
                         )
-                        .child(self.action(
-                            "statistics-refresh",
-                            strings.statistics.refresh_records,
-                            Command::RefreshLibrary,
-                            cx,
-                        )),
-                )
-                .child(summary)
-                .child(
-                    col()
-                        .overflow_hidden()
-                        .rounded(px(theme::RADIUS_LG))
-                        .bg(rgb(theme::surface_container_low()))
-                        .border_1()
-                        .border_color(rgba(theme::card_border()))
-                        .child(energy_ribbon(3., true))
                         .child(
-                            col()
-                                .gap(px(16.))
-                                .p(px(22.))
-                                .child(
-                                    row()
-                                        .justify_between()
-                                        .flex_wrap()
-                                        .gap(px(8.))
-                                        .child(heading(strings.statistics.play_calendar))
-                                        .child(muted(format!(
-                                            "{} — {}",
-                                            start.format("%Y.%m.%d"),
-                                            today.format("%Y.%m.%d")
-                                        ))),
-                                )
-                                .child(
-                                    div()
-                                        .id("statistics-calendar-scroll")
-                                        .overflow_x_scroll()
-                                        .restrict_scroll_to_axis()
-                                        .on_scroll_wheel(|event: &ScrollWheelEvent, window, cx| {
-                                            let delta =
-                                                event.delta.pixel_delta(window.line_height());
-                                            if delta.x.abs() > delta.y.abs() {
-                                                cx.stop_propagation();
-                                            }
-                                        })
-                                        .child(calendar),
-                                )
-                                .child(
-                                    row()
-                                        .justify_end()
-                                        .gap(px(6.))
-                                        .child(muted(strings.statistics.less))
-                                        .children([0., 600., 1800., 3600., 7200.].map(|seconds| {
-                                            div()
-                                                .size(px(12.))
-                                                .rounded(px(3.5))
-                                                .bg(rgb(theme::energy_cyan())
-                                                    .opacity(intensity(seconds)))
-                                        }))
-                                        .child(muted(strings.statistics.more)),
-                                )
-                                .child(muted(strings.statistics.calendar_legend)),
+                            Button::new("statistics-refresh")
+                                .label(strings.statistics.refresh_records)
+                                .icon(icon("refresh-cw", 13.))
+                                .rounded_full()
+                                .outline()
+                                .disabled(!self.command_available(Command::RefreshLibrary))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.command(Command::RefreshLibrary, cx);
+                                })),
                         ),
                 )
-                .child(details)
+                .child(summary)
+                .child(middle_bento)
+                .child(bottom_bento)
                 .child(muted(strings.statistics.footer_note)),
         )
     }
@@ -450,7 +899,7 @@ impl WhiskyApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{Journal, duration};
+    use super::{Journal, duration, top_games};
     use std::collections::BTreeMap;
     use chrono::NaiveDate;
     use crate::model::demo_data;
@@ -472,8 +921,25 @@ mod tests {
         assert_eq!(journal.lifetime, 7200);
         assert_eq!(journal.days.len(), 2);
         assert_eq!(journal.seconds(today), 1200.);
+        assert_eq!(journal.current_streak(today), 2);
         game.is_launcher = true;
         assert!(Journal::build(&[game], today).days.is_empty());
+    }
+
+    #[test]
+    fn top_games_ranks_non_launchers_by_playtime() {
+        let mut games = demo_data().to_vec();
+        for g in &mut games {
+            g.play_time = Some(0);
+            g.daily_play_time.clear();
+            g.is_launcher = false;
+        }
+        games[0].play_time = Some(1800);
+        games[1].play_time = Some(5400);
+        games[2].play_time = Some(9999);
+        games[2].is_launcher = true;
+        let ranked = top_games(&games, 5);
+        assert_eq!(ranked, vec![(1, 5400), (0, 1800)]);
     }
 
     #[test]
