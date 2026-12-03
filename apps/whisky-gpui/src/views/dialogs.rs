@@ -3234,9 +3234,9 @@ impl WhiskyApp {
         ];
         let mut segmented = row()
             .p(px(3.))
-            .gap(px(2.))
-            .rounded(px(9.))
-            .bg(rgba(crate::theme::card_bg()))
+            .gap(px(3.))
+            .rounded_full()
+            .bg(rgb(crate::theme::surface_container_high()))
             .border_1()
             .border_color(rgba(crate::theme::card_border()));
         for (tab, id, label) in tabs {
@@ -3245,8 +3245,8 @@ impl WhiskyApp {
                 div()
                     .id(id)
                     .px(px(16.))
-                    .py(px(5.))
-                    .rounded(px(6.5))
+                    .py(px(5.5))
+                    .rounded_full()
                     .cursor_pointer()
                     .bg(if active {
                         Hsla::from(rgb(crate::theme::ACCENT))
@@ -4050,12 +4050,7 @@ impl WhiskyApp {
         search_rows.push(search_row);
         if searching {
             search_rows.push(
-                row()
-                    .gap(px(8.))
-                    .py(px(8.))
-                    .child(Spinner::new().with_size(px(14.)))
-                    .child(muted(d.querying_selected_sources))
-                    .into_any_element(),
+                energy_banner(d.querying_selected_sources).into_any_element(),
             );
         }
         for (group_index, group) in groups.iter().enumerate() {
@@ -4444,12 +4439,7 @@ impl WhiskyApp {
             }
             None => {
                 config_rows.push(
-                    row()
-                        .gap(px(8.))
-                        .py(px(8.))
-                        .child(Spinner::new().with_size(px(14.)))
-                        .child(muted(d.matching_local_gamedb))
-                        .into_any_element(),
+                    energy_banner(d.matching_local_gamedb).into_any_element(),
                 );
             }
             Some(matches) if matches.is_empty() => {
@@ -5020,7 +5010,7 @@ impl WhiskyApp {
                     .top(px((height - ph) / 2.))
                     .w(px(pw))
                     .h(px(ph))
-                    .rounded(px(14.))
+                    .rounded(px(RADIUS_LG))
                     .overflow_hidden()
                     .bg(rgb(crate::theme::surface()))
                     .border_1()

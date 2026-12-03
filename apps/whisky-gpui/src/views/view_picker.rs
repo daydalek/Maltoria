@@ -239,19 +239,19 @@ impl WhiskyApp {
                         .id(("view-choice", index))
                         .flex_1()
                         .min_w_0()
-                        .p(px(12.))
+                        .p(px(14.))
                         .gap(px(8.))
-                        .rounded(px(12.))
+                        .rounded(px(RADIUS_MD))
                         .border_2()
                         .border_color(if selected {
-                            rgb(ACCENT).into()
+                            rgb(energy_violet()).into()
                         } else {
                             rgba(surface_border())
                         })
                         .bg(if selected {
-                            rgba(selected_bg())
+                            rgba(energy_surface_bg())
                         } else {
-                            rgb(crate::theme::surface()).into()
+                            rgb(surface_container_low()).into()
                         })
                         .cursor_pointer()
                         .hover(|s| s.bg(rgba(hover())))
@@ -263,7 +263,7 @@ impl WhiskyApp {
                             row()
                                 .gap(px(8.))
                                 .child(icon(name, 16.).text_color(rgb(if selected {
-                                    ACCENT
+                                    energy_violet()
                                 } else {
                                     muted_color()
                                 })))
@@ -276,7 +276,7 @@ impl WhiskyApp {
                                 )
                                 .child(div().flex_1())
                                 .when(selected, |d| {
-                                    d.child(icon("check", 14.).text_color(rgb(ACCENT)))
+                                    d.child(icon("check", 14.).text_color(rgb(energy_violet())))
                                 }),
                         )
                         .child(muted(description).text_size(px(11.)).line_clamp(2)),
