@@ -308,6 +308,7 @@ pub(crate) fn card_border() -> u32 {
     if is_dark() { 0xffffff0e } else { 0x0000000e }
 }
 
+#[allow(dead_code)]
 pub(crate) fn section_bg() -> u32 {
     if is_dark() { 0xffffff08 } else { 0x00000005 }
 }

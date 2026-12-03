@@ -16,7 +16,7 @@ use crate::program_settings::{self, ProgramSettingsDto, RunEntryDto};
 use crate::runtime::ClipboardDecision;
 use crate::scan::{self, JobStatus};
 use crate::state::{AboutTab, BottleDialogKind, PreviewSheet, ScanState, WhiskyApp};
-use crate::theme::RADIUS_LG;
+use crate::theme::{RADIUS_MD, RADIUS_XL};
 use crate::winetricks::{category_label, filtered_verbs};
 
 fn program_locales() -> Vec<(&'static str, &'static str)> {
@@ -3184,7 +3184,7 @@ impl WhiskyApp {
             .px(px(20.))
             .py(px(14.))
             .items_center()
-            .bg(rgba(crate::theme::section_bg()))
+            .bg(rgb(crate::theme::surface_container()))
             .border_b_1()
             .border_color(rgba(crate::theme::divider()))
             .child(hero_cover)
@@ -3755,10 +3755,10 @@ impl WhiskyApp {
                     .flex_shrink_0()
                     .gap(px(4.))
                     .p(px(16.))
-                    .rounded(px(10.))
-                    .bg(rgba(crate::theme::section_bg()))
+                    .rounded(px(RADIUS_MD))
+                    .bg(rgb(crate::theme::surface_container_low()))
                     .border_1()
-                    .border_color(rgba(crate::theme::section_border()))
+                    .border_color(rgba(crate::theme::card_border()))
                     .children(rows)
                     .into_any_element(),
             ],
@@ -5010,12 +5010,15 @@ impl WhiskyApp {
                     .top(px((height - ph) / 2.))
                     .w(px(pw))
                     .h(px(ph))
-                    .rounded(px(RADIUS_LG))
+                    .rounded(px(RADIUS_XL))
                     .overflow_hidden()
-                    .bg(rgb(crate::theme::surface()))
+                    .bg(rgb(crate::theme::surface_container_low()))
                     .border_1()
-                    .border_color(rgba(crate::theme::surface_border()))
+                    .border_color(rgba(crate::theme::card_border()))
                     .shadow_xl()
+                    .when(matches!(sheet, PreviewSheet::GameInfo(_)), |d| {
+                        d.child(energy_ribbon(3., true))
+                    })
                     .child(
                         row()
                             .flex_shrink_0()
@@ -5383,11 +5386,11 @@ impl WhiskyApp {
                     .top(px((height - ph) / 2.))
                     .w(px(pw))
                     .h(px(ph))
-                    .rounded(px(RADIUS_LG))
+                    .rounded(px(RADIUS_XL))
                     .overflow_hidden()
-                    .bg(rgb(crate::theme::surface()))
+                    .bg(rgb(crate::theme::surface_container_low()))
                     .border_1()
-                    .border_color(rgba(crate::theme::surface_border()))
+                    .border_color(rgba(crate::theme::card_border()))
                     .shadow_xl()
                     .child(
                         row()
@@ -5518,11 +5521,11 @@ impl WhiskyApp {
                     .top(px((height - ph) / 2.))
                     .w(px(pw))
                     .h(px(ph))
-                    .rounded(px(RADIUS_LG))
+                    .rounded(px(RADIUS_XL))
                     .overflow_hidden()
-                    .bg(rgb(crate::theme::surface()))
+                    .bg(rgb(crate::theme::surface_container_low()))
                     .border_1()
-                    .border_color(rgba(crate::theme::surface_border()))
+                    .border_color(rgba(crate::theme::card_border()))
                     .shadow_xl()
                     .child(
                         row()
@@ -5811,11 +5814,11 @@ impl WhiskyApp {
                     .top(px((height - ph) / 2.))
                     .w(px(pw))
                     .h(px(ph))
-                    .rounded(px(RADIUS_LG))
+                    .rounded(px(RADIUS_XL))
                     .overflow_hidden()
-                    .bg(rgb(crate::theme::surface()))
+                    .bg(rgb(crate::theme::surface_container_low()))
                     .border_1()
-                    .border_color(rgba(crate::theme::surface_border()))
+                    .border_color(rgba(crate::theme::card_border()))
                     .shadow_xl()
                     .child(
                         row()
@@ -6031,11 +6034,11 @@ impl WhiskyApp {
                     .top(px((height - ph) / 2.))
                     .w(px(pw))
                     .h(px(ph))
-                    .rounded(px(RADIUS_LG))
+                    .rounded(px(RADIUS_XL))
                     .overflow_hidden()
-                    .bg(rgb(crate::theme::surface()))
+                    .bg(rgb(crate::theme::surface_container_low()))
                     .border_1()
-                    .border_color(rgba(crate::theme::surface_border()))
+                    .border_color(rgba(crate::theme::card_border()))
                     .shadow_xl()
                     .child(
                         row()
@@ -6130,11 +6133,11 @@ impl WhiskyApp {
                     .top(px((height - ph) / 2.))
                     .w(px(pw))
                     .h(px(ph))
-                    .rounded(px(RADIUS_LG))
+                    .rounded(px(RADIUS_XL))
                     .overflow_hidden()
-                    .bg(rgb(crate::theme::surface()))
+                    .bg(rgb(crate::theme::surface_container_low()))
                     .border_1()
-                    .border_color(rgba(crate::theme::surface_border()))
+                    .border_color(rgba(crate::theme::card_border()))
                     .shadow_xl()
                     .child(
                         row()
@@ -6244,12 +6247,12 @@ impl WhiskyApp {
 
         let legal_card = col()
             .w_full()
-            .rounded(px(10.))
-            .p(px(14.))
+            .rounded(px(RADIUS_MD))
+            .p(px(16.))
             .gap(px(8.))
-            .bg(rgba(crate::theme::section_bg()))
+            .bg(rgb(crate::theme::surface_container_low()))
             .border_1()
-            .border_color(rgba(crate::theme::section_border()))
+            .border_color(rgba(crate::theme::card_border()))
             .child(
                 row()
                     .justify_between()
@@ -6324,13 +6327,13 @@ impl WhiskyApp {
                 .child(
                     col()
                         .w_full()
-                        .rounded(px(10.))
-                        .px(px(14.))
-                        .py(px(12.))
+                        .rounded(px(RADIUS_MD))
+                        .px(px(16.))
+                        .py(px(14.))
                         .gap(px(8.))
-                        .bg(rgba(crate::theme::section_bg()))
+                        .bg(rgb(crate::theme::surface_container_low()))
                         .border_1()
-                        .border_color(rgba(crate::theme::section_border()))
+                        .border_color(rgba(crate::theme::card_border()))
                         .children(facts),
                 )
                 .child(legal_card),
@@ -6399,11 +6402,11 @@ impl WhiskyApp {
                     .top(px((height - ph) / 2.))
                     .w(px(pw))
                     .h(px(ph))
-                    .rounded(px(RADIUS_LG))
+                    .rounded(px(RADIUS_XL))
                     .overflow_hidden()
-                    .bg(rgb(crate::theme::surface()))
+                    .bg(rgb(crate::theme::surface_container_low()))
                     .border_1()
-                    .border_color(rgba(crate::theme::surface_border()))
+                    .border_color(rgba(crate::theme::card_border()))
                     .shadow_xl()
                     .child(
                         row()
@@ -6950,11 +6953,11 @@ impl WhiskyApp {
                     .left(px((width - pw) / 2.))
                     .top(px((height - ph) / 2.))
                     .w(px(pw))
-                    .rounded(px(RADIUS_LG))
+                    .rounded(px(RADIUS_XL))
                     .overflow_hidden()
-                    .bg(rgb(crate::theme::surface()))
+                    .bg(rgb(crate::theme::surface_container_low()))
                     .border_1()
-                    .border_color(rgba(crate::theme::surface_border()))
+                    .border_color(rgba(crate::theme::card_border()))
                     .child(
                         col()
                             .flex_1()
@@ -7638,11 +7641,11 @@ impl WhiskyApp {
                     .top(px((height - ph) / 2.))
                     .w(px(pw))
                     .h(px(ph))
-                    .rounded(px(RADIUS_LG))
+                    .rounded(px(RADIUS_XL))
                     .overflow_hidden()
-                    .bg(rgb(crate::theme::surface()))
+                    .bg(rgb(crate::theme::surface_container_low()))
                     .border_1()
-                    .border_color(rgba(crate::theme::surface_border()))
+                    .border_color(rgba(crate::theme::card_border()))
                     .shadow_xl()
                     .child(
                         row()
@@ -8022,13 +8025,13 @@ fn about_pill_badge(label: &'static str, accent: bool) -> AnyElement {
 fn about_ack_card(item: &AcknowledgmentItem) -> AnyElement {
     col()
         .w_full()
-        .rounded(px(10.))
-        .p(px(13.))
+        .rounded(px(RADIUS_MD))
+        .p(px(14.))
         .gap(px(6.))
-        .bg(rgba(if item.highlighted {
-            crate::theme::section_bg()
+        .bg(rgb(if item.highlighted {
+            crate::theme::surface_container()
         } else {
-            crate::theme::card_bg()
+            crate::theme::surface_container_low()
         }))
         .border_1()
         .border_color(rgba(if item.highlighted {
