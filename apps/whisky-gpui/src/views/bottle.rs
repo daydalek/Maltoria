@@ -32,7 +32,9 @@ impl WhiskyApp {
             .justify_end()
             .flex_wrap()
             .gap(px(9.))
-            .p(px(14.))
+            .px(px(18.))
+            .py(px(12.))
+            .bg(rgb(theme::surface_container_low()))
             .border_t_1()
             .border_color(rgba(theme::card_border()))
             .child(self.action("bottle-c-drive", strings.bottle.open_c_drive, Command::OpenDrive, cx))
@@ -143,13 +145,13 @@ impl WhiskyApp {
             div()
                 .id(("pin", i))
                 .cursor_pointer()
-                .w(px(80.))
-                .h(px(108.))
-                .rounded(px(9.))
+                .w(px(82.))
+                .h(px(110.))
+                .rounded(px(theme::RADIUS_SM))
                 .overflow_hidden()
                 .border_1()
-                .border_color(rgba(theme::surface_border()))
-                .hover(|d| d.border_color(rgb(theme::ACCENT)))
+                .border_color(rgba(theme::card_border()))
+                .hover(|d| d.border_color(rgba(theme::energy_surface_border())))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_detail_from(i, window, cx)
                 })),
@@ -194,47 +196,47 @@ impl WhiskyApp {
         let pins_empty = pins.is_empty();
         let strings = crate::i18n::s();
         let nav_items = [
-            ("app-window", strings.bottle.installed_programs, strings.bottle.installed_programs_sub, PreviewPage::Programs),
-            ("sliders-horizontal", strings.bottle.configure_bottle, strings.bottle.configure_bottle_sub, PreviewPage::ConfigureBottle),
-            ("activity", strings.bottle.running_processes, strings.bottle.running_processes_sub, PreviewPage::Processes),
-            ("sparkles", strings.bottle.game_configs, strings.bottle.game_configs_sub, PreviewPage::GameConfigs),
+            ("app-window", theme::accent_fg(), strings.bottle.installed_programs, strings.bottle.installed_programs_sub, PreviewPage::Programs),
+            ("sliders-horizontal", theme::energy_cyan(), strings.bottle.configure_bottle, strings.bottle.configure_bottle_sub, PreviewPage::ConfigureBottle),
+            ("activity", theme::energy_coral(), strings.bottle.running_processes, strings.bottle.running_processes_sub, PreviewPage::Processes),
+            ("sparkles", theme::energy_violet(), strings.bottle.game_configs, strings.bottle.game_configs_sub, PreviewPage::GameConfigs),
         ];
         let mut links = col()
-            .rounded(px(12.))
+            .rounded(px(theme::RADIUS_LG))
             .overflow_hidden()
-            .bg(rgba(theme::section_bg()))
+            .bg(rgb(theme::surface_container_low()))
             .border_1()
-            .border_color(rgba(theme::section_border()));
-        for (i, (symbol, label, subtitle, page)) in nav_items.into_iter().enumerate() {
+            .border_color(rgba(theme::card_border()));
+        for (i, (symbol, hue, label, subtitle, page)) in nav_items.into_iter().enumerate() {
             if i > 0 {
-                links = links.child(div().h(px(1.)).mx(px(16.)).bg(rgba(theme::divider())));
+                links = links.child(div().h(px(1.)).mx(px(18.)).bg(rgba(theme::divider())));
             }
             links = links.child(
                 row()
                     .id(("bottle-link", i))
-                    .px(px(16.))
-                    .py(px(12.))
-                    .gap(px(12.))
+                    .px(px(18.))
+                    .py(px(13.))
+                    .gap(px(14.))
                     .cursor_pointer()
-                    .hover(|d| d.bg(rgba(theme::hover())))
+                    .hover(|d| d.bg(rgb(theme::surface_container_high())))
                     .on_click(cx.listener(move |this, _, _, cx| this.navigate(page, cx)))
                     .child(
                         div()
-                            .size(px(32.))
-                            .rounded(px(8.))
-                            .bg(rgba(theme::accent_subtle_bg()))
+                            .size(px(34.))
+                            .rounded_full()
+                            .bg(rgb(hue).opacity(0.16))
                             .flex()
                             .items_center()
                             .justify_center()
                             .flex_shrink_0()
-                            .child(icon(symbol, 16.).text_color(rgb(theme::accent_fg()))),
+                            .child(icon(symbol, 16.).text_color(rgb(hue))),
                     )
                     .child(
                         col()
                             .flex_1()
                             .min_w_0()
                             .gap(px(2.))
-                            .child(div().font_weight(FontWeight::MEDIUM).child(label))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
                             .child(muted(subtitle).text_size(px(11.)).truncate()),
                     )
                     .child(icon("chevron-right", 15.).text_color(rgb(theme::muted_color()))),
@@ -304,11 +306,11 @@ impl WhiskyApp {
                         .items_center()
                         .flex_wrap()
                         .gap(px(12.))
-                        .p(px(16.))
-                        .rounded(px(12.))
-                        .bg(rgba(theme::section_bg()))
+                        .p(px(18.))
+                        .rounded(px(theme::RADIUS_MD))
+                        .bg(rgb(theme::surface_container_low()))
                         .border_1()
-                        .border_color(rgba(theme::section_border()))
+                        .border_color(rgba(theme::card_border()))
                         .child(
                             col()
                                 .flex_1()

@@ -35,9 +35,14 @@ impl WhiskyApp {
         for index in indices {
             rows.push(self.launcher_row(index, cx));
         }
+        let content = if rows.is_empty() {
+            Vec::new()
+        } else {
+            vec![col().gap(px(10.)).children(rows).into_any_element()]
+        };
         self.form(
             "launchers-scroll",
-            vec![self.section("launchers", strings.library.launchers, rows, cx)],
+            vec![self.section("launchers", strings.library.launchers, content, cx)],
         )
     }
 
@@ -67,22 +72,34 @@ impl WhiskyApp {
                 .into_any_element()
         });
         row()
-            .gap(px(12.))
-            .py(px(10.))
+            .id(("launcher-card", index))
+            .gap(px(14.))
+            .px(px(16.))
+            .py(px(14.))
+            .rounded(px(theme::RADIUS_MD))
+            .bg(rgb(theme::surface_container_low()))
+            .border_1()
+            .border_color(rgba(theme::card_border()))
+            .hover(|s| {
+                s.bg(rgb(theme::surface_container_high()))
+                    .border_color(rgba(theme::energy_surface_border()))
+            })
             .child(
                 div()
-                    .w(px(46.))
-                    .h(px(46.))
-                    .rounded(px(9.))
+                    .w(px(50.))
+                    .h(px(50.))
+                    .rounded(px(theme::RADIUS_SM))
                     .overflow_hidden()
-                    .bg(gradient(theme::placeholder_gradient().0, theme::placeholder_gradient().1))
+                    .bg(rgba(theme::energy_surface_bg()))
+                    .border_1()
+                    .border_color(rgba(theme::energy_surface_border()))
                     .flex()
                     .items_center()
                     .justify_center()
                     .child(match artwork {
                         Some(image) => image,
-                        None => icon("store", 20.)
-                            .text_color(rgb(theme::muted_color()))
+                        None => icon("store", 22.)
+                            .text_color(rgb(theme::energy_violet()))
                             .into_any_element(),
                     }),
             )
@@ -90,23 +107,26 @@ impl WhiskyApp {
                 col()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(3.))
-                    .child(div().truncate().child(title))
+                    .gap(px(5.))
                     .child(
-                        muted(path)
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .truncate()
-                            .text_size(px(11.)),
+                            .child(title),
                     )
+                    .child(muted(path).truncate().text_size(px(11.)))
                     .child(
-                        muted(crate::i18n::s().library.container_prefix(&bottle))
-                            .truncate()
-                            .text_size(px(11.)),
+                        row().child(badge(
+                            "package",
+                            crate::i18n::s().library.container_prefix(&bottle),
+                        )),
                     ),
             )
             .child(
                 col()
                     .items_end()
-                    .gap(px(6.))
+                    .gap(px(8.))
                     .child(
                         Switch::new(("launcher-autostart", index))
                             .label(crate::i18n::s().launchers.autostart_switch)

@@ -51,29 +51,46 @@ impl WhiskyApp {
         let root = state.root.clone();
         let mut rows: Vec<AnyElement> = Vec::new();
         if loading {
-            rows.push(muted(strings.import_bottles.scanning).into_any_element());
+            rows.push(energy_banner(strings.import_bottles.scanning).into_any_element());
         } else if state.candidates.is_empty() && state.error.is_none() {
             rows.push(muted(strings.import_bottles.empty).into_any_element());
         }
         for candidate in &state.candidates {
             let path = candidate.path.clone();
+            let is_selected = state.selected.contains(&candidate.path);
             rows.push(
                 row()
                     .gap(px(12.))
+                    .px(px(14.))
                     .py(px(12.))
-                    .border_b_1()
-                    .border_color(rgba(surface_border()))
+                    .rounded(px(RADIUS_MD))
+                    .bg(if is_selected {
+                        rgba(accent_subtle_bg())
+                    } else {
+                        rgb(surface_container()).into()
+                    })
+                    .border_1()
+                    .border_color(rgba(if is_selected {
+                        accent_subtle_border()
+                    } else {
+                        card_border()
+                    }))
                     .child(
                         col()
                             .flex_1()
                             .min_w_0()
-                            .gap(px(5.))
-                            .child(div().truncate().child(candidate.name.clone()))
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .child(candidate.name.clone()),
+                            )
                             .child(muted(candidate.path.clone()).truncate()),
                     )
                     .child(
                         Switch::new(format!("candidate:{}", candidate.path))
-                            .checked(state.selected.contains(&candidate.path))
+                            .checked(is_selected)
                             .disabled(busy || loading)
                             .on_change(cx.listener(move |this, checked, _, cx| {
                                 if let Some(state) = this.import_bottles.as_mut() {
@@ -132,23 +149,26 @@ impl WhiskyApp {
                     .top(px((height - ph) / 2.))
                     .w(px(pw))
                     .h(px(ph))
-                    .rounded(px(RADIUS_LG))
+                    .rounded(px(RADIUS_XL))
                     .overflow_hidden()
-                    .bg(rgb(crate::theme::surface()))
+                    .bg(rgb(surface_container_low()))
                     .border_1()
                     .border_color(rgba(surface_border()))
                     .shadow_xl()
+                    .child(energy_ribbon(3., false))
                     .child(
                         row()
                             .flex_shrink_0()
-                            .h(px(48.))
-                            .px(px(18.))
-                            .gap(px(12.))
+                            .h(px(54.))
+                            .px(px(22.))
+                            .gap(px(10.))
                             .border_b_1()
                             .border_color(rgba(surface_border()))
+                            .child(icon("container", 17.).text_color(rgb(accent_fg())))
                             .child(
                                 div()
                                     .flex_1()
+                                    .text_size(px(15.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(strings.import_bottles.title),
                             )
@@ -169,9 +189,9 @@ impl WhiskyApp {
                     .child(
                         col()
                             .flex_shrink_0()
-                            .px(px(18.))
-                            .py(px(12.))
-                            .gap(px(9.))
+                            .px(px(22.))
+                            .py(px(14.))
+                            .gap(px(10.))
                             .child(
                                 muted(
                                     root.clone()
@@ -182,6 +202,7 @@ impl WhiskyApp {
                             .child(
                                 row()
                                     .gap(px(8.))
+                                    .flex_wrap()
                                     .child(
                                         Button::new("rescan-candidates")
                                             .label(strings.import_bottles.rescan)
@@ -245,15 +266,16 @@ impl WhiskyApp {
                     )
                     .child(self.flex_scroll(
                         "candidate-import-list",
-                        col().w_full().px(px(18.)).children(rows),
+                        col().w_full().px(px(22.)).pb(px(14.)).gap(px(8.)).children(rows),
                     ))
                     .child(
                         row()
                             .flex_shrink_0()
                             .justify_end()
                             .gap(px(8.))
-                            .px(px(18.))
-                            .py(px(13.))
+                            .px(px(22.))
+                            .py(px(14.))
+                            .bg(rgb(surface_container()))
                             .border_t_1()
                             .border_color(rgba(surface_border()))
                             .child(

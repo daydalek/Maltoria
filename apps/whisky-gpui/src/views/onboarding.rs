@@ -10,7 +10,7 @@ use serde_json::json;
 use crate::controls::{AutoFocusButton, col, muted, row};
 use crate::onboarding::{CATEGORIES, COMPLETED, Onboarding, category_label, source_label};
 use crate::state::WhiskyApp;
-use crate::theme::{surface, surface_border};
+use crate::theme::surface_border;
 
 impl WhiskyApp {
     pub(crate) fn open_onboarding(&mut self, welcome: bool, cx: &mut Context<Self>) {
@@ -134,62 +134,159 @@ impl WhiskyApp {
         let state = self.onboarding.as_ref().expect("visible onboarding");
         let introduction = state.welcome && state.step == 0;
         let mut content = col().gap(px(14.));
+        if state.welcome {
+            content = content.child(
+                row()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .h(px(4.))
+                            .w(px(if introduction { 36. } else { 18. }))
+                            .rounded_full()
+                            .bg(if introduction {
+                                rgb(crate::theme::ACCENT)
+                            } else {
+                                rgb(crate::theme::energy_violet())
+                            }),
+                    )
+                    .child(
+                        div()
+                            .h(px(4.))
+                            .w(px(if introduction { 18. } else { 36. }))
+                            .rounded_full()
+                            .bg(if introduction {
+                                rgba(crate::theme::card_border())
+                            } else {
+                                rgb(crate::theme::ACCENT).into()
+                            }),
+                    ),
+            );
+        }
         if introduction {
+            let steps = [
+                (
+                    "package",
+                    crate::theme::accent_fg(),
+                    strings.onboarding.step1_title,
+                    strings.onboarding.step1_desc,
+                ),
+                (
+                    "wand-sparkles",
+                    crate::theme::energy_violet(),
+                    strings.onboarding.step2_title,
+                    strings.onboarding.step2_desc,
+                ),
+                (
+                    "languages",
+                    crate::theme::energy_cyan(),
+                    strings.onboarding.step3_title,
+                    strings.onboarding.step3_desc,
+                ),
+            ];
             content = content
                 .child(
                     div()
                         .text_size(px(26.))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::BOLD)
                         .child(strings.onboarding.welcome_title),
                 )
                 .child(
                     muted(strings.onboarding.welcome_sub)
                         .line_height(relative(1.6)),
                 )
-                .child(
-                    col()
-                        .gap(px(8.))
-                        .p(px(16.))
-                        .rounded(px(12.))
-                        .bg(rgba(crate::theme::card_bg()))
-                        .child(strings.onboarding.step1_title)
-                        .child(muted(strings.onboarding.step1_desc))
-                        .child(strings.onboarding.step2_title)
-                        .child(muted(strings.onboarding.step2_desc))
-                        .child(strings.onboarding.step3_title)
-                        .child(muted(strings.onboarding.step3_desc)),
-                )
+                .child(col().gap(px(10.)).children(steps.into_iter().map(
+                    |(icon_name, hue, title, desc)| {
+                        row()
+                            .items_start()
+                            .gap(px(12.))
+                            .p(px(14.))
+                            .rounded(px(crate::theme::RADIUS_MD))
+                            .bg(rgb(crate::theme::surface_container()))
+                            .border_1()
+                            .border_color(rgba(crate::theme::card_border()))
+                            .child(
+                                div()
+                                    .size(px(32.))
+                                    .rounded_full()
+                                    .bg(rgb(hue).opacity(0.16))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(crate::controls::icon(icon_name, 16.).text_color(rgb(hue))),
+                            )
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(3.))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(title),
+                                    )
+                                    .child(muted(desc).line_height(relative(1.45))),
+                            )
+                    },
+                )))
                 .child(muted(strings.onboarding.welcome_note));
         } else {
             content = content
-                .child(div().text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).child(strings.onboarding.choose_sources_title))
+                .child(
+                    div()
+                        .text_size(px(24.))
+                        .font_weight(FontWeight::BOLD)
+                        .child(strings.onboarding.choose_sources_title),
+                )
                 .child(muted(strings.onboarding.choose_sources_desc).line_height(relative(1.5)))
-                .child(row().justify_between().child(strings.onboarding.default_source).child(self.onboarding_source_menu(None, cx)))
+                .child(
+                    row()
+                        .justify_between()
+                        .px(px(14.))
+                        .py(px(10.))
+                        .rounded(px(crate::theme::RADIUS_MD))
+                        .bg(rgb(crate::theme::surface_container()))
+                        .border_1()
+                        .border_color(rgba(crate::theme::card_border()))
+                        .child(strings.onboarding.default_source)
+                        .child(self.onboarding_source_menu(None, cx)),
+                )
                 .child(muted(strings.onboarding.sources_legend).text_size(px(11.)))
-                .child(Button::new("onboarding-expand")
-                    .label(if state.expanded {
-                        strings.onboarding.collapse_categories
-                    } else {
-                        strings.onboarding.expand_categories
-                    })
-                    .ghost().disabled(state.saving)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(state) = &mut this.onboarding { state.expanded = !state.expanded; }
-                        cx.notify();
-                    })));
+                .child(
+                    Button::new("onboarding-expand")
+                        .label(if state.expanded {
+                            strings.onboarding.collapse_categories
+                        } else {
+                            strings.onboarding.expand_categories
+                        })
+                        .ghost()
+                        .disabled(state.saving)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(state) = &mut this.onboarding {
+                                state.expanded = !state.expanded;
+                            }
+                            cx.notify();
+                        })),
+                );
             if state.expanded {
+                let mut cat_card = col()
+                    .gap(px(8.))
+                    .p(px(14.))
+                    .rounded(px(crate::theme::RADIUS_MD))
+                    .bg(rgb(crate::theme::surface_container()))
+                    .border_1()
+                    .border_color(rgba(crate::theme::card_border()));
                 for (category, _) in CATEGORIES {
-                    content = content.child(
+                    cat_card = cat_card.child(
                         row()
                             .justify_between()
                             .child(category_label(category))
                             .child(self.onboarding_source_menu(Some(category), cx)),
                     );
                 }
-                content = content.child(
-                    muted(strings.onboarding.characters_support_note)
-                        .text_size(px(11.)),
-                );
+                content = content
+                    .child(cat_card)
+                    .child(muted(strings.onboarding.characters_support_note).text_size(px(11.)));
             }
             let mut sources = row().gap(px(8.)).flex_wrap();
             let listed = crate::onboarding::listed_sources(
@@ -204,26 +301,27 @@ impl WhiskyApp {
                     .enabled_sources
                     .iter()
                     .any(|source| source == id);
-                sources = sources.child(
-                    Button::new(format!("onboarding-enabled-{id}"))
-                        .label(format!("{} {label}", if selected { "✓" } else { "+" }))
-                        .disabled(state.saving)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(state) = &mut this.onboarding {
-                                if state
-                                    .draft
-                                    .enabled_sources
-                                    .iter()
-                                    .any(|source| source == id)
-                                {
-                                    state.draft.enabled_sources.retain(|source| source != id);
-                                } else {
-                                    state.draft.enabled_sources.push(id.into());
-                                }
+                sources = sources.child(crate::controls::selectable_pill(
+                    format!("onboarding-enabled-{id}"),
+                    label,
+                    selected,
+                    state.saving,
+                    cx.listener(move |this, _, _, cx| {
+                        if let Some(state) = &mut this.onboarding {
+                            if state
+                                .draft
+                                .enabled_sources
+                                .iter()
+                                .any(|source| source == id)
+                            {
+                                state.draft.enabled_sources.retain(|source| source != id);
+                            } else {
+                                state.draft.enabled_sources.push(id.into());
                             }
-                            cx.notify();
-                        })),
-                );
+                        }
+                        cx.notify();
+                    }),
+                ));
             }
             content = content
                 .child(muted(strings.onboarding.allowed_platforms).text_size(px(11.)))
@@ -324,7 +422,7 @@ impl WhiskyApp {
             .track_scroll(&scroll)
             .overflow_y_scroll()
             .restrict_scroll_to_axis()
-            .p(px(24.))
+            .p(px(26.))
             .child(content);
         div()
             .absolute()
@@ -341,18 +439,21 @@ impl WhiskyApp {
                 col()
                     .occlude()
                     .overflow_hidden()
-                    .w(px(560_f32.min(width - 32.)))
+                    .w(px(580_f32.min(width - 32.)))
                     .max_h(px(height - 32.))
-                    .bg(rgb(surface()))
-                    .rounded(px(18.))
+                    .bg(rgb(crate::theme::surface_container_low()))
+                    .rounded(px(crate::theme::RADIUS_XL))
                     .border_1()
-                    .border_color(rgba(surface_border()))
+                    .border_color(rgba(crate::theme::energy_surface_border()))
                     .shadow_xl()
+                    .child(crate::controls::energy_ribbon(3.5, true))
                     .child(self.modal_auto_scroll("onboarding-scroll", viewport, &scroll))
                     .child(
                         footer
                             .flex_shrink_0()
-                            .p(px(16.))
+                            .px(px(22.))
+                            .py(px(16.))
+                            .bg(rgb(crate::theme::surface_container()))
                             .border_t_1()
                             .border_color(rgba(surface_border())),
                     ),

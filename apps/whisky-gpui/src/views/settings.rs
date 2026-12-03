@@ -7,7 +7,7 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::{prelude::*, *};
 
-use crate::controls::{col, muted, row};
+use crate::controls::{col, energy_banner, energy_gradient, energy_ribbon, icon, muted, row};
 use crate::preferences;
 use crate::state::{SettingsSection, WhiskyApp};
 use crate::theme::*;
@@ -91,23 +91,36 @@ impl WhiskyApp {
         };
         let disabled = running.is_none()
             && (self.cover_upscale == crate::upscale::Factor::Off || !crate::upscale::ready());
-        row()
+        col()
             .py(px(10.))
-            .gap(px(16.))
-            .items_start()
+            .gap(px(10.))
+            .when(running.is_some(), |d| d.child(energy_banner(detail.clone())))
             .child(
-                col()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(4.))
-                    .child(s.cover_batch_title)
-                    .child(muted(detail).line_height(relative(1.4))),
-            )
-            .child(
-                Button::new("cover-batch")
-                    .label(action)
-                    .disabled(disabled)
-                    .on_click(cx.listener(|this, _, _, cx| this.start_cover_batch(cx))),
+                row()
+                    .gap(px(16.))
+                    .items_start()
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(4.))
+                            .child(
+                                row()
+                                    .gap(px(6.))
+                                    .child(icon("sparkles", 14.).text_color(rgb(energy_violet())))
+                                    .child(s.cover_batch_title),
+                            )
+                            .when(running.is_none(), |c| {
+                                c.child(muted(detail).line_height(relative(1.4)))
+                            }),
+                    )
+                    .child(
+                        Button::new("cover-batch")
+                            .icon(icon("sparkles", 13.))
+                            .label(action)
+                            .disabled(disabled)
+                            .on_click(cx.listener(|this, _, _, cx| this.start_cover_batch(cx))),
+                    ),
             )
             .into_any_element()
     }
@@ -169,7 +182,8 @@ impl WhiskyApp {
                     .rounded_full()
                     .bg(rgba(slider_track_bg())),
             )
-            .child(
+            .child({
+                let (g0, g1) = energy_malt_gradient();
                 div()
                     .absolute()
                     .left(px(0.))
@@ -177,8 +191,8 @@ impl WhiskyApp {
                     .h(px(5.))
                     .w(px(BLUR_SLIDER_WIDTH * fraction))
                     .rounded_full()
-                    .bg(rgb(ACCENT)),
-            )
+                    .bg(energy_gradient(90., g0, g1))
+            })
             .children(ticks)
             .child(
                 div()
@@ -668,17 +682,44 @@ impl WhiskyApp {
             "translation-settings",
             s.translation_title,
             vec![
-                muted(s.translation_desc)
-                    .line_height(relative(1.4))
-                    .into_any_element(),
-                row()
-                    .py(px(6.))
+                col()
+                    .overflow_hidden()
+                    .rounded(px(RADIUS_MD))
+                    .bg(rgba(energy_surface_bg()))
+                    .border_1()
+                    .border_color(rgba(energy_surface_border()))
+                    .child(energy_ribbon(2.5, true))
                     .child(
-                        Button::new("translation-settings-open")
-                            .label(s.translation_open)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_translation_settings(cx)
-                            })),
+                        col()
+                            .p(px(14.))
+                            .gap(px(10.))
+                            .child(
+                                row()
+                                    .gap(px(8.))
+                                    .items_start()
+                                    .child(
+                                        icon("sparkles", 15.)
+                                            .mt(px(2.))
+                                            .text_color(rgb(module_translation_fg())),
+                                    )
+                                    .child(
+                                        muted(s.translation_desc)
+                                            .flex_1()
+                                            .min_w_0()
+                                            .line_height(relative(1.45)),
+                                    ),
+                            )
+                            .child(
+                                row().child(
+                                    Button::new("translation-settings-open")
+                                        .icon(icon("sparkles", 13.))
+                                        .label(s.translation_open)
+                                        .primary()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_translation_settings(cx)
+                                        })),
+                                ),
+                            ),
                     )
                     .into_any_element(),
             ],
@@ -697,11 +738,13 @@ impl WhiskyApp {
                     crate::onboarding::source_label(&self.metadata_preferences.default_source),
                 ),
                 muted(s.metadata_desc)
+                    .line_height(relative(1.45))
                     .into_any_element(),
                 row()
                     .gap(px(8.))
                     .child(
                         Button::new("metadata-preferences-open")
+                            .icon(icon("wand-sparkles", 13.))
                             .label(s.metadata_adjust)
                             .disabled(!self.service_available("preferences.setMany"))
                             .on_click(cx.listener(|this, _, _, cx| {

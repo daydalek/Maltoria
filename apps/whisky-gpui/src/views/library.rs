@@ -2813,7 +2813,7 @@ impl WhiskyApp {
                     .shadow_xl()
                     .border_1()
                     .border_color(rgba(surface_border()))
-                    .bg(rgb(surface_container_default()))
+                    .bg(rgb(surface_container()))
                     .child(energy_ribbon(3., true))
                     .child(
                         div()

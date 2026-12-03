@@ -249,15 +249,17 @@ impl WhiskyApp {
                     .top(px(chip_y - MARKER_HEIGHT / 2.))
                     .w(px(MARKER_WIDTH))
                     .h(px(MARKER_HEIGHT))
+                    .px(px(8.))
                     .rounded_full()
-                    .bg(rgb(crate::theme::surface()))
+                    .bg(rgb(surface_container_high()))
                     .border_1()
-                    .border_color(rgba(surface_border()))
+                    .border_color(rgba(energy_surface_border()))
                     .flex()
                     .items_center()
                     .justify_center()
                     .text_size(px(11.))
-                    .text_color(rgb(muted_color()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(text()))
                     .child(label.clone()),
             );
         }
@@ -369,22 +371,29 @@ impl WhiskyApp {
             window,
             cx,
         );
-        // The focused card borrows the accent for its frame; hovered cards get
-        // the usual strong glass regardless of focus.
-        let base = if hover > 0.1 {
-            hover_strong()
+        // Material 3 tonal surface lift on hover + luminous accent/violet focus.
+        let base = fade_rgb(
+            if hover > 0.1 {
+                surface_container_high()
+            } else {
+                surface_container_low()
+            },
+            1.,
+        );
+        let idle_border = if hover > 0.1 {
+            energy_surface_border()
         } else {
-            card_bg()
+            card_border()
         };
-        let background = mix_rgba(base, fade_rgb(ACCENT, 0.1), focus);
-        let border = mix_rgba(card_border(), fade_rgb(ACCENT, 0.62), focus);
+        let background = mix_rgba(base, fade_rgb(ACCENT, 0.14), focus);
+        let border = mix_rgba(idle_border, fade_rgb(ACCENT, 0.68), focus);
         row()
             .id(("staggered", index))
             .size_full()
             .items_start()
             .gap(px(14.))
-            .p(px(13.))
-            .rounded(px(16.))
+            .p(px(14.))
+            .rounded(px(RADIUS_LG))
             .bg(rgba(background))
             .border_1()
             .border_color(rgba(border))
@@ -403,9 +412,9 @@ impl WhiskyApp {
                     div()
                         .id(("staggered-art", index))
                         .w(px(layout.cover_width))
-                        .h(px((rect.height - 26.).max(20.)))
+                        .h(px((rect.height - 28.).max(20.)))
                         .flex_shrink_0()
-                        .rounded(px(8.))
+                        .rounded(px(RADIUS_SM))
                         .overflow_hidden()
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, window, cx| {

@@ -32,13 +32,15 @@ fn info_value(value: String) -> Div {
 }
 
 fn detail_pane(content: AnyElement) -> AnyElement {
-    div()
+    col()
         .w_full()
         .flex_shrink_0()
-        .rounded(px(16.))
-        .bg(rgb(crate::theme::surface()))
+        .overflow_hidden()
+        .rounded(px(RADIUS_LG))
+        .bg(rgb(surface_container_low()))
         .border_1()
-        .border_color(rgba(surface_border()))
+        .border_color(rgba(card_border()))
+        .child(energy_ribbon(3., true))
         .child(content)
         .into_any_element()
 }
@@ -144,10 +146,16 @@ impl WhiskyApp {
                     row()
                         .items_center()
                         .gap(px(8.))
+                        .px(px(12.))
+                        .py(px(6.))
+                        .rounded_full()
+                        .bg(rgb(surface_container_low()))
+                        .border_1()
+                        .border_color(rgba(card_border()))
                         .child(icon("building-2", 14.).text_color(rgb(accent_fg())))
                         .child(
                             div()
-                                .text_size(px(14.))
+                                .text_size(px(13.5))
                                 .font_weight(FontWeight::BOLD)
                                 .child(cluster.label.clone()),
                         )
@@ -237,6 +245,7 @@ impl WhiskyApp {
         let title = game.title.clone();
         let artwork = self.artwork(index);
         let (ph_start, ph_end) = placeholder_gradient();
+        let is_hovered = self.hovered == Some(index);
         track_key_focus(
             div()
                 .id(("gallery-card", index))
@@ -244,13 +253,15 @@ impl WhiskyApp {
                 .w(px(width))
                 .h(px(height))
                 .flex_shrink_0()
-                .rounded(px(10.))
+                .rounded(px(RADIUS_MD))
                 .overflow_hidden()
                 .border_2()
                 .border_color(if selected {
                     rgb(ACCENT).into()
+                } else if is_hovered {
+                    rgba(energy_surface_border())
                 } else {
-                    rgba(surface_border())
+                    rgba(card_border())
                 })
                 .cursor_pointer()
                 .on_hover(cx.listener(move |this, active, _, cx| {
@@ -410,9 +421,9 @@ impl WhiskyApp {
                     .w_full()
                     .h(px(hero_height))
                     .flex_shrink_0()
-                    .rounded(px(12.))
+                    .rounded(px(RADIUS_MD))
                     .overflow_hidden()
-                    .bg(rgba(card_bg()))
+                    .bg(rgb(surface_container()))
                     .child(match artwork {
                         Some(path) => self.cover_image(path, cx)
                             .size_full()
@@ -536,10 +547,10 @@ impl WhiskyApp {
                     div()
                         .w_full()
                         .flex_shrink_0()
-                        .rounded(px(10.))
-                        .bg(rgba(section_bg()))
+                        .rounded(px(RADIUS_MD))
+                        .bg(rgb(surface_container()))
                         .border_1()
-                        .border_color(rgba(section_border()))
+                        .border_color(rgba(card_border()))
                         .px(px(10.))
                         .py(px(8.))
                         .text_size(px(12.))
@@ -626,11 +637,11 @@ impl WhiskyApp {
                 let mut card = col()
                     .w_full()
                     .flex_shrink_0()
-                    .rounded(px(10.))
-                    .bg(rgba(section_bg()))
+                    .rounded(px(RADIUS_MD))
+                    .bg(rgb(surface_container()))
                     .border_1()
-                    .border_color(rgba(section_border()))
-                    .px(px(10.));
+                    .border_color(rgba(card_border()))
+                    .px(px(12.));
                 for (row_index, info) in info_rows.into_iter().enumerate() {
                     if row_index > 0 {
                         card = card.child(div().h(px(1.)).w_full().bg(rgba(divider())));
@@ -657,9 +668,8 @@ impl WhiskyApp {
                     this.open_preview_sheet(PreviewSheet::RunSettings(index), cx);
                 }),
             ))
-            .child(gallery_action_pill(
+            .child(gallery_energy_pill(
                 ("gallery-translation", index),
-                "languages",
                 strings.library.game_translation_capture,
                 cx.listener(move |this, _, _, cx| {
                     this.open_translation_for_game(index, cx);
@@ -700,16 +710,48 @@ fn gallery_action_pill(
         .justify_center()
         .gap(px(6.))
         .rounded_full()
+        .bg(rgb(surface_container()))
         .border_1()
-        .border_color(rgba(surface_border()))
+        .border_color(rgba(card_border()))
         .cursor_pointer()
-        .hover(|s| s.bg(rgba(hover())))
+        .hover(|s| s.bg(rgb(surface_container_high())))
         .on_click(on_click)
         .child(icon(icon_name, 15.))
         .child(
             div()
                 .text_size(px(12.))
                 .font_weight(FontWeight::BOLD)
+                .child(label),
+        )
+        .key_focus(id)
+}
+
+fn gallery_energy_pill(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> FocusableControl {
+    let id = id.into();
+    row()
+        .id(id.clone())
+        .w_full()
+        .h(px(44.))
+        .flex_shrink_0()
+        .justify_center()
+        .gap(px(7.))
+        .rounded_full()
+        .bg(rgba(energy_surface_bg()))
+        .border_1()
+        .border_color(rgba(energy_surface_border()))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(surface_container_high())))
+        .on_click(on_click)
+        .child(icon("sparkles", 15.).text_color(rgb(module_translation_fg())))
+        .child(
+            div()
+                .text_size(px(12.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(module_translation_fg()))
                 .child(label),
         )
         .key_focus(id)
