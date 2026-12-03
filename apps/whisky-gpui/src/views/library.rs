@@ -186,8 +186,19 @@ mod character_presentation_tests {
     }
 }
 
-/// One sidebar row. Kept next to the sidebar so the Library and bottle entries
-/// cannot drift apart visually.
+/// Single dominant hue per navigation domain (Google Design iconography guide:
+/// distinct tool hues improve recognition speed over monochrome lists).
+fn sidebar_symbol_color(symbol: &str) -> u32 {
+    match symbol {
+        "rows-3" => energy_cyan(),
+        "store" => energy_violet(),
+        "tag" | "tag-x" => energy_coral(),
+        _ => accent_fg(),
+    }
+}
+
+/// One Material 3 Navigation Drawer pill row. Active items receive a full-pill
+/// tonal indicator; each domain keeps a single dominant hue on its icon.
 fn sidebar_row(
     id: impl Into<ElementId>,
     label: &str,
@@ -195,48 +206,93 @@ fn sidebar_row(
     count: usize,
     selected: bool,
 ) -> Stateful<Div> {
+    let icon_color = sidebar_symbol_color(symbol);
     row()
         .id(id)
-        .h(px(34.))
-        .px(px(13.))
+        .h(px(36.))
+        .px(px(14.))
         .gap(px(10.))
-        .rounded(px(6.))
+        .rounded_full()
         .bg(if selected {
-            rgba(selected_bg())
+            rgba(accent_subtle_bg())
+        } else {
+            rgba(0x00000000)
+        })
+        .border_1()
+        .border_color(if selected {
+            rgba(accent_subtle_border())
         } else {
             rgba(0x00000000)
         })
         .cursor_pointer()
-        .hover(|s| s.bg(rgba(hover())))
-        .child(icon(symbol, 18.).text_color(rgb(ACCENT)))
+        .hover(|s| {
+            s.bg(rgba(if selected {
+                accent_subtle_hover()
+            } else {
+                hover()
+            }))
+        })
+        .child(icon(symbol, 18.).text_color(rgb(icon_color)))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
                 .text_size(px(13.))
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(if selected {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(rgb(if selected { text() } else { subtext() }))
                 .child(label.to_owned()),
         )
-        .child(muted(count.to_string()).text_size(px(11.)))
+        .child(
+            div()
+                .px(px(7.))
+                .py(px(1.5))
+                .rounded_full()
+                .bg(rgba(if selected { badge_bg() } else { 0x00000000 }))
+                .text_size(px(11.))
+                .font_weight(if selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(rgb(if selected { accent_fg() } else { muted_color() }))
+                .child(count.to_string()),
+        )
 }
 
-/// One rail button, mirroring a `sidebar_row` icon. The label and count move
-/// into the tooltip so the strip can stay at icon width.
+/// One Material 3 Navigation Rail pill indicator, mirroring a `sidebar_row` icon.
 fn sidebar_icon(id: impl Into<ElementId>, symbol: &str, selected: bool) -> Stateful<Div> {
+    let icon_color = sidebar_symbol_color(symbol);
     row()
         .id(id)
-        .size(px(36.))
+        .w(px(44.))
+        .h(px(32.))
         .justify_center()
-        .rounded(px(6.))
+        .rounded_full()
         .bg(if selected {
-            rgba(selected_bg())
+            rgba(accent_subtle_bg())
+        } else {
+            rgba(0x00000000)
+        })
+        .border_1()
+        .border_color(if selected {
+            rgba(accent_subtle_border())
         } else {
             rgba(0x00000000)
         })
         .cursor_pointer()
-        .hover(|s| s.bg(rgba(hover())))
-        .child(icon(symbol, 18.).text_color(rgb(ACCENT)))
+        .hover(|s| {
+            s.bg(rgba(if selected {
+                accent_subtle_hover()
+            } else {
+                hover()
+            }))
+        })
+        .child(icon(symbol, 18.).text_color(rgb(icon_color)))
 }
 
 impl WhiskyApp {
@@ -1226,12 +1282,12 @@ impl WhiskyApp {
         let back_dest = self.back_destination_label();
         let modes = self.library_mode_menu(cx);
         row()
-            .h(px(52.))
+            .h(px(54.))
             .flex_shrink_0()
             .pl(px(left_padding))
             .pr(px(18.))
             .gap(px(9.))
-            .bg(rgba(toolbar_bg()))
+            .bg(rgb(surface_container_low()))
             .border_b_1()
             .border_color(rgba(divider()))
             .when(matches!(self.sidebar, SidebarMode::Hidden), |d| {
@@ -1346,11 +1402,22 @@ impl WhiskyApp {
             })
             .when(!inline_settings && !inline_capture, |d| {
                 d.child(
-                    round_button("add", "plus")
+                    row()
+                        .id("add")
+                        .size(px(32.))
+                        .justify_center()
+                        .rounded(px(RADIUS_SM))
+                        .bg(rgba(accent_subtle_bg()))
+                        .border_1()
+                        .border_color(rgba(accent_subtle_border()))
+                        .text_color(rgb(accent_fg()))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(accent_subtle_hover())))
                         .tooltip(text_tip(crate::i18n::s().library.create_bottle_btn))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.open_preview_sheet(crate::state::PreviewSheet::CreateBottle, cx)
                         }))
+                        .child(icon("plus", 16.))
                         .key_focus("toolbar-add"),
                 )
             })
@@ -1373,11 +1440,16 @@ impl WhiskyApp {
             .when(is_library, |d| {
                 d.child(
                     div()
-                        .w(px(190.))
+                        .w(px(210.))
                         .flex_shrink_0()
+                        .rounded_full()
+                        .overflow_hidden()
+                        .bg(rgb(surface_container_high()))
+                        .border_1()
+                        .border_color(rgba(surface_border()))
                         .child(
                             gpui_kit::component::input::Input::new(&self.search)
-                                .prefix(icon("search", 13.).text_color(rgb(muted_color())))
+                                .prefix(icon("search", 13.).text_color(rgb(accent_fg())))
                                 .cleanable(true),
                         ),
                 )
@@ -1510,7 +1582,8 @@ impl WhiskyApp {
                             .rounded_full()
                             .bg(rgba(slider_track_bg())),
                     )
-                    .child(
+                    .child({
+                        let (g0, g1) = energy_malt_gradient();
                         div()
                             .absolute()
                             .left(px(0.))
@@ -1518,8 +1591,8 @@ impl WhiskyApp {
                             .h(px(5.))
                             .w(px(COVER_SLIDER_WIDTH * fraction))
                             .rounded_full()
-                            .bg(rgb(ACCENT)),
-                    )
+                            .bg(energy_gradient(90., g0, g1))
+                    })
                     .children(ticks)
                     .child(
                         div()
@@ -1528,13 +1601,13 @@ impl WhiskyApp {
                                 0.,
                                 COVER_SLIDER_WIDTH - COVER_SLIDER_THUMB,
                             )))
-                            .top(px(3.))
-                            .size(px(COVER_SLIDER_THUMB))
+                            .top(px(2.5))
+                            .size(px(COVER_SLIDER_THUMB + 1.))
                             .rounded_full()
                             .bg(rgb(0xffffff))
                             .border_1()
-                            .border_color(rgba(slider_thumb_border()))
-                            .shadow_xs(),
+                            .border_color(rgb(ACCENT))
+                            .shadow_sm(),
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1638,14 +1711,15 @@ impl WhiskyApp {
                 .w(px(width))
                 .h(px(height))
                 .flex_shrink_0()
-                .rounded(px(8.))
+                .rounded(px(RADIUS_MD))
                 .overflow_hidden()
                 .border_1()
                 .border_color(rgba(if hovering {
-                    if is_dark() { 0xffffff65 } else { 0x00000045 }
+                    energy_surface_border()
                 } else {
                     surface_border()
                 }))
+                .when(hovering, |d| d.shadow_md())
                 .cursor_pointer()
                 .on_hover(cx.listener(move |this, active, _, cx| {
                     if *active {
@@ -1771,25 +1845,25 @@ impl WhiskyApp {
             .top(px(10. + (1. - amount) * 5.))
             .right(px(10.))
             .justify_center()
-            .size(px(30.))
-            .rounded_full()
-            // Fades in translucent and saturates to the accent as the card's
-            // hover peaks — always keeping crisp white icon contrast on accent.
+            .size(px(36.))
+            .rounded(px(RADIUS_SM))
+            // Material 3 Expressive Play FAB: fades in translucent and saturates
+            // to the brand accent as hover peaks.
             .bg(rgba(mix_rgba(
                 play_circle_bg(),
-                fade_rgb(ACCENT, 0.96),
+                fade_rgb(ACCENT, 0.98),
                 amount,
             )))
             .border_1()
             .border_color(rgba(mix_rgba(
                 art_control_border(),
-                fade_rgb(0xffffff, 0.24),
+                fade_rgb(0xffffff, 0.28),
                 amount,
             )))
             .text_color(rgb(mix_rgb(art_control_fg(), 0xffffff, amount)))
-            .shadow_sm()
+            .shadow_md()
             .opacity(amount)
-            .child(icon("play", 15.));
+            .child(icon("play", 16.));
         if let Some(action) = action {
             let view = cx.entity().downgrade();
             circle = circle
@@ -1898,10 +1972,10 @@ impl WhiskyApp {
             .left(px(18.))
             .right(px(18.))
             .h(px(34.))
-            .px(px(10.))
+            .px(px(14.))
             .gap(px(8.))
-            .rounded(px(8.))
-            .bg(rgba(card_bg()))
+            .rounded_full()
+            .bg(rgb(surface_container_low()))
             .border_1()
             .border_color(rgba(card_border()))
             .items_center()
@@ -2318,11 +2392,19 @@ impl WhiskyApp {
                                 .min_w_0()
                                 .h(px(ch))
                                 .gap(px(19.))
-                                .p(px(13.))
-                                .rounded(px(16.))
-                                .bg(rgba(if hover > 0.1 { hover_strong() } else { card_bg() }))
+                                .p(px(14.))
+                                .rounded(px(RADIUS_LG))
+                                .bg(rgb(if hover > 0.1 {
+                                    surface_container_high()
+                                } else {
+                                    surface_container_low()
+                                }))
                                 .border_1()
-                                .border_color(rgba(card_border()))
+                                .border_color(rgba(if hover > 0.1 {
+                                    energy_surface_border()
+                                } else {
+                                    card_border()
+                                }))
                                 .on_hover(cx.listener(move |this, active, _, cx| {
                                     this.hovered = if *active { Some(index) } else { None };
                                     this.ambient_index = index;
@@ -2332,9 +2414,9 @@ impl WhiskyApp {
                                     div()
                                         .id(("timeline-art", index))
                                         .w(px(cw))
-                                        .h(px(ch - 26.))
+                                        .h(px(ch - 28.))
                                         .flex_shrink_0()
-                                        .rounded(px(6.))
+                                        .rounded(px(RADIUS_SM))
                                         .overflow_hidden()
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -2490,9 +2572,9 @@ impl WhiskyApp {
                             .size_full()
                             .gap(px(10.))
                             .pb(px(13.))
-                            .rounded(px(12.))
+                            .rounded(px(RADIUS_MD))
                             .overflow_hidden()
-                            .bg(rgba(card_bg()))
+                            .bg(rgb(surface_container_low()))
                             .border_1()
                             .border_color(rgba(card_border()))
                             .child(self.cover(i, rect.width, (rect.height - 55.).max(1.), true, window, cx))
@@ -2548,9 +2630,9 @@ impl WhiskyApp {
                 .size_full()
                 .gap(px(10.))
                 .pb(px(13.))
-                .rounded(px(12.))
+                .rounded(px(RADIUS_MD))
                 .overflow_hidden()
-                .bg(rgba(card_bg()))
+                .bg(rgb(surface_container_low()))
                 .border_1()
                 .border_color(rgba(card_border()))
                 .child(self.cover(i, rect.width, (rect.height - 55.).max(1.), true, window, cx))
@@ -2726,12 +2808,13 @@ impl WhiskyApp {
                     .top(px((height - ph) / 2. + (1. - progress) * 20.))
                     .w(px(pw))
                     .h(px(ph))
-                    .rounded(px(18.))
+                    .rounded(px(RADIUS_XL))
                     .overflow_hidden()
                     .shadow_xl()
                     .border_1()
                     .border_color(rgba(surface_border()))
-                    .bg(rgb(crate::theme::surface()))
+                    .bg(rgb(surface_container_default()))
+                    .child(energy_ribbon(3., true))
                     .child(
                         div()
                             .absolute()
@@ -2785,14 +2868,15 @@ impl WhiskyApp {
                                                     .w(px(190.))
                                                     .h(px(278.))
                                                     .flex_shrink_0()
-                                                    .rounded(px(9.))
+                                                    .rounded(px(RADIUS_MD))
+                                                    .shadow_lg()
                                                     .object_fit(ObjectFit::Cover)
                                                     .into_any_element(),
                                                 None => div()
                                                     .w(px(190.))
                                                     .h(px(278.))
                                                     .flex_shrink_0()
-                                                    .rounded(px(9.))
+                                                    .rounded(px(RADIUS_MD))
                                                     .bg(gradient(ph_start, ph_end))
                                                     .flex()
                                                     .items_center()
@@ -2931,6 +3015,7 @@ impl WhiskyApp {
                                                                 )
                                                                 .child(
                                                                     Button::new("detail-game-info")
+                                                                        .icon(icon("wand-sparkles", 13.))
                                                                         .label(crate::i18n::s().library.game_info_cover_ellipsis)
                                                                         .on_click(cx.listener(
                                                                             move |this, _, _, cx| {
@@ -2952,13 +3037,27 @@ impl WhiskyApp {
                                                                         )),
                                                                 )
                                                                 .child(
-                                                                    Button::new("detail-translation")
-                                                                        .label(crate::i18n::s().library.game_translation_capture_ellipsis)
+                                                                    row()
+                                                                        .id("detail-translation")
+                                                                        .h(px(30.))
+                                                                        .px(px(12.))
+                                                                        .gap(px(6.))
+                                                                        .rounded_full()
+                                                                        .bg(rgba(energy_surface_bg()))
+                                                                        .border_1()
+                                                                        .border_color(rgba(energy_surface_border()))
+                                                                        .text_color(rgb(module_translation_fg()))
+                                                                        .text_size(px(12.))
+                                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                                        .cursor_pointer()
+                                                                        .hover(|s| s.bg(rgba(hover_strong())))
                                                                         .on_click(cx.listener(
                                                                             move |this, _, _, cx| {
                                                                                 this.open_translation_for_game(index, cx);
                                                                             },
-                                                                        )),
+                                                                        ))
+                                                                        .child(icon("sparkles", 13.).text_color(rgb(energy_violet())))
+                                                                        .child(crate::i18n::s().library.game_translation_capture_ellipsis),
                                                                 ),
                                                         )
                                                     }),
@@ -2970,8 +3069,8 @@ impl WhiskyApp {
                                                 .flex_shrink_0()
                                                 .gap(px(12.))
                                                 .p(px(20.))
-                                                .rounded(px(12.))
-                                                .bg(rgba(card_bg()))
+                                                .rounded(px(RADIUS_MD))
+                                                .bg(rgb(surface_container_low()))
                                                 .border_1()
                                                 .border_color(rgba(card_border()))
                                                 .child(
@@ -2996,8 +3095,8 @@ impl WhiskyApp {
                                                 .flex_shrink_0()
                                                 .gap(px(10.))
                                                 .p(px(20.))
-                                                .rounded(px(12.))
-                                                .bg(rgba(card_bg()))
+                                                .rounded(px(RADIUS_MD))
+                                                .bg(rgb(surface_container_low()))
                                                 .border_1()
                                                 .border_color(rgba(card_border()))
                                                 .child(
