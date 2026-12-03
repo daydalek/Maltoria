@@ -1,8 +1,10 @@
 //! Visual tokens shared by every surface, with dynamic Light / Dark / System
 //! appearance adaptation.
 //!
-//! Dark-mode values match the M0 baseline verbatim so existing visual captures
-//! stay pixel-identical when dark mode is active.
+//! Combines Material Design 3 tonal surface elevation and unified expressive
+//! contours with the Google AI Era "Energy" color language (hand-tuned
+//! hue-shifted pairings and "1 + 1 = 3" chromatic intersections) anchored to
+//! Maltoria's indigo-violet and warm malt-gold identity.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -10,26 +12,36 @@ use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{App, Window, WindowAppearance};
 use serde::{Deserialize, Serialize};
 
-pub(crate) const BG: u32 = 0x202021;
-pub(crate) const MUTED: u32 = 0x97979b;
-pub(crate) const TEXT: u32 = 0xededee;
+// MARK: - Core brand & M3 tonal baseline constants
+
+/// Deep cosmic slate-violet base surface (M3 dark `surface`).
+pub(crate) const BG: u32 = 0x16151a;
+/// Muted lavender-gray secondary label tone (M3 dark `onSurfaceVariant`).
+pub(crate) const MUTED: u32 = 0x9b96a6;
+/// Crisp off-white primary text (M3 dark `onSurface`).
+pub(crate) const TEXT: u32 = 0xf0edf6;
+/// Signature Maltoria warm malt-amber accent.
 pub(crate) const ACCENT: u32 = 0xff891b;
-pub(crate) const ACCENT_HOVER: u32 = 0xff9c3a;
+pub(crate) const ACCENT_HOVER: u32 = 0xffa03d;
 // Connection state. Added for the M1a status pill and failure dialog.
 pub(crate) const SUCCESS: u32 = 0x3ecf8e;
 pub(crate) const DANGER: u32 = 0xff5f57;
 
-// Radii used by the status pill and its dialog.
-pub(crate) const RADIUS_SM: f32 = 6.;
-pub(crate) const RADIUS_LG: f32 = 14.;
+// Material Design 3 unified shape scale (expressive contours).
+pub(crate) const RADIUS_XS: f32 = 8.;
+pub(crate) const RADIUS_SM: f32 = 12.;
+pub(crate) const RADIUS_MD: f32 = 16.;
+pub(crate) const RADIUS_LG: f32 = 24.;
+#[allow(dead_code)]
+pub(crate) const RADIUS_XL: f32 = 28.;
 
-// Surfaces for the status pill and its dialog.
-pub(crate) const HOVER: u32 = 0xffffff10;
-pub(crate) const SURFACE: u32 = 0x29292c;
-pub(crate) const SURFACE_BORDER: u32 = 0xffffff23;
-pub(crate) const OVERLAY: u32 = 0x00000088;
+// Surfaces for the status pill and its dialog (M3 dark `surfaceContainer`).
+pub(crate) const HOVER: u32 = 0xffffff12;
+pub(crate) const SURFACE: u32 = 0x1f1d26;
+pub(crate) const SURFACE_BORDER: u32 = 0xffffff1c;
+pub(crate) const OVERLAY: u32 = 0x0a090e99;
 
-// Animation durations. Values match the inline literals they replaced.
+// Animation durations (aligned with M3 Emphasized / Standard motion).
 pub(crate) const HOVER_MS: u64 = 180;
 /// Card-focus transitions on the staggered timeline: opacity, node, connector.
 pub(crate) const FOCUS_MS: u64 = 220;
@@ -131,8 +143,8 @@ pub(crate) fn set_dark(dark: bool) {
     DARK_MODE.store(dark, Ordering::Relaxed);
 }
 
-/// Synchronize the global `gpui-kit` component theme and local surface tokens
-/// with `mode` and the current OS `WindowAppearance`.
+/// Synchronize the global `gpui-kit` component theme and local M3 tonal surface
+/// tokens with `mode` and the current OS `WindowAppearance`.
 pub(crate) fn sync_theme(
     mode: AppearanceMode,
     window: Option<&Window>,
@@ -162,6 +174,8 @@ pub(crate) fn sync_theme(
                 let primary: gpui_kit::Hsla = gpui_kit::rgb(ACCENT).into();
                 let primary_hover: gpui_kit::Hsla = gpui_kit::rgb(ACCENT_HOVER).into();
                 let primary_active: gpui_kit::Hsla = gpui_kit::rgb(0xe0740e).into();
+                let tonal_container: gpui_kit::Hsla = gpui_kit::rgb(0x2b2835).into();
+                let tonal_border: gpui_kit::Hsla = gpui_kit::rgb(0x3b3748).into();
                 theme.colors.primary = primary;
                 theme.colors.primary_hover = primary_hover;
                 theme.colors.primary_active = primary_active;
@@ -173,18 +187,18 @@ pub(crate) fn sync_theme(
                 theme.colors.progress_bar = primary;
                 theme.colors.slider_bar = primary;
                 theme.colors.caret = primary;
-                let dark_accent: gpui_kit::Hsla = gpui_kit::rgb(0x383840).into();
-                theme.colors.accent = dark_accent;
-                theme.tokens.accent = dark_accent.into();
-                theme.colors.list_active = dark_accent;
-                theme.colors.ring = gpui_kit::rgba(0xff891b88).into();
+                theme.colors.accent = tonal_container;
+                theme.tokens.accent = tonal_container.into();
+                theme.colors.list_active = tonal_container;
+                theme.colors.list_active_border = tonal_border;
+                theme.colors.ring = gpui_kit::rgba(0xa78bfa99).into();
                 theme.colors.selection = gpui_kit::rgba(0xff891b38).into();
             } else {
                 let primary: gpui_kit::Hsla = gpui_kit::rgb(0xe8770f).into();
                 let primary_hover: gpui_kit::Hsla = gpui_kit::rgb(0xf4841b).into();
                 let primary_active: gpui_kit::Hsla = gpui_kit::rgb(0xd16808).into();
-                let light_gray: gpui_kit::Hsla = gpui_kit::rgb(0xe8e8ed).into();
-                let light_gray_border: gpui_kit::Hsla = gpui_kit::rgb(0xd1d1d8).into();
+                let tonal_container: gpui_kit::Hsla = gpui_kit::rgb(0xebe5f5).into();
+                let tonal_border: gpui_kit::Hsla = gpui_kit::rgb(0xd6cde6).into();
                 theme.colors.primary = primary;
                 theme.colors.primary_hover = primary_hover;
                 theme.colors.primary_active = primary_active;
@@ -196,14 +210,14 @@ pub(crate) fn sync_theme(
                 theme.colors.progress_bar = primary;
                 theme.colors.slider_bar = primary;
                 theme.colors.caret = primary;
-                theme.colors.accent = light_gray;
-                theme.tokens.accent = light_gray.into();
-                theme.colors.list_active = light_gray;
-                theme.colors.list_active_border = light_gray_border;
-                theme.colors.table_active = light_gray;
-                theme.colors.table_active_border = light_gray_border;
+                theme.colors.accent = tonal_container;
+                theme.tokens.accent = tonal_container.into();
+                theme.colors.list_active = tonal_container;
+                theme.colors.list_active_border = tonal_border;
+                theme.colors.table_active = tonal_container;
+                theme.colors.table_active_border = tonal_border;
                 theme.colors.selection = gpui_kit::rgba(0xff891b2e).into();
-                theme.colors.ring = gpui_kit::rgba(0xe8770f70).into();
+                theme.colors.ring = gpui_kit::rgba(0x7c3aed70).into();
             }
         });
         SYNCED_THEME_STATE.store(target_tag, Ordering::Relaxed);
@@ -211,42 +225,71 @@ pub(crate) fn sync_theme(
     resolved
 }
 
-// MARK: - Dynamic semantic color tokens
+// MARK: - Material Design 3 Tonal Surface Hierarchy
 
 pub(crate) fn bg() -> u32 {
-    if is_dark() { BG } else { 0xf5f5f7 }
+    if is_dark() { BG } else { 0xfbf9fe }
 }
 
 pub(crate) fn surface() -> u32 {
-    if is_dark() { SURFACE } else { 0xfafafb }
+    if is_dark() { SURFACE } else { 0xf6f2fc }
+}
+
+/// M3 `surfaceContainerLowest` — deepest recessed container.
+#[allow(dead_code)]
+pub(crate) fn surface_container_lowest() -> u32 {
+    if is_dark() { 0x111015 } else { 0xffffff }
+}
+
+/// M3 `surfaceContainerLow` — primary section & card surface (replaces heavy borders).
+pub(crate) fn surface_container_low() -> u32 {
+    if is_dark() { 0x1c1a24 } else { 0xf5f1fb }
+}
+
+/// M3 `surfaceContainer` — default elevated panel surface.
+#[allow(dead_code)]
+pub(crate) fn surface_container() -> u32 {
+    if is_dark() { 0x22202c } else { 0xefeaf7 }
+}
+
+/// M3 `surfaceContainerHigh` — interactive chips, cards on hover, dialogs.
+#[allow(dead_code)]
+pub(crate) fn surface_container_high() -> u32 {
+    if is_dark() { 0x2b2837 } else { 0xe9e2f4 }
+}
+
+/// M3 `surfaceContainerHighest` — prominent switches, active pills, snackbars.
+#[allow(dead_code)]
+pub(crate) fn surface_container_highest() -> u32 {
+    if is_dark() { 0x353244 } else { 0xe1d8ef }
 }
 
 pub(crate) fn surface_border() -> u32 {
-    if is_dark() { SURFACE_BORDER } else { 0x00000016 }
+    if is_dark() { SURFACE_BORDER } else { 0x00000014 }
 }
 
 pub(crate) fn divider() -> u32 {
-    if is_dark() { 0xffffff0c } else { 0x00000010 }
+    if is_dark() { 0xffffff0d } else { 0x0000000f }
 }
 
 pub(crate) fn text() -> u32 {
-    if is_dark() { TEXT } else { 0x1c1c1e }
+    if is_dark() { TEXT } else { 0x1c1b20 }
 }
 
 pub(crate) fn subtext() -> u32 {
-    if is_dark() { 0xc3c3ca } else { 0x3a3a3c }
+    if is_dark() { 0xc9c4d4 } else { 0x49454f }
 }
 
 pub(crate) fn muted_color() -> u32 {
-    if is_dark() { MUTED } else { 0x6e6e73 }
+    if is_dark() { MUTED } else { 0x75707d }
 }
 
 pub(crate) fn hover() -> u32 {
-    if is_dark() { HOVER } else { 0x00000008 }
+    if is_dark() { HOVER } else { 0x0000000a }
 }
 
 pub(crate) fn hover_strong() -> u32 {
-    if is_dark() { 0xffffff18 } else { 0x00000010 }
+    if is_dark() { 0xffffff1a } else { 0x00000012 }
 }
 
 pub(crate) fn selected_bg() -> u32 {
@@ -254,7 +297,7 @@ pub(crate) fn selected_bg() -> u32 {
 }
 
 pub(crate) fn card_bg() -> u32 {
-    if is_dark() { 0xffffff08 } else { 0x00000006 }
+    if is_dark() { 0xffffff09 } else { 0x00000006 }
 }
 
 pub(crate) fn card_bg_subtle() -> u32 {
@@ -262,26 +305,26 @@ pub(crate) fn card_bg_subtle() -> u32 {
 }
 
 pub(crate) fn card_border() -> u32 {
-    if is_dark() { 0xffffff0d } else { 0x00000010 }
+    if is_dark() { 0xffffff0e } else { 0x0000000e }
 }
 
 pub(crate) fn section_bg() -> u32 {
-    if is_dark() { 0xffffff08 } else { 0x00000006 }
+    if is_dark() { 0xffffff08 } else { 0x00000005 }
 }
 
 pub(crate) fn section_border() -> u32 {
-    if is_dark() { 0xffffff0a } else { 0x00000010 }
+    if is_dark() { 0xffffff0c } else { 0x0000000e }
 }
 
 pub(crate) fn toolbar_bg() -> u32 {
-    if is_dark() { 0x272729f5 } else { 0xf5f5f7f2 }
+    if is_dark() { 0x1b1922f5 } else { 0xf8f5fcf2 }
 }
 
 pub(crate) fn sidebar_gradient() -> (u32, u32) {
     if is_dark() {
-        (0x272930ff, 0x242529ff)
+        (0x1f1d28ff, 0x181620ff)
     } else {
-        (0xededf0ff, 0xe6e6ebff)
+        (0xf3effaff, 0xebe6f5ff)
     }
 }
 
@@ -294,35 +337,35 @@ pub(crate) fn placeholder_gradient() -> (u32, u32) {
 }
 
 pub(crate) fn portrait_bg() -> u32 {
-    if is_dark() { 0x1b1b1eff } else { 0x00000008 }
+    if is_dark() { 0x181620ff } else { 0x00000008 }
 }
 
 pub(crate) fn badge_bg() -> u32 {
-    if is_dark() { 0xffffff0b } else { 0x00000009 }
+    if is_dark() { 0xffffff0d } else { 0x00000009 }
 }
 
 pub(crate) fn badge_text() -> u32 {
-    if is_dark() { 0xb8b8bc } else { 0x48484c }
+    if is_dark() { 0xc1bccb } else { 0x49454f }
 }
 
 pub(crate) fn round_btn_bg() -> u32 {
-    if is_dark() { 0xffffff09 } else { 0x00000008 }
+    if is_dark() { 0xffffff0b } else { 0x00000008 }
 }
 
 pub(crate) fn round_btn_border() -> u32 {
-    if is_dark() { 0xffffff0d } else { 0x00000012 }
+    if is_dark() { 0xffffff10 } else { 0x00000010 }
 }
 
 pub(crate) fn round_btn_hover() -> u32 {
-    if is_dark() { 0xffffff20 } else { 0x00000014 }
+    if is_dark() { 0xffffff1f } else { 0x00000014 }
 }
 
 pub(crate) fn toast_bg() -> u32 {
-    if is_dark() { 0x3b3b40 } else { 0xf2f2f5 }
+    if is_dark() { 0x2e2b38 } else { 0xf4effa }
 }
 
 pub(crate) fn toast_border() -> u32 {
-    if is_dark() { 0xffffff20 } else { 0x00000018 }
+    if is_dark() { 0xffffff1e } else { 0x00000016 }
 }
 
 pub(crate) fn overlay() -> u32 {
@@ -334,7 +377,7 @@ pub(crate) fn star_empty() -> u32 {
 }
 
 pub(crate) fn timeline_dot_idle() -> u32 {
-    if is_dark() { 0x565658 } else { 0xb8b8bd }
+    if is_dark() { 0x5c5769 } else { 0xb5afc2 }
 }
 
 pub(crate) fn code_bg() -> u32 {
@@ -342,7 +385,69 @@ pub(crate) fn code_bg() -> u32 {
 }
 
 pub(crate) fn pill_selected_text() -> u32 {
-    if is_dark() { 0xffffff } else { 0x1c1c1e }
+    if is_dark() { 0xffffff } else { 0x1c1b20 }
+}
+
+// MARK: - Google AI Era "Energy" Palette (Hue-Shifted + "1 + 1 = 3" Activation)
+
+/// Cosmic indigo anchor for AI reasoning / translation surfaces.
+#[allow(dead_code)]
+pub(crate) fn energy_indigo() -> u32 {
+    if is_dark() { 0x7c7eff } else { 0x4f46e5 }
+}
+
+/// Luminous violet midpoint for AI active states.
+pub(crate) fn energy_violet() -> u32 {
+    if is_dark() { 0xb490ff } else { 0x7c3aed }
+}
+
+/// Hue-shifted high-luminance electric cyan (blues bend toward cyan as luminance rises).
+pub(crate) fn energy_cyan() -> u32 {
+    if is_dark() { 0x38bdf8 } else { 0x0284c7 }
+}
+
+/// Hue-shifted luminous coral-pink (warm amber/red curves into coral-pink as luminance rises).
+#[allow(dead_code)]
+pub(crate) fn energy_coral() -> u32 {
+    if is_dark() { 0xff7597 } else { 0xe11d48 }
+}
+
+/// "1 + 1 = 3" chromatic intersection hue sparked where violet & warm/cyan energy layers overlap.
+pub(crate) fn energy_spark() -> u32 {
+    if is_dark() { 0xe879f9 } else { 0xc026d3 }
+}
+
+/// Subtle translucent surface container for active AI energy pills and banners.
+pub(crate) fn energy_surface_bg() -> u32 {
+    if is_dark() { 0x8b5cf624 } else { 0x7c3aed14 }
+}
+
+/// Translucent violet-spark border for active AI energy containers.
+pub(crate) fn energy_surface_border() -> u32 {
+    if is_dark() { 0xb490ff66 } else { 0x7c3aed4d }
+}
+
+/// Hue-shifted intelligence gradient stops (violet -> electric cyan) for `linear_gradient`.
+pub(crate) fn energy_intelligence_gradient() -> (u32, u32) {
+    if is_dark() {
+        (0x9b6bffff, 0x38bdf8ff)
+    } else {
+        (0x7c3aedff, 0x0ea5e9ff)
+    }
+}
+
+/// Hue-shifted Maltoria spark gradient stops (electric violet -> luminous malt coral/amber).
+pub(crate) fn energy_malt_gradient() -> (u32, u32) {
+    if is_dark() {
+        (0xb490ffff, 0xff891bff)
+    } else {
+        (0x7c3aedff, 0xe8770fff)
+    }
+}
+
+/// Single dominant hue for the Translation / LunaHook AI module.
+pub(crate) fn module_translation_fg() -> u32 {
+    energy_violet()
 }
 
 // Frosted controls drawn over cover artwork (status badges, play circles,

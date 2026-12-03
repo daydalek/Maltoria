@@ -224,9 +224,10 @@ pub(crate) fn paint_connectors(
 ) {
     let to_window = |p: (f32, f32)| origin + point(px(p.0), px(p.1));
     for connector in connectors {
-        for (width, alpha) in [
-            (CONNECTOR_WIDTH * 3., connector.alpha * 0.22),
-            (CONNECTOR_WIDTH, connector.alpha * 0.95),
+        // "1 + 1 = 3" luminous halo: outer spark-violet bloom around warm malt core.
+        for (width, color, alpha) in [
+            (CONNECTOR_WIDTH * 3.2, crate::theme::energy_spark(), connector.alpha * 0.22),
+            (CONNECTOR_WIDTH, crate::theme::ACCENT, connector.alpha * 0.95),
         ] {
             let mut builder = PathBuilder::stroke(px(width));
             builder.move_to(to_window(connector.start));
@@ -236,7 +237,7 @@ pub(crate) fn paint_connectors(
                 to_window(connector.control_b),
             );
             if let Ok(path) = builder.build() {
-                window.paint_path(path, rgba(fade_rgb(crate::theme::ACCENT, alpha)));
+                window.paint_path(path, rgba(fade_rgb(color, alpha)));
             }
         }
     }
@@ -708,10 +709,10 @@ impl WhiskyApp {
             .when(!collapsed, |d| {
                 d.child(
                     col()
-                        .px(px(17.))
-                        .py(px(5.))
-                        .rounded(px(10.))
-                        .bg(rgba(crate::theme::section_bg()))
+                        .px(px(18.))
+                        .py(px(6.))
+                        .rounded(px(crate::theme::RADIUS_MD))
+                        .bg(rgb(crate::theme::surface_container_low()))
                         .border_1()
                         .border_color(rgba(crate::theme::section_border()))
                         .children(children),

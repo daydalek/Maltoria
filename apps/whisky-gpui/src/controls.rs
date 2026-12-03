@@ -194,6 +194,141 @@ pub(crate) fn gradient(top: u32, bottom: u32) -> Background {
         linear_color_stop(rgba(bottom), 1.),
     )
 }
+
+/// Hue-shifted linear gradient used by AI Energy surfaces and ribbons.
+pub(crate) fn energy_gradient(angle_deg: f32, start: u32, end: u32) -> Background {
+    linear_gradient(
+        angle_deg,
+        linear_color_stop(rgba(start), 0.),
+        linear_color_stop(rgba(end), 1.),
+    )
+}
+
+/// Four-stage conversational cadence for AI-assisted surfaces (Google AI Era
+/// visual language): idle standby, listening/capturing, active reasoning, and
+/// ready/receding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EnergyState {
+    Idle,
+    Listening,
+    Thinking,
+    Ready,
+}
+
+/// Luminous hue-shifted accent ribbon placed at the top edge of AI surfaces
+/// while active, receding cleanly when idle so content stays primary.
+pub(crate) fn energy_ribbon(height: f32, intelligence_spectrum: bool) -> Div {
+    let (start, end) = if intelligence_spectrum {
+        theme::energy_intelligence_gradient()
+    } else {
+        theme::energy_malt_gradient()
+    };
+    div()
+        .w_full()
+        .h(px(height))
+        .rounded_full()
+        .bg(energy_gradient(90., start, end))
+}
+
+/// Material 3 capsule conveying the current AI Energy cadence state.
+pub(crate) fn energy_status_pill(state: EnergyState, label: impl Into<SharedString>) -> Div {
+    match state {
+        EnergyState::Idle => row()
+            .flex_shrink_0()
+            .gap(px(5.))
+            .px(px(9.))
+            .py(px(3.))
+            .rounded_full()
+            .bg(rgba(theme::badge_bg()))
+            .child(icon("sparkles", 11.).text_color(rgb(theme::muted_color())))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme::badge_text()))
+                    .child(label.into()),
+            ),
+        EnergyState::Listening => row()
+            .flex_shrink_0()
+            .gap(px(5.))
+            .px(px(9.))
+            .py(px(3.))
+            .rounded_full()
+            .bg(rgba(theme::energy_surface_bg()))
+            .border_1()
+            .border_color(rgba(theme::energy_surface_border()))
+            .child(div().size(px(6.)).rounded_full().bg(rgb(theme::energy_cyan())))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::energy_violet()))
+                    .child(label.into()),
+            ),
+        EnergyState::Thinking => row()
+            .flex_shrink_0()
+            .gap(px(5.))
+            .px(px(10.))
+            .py(px(3.))
+            .rounded_full()
+            .bg(rgba(theme::energy_surface_bg()))
+            .border_1()
+            .border_color(rgba(theme::energy_surface_border()))
+            .child(icon("sparkles", 11.).text_color(rgb(theme::energy_spark())))
+            .child(Spinner::new().with_size(px(10.)))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::energy_violet()))
+                    .child(label.into()),
+            ),
+        EnergyState::Ready => row()
+            .flex_shrink_0()
+            .gap(px(5.))
+            .px(px(9.))
+            .py(px(3.))
+            .rounded_full()
+            .bg(rgba(theme::installed_bg()))
+            .child(icon("check", 11.).text_color(rgb(theme::installed_fg())))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::installed_fg()))
+                    .child(label.into()),
+            ),
+    }
+}
+
+/// Active AI processing banner: muted M3 tonal container crowned by a luminous
+/// hue-shifted energy ribbon, clearly distinguishing AI intelligence work from
+/// generic IO/runtime loading.
+pub(crate) fn energy_banner(label: impl Into<SharedString>) -> Div {
+    col()
+        .overflow_hidden()
+        .rounded(px(theme::RADIUS_SM))
+        .bg(rgba(theme::energy_surface_bg()))
+        .border_1()
+        .border_color(rgba(theme::energy_surface_border()))
+        .child(energy_ribbon(2.5, true))
+        .child(
+            row()
+                .gap(px(8.))
+                .px(px(12.))
+                .py(px(8.))
+                .child(icon("sparkles", 13.).text_color(rgb(theme::energy_spark())))
+                .child(Spinner::new().with_size(px(12.)))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme::text()))
+                        .child(label.into()),
+                ),
+        )
+}
+
 pub(crate) fn text_tip(
     text: impl Into<SharedString>,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
@@ -204,11 +339,12 @@ pub(crate) fn text_tip(
 pub(crate) fn badge(name: &str, text: impl Into<SharedString>) -> Div {
     row()
         .gap(px(5.))
-        .px(px(9.))
-        .py(px(3.))
+        .px(px(10.))
+        .py(px(3.5))
         .rounded_full()
         .bg(rgba(theme::badge_bg()))
         .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(theme::badge_text()))
         .child(icon(name, 12.))
         .child(text.into())
@@ -233,8 +369,8 @@ pub(crate) fn live_badge(text: impl Into<SharedString>) -> Div {
     row()
         .flex_shrink_0()
         .gap(px(5.))
-        .px(px(8.))
-        .py(px(3.))
+        .px(px(9.))
+        .py(px(3.5))
         .rounded_full()
         .bg(rgba(theme::art_chip_bg()))
         .child(div().size(px(6.)).rounded_full().bg(rgb(theme::live_dot())))
@@ -252,8 +388,8 @@ pub(crate) fn phase_badge(label: impl Into<SharedString>) -> Div {
     row()
         .flex_shrink_0()
         .gap(px(5.))
-        .px(px(8.))
-        .py(px(3.))
+        .px(px(9.))
+        .py(px(3.5))
         .rounded_full()
         .bg(rgba(theme::art_chip_bg()))
         .child(Spinner::new().with_size(px(10.)))
@@ -276,9 +412,9 @@ pub(crate) fn selectable_pill(
     let pill = row()
         .id(id.clone())
         .gap(px(5.))
-        .px(px(10.))
-        .py(px(5.))
-        .rounded(px(7.))
+        .px(px(12.))
+        .py(px(5.5))
+        .rounded_full()
         .bg(rgba(if active {
             theme::accent_subtle_bg()
         } else {
@@ -323,9 +459,9 @@ pub(crate) fn tag_badge_subtle(label: impl Into<SharedString>) -> Div {
     div()
         .flex_shrink_0()
         .max_w(px(120.))
-        .px(px(6.))
-        .py(px(1.5))
-        .rounded(px(5.))
+        .px(px(7.))
+        .py(px(2.))
+        .rounded(px(theme::RADIUS_XS))
         .bg(rgba(theme::card_bg()))
         .border_1()
         .border_color(rgba(theme::card_border()))

@@ -399,7 +399,7 @@ impl WhiskyApp {
                     .top(px(36.))
                     .w(px(poster_h * 2. / 3.))
                     .h(px(poster_h))
-                    .rounded(px(10.))
+                    .rounded(px(RADIUS_MD))
                     .overflow_hidden()
                     .shadow_xl()
                     .opacity(alpha)
@@ -623,7 +623,7 @@ impl WhiskyApp {
                 .w(px(card_w))
                 .h(px(card_h))
                 .flex_shrink_0()
-                .rounded(px(10.))
+                .rounded(px(RADIUS_MD))
                 .overflow_hidden()
                 .border_1()
                 .border_color(rgba(if hovering {

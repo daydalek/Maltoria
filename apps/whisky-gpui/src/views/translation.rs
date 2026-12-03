@@ -9,7 +9,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::*, *};
 
-use crate::controls::{col, icon, muted, row};
+use crate::controls::{col, energy_banner, energy_ribbon, icon, muted, row};
 use crate::state::WhiskyApp;
 use crate::theme::*;
 use crate::translation::{
@@ -269,22 +269,7 @@ impl WhiskyApp {
         let mut items: Vec<AnyElement> = Vec::new();
         if loading {
             items.push(
-                row()
-                    .gap(px(8.))
-                    .px(px(12.))
-                    .py(px(8.))
-                    .rounded(px(8.))
-                    .bg(rgba(card_bg()))
-                    .border_1()
-                    .border_color(rgba(card_border()))
-                    .child(Spinner::new().with_size(px(13.)))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(subtext()))
-                            .child(crate::i18n::s().translation.loading_service),
-                    )
-                    .into_any_element(),
+                energy_banner(crate::i18n::s().translation.loading_service).into_any_element(),
             );
         }
         if let Some(err) = &page.error {
@@ -3300,15 +3285,16 @@ impl WhiskyApp {
                     .w(px(640_f32.min(width - 32.)))
                     .max_h(px(height - 32.))
                     .bg(rgb(crate::theme::surface()))
-                    .rounded(px(18.))
+                    .rounded(px(RADIUS_LG))
                     .border_1()
-                    .border_color(rgba(surface_border()))
+                    .border_color(rgba(energy_surface_border()))
                     .shadow_xl()
+                    .child(energy_ribbon(3., false))
                     .child(
                         col()
                             .flex_shrink_0()
                             .gap(px(12.))
-                            .p(px(18.))
+                            .p(px(20.))
                             .border_b_1()
                             .border_color(rgba(surface_border()))
                             .child(
@@ -3320,7 +3306,7 @@ impl WhiskyApp {
                                             .gap(px(8.))
                                             .child(
                                                 icon("wand-sparkles", 17.)
-                                                    .text_color(rgb(accent_fg())),
+                                                    .text_color(rgb(energy_violet())),
                                             )
                                             .child(
                                                 div()
@@ -3881,10 +3867,10 @@ fn section_card_v2(
     }
 
     col()
-        .p(px(15.))
+        .p(px(18.))
         .gap(px(12.))
-        .rounded(px(11.))
-        .bg(rgba(section_bg()))
+        .rounded(px(RADIUS_MD))
+        .bg(rgb(surface_container_low()))
         .border_1()
         .border_color(rgba(section_border()))
         .child(header)

@@ -56,7 +56,7 @@ use crate::model::demo_data;
 use crate::state::{PreviewPage, WhiskyApp};
 #[cfg(feature = "visual-test")]
 use crate::state::PreviewSheet;
-use crate::theme::{ACCENT, AppearanceMode, DETAIL_MS, NOTICE_MS, SIDEBAR_MS};
+use crate::theme::{AppearanceMode, DETAIL_MS, NOTICE_MS, SIDEBAR_MS};
 
 gpui_kit::actions!(
     whisky_preview,
@@ -437,15 +437,15 @@ impl Render for WhiskyApp {
                     .bottom(px(24.))
                     .left(px(sw + 24.))
                     .gap(px(8.))
-                    .px(px(16.))
+                    .px(px(18.))
                     .py(px(12.))
-                    .rounded(px(12.))
+                    .rounded(px(crate::theme::RADIUS_MD))
                     .bg(rgb(crate::theme::toast_bg()))
                     .border_1()
                     .border_color(rgba(crate::theme::toast_border()))
                     .shadow_lg()
                     .opacity(notification.progress)
-                    .child(icon("info", 16.).text_color(rgb(ACCENT)))
+                    .child(icon("sparkles", 15.).text_color(rgb(crate::theme::energy_violet())))
                     .child(message),
             );
         }

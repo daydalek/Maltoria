@@ -8,7 +8,10 @@ use gpui_kit::{prelude::*, *};
 use serde_json::json;
 
 use crate::capture::{CapturePreset, exe_basename, filter_threads};
-use crate::controls::{col, icon, live_badge, muted, round_button, row, selectable_pill, text_tip};
+use crate::controls::{
+    EnergyState, col, energy_ribbon, energy_status_pill, icon, muted, round_button, row,
+    selectable_pill, text_tip,
+};
 use crate::state::WhiskyApp;
 use crate::theme::*;
 use crate::translation::provider_kind_label;
@@ -57,9 +60,21 @@ impl WhiskyApp {
         let (cards, game_title, capture_status, is_live, attached) =
             self.capture_cards_body(window, cx);
         let status_badge = if is_live {
-            live_badge(if attached { crate::i18n::s().capture.badge_capturing } else { crate::i18n::s().capture.badge_scanning }).into_any_element()
+            energy_status_pill(
+                if attached {
+                    EnergyState::Listening
+                } else {
+                    EnergyState::Thinking
+                },
+                if attached {
+                    crate::i18n::s().capture.badge_capturing
+                } else {
+                    crate::i18n::s().capture.badge_scanning
+                },
+            )
+            .into_any_element()
         } else {
-            pill_badge(capture_status_label(&capture_status), badge_bg(), badge_text())
+            energy_status_pill(EnergyState::Idle, capture_status_label(&capture_status))
                 .into_any_element()
         };
         let header = row()
@@ -79,7 +94,7 @@ impl WhiskyApp {
                     .min_w_0()
                     .gap(px(10.))
                     .items_center()
-                    .child(icon("languages", 16.).text_color(rgb(ACCENT)))
+                    .child(icon("languages", 16.).text_color(rgb(module_translation_fg())))
                     .child(
                         div()
                             .text_size(px(15.))
@@ -133,12 +148,23 @@ impl WhiskyApp {
                     )
                     .child(pill_badge(game_title, badge_bg(), badge_text()))
                     .child(if is_live {
-                        live_badge(if attached { crate::i18n::s().capture.badge_capturing } else { crate::i18n::s().capture.badge_scanning }).into_any_element()
+                        energy_status_pill(
+                            if attached {
+                                EnergyState::Listening
+                            } else {
+                                EnergyState::Thinking
+                            },
+                            if attached {
+                                crate::i18n::s().capture.badge_capturing
+                            } else {
+                                crate::i18n::s().capture.badge_scanning
+                            },
+                        )
+                        .into_any_element()
                     } else {
-                        pill_badge(
+                        energy_status_pill(
+                            EnergyState::Idle,
                             capture_status_label(&capture_status),
-                            badge_bg(),
-                            badge_text(),
                         )
                         .into_any_element()
                     }),
@@ -591,6 +617,32 @@ impl WhiskyApp {
 
         // Card 3 — 实时字幕预览
         let has_error = !subtitle_error.is_empty() || !last_error.is_empty();
+        let translating_now = matches!(subtitle_status.as_str(), "translating" | "pending");
+        let translation_status_badge: AnyElement = match subtitle_status.as_str() {
+            "failed" | "error" => pill_badge(
+                crate::i18n::s()
+                    .capture
+                    .translation_status_line(subtitle_status_label(&subtitle_status)),
+                status_badge_bg(&subtitle_status),
+                status_badge_fg(&subtitle_status),
+            )
+            .into_any_element(),
+            _ => {
+                let cadence = match subtitle_status.as_str() {
+                    "translating" | "pending" => EnergyState::Thinking,
+                    "translated" | "completed" => EnergyState::Ready,
+                    _ if attached => EnergyState::Listening,
+                    _ => EnergyState::Idle,
+                };
+                energy_status_pill(
+                    cadence,
+                    crate::i18n::s()
+                        .capture
+                        .translation_status_line(subtitle_status_label(&subtitle_status)),
+                )
+                .into_any_element()
+            }
+        };
         let subtitle_card = section_card(
             crate::i18n::s().capture.live_preview_title,
             None,
@@ -605,11 +657,7 @@ impl WhiskyApp {
                             badge_bg(),
                             badge_text(),
                         ))
-                        .child(pill_badge(
-                            crate::i18n::s().capture.translation_status_line(subtitle_status_label(&subtitle_status)),
-                            status_badge_bg(&subtitle_status),
-                            status_badge_fg(&subtitle_status),
-                        ))
+                        .child(translation_status_badge)
                         .child(pill_badge(
                             if request_pending {
                                 crate::i18n::s().capture.request_in_flight
@@ -635,6 +683,7 @@ impl WhiskyApp {
                         &source
                     },
                     source.is_empty(),
+                    false,
                 ))
                 .child(dialogue_box(
                     crate::i18n::s().capture.translated_text,
@@ -644,6 +693,7 @@ impl WhiskyApp {
                         &translation
                     },
                     translation.is_empty(),
+                    translating_now,
                 ))
                 .when(translation_truncated, |d| {
                     d.child(muted(crate::i18n::s().capture.preview_truncated).text_size(px(11.)))
@@ -976,10 +1026,10 @@ impl WhiskyApp {
                         d.child(muted(crate::i18n::s().capture.history_preview_truncated).text_size(px(11.)))
                     })
                     .when_some(full_source, |d, full| {
-                        d.child(dialogue_box(crate::i18n::s().capture.full_source_title, &full, false))
+                        d.child(dialogue_box(crate::i18n::s().capture.full_source_title, &full, false, false))
                     })
                     .when_some(full_translation, |d, full| {
-                        d.child(dialogue_box(crate::i18n::s().capture.full_translation_title, &full, false))
+                        d.child(dialogue_box(crate::i18n::s().capture.full_translation_title, &full, false, false))
                     })
                     .into_any_element()
             })
@@ -1538,10 +1588,10 @@ fn capture_preset_bar(
 
 fn section_card(title: &str, subtitle: Option<&str>, body: impl IntoElement) -> Div {
     col()
-        .p(px(16.))
+        .p(px(18.))
         .gap(px(12.))
-        .rounded(px(10.))
-        .bg(rgba(section_bg()))
+        .rounded(px(RADIUS_MD))
+        .bg(rgb(surface_container_low()))
         .border_1()
         .border_color(rgba(section_border()))
         .child(
@@ -1571,8 +1621,8 @@ fn field_label(label: &str) -> Div {
 fn pill_badge(label: impl Into<SharedString>, bg_rgba: u32, fg_rgb: u32) -> Div {
     row()
         .flex_shrink_0()
-        .px(px(8.))
-        .py(px(2.))
+        .px(px(9.))
+        .py(px(3.))
         .rounded_full()
         .bg(rgba(bg_rgba))
         .text_size(px(11.))
@@ -1581,27 +1631,44 @@ fn pill_badge(label: impl Into<SharedString>, bg_rgba: u32, fg_rgb: u32) -> Div 
         .child(label.into())
 }
 
-fn dialogue_box(label: &str, text_value: &str, is_empty: bool) -> Div {
+fn dialogue_box(label: &str, text_value: &str, is_empty: bool, active_energy: bool) -> Div {
     col()
-        .gap(px(4.))
-        .p(px(12.))
-        .rounded(px(8.))
-        .bg(rgba(card_bg()))
+        .overflow_hidden()
+        .rounded(px(RADIUS_SM))
+        .bg(rgba(if active_energy {
+            energy_surface_bg()
+        } else {
+            card_bg()
+        }))
         .border_1()
-        .border_color(rgba(card_border()))
+        .border_color(rgba(if active_energy {
+            energy_surface_border()
+        } else {
+            card_border()
+        }))
+        .when(active_energy, |d| d.child(energy_ribbon(2.5, true)))
         .child(
-            div()
-                .text_size(px(11.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(muted_color()))
-                .child(label.to_owned()),
-        )
-        .child(
-            div()
-                .text_size(px(13.))
-                .line_height(relative(1.45))
-                .text_color(rgb(if is_empty { muted_color() } else { text() }))
-                .child(text_value.to_owned()),
+            col()
+                .gap(px(4.))
+                .p(px(13.))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(if active_energy {
+                            energy_violet()
+                        } else {
+                            muted_color()
+                        }))
+                        .child(label.to_owned()),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .line_height(relative(1.45))
+                        .text_color(rgb(if is_empty { muted_color() } else { text() }))
+                        .child(text_value.to_owned()),
+                ),
         )
 }
 
