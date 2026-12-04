@@ -126,7 +126,7 @@ impl WhiskyApp {
         // reshapes the rail, it never reshuffles the games.
         let indices = self.timeline_ordered(cx);
         let selected = self.staggered_selected_index(&indices);
-        let focus = self.timing(FOCUS_MS);
+        let focus = self.timing(FOCUS_MS, cx);
         let layout = LibraryLayout::staggered(&indices, width, |index, position| {
             self.staggered_group_label(index, position)
         });
@@ -209,7 +209,7 @@ impl WhiskyApp {
         if indices.is_empty() {
             return self.library_viewport(
                 crate::preferences::STAGGERED_MODE,
-                self.library_empty_surface(cx),
+                self.library_empty_surface(cx), cx,
             );
         }
         let paint = RailPaint {
@@ -240,7 +240,7 @@ impl WhiskyApp {
             let chip_y = spring(
                 ElementId::from(("staggered-marker", marker)),
                 *target_y,
-                self.staggered_marker_spring(),
+                self.staggered_marker_spring(cx),
                 window,
                 cx,
             );
@@ -265,19 +265,19 @@ impl WhiskyApp {
                     .child(label.clone()),
             );
         }
-        self.library_viewport(crate::preferences::STAGGERED_MODE, content)
+        self.library_viewport(crate::preferences::STAGGERED_MODE, content, cx)
     }
 
     /// Marker chips share the card spring so a re-sort slides them to their
     /// new slots instead of jumping.
-    fn staggered_marker_spring(&self) -> Spring {
+    fn staggered_marker_spring(&self, cx: &App) -> Spring {
         Spring::new(Duration::from_millis(if self.lively {
             LIVELY_SPRING_MS
         } else {
             SPRING_MS
         }))
         .with_epsilon(0.1)
-        .with_travel(self.motion)
+        .with_travel(self.motion_enabled(cx))
         .with_damping(if self.lively { 0.68 } else { 0.86 })
     }
 
@@ -369,7 +369,7 @@ impl WhiskyApp {
             } else {
                 0.
             },
-            self.timing(HOVER_MS),
+            self.timing(HOVER_MS, cx),
             window,
             cx,
         );

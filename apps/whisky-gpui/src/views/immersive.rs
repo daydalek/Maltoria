@@ -40,7 +40,7 @@ impl WhiskyApp {
         let games = self.games();
         let ordered = self.ordered(cx);
         if ordered.is_empty() {
-            return self.library_viewport(3, self.library_empty_surface(cx));
+            return self.library_viewport(3, self.library_empty_surface(cx), cx);
         }
         let featured = crate::immersive::featured(games, &ordered, FEATURED_LIMIT);
         let current = if featured.is_empty() {
@@ -63,7 +63,7 @@ impl WhiskyApp {
                 content.child(self.immersive_hero(width, &featured, current, window, cx));
         }
         content = content.child(self.immersive_rows(width, &sections, window, cx));
-        self.library_viewport(3, content)
+        self.library_viewport(3, content, cx)
     }
 
     /// Full-bleed crossfading carousel. Art layers sit below the scrims,
@@ -85,7 +85,7 @@ impl WhiskyApp {
             } else {
                 0.
             },
-            self.timing(HOVER_MS),
+            self.timing(HOVER_MS, cx),
             window,
             cx,
         );
@@ -108,7 +108,7 @@ impl WhiskyApp {
             let alpha = transition(
                 ElementId::from(("immersive-slide", position)),
                 if position == current { 1_f32 } else { 0. },
-                self.timing(SLIDE_MS),
+                self.timing(SLIDE_MS, cx),
                 window,
                 cx,
             );
@@ -608,7 +608,7 @@ impl WhiskyApp {
         let amount = transition(
             ElementId::from(format!("immersive-card-hover-{row_key}-{index}")),
             if hovering { 1_f32 } else { 0. },
-            self.timing(HOVER_MS),
+            self.timing(HOVER_MS, cx),
             window,
             cx,
         );

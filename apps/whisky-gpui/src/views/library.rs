@@ -353,7 +353,7 @@ impl WhiskyApp {
         let drawer_spring = Spring::new(Duration::from_millis(if dragging_pull { 60 } else { 260 }))
             .with_damping(0.88)
             .with_epsilon(0.002)
-            .with_travel(self.motion);
+            .with_travel(self.motion_enabled(cx));
         let reveal_frac = spring(
             ElementId::from("library-filter-drawer-reveal"),
             target_frac,
@@ -365,7 +365,7 @@ impl WhiskyApp {
         let hint_opacity = transition(
             ElementId::from("library-pull-hint-opacity"),
             if self.tag_bar_hint_peeking { 1_f32 } else { 0.0 },
-            self.timing(NOTICE_MS),
+            self.timing(NOTICE_MS, cx),
             window,
             cx,
         );
@@ -1158,7 +1158,7 @@ impl WhiskyApp {
             // lights, so the rows start directly under it like the rail's.
             .child(self.flex_scroll(
                 "sidebar-entries-scroll",
-                entries.px(px(theme::SPACE_SM)).pt(px(theme::SPACE_SM)).pb(px(theme::SPACE_LG)),
+                entries.px(px(theme::SPACE_SM)).pt(px(theme::SPACE_SM)).pb(px(theme::SPACE_LG)), cx,
             ))
             .child(
                 col()
@@ -1649,7 +1649,7 @@ impl WhiskyApp {
             let alpha = transition(
                 ElementId::from(("ambient", i)),
                 target,
-                self.timing(BACKDROP_MS),
+                self.timing(BACKDROP_MS, cx),
                 window,
                 cx,
             );
@@ -1681,7 +1681,7 @@ impl WhiskyApp {
         let amount = transition(
             ElementId::from(("cover-hover", index)),
             if hovering { 1_f32 } else { 0.0 },
-            self.timing(HOVER_MS),
+            self.timing(HOVER_MS, cx),
             window,
             cx,
         );
@@ -1885,7 +1885,7 @@ impl WhiskyApp {
         });
         let geometry = Spring::new(response)
             .with_epsilon(0.1)
-            .with_travel(self.motion);
+            .with_travel(self.motion_enabled(cx));
         let travel = geometry.with_damping(if self.lively { 0.68 } else { 0.86 });
         let rect = CardRect {
             x: spring(
@@ -2020,7 +2020,7 @@ impl WhiskyApp {
     pub(crate) fn shelf(&self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let indices = self.ordered(cx);
         if indices.is_empty() {
-            return self.library_viewport(0, self.library_empty_surface(cx));
+            return self.library_viewport(0, self.library_empty_surface(cx), cx);
         }
         if self.group_by_studio {
             let clusters = crate::library_view::group_indices_by_studio(self.games(), &indices);
@@ -2073,7 +2073,7 @@ impl WhiskyApp {
                 .h(px(y_cursor.max(100.)))
                 .flex_shrink_0()
                 .children(items);
-            return self.library_viewport(0, content);
+            return self.library_viewport(0, content, cx);
         }
         let layout = LibraryLayout::shelf_with_width(&indices, width, self.cover_width, |i| {
             self.mixed && self.game(i).is_some_and(|game| game.landscape)
@@ -2095,7 +2095,7 @@ impl WhiskyApp {
                 self.cover(index, rect.width, rect.height, true, window, cx),
             ));
         }
-        self.library_viewport(0, content)
+        self.library_viewport(0, content, cx)
     }
     /// Focal primary run button (Detail panel, Gallery summary, Immersive hero):
     /// filled with the brand accent at rest so the primary CTA never reads as disabled.
@@ -2315,7 +2315,7 @@ impl WhiskyApp {
                 } else {
                     0.0
                 },
-                self.timing(HOVER_MS),
+                self.timing(HOVER_MS, cx),
                 window,
                 cx,
             );
@@ -2515,7 +2515,7 @@ impl WhiskyApp {
             );
         }
         if indices.is_empty() {
-            return self.library_viewport(1, self.library_empty_surface(cx));
+            return self.library_viewport(1, self.library_empty_surface(cx), cx);
         }
         content = content.child(
             canvas(
@@ -2527,12 +2527,12 @@ impl WhiskyApp {
             .absolute()
             .inset_0(),
         );
-        self.library_viewport(1, content)
+        self.library_viewport(1, content, cx)
     }
     pub(crate) fn classic(&self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let indices = self.ordered(cx);
         if indices.is_empty() {
-            return self.library_viewport(2, self.library_empty_surface(cx));
+            return self.library_viewport(2, self.library_empty_surface(cx), cx);
         }
         if self.group_by_studio {
             let clusters = crate::library_view::group_indices_by_studio(self.games(), &indices);
@@ -2550,7 +2550,7 @@ impl WhiskyApp {
                         let hover = transition(
                             ElementId::from(("classic-hover", i)),
                             if self.hovered == Some(i) { 1_f32 } else { 0. },
-                            self.timing(HOVER_MS),
+                            self.timing(HOVER_MS, cx),
                             window,
                             cx,
                         );
@@ -2594,7 +2594,7 @@ impl WhiskyApp {
                 .h(px(y_cursor.max(100.)))
                 .flex_shrink_0()
                 .children(items);
-            return self.library_viewport(2, content);
+            return self.library_viewport(2, content, cx);
         }
         let layout = LibraryLayout::classic(&indices, width);
         let mut content = div()
@@ -2607,7 +2607,7 @@ impl WhiskyApp {
             let hover = transition(
                 ElementId::from(("classic-hover", i)),
                 if self.hovered == Some(i) { 1_f32 } else { 0. },
-                self.timing(HOVER_MS),
+                self.timing(HOVER_MS, cx),
                 window,
                 cx,
             );
@@ -2641,7 +2641,7 @@ impl WhiskyApp {
                 );
             content = content.child(self.card_slot(i, rect, card));
         }
-        self.library_viewport(2, content)
+        self.library_viewport(2, content, cx)
     }
     /// Rating control for the detail panel: five stars with half-star steps,
     /// which maps onto the 1–10 stored value. Re-clicking the current value
@@ -3104,7 +3104,7 @@ impl WhiskyApp {
                                     .child(self.detail_character_cards(index, cx))
                                     .when(!self.demo, |d| {
                                         d.child(self.detail_tags_section(index, window, cx))
-                                    }),
+                                    }), cx,
                             ),
                         ),
                     );

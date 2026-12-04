@@ -457,7 +457,7 @@ impl WhiskyApp {
                 #[cfg(not(target_os = "linux"))]
                 self.gptk_section(cx),
                 self.engines_section(cx),
-            ],
+            ], cx,
         )
     }
 
@@ -479,7 +479,7 @@ impl WhiskyApp {
             ],
             SettingsSection::Network => vec![self.network_section(cx)],
         };
-        self.form(section.scroll_id(), sections)
+        self.form(section.scroll_id(), sections, cx)
     }
 
     fn general_section(&self, cx: &Context<Self>) -> AnyElement {

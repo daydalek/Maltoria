@@ -113,7 +113,7 @@ impl WhiskyApp {
         col()
             .size_full()
             .child(header)
-            .child(div().flex_1().min_h_0().w_full().child(self.preview_scroll("capture-panel-scroll", body)))
+            .child(div().flex_1().min_h_0().w_full().child(self.preview_scroll("capture-panel-scroll", body, cx)))
             .into_any_element()
     }
 
@@ -180,7 +180,7 @@ impl WhiskyApp {
             .child(top_bar)
             .children(cards);
 
-        self.preview_scroll("capture-panel-scroll", body)
+        self.preview_scroll("capture-panel-scroll", body, cx)
     }
 
     fn capture_cards_body(

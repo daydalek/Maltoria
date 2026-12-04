@@ -433,7 +433,7 @@ impl WhiskyApp {
                 card.max_h(px(height - 32.))
                     .border_color(rgba(crate::theme::energy_surface_border()))
                     .child(crate::controls::energy_ribbon(3.5, true))
-                    .child(self.modal_auto_scroll("onboarding-scroll", viewport, &scroll))
+                    .child(self.modal_auto_scroll("onboarding-scroll", viewport, &scroll, cx))
                     .child(
                         footer
                             .flex_shrink_0()

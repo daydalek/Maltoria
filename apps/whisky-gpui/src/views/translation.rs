@@ -106,7 +106,7 @@ impl WhiskyApp {
             .when_some(banner, |d, b| d.child(b))
             .child(body);
 
-        self.preview_scroll("translation-settings-scroll", content)
+        self.preview_scroll("translation-settings-scroll", content, cx)
     }
 
     fn translation_header(&self, cx: &Context<Self>) -> AnyElement {
@@ -1628,7 +1628,7 @@ impl WhiskyApp {
                                             .into_any_element()
                                     } else {
                                         col().w_full().gap(px(theme::SPACE_XS)).children(model_rows).into_any_element()
-                                    },
+                                    }, cx,
                                 )),
                         )
                     })
@@ -3316,7 +3316,7 @@ impl WhiskyApp {
             .child(self.modal_auto_scroll(
                 "translation-wizard-scroll",
                 wizard_viewport,
-                &wizard_scroll,
+                &wizard_scroll, cx,
             ))
             .child(footer)
             },
@@ -3476,7 +3476,7 @@ impl WhiskyApp {
             self.bounded_scroll(
                 cache_scroll_id,
                 list_max_h,
-                col().w_full().gap(px(theme::SPACE_SM)).children(entry_rows),
+                col().w_full().gap(px(theme::SPACE_SM)).children(entry_rows), cx,
             )
         };
 

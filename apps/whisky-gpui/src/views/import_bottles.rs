@@ -246,7 +246,7 @@ impl WhiskyApp {
             )
             .child(self.flex_scroll(
                 "candidate-import-list",
-                col().w_full().px(px(theme::SPACE_4XL)).pb(px(theme::SPACE_2XL)).gap(px(theme::SPACE_MD)).children(rows),
+                col().w_full().px(px(theme::SPACE_4XL)).pb(px(theme::SPACE_2XL)).gap(px(theme::SPACE_MD)).children(rows), cx,
             ))
             .child(
                 row()

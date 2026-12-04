@@ -895,7 +895,7 @@ impl WhiskyApp {
                 .child(summary)
                 .child(middle_bento)
                 .child(bottom_bento)
-                .child(muted(strings.statistics.footer_note)),
+                .child(muted(strings.statistics.footer_note)), cx,
         )
     }
 }

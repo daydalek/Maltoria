@@ -346,7 +346,7 @@ impl WhiskyApp {
                 .gap(px(theme::SPACE_4XL))
                 .child(games_section)
                 .child(links)
-                .child(muted(summary_line).typ(theme::TypeRole::LabelLarge).truncate()),
+                .child(muted(summary_line).typ(theme::TypeRole::LabelLarge).truncate()), cx,
         )
     }
     /// Configure Bottle. The demo keeps its static design snapshot; a live
@@ -365,7 +365,7 @@ impl WhiskyApp {
                     strings.bottle.configure_bottle,
                     vec![muted(strings.bottle.select_bottle_first).into_any_element()],
                     cx,
-                )],
+                )], cx,
             );
         };
         // A stale page belongs to the previously selected bottle.
@@ -402,7 +402,7 @@ impl WhiskyApp {
             sections.insert(0, engine);
         }
         sections.push(self.environment_section(&container, cx));
-        self.form("bottle-config-scroll", sections)
+        self.form("bottle-config-scroll", sections, cx)
     }
 
     fn config_loading(&self, cx: &Context<Self>) -> AnyElement {
@@ -421,7 +421,7 @@ impl WhiskyApp {
                         .into_any_element(),
                 ],
                 cx,
-            )],
+            )], cx,
         )
     }
 
@@ -444,7 +444,7 @@ impl WhiskyApp {
                         .into_any_element(),
                 ],
                 cx,
-            )],
+            )], cx,
         )
     }
 
@@ -1191,7 +1191,7 @@ impl WhiskyApp {
                     vec![self.info(crate::i18n::s().bottle.bottle_size, "2.4 GB")],
                     cx,
                 ),
-            ],
+            ], cx,
         )
     }
     /// Installed programs. The demo keeps its static design snapshot; a live
@@ -1208,7 +1208,7 @@ impl WhiskyApp {
                     crate::i18n::s().bottle.programs_title,
                     vec![muted(crate::i18n::s().bottle.select_bottle_first).into_any_element()],
                     cx,
-                )],
+                )], cx,
             );
         };
         let page = self
@@ -1239,7 +1239,7 @@ impl WhiskyApp {
                             .into_any_element(),
                     ],
                     cx,
-                )],
+                )], cx,
             );
         }
         let mut rows: Vec<AnyElement> = vec![row()
@@ -1357,7 +1357,7 @@ impl WhiskyApp {
         }
         self.form(
             "programs-scroll",
-            vec![self.section("program-list", crate::i18n::s().bottle.programs_title, rows, cx)],
+            vec![self.section("program-list", crate::i18n::s().bottle.programs_title, rows, cx)], cx,
         )
     }
 
@@ -1376,7 +1376,7 @@ impl WhiskyApp {
                         .into_any_element(),
                 ],
                 cx,
-            )],
+            )], cx,
         )
     }
 
@@ -1429,7 +1429,7 @@ impl WhiskyApp {
             .collect();
         self.form(
             "programs-scroll",
-            vec![self.section("program-list", crate::i18n::s().bottle.programs_title, rows, cx)],
+            vec![self.section("program-list", crate::i18n::s().bottle.programs_title, rows, cx)], cx,
         )
     }
     /// Running processes. The demo keeps its static design snapshot; a live
@@ -1448,7 +1448,7 @@ impl WhiskyApp {
                     crate::i18n::s().bottle.running_processes,
                     vec![muted(crate::i18n::s().bottle.select_bottle_first).into_any_element()],
                     cx,
-                )],
+                )], cx,
             );
         };
         let page = self
@@ -1529,7 +1529,7 @@ impl WhiskyApp {
         );
         self.form(
             "processes-scroll",
-            vec![self.section("process-list", crate::i18n::s().bottle.running_processes, rows, cx)],
+            vec![self.section("process-list", crate::i18n::s().bottle.running_processes, rows, cx)], cx,
         )
     }
 
@@ -1581,7 +1581,7 @@ impl WhiskyApp {
                         .into_any_element(),
                 ],
                 cx,
-            )],
+            )], cx,
         )
     }
     fn game_configs(&self, cx: &Context<Self>) -> AnyElement {
@@ -1649,7 +1649,7 @@ impl WhiskyApp {
         );
         self.form(
             "game-configs-scroll",
-            vec![self.section("game-rules", crate::i18n::s().bottle.game_configs, rows, cx)],
+            vec![self.section("game-rules", crate::i18n::s().bottle.game_configs, rows, cx)], cx,
         )
     }
 }

@@ -59,7 +59,7 @@ impl WhiskyApp {
         let Some(selected) =
             crate::gallery::selected_index(games, &indices, self.gallery_selection.as_ref())
         else {
-            return self.library_viewport(4, self.library_empty_surface(cx));
+            return self.library_viewport(4, self.library_empty_surface(cx), cx);
         };
         let layout = GalleryLayout::new(width);
         let wall = self.gallery_wall(&indices, selected, layout, window, cx);
@@ -74,7 +74,7 @@ impl WhiskyApp {
                     .p(px(theme::SPACE_3XL))
                     .gap(px(theme::SPACE_3XL))
                     .child(summary)
-                    .child(wall),
+                    .child(wall), cx,
             )
         } else {
             row()
@@ -88,10 +88,10 @@ impl WhiskyApp {
                         .w(px(layout.wall_width))
                         .h_full()
                         .min_h_0()
-                        .child(self.library_viewport(4, wall)),
+                        .child(self.library_viewport(4, wall, cx)),
                 )
                 .child(div().w(px(layout.detail_width)).h_full().min_h_0().child(
-                    self.bouncing_scroll("gallery-detail", &self.gallery_detail_scroll, summary),
+                    self.bouncing_scroll("gallery-detail", &self.gallery_detail_scroll, summary, cx),
                 ))
                 .into_any_element()
         }

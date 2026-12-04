@@ -221,7 +221,7 @@ pub(crate) fn open_capture_window_if_needed(weak: WeakEntity<WhiskyApp>, cx: &mu
 
 fn render_secondary_notice(app: &WhiskyApp, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
     let notification = Presence::new("secondary-notice-presence", app.notice.is_some())
-        .transition(app.timing(NOTICE_MS))
+        .transition(app.timing(NOTICE_MS, cx))
         .sample(window, cx);
     if !notification.should_render() {
         return None;

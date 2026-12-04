@@ -738,20 +738,32 @@ impl WhiskyApp {
             })
             .into_any_element()
     }
-    pub(crate) fn form(&self, id: &'static str, sections: Vec<AnyElement>) -> AnyElement {
+    pub(crate) fn form(
+        &self,
+        id: &'static str,
+        sections: Vec<AnyElement>,
+        cx: &App,
+    ) -> AnyElement {
         self.preview_scroll(
             id,
             col().w_full().p(px(theme::SPACE_4XL)).gap(px(theme::SPACE_4XL)).children(sections),
+            cx,
         )
     }
-    pub(crate) fn preview_scroll(&self, id: &'static str, content: impl IntoElement) -> AnyElement {
-        self.bouncing_scroll(id, &self.preview.form_scroll_handle(id), content)
+    pub(crate) fn preview_scroll(
+        &self,
+        id: &'static str,
+        content: impl IntoElement,
+        cx: &App,
+    ) -> AnyElement {
+        self.bouncing_scroll(id, &self.preview.form_scroll_handle(id), content, cx)
     }
     pub(crate) fn bouncing_scroll(
         &self,
         id: impl Into<ElementId>,
         handle: &ScrollHandle,
         content: impl IntoElement,
+        cx: &App,
     ) -> AnyElement {
         let id = id.into();
         let viewport = div()
@@ -761,13 +773,14 @@ impl WhiskyApp {
             .overflow_y_scroll()
             .restrict_scroll_to_axis()
             .child(content);
-        self.bouncing_scroll_view(id, handle, viewport)
+        self.bouncing_scroll_view(id, handle, viewport, cx)
     }
     pub(crate) fn bouncing_scroll_view(
         &self,
         id: impl Into<ElementId>,
         handle: &ScrollHandle,
         viewport: impl IntoElement,
+        cx: &App,
     ) -> AnyElement {
         let id = id.into();
         // One follow-up frame resolves the document's initial scroll metrics.
@@ -775,7 +788,7 @@ impl WhiskyApp {
             self.scroll_needs_measurement.set(true);
         }
         ScrollBounce::new((id, "bounce"), handle, viewport)
-            .enabled(self.motion)
+            .enabled(self.motion_enabled(cx))
             .motion(ScrollBounceMotion::default())
             .into_any_element()
     }
@@ -786,6 +799,7 @@ impl WhiskyApp {
         id: &'static str,
         max_height: Pixels,
         content: impl IntoElement,
+        cx: &App,
     ) -> AnyElement {
         let handle = self.preview.form_scroll_handle(id);
         let elem_id = ElementId::from(id);
@@ -797,7 +811,7 @@ impl WhiskyApp {
             .overflow_y_scroll()
             .restrict_scroll_to_axis()
             .child(content);
-        self.bounded_scroll_view(elem_id, &handle, viewport)
+        self.bounded_scroll_view(elem_id, &handle, viewport, cx)
     }
     /// Wraps a custom vertical scroll viewport (already configured with `track_scroll`,
     /// `overflow_y_scroll`, and `restrict_scroll_to_axis`) in `ScrollBounce` plus an
@@ -807,12 +821,13 @@ impl WhiskyApp {
         id: impl Into<ElementId>,
         handle: &ScrollHandle,
         viewport: impl IntoElement,
+        cx: &App,
     ) -> AnyElement {
         let id = id.into();
         div()
             .relative()
             .w_full()
-            .child(self.bouncing_scroll_view(id.clone(), handle, viewport))
+            .child(self.bouncing_scroll_view(id.clone(), handle, viewport, cx))
             .child(
                 div()
                     .absolute()
@@ -832,6 +847,7 @@ impl WhiskyApp {
         id: &'static str,
         viewport: impl IntoElement,
         handle: &ScrollHandle,
+        cx: &App,
     ) -> AnyElement {
         let elem_id = ElementId::from(id);
         col()
@@ -839,7 +855,7 @@ impl WhiskyApp {
             .w_full()
             .min_h_0()
             .overflow_hidden()
-            .child(self.bouncing_scroll_view(elem_id.clone(), handle, viewport))
+            .child(self.bouncing_scroll_view(elem_id.clone(), handle, viewport, cx))
             .child(
                 div()
                     .absolute()
@@ -854,7 +870,12 @@ impl WhiskyApp {
     }
     /// Flex-filling vertical scroll area (`flex_1().min_h_0()`) with `ScrollBounce`
     /// and an overlay scrollbar, for fixed-height dialogs and sidebars.
-    pub(crate) fn flex_scroll(&self, id: &'static str, content: impl IntoElement) -> AnyElement {
+    pub(crate) fn flex_scroll(
+        &self,
+        id: &'static str,
+        content: impl IntoElement,
+        cx: &App,
+    ) -> AnyElement {
         let handle = self.preview.form_scroll_handle(id);
         let elem_id = ElementId::from(id);
         div()
@@ -862,7 +883,7 @@ impl WhiskyApp {
             .flex_1()
             .min_h_0()
             .w_full()
-            .child(self.bouncing_scroll(elem_id.clone(), &handle, content))
+            .child(self.bouncing_scroll(elem_id.clone(), &handle, content, cx))
             .child(
                 div()
                     .absolute()
@@ -875,11 +896,17 @@ impl WhiskyApp {
             )
             .into_any_element()
     }
-    pub(crate) fn library_viewport(&self, mode: usize, content: impl IntoElement) -> AnyElement {
+    pub(crate) fn library_viewport(
+        &self,
+        mode: usize,
+        content: impl IntoElement,
+        cx: &App,
+    ) -> AnyElement {
         self.bouncing_scroll(
             ("library-scroll", mode),
             &self.library_scroll[mode],
             content,
+            cx,
         )
     }
 }

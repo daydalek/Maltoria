@@ -43,7 +43,7 @@ impl WhiskyApp {
         };
         self.form(
             "launchers-scroll",
-            vec![self.section("launchers", strings.library.launchers, content, cx)],
+            vec![self.section("launchers", strings.library.launchers, content, cx)], cx,
         )
     }
 

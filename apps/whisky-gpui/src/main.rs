@@ -113,7 +113,7 @@ impl Render for WhiskyApp {
             self.sidebar.width(),
             Spring::new(Duration::from_millis(SIDEBAR_MS))
                 .with_epsilon(0.1)
-                .with_travel(self.motion),
+                .with_travel(self.motion_enabled(cx)),
             window,
             cx,
         );
@@ -141,10 +141,10 @@ impl Render for WhiskyApp {
             self.library_page(width, window, cx)
         };
         let presence = Presence::new("detail-presence", self.detail_open)
-            .transition(self.timing(DETAIL_MS))
+            .transition(self.timing(DETAIL_MS, cx))
             .sample(window, cx);
         let notification = Presence::new("notice-presence", self.notice.is_some())
-            .transition(self.timing(NOTICE_MS))
+            .transition(self.timing(NOTICE_MS, cx))
             .sample(window, cx);
         let mut root = col()
             .track_focus(&self.focus_handle)

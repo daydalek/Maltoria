@@ -3632,8 +3632,19 @@ impl WhiskyApp {
             }
         }
     }
-    pub(crate) fn timing(&self, ms: u64) -> Transition {
-        Transition::new(Duration::from_millis(if self.motion { ms } else { 0 }))
+    /// Whether motion may run: the in-app toggle *and* the OS reduce-motion
+    /// preference both have to allow it. `docs/LibraryPresentationUpdates.md`
+    /// has always claimed the system setting disables these transitions; until
+    /// now only the in-app toggle was honoured.
+    pub(crate) fn motion_enabled(&self, cx: &App) -> bool {
+        self.motion && !cx.reduce_motion()
+    }
+    pub(crate) fn timing(&self, ms: u64, cx: &App) -> Transition {
+        Transition::new(Duration::from_millis(if self.motion_enabled(cx) {
+            ms
+        } else {
+            0
+        }))
     }
     pub(crate) fn open_detail_from(
         &mut self,

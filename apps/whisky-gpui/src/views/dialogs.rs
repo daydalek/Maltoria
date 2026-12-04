@@ -323,7 +323,7 @@ impl WhiskyApp {
                     ],
                     cx,
                 ),
-            ],
+            ], cx,
         )
     }
     /// Real run settings: the draft lives in `program_settings`, and the
@@ -355,7 +355,7 @@ impl WhiskyApp {
                 ],
                 cx,
             ));
-            return self.form("run-settings-scroll", sections);
+            return self.form("run-settings-scroll", sections, cx);
         }
         let Some(settings) = self.program_settings.settings.clone() else {
             if let Some(reason) = self.program_settings.error.clone() {
@@ -411,7 +411,7 @@ impl WhiskyApp {
                 }
                 sections.push(self.section("program-no-exe", crate::i18n::config::section_title("program"), rows, cx));
             }
-            return self.form("run-settings-scroll", sections);
+            return self.form("run-settings-scroll", sections, cx);
         };
 
         if let Some(error) = &self.program_settings.error {
@@ -456,7 +456,7 @@ impl WhiskyApp {
         sections.extend(self.program_override_sections(&settings, window, cx));
         sections.push(self.program_history_section(cx));
         sections.push(self.program_shortcut_section(window, cx));
-        self.form("run-settings-scroll", sections)
+        self.form("run-settings-scroll", sections, cx)
     }
 
     fn program_translation_section(
@@ -1771,7 +1771,7 @@ impl WhiskyApp {
                     crate::i18n::s().dialogs.scan_folders,
                     vec![muted(crate::i18n::s().bottle.select_bottle_first).into_any_element()],
                     cx,
-                )],
+                )], cx,
             );
         };
         let mut rows: Vec<AnyElement> = Vec::new();
@@ -1908,7 +1908,7 @@ impl WhiskyApp {
         rows.extend(self.scan_controls(&container, cx));
         self.form(
             "scan-settings-scroll",
-            vec![self.section("scan-folders", crate::i18n::s().dialogs.scan_folders, rows, cx)],
+            vec![self.section("scan-folders", crate::i18n::s().dialogs.scan_folders, rows, cx)], cx,
         )
     }
 
@@ -2190,7 +2190,7 @@ impl WhiskyApp {
                     self.action("scan-add", crate::i18n::s().dialogs.add_folder, Command::Notice, cx),
                 ],
                 cx,
-            )],
+            )], cx,
         )
     }
 
@@ -2208,7 +2208,7 @@ impl WhiskyApp {
                         crate::i18n::s().dialogs.no_exe_in_this_folder,
                     )],
                     cx,
-                )],
+                )], cx,
             );
         };
         let folder = picker.folder.clone();
@@ -2515,7 +2515,7 @@ impl WhiskyApp {
                         rows,
                         cx,
                     ),
-                ],
+                ], cx,
             ))
             .into_any_element()
     }
@@ -2535,7 +2535,7 @@ impl WhiskyApp {
                     crate::i18n::s().dialogs.available_components,
                     vec![muted(crate::i18n::s().bottle.select_bottle_first).into_any_element()],
                     cx,
-                )],
+                )], cx,
             );
         };
 
@@ -2735,7 +2735,7 @@ impl WhiskyApp {
                 ));
             }
         }
-        self.form("winetricks-scroll", sections)
+        self.form("winetricks-scroll", sections, cx)
     }
 
     fn winetricks_job_rows(
@@ -2883,7 +2883,7 @@ impl WhiskyApp {
                     .collect(),
                     cx,
                 ),
-            ],
+            ], cx,
         )
     }
 
@@ -2897,7 +2897,7 @@ impl WhiskyApp {
                     crate::i18n::s().dialogs.move_target_title,
                     vec![muted(crate::i18n::s().dialogs.move_no_entry).into_any_element()],
                     cx,
-                )],
+                )], cx,
             );
         };
         let mut rows: Vec<AnyElement> = vec![self.info(crate::i18n::s().dialogs.entry_label, state.title.clone())];
@@ -2959,7 +2959,7 @@ impl WhiskyApp {
         }
         self.form(
             "move-entry-scroll",
-            vec![self.section("move-entry", crate::i18n::s().dialogs.move_target_title, rows, cx)],
+            vec![self.section("move-entry", crate::i18n::s().dialogs.move_target_title, rows, cx)], cx,
         )
     }
 
@@ -2972,7 +2972,7 @@ impl WhiskyApp {
                     crate::i18n::s().dialogs.open_file_title,
                     vec![muted(crate::i18n::s().dialogs.open_file_empty).into_any_element()],
                     cx,
-                )],
+                )], cx,
             );
         };
         let mut rows: Vec<AnyElement> = vec![
@@ -3011,7 +3011,7 @@ impl WhiskyApp {
         }
         self.form(
             "open-file-scroll",
-            vec![self.section("open-file", crate::i18n::s().dialogs.open_file_title, rows, cx)],
+            vec![self.section("open-file", crate::i18n::s().dialogs.open_file_title, rows, cx)], cx,
         )
     }
 
@@ -3430,7 +3430,7 @@ impl WhiskyApp {
                             .into_any_element(),
                     ],
                     cx,
-                )],
+                )], cx,
             );
         }
 
@@ -3706,7 +3706,7 @@ impl WhiskyApp {
                     .border_color(rgba(crate::theme::card_border()))
                     .children(rows)
                     .into_any_element(),
-            ],
+            ], cx,
         )
     }
 
@@ -3814,7 +3814,7 @@ impl WhiskyApp {
             vec![
                 self.section("game-artwork-preview", d.custom_cover, vec![showcase], cx),
                 self.section("game-artwork-policy", m.artwork_cover_source, cover_policy_rows, cx),
-            ],
+            ], cx,
         )
     }
 
@@ -4129,7 +4129,7 @@ impl WhiskyApp {
             vec![
                 self.section("game-metadata-search", d.online_match_link, search_rows, cx),
                 self.section("game-metadata-sources", d.sources_character_preview, source_rows, cx),
-            ],
+            ], cx,
         )
     }
 
@@ -4501,7 +4501,7 @@ impl WhiskyApp {
             cx,
         ));
 
-        self.form("game-info-organize-scroll", sections)
+        self.form("game-info-organize-scroll", sections, cx)
     }
 
     pub(crate) fn preview_sheet(
@@ -4590,7 +4590,7 @@ impl WhiskyApp {
                                 )
                                 .into_any_element()],
                             cx,
-                        )],
+                        )], cx,
                     )
                 } else if finished {
                     let (title, content) = if error.is_some() {
@@ -4605,7 +4605,7 @@ impl WhiskyApp {
                             title,
                             vec![self.info(crate::i18n::s().common.details, content)],
                             cx,
-                        )],
+                        )], cx,
                     )
                 } else {
                     let location = self
@@ -4646,7 +4646,7 @@ impl WhiskyApp {
                                 self.info(crate::i18n::s().common.architecture, crate::i18n::s().common.bits64),
                             ],
                             cx,
-                        )],
+                        )], cx,
                     )
                 }
             }
@@ -4673,7 +4673,7 @@ impl WhiskyApp {
                         ),
                     ],
                     cx,
-                )],
+                )], cx,
             ),
             PreviewSheet::Graphics => self.form(
                 "graphics-scroll",
@@ -4694,7 +4694,7 @@ impl WhiskyApp {
                         self.choice("dxvk-hud", "DXVK HUD", &[crate::i18n::s().common.off, "FPS", crate::i18n::s().program_settings.hud_full], cx),
                     ],
                     cx,
-                )],
+                )], cx,
             ),
             PreviewSheet::Audio => {
                 let mut rows = vec![
@@ -4757,7 +4757,7 @@ impl WhiskyApp {
                 }
                 self.form(
                     "audio-wizard-scroll",
-                    vec![self.section("audio-check", crate::i18n::s().dialogs.check_audio_output, rows, cx)],
+                    vec![self.section("audio-check", crate::i18n::s().dialogs.check_audio_output, rows, cx)], cx,
                 )
             }
             PreviewSheet::Diagnostics => {
@@ -4888,7 +4888,7 @@ impl WhiskyApp {
                     rows.push(self.bounded_scroll_view(
                         "diagnostics-report",
                         &report_scroll,
-                        report_viewport,
+                        report_viewport, cx,
                     ));
                     rows.push(self.action(
                         "export",
@@ -4912,7 +4912,7 @@ impl WhiskyApp {
                         crate::i18n::s().dialogs.guided_diagnostics,
                         rows,
                         cx,
-                    )],
+                    )], cx,
                 )
             }
         };
@@ -5825,18 +5825,20 @@ impl WhiskyApp {
 
         let body = match self.about_tab {
             AboutTab::Overview => self.about_overview_tab(cx),
-            AboutTab::Acknowledgments => self.about_acknowledgments_tab(),
+            AboutTab::Acknowledgments => self.about_acknowledgments_tab(cx),
             AboutTab::License => self.about_document_tab(
                 "about-license-scroll",
                 crate::i18n::s().dialogs.about_license_header,
                 GPL_LICENSE_TEXT,
                 false,
+                cx,
             ),
             AboutTab::Notices => self.about_document_tab(
                 "about-notices-scroll",
                 crate::i18n::s().dialogs.about_notices_header,
                 THIRD_PARTY_NOTICES_TEXT,
                 true,
+                cx,
             ),
         };
 
@@ -6032,7 +6034,7 @@ impl WhiskyApp {
                         .border_color(rgba(crate::theme::card_border()))
                         .children(facts),
                 )
-                .child(legal_card),
+                .child(legal_card), cx,
         )
     }
 
@@ -7178,6 +7180,7 @@ impl WhiskyApp {
                 "launch-chooser-scroll",
                 &list_scroll,
                 list,
+                cx,
             ))
             .child(
                 div()
@@ -7330,7 +7333,7 @@ impl WhiskyApp {
                     crate::i18n::s().dialogs.tags_dialog_title,
                     vec![muted(crate::i18n::s().dialogs.game_not_found).into_any_element()],
                     cx,
-                )],
+                )], cx,
             );
         };
         let mut sections = Vec::new();
@@ -7422,7 +7425,7 @@ impl WhiskyApp {
             ));
         }
 
-        self.form("game-tags-scroll", sections)
+        self.form("game-tags-scroll", sections, cx)
     }
 
     fn manage_tags_sheet(&self, cx: &Context<Self>) -> AnyElement {
@@ -7437,7 +7440,7 @@ impl WhiskyApp {
                         self.info(crate::i18n::s().dialogs.no_custom_tags, crate::i18n::s().dialogs.no_custom_tags_desc),
                     ],
                     cx,
-                )],
+                )], cx,
             );
         }
         let mut rows: Vec<AnyElement> = Vec::new();
@@ -7530,7 +7533,7 @@ impl WhiskyApp {
         }
         self.form(
             "manage-tags-scroll",
-            vec![self.section("manage-tags-list", crate::i18n::s().dialogs.all_custom_tags_section, rows, cx)],
+            vec![self.section("manage-tags-list", crate::i18n::s().dialogs.all_custom_tags_section, rows, cx)], cx,
         )
     }
 }
@@ -7666,7 +7669,7 @@ fn about_ack_card(item: &AcknowledgmentItem) -> AnyElement {
 }
 
 impl WhiskyApp {
-    fn about_acknowledgments_tab(&self) -> AnyElement {
+    fn about_acknowledgments_tab(&self, cx: &App) -> AnyElement {
         self.flex_scroll(
             "about-ack-scroll",
             col()
@@ -7678,7 +7681,7 @@ impl WhiskyApp {
                     muted(crate::i18n::s().dialogs.about_ack_intro)
                         .typ(theme::TypeRole::LabelLarge),
                 )
-                .children(ACKNOWLEDGMENTS.iter().map(about_ack_card)),
+                .children(ACKNOWLEDGMENTS.iter().map(about_ack_card)), cx,
         )
     }
 
@@ -7688,6 +7691,7 @@ impl WhiskyApp {
         intro: &'static str,
         body: &'static str,
         markdown_headings: bool,
+        cx: &App,
     ) -> AnyElement {
         let paragraphs = body
             .split("\n\n")
@@ -7733,7 +7737,7 @@ impl WhiskyApp {
                         .border_1()
                         .border_color(rgba(crate::theme::card_border()))
                         .children(paragraphs),
-                ),
+                ), cx,
         )
     }
 }
