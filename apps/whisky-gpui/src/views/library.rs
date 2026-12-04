@@ -1123,7 +1123,7 @@ impl WhiskyApp {
                             .justify_between()
                             .px(px(theme::SPACE_XS))
                             .py(px(theme::SPACE_XS))
-                            .child(muted("Maltoria").typ(theme::TypeRole::LabelLarge))
+                            .child(brand_wordmark())
                             .child(
                                 row()
                                     .gap(px(theme::SPACE_SM))

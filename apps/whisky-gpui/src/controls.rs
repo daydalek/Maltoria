@@ -1,5 +1,6 @@
 //! Small shared widgets used by more than one surface.
 
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use gpui_kit::component::Icon;
@@ -1136,5 +1137,67 @@ pub(crate) fn segmented_item(
         segment
     } else {
         segment.interactive()
+    }
+}
+
+// MARK: - Maltoria brand mark
+
+/// Bundled 128×128 Maltoria app emblem (derived from the root `Maltoria-logo.png`).
+const BRAND_MARK_PNG: &[u8] = include_bytes!("../resources/AppIcon.appiconset/128R128x1.png");
+
+fn brand_mark_image() -> Option<Arc<RenderImage>> {
+    static IMAGE: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
+    IMAGE
+        .get_or_init(|| {
+            let mut rgba = image::load_from_memory(BRAND_MARK_PNG).ok()?.to_rgba8();
+            for pixel in rgba.pixels_mut() {
+                pixel.0.swap(0, 2);
+            }
+            Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
+        })
+        .clone()
+}
+
+/// Square Maltoria app emblem clipped to an M3 expressive rounded square.
+pub(crate) fn brand_mark(size: f32) -> Div {
+    let radius = (size * 0.24).clamp(theme::SPACE_XS, theme::RADIUS_MD);
+    let container = div()
+        .size(px(size))
+        .flex_shrink_0()
+        .rounded(px(radius))
+        .overflow_hidden()
+        .border_1()
+        .border_color(rgba(theme::card_border()));
+    match brand_mark_image() {
+        Some(image) => container.child(img(image).size_full().object_fit(ObjectFit::Cover)),
+        None => container.bg(rgb(theme::ACCENT)),
+    }
+}
+
+/// Compact Maltoria emblem paired with the app wordmark for chrome footers.
+pub(crate) fn brand_wordmark() -> Div {
+    row()
+        .items_center()
+        .gap(px(theme::SPACE_SM))
+        .child(brand_mark(20.))
+        .child(
+            div()
+                .typ(theme::TypeRole::LabelLarge)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(theme::subtext()))
+                .child("Maltoria"),
+        )
+}
+
+#[cfg(test)]
+mod brand_tests {
+    use super::brand_mark_image;
+
+    #[test]
+    fn brand_mark_decodes_bundled_icon() {
+        let image = brand_mark_image().expect("bundled Maltoria emblem must decode");
+        let size = image.size(0);
+        assert_eq!(size.width.0, 128);
+        assert_eq!(size.height.0, 128);
     }
 }

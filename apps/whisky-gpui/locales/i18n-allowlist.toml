@@ -33,6 +33,9 @@ reason = "bottle-config wire schema title mirrored into the bridge payload; UI r
 [hardcoded."config.rs::音频"]
 reason = "bottle-config wire schema title mirrored into the bridge payload; UI renders maps.config_section"
 
+[hardcoded."controls.rs::Maltoria"]
+reason = "product name"
+
 [hardcoded."main.rs::Maltoria"]
 reason = "product name"
 

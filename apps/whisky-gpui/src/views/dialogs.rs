@@ -6011,16 +6011,22 @@ impl WhiskyApp {
                 .py(px(theme::SPACE_3XL))
                 .gap(px(theme::SPACE_2XL))
                 .child(
-                    col()
-                        .gap(px(theme::SPACE_XS))
+                    row()
+                        .items_center()
+                        .gap(px(theme::SPACE_2XL))
+                        .child(brand_mark(48.))
                         .child(
-                            div()
-                                .typ(theme::TypeRole::DisplaySmall)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(crate::theme::text()))
-                                .child(name),
-                        )
-                        .child(muted(subtitle)),
+                            col()
+                                .gap(px(theme::SPACE_XS))
+                                .child(
+                                    div()
+                                        .typ(theme::TypeRole::DisplaySmall)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(crate::theme::text()))
+                                        .child(name),
+                                )
+                                .child(muted(subtitle)),
+                        ),
                 )
                 .child(
                     col()
