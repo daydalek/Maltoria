@@ -208,62 +208,14 @@ fn sidebar_row(
     count: usize,
     selected: bool,
 ) -> Stateful<Div> {
-    let icon_color = sidebar_symbol_color(symbol);
-    row()
-        .id(id)
-        .h(px(36.))
-        .px(px(theme::SPACE_2XL))
-        .gap(px(theme::SPACE_LG))
-        .rounded_full()
-        .bg(if selected {
-            rgba(accent_subtle_bg())
-        } else {
-            rgba(0x00000000)
-        })
-        .border_1()
-        .border_color(if selected {
-            rgba(accent_subtle_border())
-        } else {
-            rgba(0x00000000)
-        })
-        .cursor_pointer()
-        .hover(|s| {
-            s.bg(rgba(if selected {
-                accent_subtle_hover()
-            } else {
-                hover()
-            }))
-        })
-        .child(icon(symbol, theme::ICON_LG).text_color(rgb(icon_color)))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .typ(theme::TypeRole::BodyLarge)
-                .font_weight(if selected {
-                    FontWeight::BOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(rgb(if selected { text() } else { subtext() }))
-                .child(label.to_owned()),
-        )
-        .child(
-            div()
-                .px(px(theme::SPACE_MD))
-                .py(px(theme::SPACE_XXS))
-                .rounded_full()
-                .bg(rgba(if selected { badge_bg() } else { 0x00000000 }))
-                .typ(theme::TypeRole::LabelLarge)
-                .font_weight(if selected {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(rgb(if selected { accent_fg() } else { muted_color() }))
-                .child(count.to_string()),
-        )
+    nav_row(
+        id,
+        label.to_owned(),
+        symbol,
+        sidebar_symbol_color(symbol),
+        Some(count),
+        selected,
+    )
 }
 
 /// One Material 3 Navigation Rail pill indicator, mirroring a `sidebar_row` icon.

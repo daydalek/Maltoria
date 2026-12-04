@@ -732,6 +732,87 @@ pub(crate) fn tag_chip(
     chip.into_any_element()
 }
 
+// MARK: - Material Design 3 navigation
+
+/// One Material 3 Navigation Drawer pill row.
+///
+/// The active item gets a full-pill tonal indicator with an accent border; every
+/// row carries the M3 hover and pressed state layers. `count` renders the
+/// trailing badge when present.
+pub(crate) fn nav_row(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    symbol: &str,
+    icon_color: u32,
+    count: Option<usize>,
+    selected: bool,
+) -> Stateful<Div> {
+    row()
+        .id(id)
+        .h(px(36.))
+        .px(px(theme::SPACE_2XL))
+        .gap(px(theme::SPACE_LG))
+        .rounded_full()
+        .bg(if selected {
+            rgba(theme::accent_subtle_bg())
+        } else {
+            rgba(0x00000000)
+        })
+        .border_1()
+        .border_color(if selected {
+            rgba(theme::accent_subtle_border())
+        } else {
+            rgba(0x00000000)
+        })
+        .cursor_pointer()
+        .when(selected, |d| d.interactive_accent())
+        .when(!selected, |d| d.interactive())
+        .child(icon(symbol, theme::ICON_LG).text_color(rgb(icon_color)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .typ(theme::TypeRole::BodyLarge)
+                .font_weight(if selected {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(rgb(if selected {
+                    theme::text()
+                } else {
+                    theme::subtext()
+                }))
+                .child(label.into()),
+        )
+        .when_some(count, |d, count| {
+            d.child(
+                div()
+                    .px(px(theme::SPACE_MD))
+                    .py(px(theme::SPACE_XXS))
+                    .rounded_full()
+                    .bg(rgba(if selected {
+                        theme::badge_bg()
+                    } else {
+                        0x00000000
+                    }))
+                    .typ(theme::TypeRole::LabelLarge)
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(rgb(if selected {
+                        theme::accent_fg()
+                    } else {
+                        theme::muted_color()
+                    }))
+                    .child(count.to_string()),
+            )
+        })
+}
+
 // MARK: - Material Design 3 dialog
 
 /// M3 dialog header height. One value for every dialog, so a header never

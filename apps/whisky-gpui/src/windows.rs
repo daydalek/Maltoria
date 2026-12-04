@@ -6,11 +6,11 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::Sizable;
 use gpui_kit::{prelude::*, *};
 
-use crate::controls::{col, gradient, icon, row};
+use crate::controls::{col, gradient, icon, nav_row, row};
 use crate::platform;
 use crate::state::{DetachedWindow, SettingsSection, WhiskyApp};
 use crate::theme::{
-    self, ACCENT, AppearanceMode, NOTICE_MS, divider, hover, muted_color, selected_bg,
+    self, ACCENT, AppearanceMode, NOTICE_MS, divider, muted_color,
     sidebar_gradient, text, toast_bg, toast_border, toolbar_bg,
 };
 use crate::{
@@ -387,51 +387,19 @@ impl Render for SettingsWindow {
                 .into_iter()
                 .map(|section| {
                     let selected = section == active_section;
-                    let badge_text = (section == SettingsSection::Translation && provider_count > 0)
-                        .then(|| provider_count.to_string());
-                    row()
-                        .id(format!("settings-nav:{}", section.id()))
-                        .h(px(32.))
-                        .px(px(theme::SPACE_LG))
-                        .gap(px(theme::SPACE_LG))
-                        .rounded(px(theme::RADIUS_SM))
-                        .cursor_pointer()
-                        .bg(rgba(if selected { selected_bg() } else { 0x00000000 }))
-                        .hover(|s| if selected { s } else { s.bg(rgba(hover())) })
-                        .on_click(app_cx.listener(move |this, _, window, cx| {
-                            this.open_settings_section(section, Some(window), cx);
-                        }))
-                        .child(icon(section.icon(), 14.).text_color(rgb(if selected {
-                            ACCENT
-                        } else {
-                            muted_color()
-                        })))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .typ(theme::TypeRole::BodyLarge)
-                                .font_weight(if selected {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(rgb(text()))
-                                .child(section.label()),
-                        )
-                        .when_some(badge_text, |d, count| {
-                            d.child(
-                                div()
-                                    .px(px(theme::SPACE_SM))
-                                    .py(px(theme::SPACE_XXS))
-                                    .rounded_full()
-                                    .bg(rgba(theme::badge_bg()))
-                                    .typ(theme::TypeRole::LabelMedium)
-                                    .text_color(rgb(if selected { ACCENT } else { muted_color() }))
-                                    .child(count),
-                            )
-                        })
+                    let badge_count = (section == SettingsSection::Translation && provider_count > 0)
+                        .then_some(provider_count);
+                    nav_row(
+                        format!("settings-nav:{}", section.id()),
+                        section.label(),
+                        section.icon(),
+                        if selected { ACCENT } else { muted_color() },
+                        badge_count,
+                        selected,
+                    )
+                    .on_click(app_cx.listener(move |this, _, window, cx| {
+                        this.open_settings_section(section, Some(window), cx);
+                    }))
                         .into_any_element()
                 })
                 .collect();
