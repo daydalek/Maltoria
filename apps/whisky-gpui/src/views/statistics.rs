@@ -377,8 +377,8 @@ impl WhiskyApp {
 
         // Middle Right: 7-Day Activity Bar Chart & Streak Bento Card
         let max_bar_s = peak_7d.max(1.);
-        let (intel_a, intel_b) = theme::energy_intelligence_gradient();
-        let (malt_a, malt_b) = theme::energy_malt_gradient();
+        let intel_stops = theme::energy_intelligence_gradient();
+        let malt_stops = theme::energy_malt_gradient();
         let trend_bars = row()
             .w_full()
             .justify_between()
@@ -401,10 +401,10 @@ impl WhiskyApp {
                     .get(weekday_idx)
                     .copied()
                     .unwrap_or("");
-                let bar_fill = if is_selected {
-                    energy_gradient(0., malt_a, malt_b)
+                let bar_stops = if is_selected {
+                    &malt_stops
                 } else {
-                    energy_gradient(0., intel_a, intel_b)
+                    &intel_stops
                 };
                 Button::new(SharedString::from(format!("trend-day-{date}")))
                     .ghost()
@@ -444,10 +444,12 @@ impl WhiskyApp {
                                     .when(bar_h > 0., |d| {
                                         d.child(
                                             div()
+                                                .relative()
                                                 .w_full()
                                                 .h(px(bar_h))
                                                 .rounded_full()
-                                                .bg(bar_fill),
+                                                .overflow_hidden()
+                                                .child(energy_gradient_fill(0., bar_stops)),
                                         )
                                     }),
                             )

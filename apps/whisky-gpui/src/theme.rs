@@ -8,6 +8,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
+use gpui_kit::base::motion::Easing;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{App, Window, WindowAppearance};
 use serde::{Deserialize, Serialize};
@@ -32,8 +33,121 @@ pub(crate) const RADIUS_XS: f32 = 8.;
 pub(crate) const RADIUS_SM: f32 = 12.;
 pub(crate) const RADIUS_MD: f32 = 16.;
 pub(crate) const RADIUS_LG: f32 = 24.;
-#[allow(dead_code)]
 pub(crate) const RADIUS_XL: f32 = 28.;
+
+// MARK: - Material Design 3 Spacing Scale
+//
+// Every layout gap and padding in the app resolves to one of these steps.
+// The scale is deliberately 2dp-granular at the low end (where dense desktop
+// rows live) and 4dp-granular above 12dp, so no surface has to reach for an
+// off-scale literal.
+
+/// Hairline separation between a glyph and its label.
+pub(crate) const SPACE_XXS: f32 = 2.;
+/// Tight inner gap inside a chip or badge.
+pub(crate) const SPACE_XS: f32 = 4.;
+/// Compact row gap.
+pub(crate) const SPACE_SM: f32 = 6.;
+/// Default gap between sibling controls.
+pub(crate) const SPACE_MD: f32 = 8.;
+/// Dense container padding.
+pub(crate) const SPACE_LG: f32 = 10.;
+/// Standard component padding.
+pub(crate) const SPACE_XL: f32 = 12.;
+/// Card padding.
+pub(crate) const SPACE_2XL: f32 = 16.;
+/// Section padding.
+pub(crate) const SPACE_3XL: f32 = 20.;
+/// Gap between sections.
+pub(crate) const SPACE_4XL: f32 = 24.;
+/// Page gutter.
+pub(crate) const SPACE_5XL: f32 = 32.;
+
+// MARK: - Material Design 3 Type Scale
+//
+// Roles rather than raw sizes: a role fixes size, weight and leading together
+// so hierarchy stays coherent when a surface is retuned. Weights are exposed
+// separately because most call sites already choose a weight for state
+// (selected vs. unselected) and must keep that choice.
+
+/// Material Design 3 type role. `Display*` is reserved for hero moments,
+/// `Headline*` for page and dialog titles, `Title*` for section headers,
+/// `Body*` for prose, and `Label*` for chips, badges and captions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TypeRole {
+    DisplayLarge,
+    DisplayMedium,
+    DisplaySmall,
+    HeadlineLarge,
+    HeadlineMedium,
+    HeadlineSmall,
+    TitleLarge,
+    TitleMedium,
+    TitleSmall,
+    BodyLarge,
+    BodyMedium,
+    BodySmall,
+    LabelLarge,
+    LabelMedium,
+    LabelSmall,
+}
+
+/// Font size in px for a type role.
+pub(crate) const fn type_size(role: TypeRole) -> f32 {
+    match role {
+        TypeRole::DisplayLarge => 28.,
+        TypeRole::DisplayMedium => 24.,
+        TypeRole::DisplaySmall => 22.,
+        TypeRole::HeadlineLarge => 19.,
+        TypeRole::HeadlineMedium => 17.,
+        TypeRole::HeadlineSmall => 16.,
+        TypeRole::TitleLarge => 15.,
+        TypeRole::TitleMedium => 14.,
+        TypeRole::TitleSmall => 13.,
+        TypeRole::BodyLarge => 13.,
+        TypeRole::BodyMedium => 12.,
+        TypeRole::BodySmall => 11.,
+        TypeRole::LabelLarge => 11.,
+        TypeRole::LabelMedium => 10.,
+        TypeRole::LabelSmall => 10.,
+    }
+}
+
+/// Relative line height for a type role. Only applied through
+/// [`crate::controls::typ_leading`], never implicitly, because single-line
+/// chips and badges must keep their content-driven height.
+pub(crate) const fn type_leading(role: TypeRole) -> f32 {
+    match role {
+        TypeRole::DisplayLarge | TypeRole::DisplayMedium => 1.15,
+        TypeRole::DisplaySmall => 1.2,
+        TypeRole::HeadlineLarge | TypeRole::HeadlineMedium => 1.25,
+        TypeRole::HeadlineSmall => 1.3,
+        TypeRole::TitleLarge => 1.35,
+        TypeRole::TitleMedium | TypeRole::TitleSmall => 1.4,
+        TypeRole::BodyLarge => 1.5,
+        TypeRole::BodyMedium => 1.5,
+        TypeRole::BodySmall => 1.45,
+        TypeRole::LabelLarge | TypeRole::LabelMedium => 1.35,
+        TypeRole::LabelSmall => 1.3,
+    }
+}
+
+// MARK: - Material Design 3 Icon Size Scale
+
+/// Inline glyph inside a chip or badge.
+pub(crate) const ICON_XS: f32 = 10.;
+/// Secondary action glyph.
+pub(crate) const ICON_SM: f32 = 12.;
+/// Default glyph for buttons and list rows.
+pub(crate) const ICON_MD: f32 = 14.;
+/// Navigation and toolbar glyph.
+pub(crate) const ICON_LG: f32 = 16.;
+/// Emphasized glyph.
+pub(crate) const ICON_XL: f32 = 20.;
+/// Empty-state and dialog-header glyph.
+pub(crate) const ICON_2XL: f32 = 24.;
+/// Hero glyph.
+pub(crate) const ICON_3XL: f32 = 32.;
 
 // Surfaces for the status pill and its dialog (M3 dark `surfaceContainer`).
 pub(crate) const HOVER: u32 = 0xffffff12;
@@ -41,16 +155,79 @@ pub(crate) const SURFACE: u32 = 0x1f1d26;
 pub(crate) const SURFACE_BORDER: u32 = 0xffffff1c;
 pub(crate) const OVERLAY: u32 = 0x0a090e99;
 
-// Animation durations (aligned with M3 Emphasized / Standard motion).
-pub(crate) const HOVER_MS: u64 = 180;
+// MARK: - Material Design 3 Motion Tokens
+
+// M3 duration tokens (the `short`/`medium`/`long` families), named by the
+// token rather than the millisecond count so retuning stays in one place.
+pub(crate) const DURATION_SHORT_2: u64 = 100;
+pub(crate) const DURATION_SHORT_3: u64 = 150;
+pub(crate) const DURATION_SHORT_4: u64 = 200;
+pub(crate) const DURATION_MEDIUM_1: u64 = 250;
+pub(crate) const DURATION_MEDIUM_2: u64 = 300;
+pub(crate) const DURATION_MEDIUM_3: u64 = 350;
+pub(crate) const DURATION_MEDIUM_4: u64 = 400;
+pub(crate) const DURATION_LONG_1: u64 = 450;
+pub(crate) const DURATION_LONG_2: u64 = 500;
+
+/// Hover and other micro state changes.
+pub(crate) const HOVER_MS: u64 = DURATION_SHORT_4;
 /// Card-focus transitions on the staggered timeline: opacity, node, connector.
-pub(crate) const FOCUS_MS: u64 = 220;
-pub(crate) const BACKDROP_MS: u64 = 420;
-pub(crate) const DETAIL_MS: u64 = 240;
-pub(crate) const NOTICE_MS: u64 = 180;
-pub(crate) const SIDEBAR_MS: u64 = 320;
-pub(crate) const SPRING_MS: u64 = 350;
-pub(crate) const LIVELY_SPRING_MS: u64 = 460;
+pub(crate) const FOCUS_MS: u64 = DURATION_MEDIUM_1;
+/// Ambient backdrop crossfade.
+pub(crate) const BACKDROP_MS: u64 = DURATION_LONG_1;
+/// Detail panel presence.
+pub(crate) const DETAIL_MS: u64 = DURATION_MEDIUM_1;
+/// Toast presence.
+pub(crate) const NOTICE_MS: u64 = DURATION_SHORT_4;
+/// Sidebar width spring.
+pub(crate) const SIDEBAR_MS: u64 = DURATION_MEDIUM_3;
+/// Default spatial spring response.
+pub(crate) const SPRING_MS: u64 = DURATION_MEDIUM_3;
+/// Spatial spring response when "lively" motion is enabled.
+pub(crate) const LIVELY_SPRING_MS: u64 = DURATION_LONG_2;
+
+/// M3 `emphasized` — the default curve for on-screen movement and state
+/// changes: a fast start that settles gently.
+pub(crate) fn easing_emphasized() -> Easing {
+    bezier(0.2, 0.0, 0.0, 1.0)
+}
+
+/// M3 `emphasizedDecelerate` — elements entering the screen.
+pub(crate) fn easing_emphasized_decelerate() -> Easing {
+    bezier(0.05, 0.7, 0.1, 1.0)
+}
+
+/// M3 `emphasizedAccelerate` — elements leaving the screen.
+pub(crate) fn easing_emphasized_accelerate() -> Easing {
+    bezier(0.3, 0.0, 0.8, 0.15)
+}
+
+/// M3 `standard` — small, utility-scale changes that must not draw attention.
+pub(crate) fn easing_standard() -> Easing {
+    bezier(0.2, 0.0, 0.0, 1.0)
+}
+
+/// M3 `standardDecelerate` — small elements entering.
+pub(crate) fn easing_standard_decelerate() -> Easing {
+    bezier(0.0, 0.0, 0.0, 1.0)
+}
+
+/// M3 `standardAccelerate` — small elements leaving.
+pub(crate) fn easing_standard_accelerate() -> Easing {
+    bezier(0.3, 0.0, 1.0, 1.0)
+}
+
+/// M3 `linear` — continuous, non-spatial progress such as a spinner sweep.
+pub(crate) fn easing_linear() -> Easing {
+    Easing::Linear
+}
+
+fn bezier(x1: f32, y1: f32, x2: f32, y2: f32) -> Easing {
+    // The M3 control points above are all in range, so construction cannot
+    // fail; fall back to the CSS default rather than panicking if that ever
+    // changes.
+    Easing::cubic_bezier(x1, y1, x2, y2).unwrap_or(Easing::Ease)
+}
 
 static DARK_MODE: AtomicBool = AtomicBool::new(true);
 /// `0` = uninitialized, `1` = Light, `2` = Dark.
@@ -255,7 +432,6 @@ pub(crate) fn surface() -> u32 {
 }
 
 /// M3 `surfaceContainerLowest` — deepest recessed container.
-#[allow(dead_code)]
 pub(crate) fn surface_container_lowest() -> u32 {
     if is_dark() { 0x131218 } else { 0xf9f7f2 }
 }
@@ -266,21 +442,37 @@ pub(crate) fn surface_container_low() -> u32 {
 }
 
 /// M3 `surfaceContainer` — default elevated panel surface.
-#[allow(dead_code)]
 pub(crate) fn surface_container() -> u32 {
     if is_dark() { 0x22202c } else { 0xe8e3d8 }
 }
 
 /// M3 `surfaceContainerHigh` — interactive chips, cards on hover, dialogs.
-#[allow(dead_code)]
 pub(crate) fn surface_container_high() -> u32 {
     if is_dark() { 0x2b2837 } else { 0xe1dbd0 }
 }
 
 /// M3 `surfaceContainerHighest` — prominent switches, active pills, snackbars.
-#[allow(dead_code)]
 pub(crate) fn surface_container_highest() -> u32 {
     if is_dark() { 0x353244 } else { 0xd8d1c4 }
+}
+
+// MARK: - Material Design 3 Elevation
+//
+// M3 expresses elevation primarily as a tonal surface shift rather than a
+// drop shadow; shadows are a secondary cue reserved for surfaces that float
+// above content (dialogs, menus, toasts). Components ask for a level and let
+// this mapping pick the tone.
+
+/// The tonal container that carries M3 elevation `level` (0 = base surface,
+/// 5 = highest). Levels above 3 saturate at `surfaceContainerHighest`.
+pub(crate) fn elevation_surface(level: u8) -> u32 {
+    match level {
+        0 => bg(),
+        1 => surface_container_low(),
+        2 => surface_container(),
+        3 => surface_container_high(),
+        _ => surface_container_highest(),
+    }
 }
 
 pub(crate) fn surface_border() -> u32 {
@@ -309,6 +501,30 @@ pub(crate) fn hover() -> u32 {
 
 pub(crate) fn hover_strong() -> u32 {
     if is_dark() { 0xffffff1a } else { 0x00000012 }
+}
+
+/// Pressed (active) state layer. M3 stacks a stronger state layer on top of
+/// the hover layer, so a press reads as a distinct step rather than a repeat
+/// of hover.
+pub(crate) fn pressed() -> u32 {
+    if is_dark() { 0xffffff2e } else { 0x00000022 }
+}
+
+/// Pressed state layer for an already-selected surface.
+pub(crate) fn pressed_selected() -> u32 {
+    if is_dark() { 0xff891b47 } else { 0xff891b38 }
+}
+
+/// Focus-visible ring. Kept separate from `accent_fg` so keyboard focus can
+/// stay legible against an accent-filled selected surface.
+pub(crate) fn focus_ring() -> u32 {
+    if is_dark() { 0xffb066 } else { 0xc25a00 }
+}
+
+/// Translucent focus halo drawn outside the ring so focus never reads as a
+/// border change on the component itself.
+pub(crate) fn focus_halo() -> u32 {
+    if is_dark() { 0xff891b3d } else { 0xe0740e33 }
 }
 
 pub(crate) fn selected_bg() -> u32 {
@@ -447,21 +663,35 @@ pub(crate) fn energy_surface_border() -> u32 {
     if is_dark() { 0xb490ff66 } else { 0x7c3aed4d }
 }
 
-/// Hue-shifted intelligence gradient stops (violet -> electric cyan) for `linear_gradient`.
-pub(crate) fn energy_intelligence_gradient() -> (u32, u32) {
+/// One gradient colour stop: an `0xRRGGBBAA` value and its position in `0..=1`.
+pub(crate) type Stop = (u32, f32);
+
+/// Hue-shifted intelligence gradient (violet -> electric blue -> electric cyan).
+///
+/// The middle stop is hand-picked rather than interpolated. A straight
+/// violet-to-cyan blend passes through a flat periwinkle that reads as a
+/// washed-out midpoint; the electric-blue stop keeps the transition saturated
+/// and lets the hue drift toward cyan the way blue light does as luminance
+/// rises.
+pub(crate) fn energy_intelligence_gradient() -> [Stop; 3] {
     if is_dark() {
-        (0x9b6bffff, 0x38bdf8ff)
+        [(0x9b6bffff, 0.), (0x6f8bffff, 0.5), (0x38bdf8ff, 1.)]
     } else {
-        (0x7c3aedff, 0x0ea5e9ff)
+        [(0x7c3aedff, 0.), (0x5b6cf0ff, 0.5), (0x0ea5e9ff, 1.)]
     }
 }
 
-/// Hue-shifted Maltoria spark gradient stops (electric violet -> luminous malt coral/amber).
-pub(crate) fn energy_malt_gradient() -> (u32, u32) {
+/// Hue-shifted Maltoria spark gradient (electric violet -> coral-pink -> malt amber).
+///
+/// The middle stop is the "1 + 1 = 3" intersection hue: where violet energy
+/// and warm malt light overlap, coral-pink blooms. Interpolating violet
+/// straight to amber instead passes through a dusty rose (`0xd98c8d`) that
+/// loses the luminosity the identity depends on.
+pub(crate) fn energy_malt_gradient() -> [Stop; 3] {
     if is_dark() {
-        (0xb490ffff, 0xff891bff)
+        [(0xb490ffff, 0.), (0xff7597ff, 0.5), (0xff891bff, 1.)]
     } else {
-        (0x7c3aedff, 0xe8770fff)
+        [(0x7c3aedff, 0.), (0xe11d48ff, 0.5), (0xe8770fff, 1.)]
     }
 }
 

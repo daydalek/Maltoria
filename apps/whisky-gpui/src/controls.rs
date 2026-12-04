@@ -183,7 +183,7 @@ pub(crate) fn icon(name: &str, size: f32) -> Icon {
 }
 pub(crate) fn muted(text: impl Into<SharedString>) -> Div {
     div()
-        .text_size(px(12.))
+        .text_size(px(theme::type_size(theme::TypeRole::BodyMedium)))
         .text_color(rgb(theme::muted_color()))
         .child(text.into())
 }
@@ -195,13 +195,98 @@ pub(crate) fn gradient(top: u32, bottom: u32) -> Background {
     )
 }
 
-/// Hue-shifted linear gradient used by AI Energy surfaces and ribbons.
+/// Two-stop linear gradient.
+///
+/// Prefer [`energy_gradient_fill`] for the hue-shifted Energy gradients: GPUI's
+/// `Background` carries exactly two colour stops, so a hand-picked middle hue
+/// cannot be expressed here. This helper remains for fades between a surface
+/// and transparency.
 pub(crate) fn energy_gradient(angle_deg: f32, start: u32, end: u32) -> Background {
     linear_gradient(
         angle_deg,
         linear_color_stop(rgba(start), 0.),
         linear_color_stop(rgba(end), 1.),
     )
+}
+
+/// Three-stop hue-shifted gradient, rendered as an absolutely positioned fill
+/// for the caller's `relative()` container.
+///
+/// The gradient is split at its middle stop into two adjacent halves, each a
+/// two-stop gradient — piecewise linear, so the result is identical to a true
+/// three-stop gradient. The container is painted with the middle colour so a
+/// sub-pixel seam between the halves can never show through.
+///
+/// `angle_deg` must be `0`, `90` or `180`; any other angle falls back to a
+/// straight two-stop blend of the endpoints.
+pub(crate) fn energy_gradient_fill(angle_deg: f32, stops: &[theme::Stop; 3]) -> Div {
+    let [(first, _), (middle, _), (last, _)] = *stops;
+    if !matches!(angle_deg as i32, 0 | 90 | 180) {
+        return div()
+            .absolute()
+            .size_full()
+            .bg(energy_gradient(angle_deg, first, last));
+    }
+    let left = linear_gradient(
+        angle_deg,
+        linear_color_stop(rgba(first), 0.),
+        linear_color_stop(rgba(middle), 1.),
+    );
+    let right = linear_gradient(
+        angle_deg,
+        linear_color_stop(rgba(middle), 0.),
+        linear_color_stop(rgba(last), 1.),
+    );
+    // `0` runs bottom-to-top, so the first stop belongs in the lower half.
+    let (head, tail) = if angle_deg as i32 == 0 {
+        (right, left)
+    } else {
+        (left, right)
+    };
+    let mut fill = div().absolute().size_full().bg(rgba(middle));
+    fill = if angle_deg as i32 == 90 {
+        fill.flex()
+            .child(div().flex_1().h_full().bg(head))
+            .child(div().flex_1().h_full().bg(tail))
+    } else {
+        fill.flex()
+            .flex_col()
+            .child(div().flex_1().w_full().bg(head))
+            .child(div().flex_1().w_full().bg(tail))
+    };
+    fill
+}
+
+// MARK: - Material Design 3 type scale
+
+/// Applies a Material Design 3 type role to any text-bearing element.
+///
+/// Size only: weight stays with the call site, because most surfaces choose a
+/// weight to express state (selected vs. unselected) rather than role. Use
+/// [`TypeExt::typ_leading`] for multi-line prose, which is the only place a
+/// role's line height should change layout.
+pub(crate) trait TypeExt: Sized + Styled {
+    fn typ(self, role: theme::TypeRole) -> Self;
+
+    /// Applies the role's size and line height. Reserve this for wrapping
+    /// text; single-line chips and badges must keep their content-driven
+    /// height.
+    fn typ_leading(self, role: theme::TypeRole) -> Self {
+        self.typ(role)
+            .line_height(relative(theme::type_leading(role)))
+    }
+}
+
+impl TypeExt for Div {
+    fn typ(self, role: theme::TypeRole) -> Self {
+        self.text_size(px(theme::type_size(role)))
+    }
+}
+
+impl TypeExt for Stateful<Div> {
+    fn typ(self, role: theme::TypeRole) -> Self {
+        self.text_size(px(theme::type_size(role)))
+    }
 }
 
 /// Four-stage conversational cadence for AI-assisted surfaces (Google AI Era
@@ -218,16 +303,18 @@ pub(crate) enum EnergyState {
 /// Luminous hue-shifted accent ribbon placed at the top edge of AI surfaces
 /// while active, receding cleanly when idle so content stays primary.
 pub(crate) fn energy_ribbon(height: f32, intelligence_spectrum: bool) -> Div {
-    let (start, end) = if intelligence_spectrum {
+    let stops = if intelligence_spectrum {
         theme::energy_intelligence_gradient()
     } else {
         theme::energy_malt_gradient()
     };
     div()
+        .relative()
         .w_full()
         .h(px(height))
         .rounded_full()
-        .bg(energy_gradient(90., start, end))
+        .overflow_hidden()
+        .child(energy_gradient_fill(90., &stops))
 }
 
 /// Material 3 capsule conveying the current AI Energy cadence state.

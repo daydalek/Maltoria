@@ -7,7 +7,9 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::{prelude::*, *};
 
-use crate::controls::{col, energy_banner, energy_gradient, energy_ribbon, icon, muted, row};
+use crate::controls::{
+    col, energy_banner, energy_gradient_fill, energy_ribbon, icon, muted, row,
+};
 use crate::preferences;
 use crate::state::{SettingsSection, WhiskyApp};
 use crate::theme::*;
@@ -182,8 +184,7 @@ impl WhiskyApp {
                     .rounded_full()
                     .bg(rgba(slider_track_bg())),
             )
-            .child({
-                let (g0, g1) = energy_malt_gradient();
+            .child(
                 div()
                     .absolute()
                     .left(px(0.))
@@ -191,8 +192,12 @@ impl WhiskyApp {
                     .h(px(5.))
                     .w(px(BLUR_SLIDER_WIDTH * fraction))
                     .rounded_full()
-                    .bg(energy_gradient(90., g0, g1))
-            })
+                    .overflow_hidden()
+                    .child(energy_gradient_fill(
+                        90.,
+                        &energy_malt_gradient(),
+                    ))
+            )
             .children(ticks)
             .child(
                 div()

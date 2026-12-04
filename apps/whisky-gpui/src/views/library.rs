@@ -1582,8 +1582,7 @@ impl WhiskyApp {
                             .rounded_full()
                             .bg(rgba(slider_track_bg())),
                     )
-                    .child({
-                        let (g0, g1) = energy_malt_gradient();
+                    .child(
                         div()
                             .absolute()
                             .left(px(0.))
@@ -1591,8 +1590,9 @@ impl WhiskyApp {
                             .h(px(5.))
                             .w(px(COVER_SLIDER_WIDTH * fraction))
                             .rounded_full()
-                            .bg(energy_gradient(90., g0, g1))
-                    })
+                            .overflow_hidden()
+                            .child(energy_gradient_fill(90., &energy_malt_gradient()))
+                    )
                     .children(ticks)
                     .child(
                         div()
