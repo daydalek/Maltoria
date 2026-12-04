@@ -2,7 +2,7 @@
 
 use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{prelude::*, *};
@@ -79,7 +79,7 @@ pub(crate) fn track_key_focus(
         .read(cx)
         .clone();
     el.track_focus(&focus_handle)
-        .focus(move |s| s.border_2().border_color(rgb(ring_color)))
+        .focus_visible(move |s| focus_ring_style(s, ring_color))
 }
 
 /// Wraps any `Stateful<Div>` with a persisted `FocusHandle`, Tab order, and an
@@ -101,7 +101,7 @@ impl FocusableControl {
             inner,
             tab_index: 0,
             tab_stop: true,
-            ring_color: theme::ACCENT,
+            ring_color: theme::focus_ring(),
             auto_focus_key: None,
         }
     }
@@ -155,7 +155,7 @@ impl RenderOnce for FocusableControl {
         let ring_color = self.ring_color;
         self.inner
             .track_focus(&focus_handle)
-            .focus(move |s| s.border_2().border_color(rgb(ring_color)))
+            .focus_visible(move |s| focus_ring_style(s, ring_color))
     }
 }
 
@@ -175,6 +175,56 @@ pub(crate) fn row() -> Div {
 pub(crate) fn col() -> Div {
     div().flex().flex_col()
 }
+
+// MARK: - Material Design 3 interaction state layers
+
+/// Material 3 state layers for a clickable surface.
+///
+/// M3 stacks a stronger state layer for press on top of hover, so a press
+/// reads as a distinct step rather than a repeat of hover. Focus is handled
+/// separately by [`FocusableControl`], which only paints a ring for keyboard
+/// navigation.
+pub(crate) trait InteractiveExt: Sized {
+    /// Hover and pressed layers for an unselected surface.
+    fn interactive(self) -> Self;
+    /// Hover and pressed layers for a surface that is already selected.
+    fn interactive_selected(self) -> Self;
+    /// Hover and pressed layers for a surface tinted with an accent hue.
+    fn interactive_accent(self) -> Self;
+}
+
+impl InteractiveExt for Stateful<Div> {
+    fn interactive(self) -> Self {
+        self.hover(|s| s.bg(rgba(theme::hover())))
+            .active(|s| s.bg(rgba(theme::pressed())))
+    }
+
+    fn interactive_selected(self) -> Self {
+        self.hover(|s| s.bg(rgba(theme::hover_strong())))
+            .active(|s| s.bg(rgba(theme::pressed())))
+    }
+
+    fn interactive_accent(self) -> Self {
+        self.hover(|s| s.bg(rgba(theme::accent_subtle_hover())))
+            .active(|s| s.bg(rgba(theme::pressed_selected())))
+    }
+}
+
+/// The M3 focus-visible ring: a 2dp ring in the focus hue plus a translucent
+/// halo spread outside it, so focus never reads as a border change on the
+/// component itself.
+fn focus_ring_style(s: StyleRefinement, ring: u32) -> StyleRefinement {
+    s.border_2()
+        .border_color(rgb(ring))
+        .shadow(vec![gpui_kit::base::box_shadow(
+            px(0.),
+            px(0.),
+            px(0.),
+            px(3.),
+            rgba(theme::focus_halo()).into(),
+        )])
+}
+
 pub(crate) fn icon(name: &str, size: f32) -> Icon {
     Icon::default()
         .path(format!("icons/{name}.svg"))
@@ -618,4 +668,231 @@ pub(crate) fn tag_chip(
         })
         .key_focus(id);
     chip.into_any_element()
+}
+
+// MARK: - Material Design 3 dialog
+
+/// M3 dialog header height. One value for every dialog, so a header never
+/// drifts between surfaces.
+pub(crate) const DIALOG_HEADER_HEIGHT: f32 = 48.;
+
+/// The shared modal shell: scrim, optional click-to-dismiss layer, and a
+/// centred card on `surfaceContainerLow` at the extra-large radius.
+///
+/// Every dialog in the app goes through this, so the scrim, card elevation and
+/// corner radius cannot drift apart. `decorate` receives the card so a dialog
+/// can add its own key handling or extra styling before its content is added.
+pub(crate) fn dialog_frame(
+    card_id: impl Into<ElementId>,
+    dismiss_id: impl Into<ElementId>,
+    card_size: (f32, f32),
+    viewport: (f32, f32),
+    on_dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    decorate: impl FnOnce(Stateful<Div>) -> Stateful<Div>,
+) -> Div {
+    dialog_shell(
+        card_id,
+        card_size,
+        viewport,
+        Some((dismiss_id.into(), Box::new(on_dismiss))),
+        decorate,
+    )
+}
+
+/// A modal that cannot be dismissed by clicking the scrim, because it is
+/// waiting on a decision the user has to make explicitly.
+pub(crate) fn dialog_frame_pinned(
+    card_id: impl Into<ElementId>,
+    card_size: (f32, f32),
+    viewport: (f32, f32),
+    decorate: impl FnOnce(Stateful<Div>) -> Stateful<Div>,
+) -> Div {
+    dialog_shell(card_id, card_size, viewport, None, decorate)
+}
+
+type DismissHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+fn dialog_shell(
+    card_id: impl Into<ElementId>,
+    card_size: (f32, f32),
+    viewport: (f32, f32),
+    dismiss: Option<(ElementId, DismissHandler)>,
+    decorate: impl FnOnce(Stateful<Div>) -> Stateful<Div>,
+) -> Div {
+    let (card_w, card_h) = card_size;
+    let (width, height) = viewport;
+    let mut shell = div()
+        .absolute()
+        .inset_0()
+        .occlude()
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .bg(rgba(theme::overlay()));
+    if let Some((id, on_dismiss)) = dismiss {
+        shell = shell.child(div().id(id).absolute().inset_0().on_click(on_dismiss));
+    }
+    let card = decorate(
+        col()
+            .id(card_id)
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .w(px(card_w))
+            .rounded(px(theme::RADIUS_XL))
+            .overflow_hidden()
+            .bg(rgb(theme::surface_container_low()))
+            .border_1()
+            .border_color(rgba(theme::card_border()))
+            .shadow_xl(),
+    );
+    // A zero height means the dialog is sized by its content, so it is centred
+    // by layout rather than by a computed offset.
+    let stage = div().absolute().inset_0();
+    shell.child(if card_h > 0. {
+        stage.child(
+            card.absolute()
+                .left(px((width - card_w) / 2.))
+                .top(px((height - card_h) / 2.))
+                .h(px(card_h)),
+        )
+    } else {
+        stage
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(card)
+    })
+}
+
+/// Dialog header row: title on the left, trailing actions appended by the
+/// caller.
+pub(crate) fn dialog_header(title: impl Into<SharedString>) -> Div {
+    row()
+        .flex_shrink_0()
+        .h(px(DIALOG_HEADER_HEIGHT))
+        .px(px(theme::SPACE_2XL))
+        .gap(px(theme::SPACE_XL))
+        .border_b_1()
+        .border_color(rgba(theme::surface_border()))
+        .child(
+            div()
+                .flex_1()
+                .typ(theme::TypeRole::TitleMedium)
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title.into()),
+        )
+}
+
+/// The standard dialog close affordance.
+pub(crate) fn dialog_close_button(id: impl Into<ElementId>) -> Button {
+    Button::new(id)
+        .ghost()
+        .small()
+        .icon(icon("x", theme::ICON_MD))
+        .tooltip(crate::i18n::s().common.close_esc)
+}
+
+/// Dialog footer row: trailing actions, separated from the body by a divider.
+pub(crate) fn dialog_footer() -> Div {
+    row()
+        .flex_shrink_0()
+        .justify_end()
+        .gap(px(theme::SPACE_MD))
+        .px(px(theme::SPACE_3XL))
+        .py(px(theme::SPACE_2XL))
+        .border_t_1()
+        .border_color(rgba(theme::surface_border()))
+}
+
+// MARK: - Material Design 3 card
+
+/// M3 card surface: `surfaceContainerLow`, hairline border, medium radius.
+pub(crate) fn card() -> Div {
+    div()
+        .rounded(px(theme::RADIUS_MD))
+        .bg(rgb(theme::surface_container_low()))
+        .border_1()
+        .border_color(rgba(theme::card_border()))
+}
+
+/// A titled card section: heading, optional subtitle, then body content.
+pub(crate) fn section_card(title: impl Into<SharedString>, body: impl IntoElement) -> Div {
+    col()
+        .p(px(theme::SPACE_3XL))
+        .gap(px(theme::SPACE_XL))
+        .rounded(px(theme::RADIUS_MD))
+        .bg(rgb(theme::surface_container_low()))
+        .border_1()
+        .border_color(rgba(theme::card_border()))
+        .child(
+            div()
+                .typ(theme::TypeRole::TitleSmall)
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title.into()),
+        )
+        .child(body)
+}
+
+// MARK: - Material Design 3 chips and tabs
+
+/// Chip geometry shared by every chip in the app. M3 chips are full-radius
+/// capsules at a fixed 26dp height, so a chip's shape never depends on which
+/// surface it sits on.
+pub(crate) fn chip_base(id: impl Into<ElementId>) -> Stateful<Div> {
+    row()
+        .id(id)
+        .h(px(CHIP_HEIGHT))
+        .px(px(theme::SPACE_XL))
+        .gap(px(theme::SPACE_SM))
+        .rounded_full()
+        .border_1()
+        .cursor_pointer()
+}
+
+/// M3 chip height.
+pub(crate) const CHIP_HEIGHT: f32 = 26.;
+
+/// M3 segmented control: a tonal track holding full-radius segments, with the
+/// selected segment filled in the accent hue.
+///
+/// Every tab strip in the app resolves to this, so a selected tab looks the
+/// same whether it is in the About dialog, the game info sheet or the library
+/// filter bar.
+pub(crate) fn segmented_track() -> Div {
+    row()
+        .p(px(theme::SPACE_XXS))
+        .gap(px(theme::SPACE_XXS))
+        .rounded_full()
+        .bg(rgb(theme::surface_container_high()))
+}
+
+/// One segment of a [`segmented_track`].
+pub(crate) fn segmented_item(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
+    let segment = row()
+        .id(id)
+        .h(px(theme::SPACE_5XL - theme::SPACE_XS))
+        .px(px(theme::SPACE_2XL))
+        .gap(px(theme::SPACE_SM))
+        .rounded_full()
+        .cursor_pointer()
+        .typ(theme::TypeRole::LabelLarge)
+        .font_weight(if selected {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(rgb(if selected {
+            theme::pill_selected_text()
+        } else {
+            theme::muted_color()
+        }))
+        .bg(if selected {
+            rgb(theme::accent_fg())
+        } else {
+            rgba(0x00000000)
+        })
+        .child(label.into());
+    if selected {
+        segment
+    } else {
+        segment.interactive()
+    }
 }

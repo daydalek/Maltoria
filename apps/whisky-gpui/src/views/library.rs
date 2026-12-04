@@ -2833,7 +2833,7 @@ impl WhiskyApp {
                     .child(
                         row()
                             .relative()
-                            .h(px(48.))
+                            .h(px(DIALOG_HEADER_HEIGHT))
                             .px(px(theme::SPACE_2XL))
                             .flex_shrink_0()
                             .justify_between()

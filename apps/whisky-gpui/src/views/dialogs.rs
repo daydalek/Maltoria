@@ -16,7 +16,7 @@ use crate::program_settings::{self, ProgramSettingsDto, RunEntryDto};
 use crate::runtime::ClipboardDecision;
 use crate::scan::{self, JobStatus};
 use crate::state::{AboutTab, BottleDialogKind, PreviewSheet, ScanState, WhiskyApp};
-use crate::theme::{RADIUS_MD, RADIUS_XL};
+use crate::theme::RADIUS_MD;
 use crate::winetricks::{category_label, filtered_verbs};
 use crate::theme;
 use crate::controls::TypeExt;
@@ -4968,55 +4968,27 @@ impl WhiskyApp {
         };
         let pw = (width - 64.).min(740.);
         let ph = (height - 64.).min(700.);
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .bg(rgba(crate::theme::overlay()))
-            .child(
-                div()
-                    .id("settings-dismiss")
-                    .absolute()
-                    .inset_0()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.preview.sheet = None;
-                        this.preview.sheet_history.clear();
-                        this.preview_sheet_return_captured_gen = 0;
-                        this.program_settings.pending_switch = None;
-                        this.executable_picker = None;
-                        this.restore_preview_sheet_focus(window, cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                col()
-                    .id("preview-sheet-card")
-                    .tab_group()
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .absolute()
-                    .left(px((width - pw) / 2.))
-                    .top(px((height - ph) / 2.))
-                    .w(px(pw))
-                    .h(px(ph))
-                    .rounded(px(RADIUS_XL))
-                    .overflow_hidden()
-                    .bg(rgb(crate::theme::surface_container_low()))
-                    .border_1()
-                    .border_color(rgba(crate::theme::card_border()))
-                    .shadow_xl()
+        dialog_frame(
+            "preview-sheet-card",
+            "settings-dismiss",
+            (pw, ph),
+            (width, height),
+            cx.listener(|this, _, window, cx| {
+                this.preview.sheet = None;
+                this.preview.sheet_history.clear();
+                this.preview_sheet_return_captured_gen = 0;
+                this.program_settings.pending_switch = None;
+                this.executable_picker = None;
+                this.restore_preview_sheet_focus(window, cx);
+                cx.notify();
+            }),
+            |card| {
+                card.tab_group()
                     .when(matches!(sheet, PreviewSheet::GameInfo(_)), |d| {
                         d.child(energy_ribbon(3., true))
                     })
                     .child(
-                        row()
-                            .flex_shrink_0()
-                            .h(px(54.))
-                            .px(px(theme::SPACE_3XL))
-                            .gap(px(theme::SPACE_XL))
-                            .border_b_1()
-                            .border_color(rgba(crate::theme::divider()))
+                        dialog_header(title)
                             .when(!self.preview.sheet_history.is_empty(), |d| {
                                 d.child(
                                     Button::new("sheet-back")
@@ -5031,18 +5003,8 @@ impl WhiskyApp {
                                 )
                             })
                             .child(
-                                div()
-                                    .flex_1()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(title),
-                            )
-                            .child(
-                                Button::new("sheet-close")
-                                    .ghost()
-                                    .small()
-                                    .icon(icon("x", theme::ICON_MD))
-                                    .tooltip(crate::i18n::s().common.close_esc)
-                                    .on_click(cx.listener(|this, _, window, cx| {
+                                dialog_close_button("sheet-close").on_click(cx.listener(
+                                    |this, _, window, cx| {
                                         this.preview.sheet = None;
                                         this.preview.sheet_history.clear();
                                         this.preview_sheet_return_captured_gen = 0;
@@ -5052,280 +5014,282 @@ impl WhiskyApp {
                                         this.game_info = None;
                                         this.restore_preview_sheet_focus(window, cx);
                                         cx.notify();
-                                    })),
+                                    },
+                                )),
                             ),
                     )
                     .child(div().flex_1().min_h_0().child(content))
-                    .child(
-                        row()
-                            .flex_shrink_0()
-                            .justify_end()
-                            .gap(px(theme::SPACE_MD))
-                            .px(px(theme::SPACE_3XL))
-                            .py(px(theme::SPACE_2XL))
-                            .border_t_1()
-                            .border_color(rgba(crate::theme::divider()))
-                            .when(
-                                matches!(sheet, PreviewSheet::Executable)
-                                    && self
-                                        .executable_picker
-                                        .as_ref()
-                                        .is_some_and(|picker| picker.multi_select),
-                                |d| {
-                                    d.child(Button::new("executable-cancel").label(crate::i18n::s().common.cancel).on_click(
-                                        cx.listener(|this, _, window, cx| {
-                                            this.cancel_executable_picker(cx);
-                                            if this.preview.sheet.is_none() {
-                                                this.restore_preview_sheet_focus(window, cx);
-                                            }
-                                        }),
-                                    ))
-                                },
-                            )
-                            .when(matches!(sheet, PreviewSheet::GameInfo(_)), |d| {
-                                let busy = self.game_info.as_ref().is_some_and(|page| page.editor.busy);
-                                let allowed = self.metadata_sources();
-                                let can_refresh = self.game_info.as_ref().is_some_and(|page|
-                                    page.editor.loaded && !page.editor.busy
-                                        && page.editor.record["bindings"].as_object().is_some_and(|bindings|
-                                            bindings.keys().any(|source| allowed.contains(source)
-                                                && page.editor.capabilities[source]["refresh"].as_bool() == Some(true))));
-                                d.child(Button::new("metadata-refresh-bound").label(crate::i18n::s().dialogs.refresh_bound_btn)
-                                    .disabled(!can_refresh || self.metadata_editor_dirty(cx) || self.flag("offline")
-                                        || !self.service_available("metadata.refresh"))
-                                    .on_click(cx.listener(|this, _, _, cx| this.refresh_metadata_editor(cx))))
-                                    .child(div().flex_1())
-                                    .child(Button::new("metadata-cancel-draft").label(crate::i18n::s().common.cancel)
-                                        .disabled(busy)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.preview_dismiss(cx);
-                                            this.restore_preview_sheet_focus(window, cx);
-                                        })))
-                            })
-                            .when(cfg!(target_os = "linux") && !self.demo
-                                && matches!(sheet, PreviewSheet::CreateBottle), |d| {
-                                d.child(Button::new("import-existing-bottle")
-                                    .label(crate::i18n::s().dialogs.import_existing_bottle)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.preview.sheet = None;
+            .child(
+                row()
+                    .flex_shrink_0()
+                    .justify_end()
+                    .gap(px(theme::SPACE_MD))
+                    .px(px(theme::SPACE_3XL))
+                    .py(px(theme::SPACE_2XL))
+                    .border_t_1()
+                    .border_color(rgba(crate::theme::divider()))
+                    .when(
+                        matches!(sheet, PreviewSheet::Executable)
+                            && self
+                                .executable_picker
+                                .as_ref()
+                                .is_some_and(|picker| picker.multi_select),
+                        |d| {
+                            d.child(Button::new("executable-cancel").label(crate::i18n::s().common.cancel).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.cancel_executable_picker(cx);
+                                    if this.preview.sheet.is_none() {
                                         this.restore_preview_sheet_focus(window, cx);
-                                        this.begin_import_scan(None, cx);
-                                        cx.notify();
-                                    })))
-                            })
-                            .when(matches!(sheet, PreviewSheet::RunSettings(_)), |d| {
-                                let index = match sheet {
-                                    PreviewSheet::RunSettings(index) => index,
-                                    _ => 0,
-                                };
-                                let multi_apply_visible = !self.demo
-                                    && self
-                                        .game(index)
-                                        .is_some_and(|g| g.multi_executable && g.launch_executables.len() >= 2)
-                                    && self.program_settings.executable.is_some();
-                                let multi_apply_dirty = multi_apply_visible && self.program_settings_is_dirty(cx);
-                                d.when(
-                                    self.demo || self.program_settings.executable.is_some(),
-                                    |row| {
-                                        row.child(self.action(
-                                            "shortcut",
-                                            crate::i18n::s().program_settings.create_shortcut,
-                                            Command::Shortcut,
-                                            cx,
-                                        ))
-                                    },
-                                )
-                                .child(self.action(
-                                    "reveal",
-                                    crate::platform::reveal_label(),
-                                    Command::Reveal(index),
+                                    }
+                                }),
+                            ))
+                        },
+                    )
+                    .when(matches!(sheet, PreviewSheet::GameInfo(_)), |d| {
+                        let busy = self.game_info.as_ref().is_some_and(|page| page.editor.busy);
+                        let allowed = self.metadata_sources();
+                        let can_refresh = self.game_info.as_ref().is_some_and(|page|
+                            page.editor.loaded && !page.editor.busy
+                                && page.editor.record["bindings"].as_object().is_some_and(|bindings|
+                                    bindings.keys().any(|source| allowed.contains(source)
+                                        && page.editor.capabilities[source]["refresh"].as_bool() == Some(true))));
+                        d.child(Button::new("metadata-refresh-bound").label(crate::i18n::s().dialogs.refresh_bound_btn)
+                            .disabled(!can_refresh || self.metadata_editor_dirty(cx) || self.flag("offline")
+                                || !self.service_available("metadata.refresh"))
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_metadata_editor(cx))))
+                            .child(div().flex_1())
+                            .child(Button::new("metadata-cancel-draft").label(crate::i18n::s().common.cancel)
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.preview_dismiss(cx);
+                                    this.restore_preview_sheet_focus(window, cx);
+                                })))
+                    })
+                    .when(cfg!(target_os = "linux") && !self.demo
+                        && matches!(sheet, PreviewSheet::CreateBottle), |d| {
+                        d.child(Button::new("import-existing-bottle")
+                            .label(crate::i18n::s().dialogs.import_existing_bottle)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.preview.sheet = None;
+                                this.restore_preview_sheet_focus(window, cx);
+                                this.begin_import_scan(None, cx);
+                                cx.notify();
+                            })))
+                    })
+                    .when(matches!(sheet, PreviewSheet::RunSettings(_)), |d| {
+                        let index = match sheet {
+                            PreviewSheet::RunSettings(index) => index,
+                            _ => 0,
+                        };
+                        let multi_apply_visible = !self.demo
+                            && self
+                                .game(index)
+                                .is_some_and(|g| g.multi_executable && g.launch_executables.len() >= 2)
+                            && self.program_settings.executable.is_some();
+                        let multi_apply_dirty = multi_apply_visible && self.program_settings_is_dirty(cx);
+                        d.when(
+                            self.demo || self.program_settings.executable.is_some(),
+                            |row| {
+                                row.child(self.action(
+                                    "shortcut",
+                                    crate::i18n::s().program_settings.create_shortcut,
+                                    Command::Shortcut,
                                     cx,
                                 ))
-                                .when(self.game(index).is_some_and(|game| game.game_directory().is_some()), |d| {
-                                    d.child(self.action(
-                                        "open-game-directory",
-                                        crate::i18n::s().library.open_game_dir,
-                                        Command::OpenGameDirectory(index),
-                                        cx,
-                                    ))
-                                })
-                                .when(multi_apply_visible, |d| {
-                                    d.child(
-                                        Button::new("run-settings-apply")
-                                            .label(crate::i18n::s().dialogs.save_only)
-                                            .disabled(
-                                                self.program_settings.loading
-                                                    || self.program_settings.saving
-                                                    || self.program_settings.settings.is_none()
-                                                    || !multi_apply_dirty,
-                                            )
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.save_program_settings_keep_open(cx);
-                                            })),
-                                    )
-                                })
-                            })
-                            .child(
-                                Button::new("sheet-done")
-                                    .label({
-                                        let c = &crate::i18n::s().common;
-                                        let d = &crate::i18n::s().dialogs;
-                                        if matches!(sheet, PreviewSheet::GameInfo(_)) {
-                                            if self.game_info.as_ref().is_some_and(|page| page.editor.busy) {
-                                                c.processing.to_owned()
-                                            } else { d.save_metadata.to_owned() }
-                                        } else if matches!(sheet, PreviewSheet::Executable)
-                                            && self.executable_picker.as_ref().is_some_and(|p| p.multi_select)
-                                        {
-                                            let picker = self.executable_picker.as_ref().unwrap();
-                                            let n = picker.selected.len();
-                                            if picker.launch_after {
-                                                if n > 1 {
-                                                    crate::i18n::s().dialogs.continue_launch(n)
-                                                } else {
-                                                    d.save_and_launch.to_owned()
-                                                }
-                                            } else {
-                                                crate::i18n::s().dialogs.save_entries(n)
-                                            }
-                                        } else if !self.demo
-                                            && matches!(sheet, PreviewSheet::RunSettings(_))
-                                        {
-                                            if self.program_settings.executable.is_none() {
-                                                c.close.to_owned()
-                                            } else if self.program_settings.saving {
-                                                c.saving.to_owned()
-                                            } else {
-                                                c.save.to_owned()
-                                            }
-                                        } else if matches!(sheet, PreviewSheet::MoveEntry(_)) {
-                                            if self.move_entry.as_ref().is_some_and(|state| state.pending) {
-                                                d.moving.to_owned()
-                                            } else {
-                                                c.cancel.to_owned()
-                                            }
-                                        } else if matches!(sheet, PreviewSheet::OpenFile) {
-                                            c.cancel.to_owned()
-                                        } else if matches!(sheet, PreviewSheet::CreateBottle) {
-                                            let state = self.create_bottle.as_ref();
-                                            if state.is_some_and(|s| s.running()) {
-                                                d.creating_btn.to_owned()
-                                            } else if state.is_some_and(|s| s.finished) {
-                                                c.close.to_owned()
-                                            } else {
-                                                d.create_btn.to_owned()
-                                            }
-                                        } else if matches!(sheet, PreviewSheet::Winetricks) {
-                                            let job = self.winetricks_job();
-                                            if job.is_some_and(crate::winetricks::InstallJob::running) {
-                                                d.installing_btn.to_owned()
-                                            } else if job.is_some_and(|job| job.finished) {
-                                                c.close.to_owned()
-                                            } else {
-                                                d.install_selected_btn.to_owned()
-                                            }
-                                        } else {
-                                            c.done.to_owned()
-                                        }
-                                    })
-                                    .primary()
+                            },
+                        )
+                        .child(self.action(
+                            "reveal",
+                            crate::platform::reveal_label(),
+                            Command::Reveal(index),
+                            cx,
+                        ))
+                        .when(self.game(index).is_some_and(|game| game.game_directory().is_some()), |d| {
+                            d.child(self.action(
+                                "open-game-directory",
+                                crate::i18n::s().library.open_game_dir,
+                                Command::OpenGameDirectory(index),
+                                cx,
+                            ))
+                        })
+                        .when(multi_apply_visible, |d| {
+                            d.child(
+                                Button::new("run-settings-apply")
+                                    .label(crate::i18n::s().dialogs.save_only)
                                     .disabled(
-                                        (matches!(sheet, PreviewSheet::GameInfo(_))
-                                            && (!self.game_info.as_ref().is_some_and(|page| page.editor.loaded && !page.editor.busy)
-                                                || !self.service_available("metadata.configuration.save")))
-                                            || (matches!(sheet, PreviewSheet::Executable)
-                                                && self.executable_picker.as_ref().is_some_and(|p| p.multi_select && (p.loading || p.selected.is_empty())))
-                                            || (matches!(sheet, PreviewSheet::CreateBottle)
-                                            && self.create_bottle.as_ref().is_some_and(|s| s.running()))
-                                            || (!self.demo
-                                                && matches!(sheet, PreviewSheet::RunSettings(_))
-                                                && self.program_settings.executable.is_some()
-                                                && (self.program_settings.loading
-                                                    || self.program_settings.saving
-                                                    || self.program_settings.settings.is_none()))
-                                            || (matches!(sheet, PreviewSheet::MoveEntry(_))
-                                                && self.move_entry.as_ref().is_some_and(|state| state.pending))
-                                            || (!self.demo
-                                                && matches!(sheet, PreviewSheet::Winetricks)
-                                                && self.winetricks_job().is_some_and(crate::winetricks::InstallJob::running))
-                                            || (!self.demo
-                                                && matches!(sheet, PreviewSheet::Winetricks)
-                                                && !self.winetricks_job().is_some_and(|job| job.finished)
-                                                && self.winetricks.selected.is_none()),
+                                        self.program_settings.loading
+                                            || self.program_settings.saving
+                                            || self.program_settings.settings.is_none()
+                                            || !multi_apply_dirty,
                                     )
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        if matches!(this.preview.sheet, Some(PreviewSheet::GameInfo(_))) {
-                                            this.save_metadata_editor(cx);
-                                            return;
-                                        }
-                                        if matches!(this.preview.sheet, Some(PreviewSheet::Executable))
-                                            && this.executable_picker.as_ref().is_some_and(|p| p.multi_select)
-                                        {
-                                            this.confirm_multi_executable_picker(cx);
-                                            if this.preview.sheet.is_none() && this.launch_chooser.is_none() {
-                                                this.restore_preview_sheet_focus(window, cx);
-                                            }
-                                            return;
-                                        }
-                                        if matches!(this.preview.sheet, Some(PreviewSheet::CreateBottle)) {
-                                            let state = this.create_bottle.as_ref();
-                                            if state.is_some_and(|s| s.running()) {
-                                                // Do nothing while running
-                                                return;
-                                            }
-                                            if state.is_some_and(|s| s.finished) {
-                                                // Close on finished and clear state
-                                                this.create_bottle = None;
-                                                this.preview.sheet = None;
-                                                this.preview.sheet_history.clear();
-                                                this.preview_sheet_return_captured_gen = 0;
-                                                cx.notify();
-                                            } else {
-                                                // Submit the form
-                                                this.submit_create_bottle(cx);
-                                            }
-                                        } else if matches!(this.preview.sheet, Some(PreviewSheet::RunSettings(_))) {
-                                            if this.demo || this.program_settings.executable.is_none() {
-                                                this.preview.sheet = None;
-                                                this.preview.sheet_history.clear();
-                                                this.preview_sheet_return_captured_gen = 0;
-                                                this.restore_preview_sheet_focus(window, cx);
-                                                cx.notify();
-                                                return;
-                                            }
-                                            this.save_program_settings(cx);
-                                        } else if matches!(this.preview.sheet, Some(PreviewSheet::Winetricks)) {
-                                            if this.demo {
-                                                this.preview.sheet = None;
-                                                this.preview.sheet_history.clear();
-                                                this.preview_sheet_return_captured_gen = 0;
-                                                this.restore_preview_sheet_focus(window, cx);
-                                                cx.notify();
-                                                return;
-                                            }
-                                            if this.winetricks_job().is_some_and(crate::winetricks::InstallJob::running) {
-                                                return;
-                                            }
-                                            if this.winetricks_job().is_some_and(|job| job.finished) {
-                                                this.winetricks.job = None;
-                                                this.preview.sheet = None;
-                                                this.preview.sheet_history.clear();
-                                                this.preview_sheet_return_captured_gen = 0;
-                                                cx.notify();
-                                            } else {
-                                                this.start_winetricks_install(cx);
-                                            }
-                                        } else {
-                                            this.preview_dismiss(cx);
-                                        }
-                                        if this.preview.sheet.is_none() && this.launch_chooser.is_none() {
-                                            this.restore_preview_sheet_focus(window, cx);
-                                        }
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_program_settings_keep_open(cx);
                                     })),
-                            ),
+                            )
+                        })
+                    })
+                    .child(
+                        Button::new("sheet-done")
+                            .label({
+                                let c = &crate::i18n::s().common;
+                                let d = &crate::i18n::s().dialogs;
+                                if matches!(sheet, PreviewSheet::GameInfo(_)) {
+                                    if self.game_info.as_ref().is_some_and(|page| page.editor.busy) {
+                                        c.processing.to_owned()
+                                    } else { d.save_metadata.to_owned() }
+                                } else if matches!(sheet, PreviewSheet::Executable)
+                                    && self.executable_picker.as_ref().is_some_and(|p| p.multi_select)
+                                {
+                                    let picker = self.executable_picker.as_ref().unwrap();
+                                    let n = picker.selected.len();
+                                    if picker.launch_after {
+                                        if n > 1 {
+                                            crate::i18n::s().dialogs.continue_launch(n)
+                                        } else {
+                                            d.save_and_launch.to_owned()
+                                        }
+                                    } else {
+                                        crate::i18n::s().dialogs.save_entries(n)
+                                    }
+                                } else if !self.demo
+                                    && matches!(sheet, PreviewSheet::RunSettings(_))
+                                {
+                                    if self.program_settings.executable.is_none() {
+                                        c.close.to_owned()
+                                    } else if self.program_settings.saving {
+                                        c.saving.to_owned()
+                                    } else {
+                                        c.save.to_owned()
+                                    }
+                                } else if matches!(sheet, PreviewSheet::MoveEntry(_)) {
+                                    if self.move_entry.as_ref().is_some_and(|state| state.pending) {
+                                        d.moving.to_owned()
+                                    } else {
+                                        c.cancel.to_owned()
+                                    }
+                                } else if matches!(sheet, PreviewSheet::OpenFile) {
+                                    c.cancel.to_owned()
+                                } else if matches!(sheet, PreviewSheet::CreateBottle) {
+                                    let state = self.create_bottle.as_ref();
+                                    if state.is_some_and(|s| s.running()) {
+                                        d.creating_btn.to_owned()
+                                    } else if state.is_some_and(|s| s.finished) {
+                                        c.close.to_owned()
+                                    } else {
+                                        d.create_btn.to_owned()
+                                    }
+                                } else if matches!(sheet, PreviewSheet::Winetricks) {
+                                    let job = self.winetricks_job();
+                                    if job.is_some_and(crate::winetricks::InstallJob::running) {
+                                        d.installing_btn.to_owned()
+                                    } else if job.is_some_and(|job| job.finished) {
+                                        c.close.to_owned()
+                                    } else {
+                                        d.install_selected_btn.to_owned()
+                                    }
+                                } else {
+                                    c.done.to_owned()
+                                }
+                            })
+                            .primary()
+                            .disabled(
+                                (matches!(sheet, PreviewSheet::GameInfo(_))
+                                    && (!self.game_info.as_ref().is_some_and(|page| page.editor.loaded && !page.editor.busy)
+                                        || !self.service_available("metadata.configuration.save")))
+                                    || (matches!(sheet, PreviewSheet::Executable)
+                                        && self.executable_picker.as_ref().is_some_and(|p| p.multi_select && (p.loading || p.selected.is_empty())))
+                                    || (matches!(sheet, PreviewSheet::CreateBottle)
+                                    && self.create_bottle.as_ref().is_some_and(|s| s.running()))
+                                    || (!self.demo
+                                        && matches!(sheet, PreviewSheet::RunSettings(_))
+                                        && self.program_settings.executable.is_some()
+                                        && (self.program_settings.loading
+                                            || self.program_settings.saving
+                                            || self.program_settings.settings.is_none()))
+                                    || (matches!(sheet, PreviewSheet::MoveEntry(_))
+                                        && self.move_entry.as_ref().is_some_and(|state| state.pending))
+                                    || (!self.demo
+                                        && matches!(sheet, PreviewSheet::Winetricks)
+                                        && self.winetricks_job().is_some_and(crate::winetricks::InstallJob::running))
+                                    || (!self.demo
+                                        && matches!(sheet, PreviewSheet::Winetricks)
+                                        && !self.winetricks_job().is_some_and(|job| job.finished)
+                                        && self.winetricks.selected.is_none()),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if matches!(this.preview.sheet, Some(PreviewSheet::GameInfo(_))) {
+                                    this.save_metadata_editor(cx);
+                                    return;
+                                }
+                                if matches!(this.preview.sheet, Some(PreviewSheet::Executable))
+                                    && this.executable_picker.as_ref().is_some_and(|p| p.multi_select)
+                                {
+                                    this.confirm_multi_executable_picker(cx);
+                                    if this.preview.sheet.is_none() && this.launch_chooser.is_none() {
+                                        this.restore_preview_sheet_focus(window, cx);
+                                    }
+                                    return;
+                                }
+                                if matches!(this.preview.sheet, Some(PreviewSheet::CreateBottle)) {
+                                    let state = this.create_bottle.as_ref();
+                                    if state.is_some_and(|s| s.running()) {
+                                        // Do nothing while running
+                                        return;
+                                    }
+                                    if state.is_some_and(|s| s.finished) {
+                                        // Close on finished and clear state
+                                        this.create_bottle = None;
+                                        this.preview.sheet = None;
+                                        this.preview.sheet_history.clear();
+                                        this.preview_sheet_return_captured_gen = 0;
+                                        cx.notify();
+                                    } else {
+                                        // Submit the form
+                                        this.submit_create_bottle(cx);
+                                    }
+                                } else if matches!(this.preview.sheet, Some(PreviewSheet::RunSettings(_))) {
+                                    if this.demo || this.program_settings.executable.is_none() {
+                                        this.preview.sheet = None;
+                                        this.preview.sheet_history.clear();
+                                        this.preview_sheet_return_captured_gen = 0;
+                                        this.restore_preview_sheet_focus(window, cx);
+                                        cx.notify();
+                                        return;
+                                    }
+                                    this.save_program_settings(cx);
+                                } else if matches!(this.preview.sheet, Some(PreviewSheet::Winetricks)) {
+                                    if this.demo {
+                                        this.preview.sheet = None;
+                                        this.preview.sheet_history.clear();
+                                        this.preview_sheet_return_captured_gen = 0;
+                                        this.restore_preview_sheet_focus(window, cx);
+                                        cx.notify();
+                                        return;
+                                    }
+                                    if this.winetricks_job().is_some_and(crate::winetricks::InstallJob::running) {
+                                        return;
+                                    }
+                                    if this.winetricks_job().is_some_and(|job| job.finished) {
+                                        this.winetricks.job = None;
+                                        this.preview.sheet = None;
+                                        this.preview.sheet_history.clear();
+                                        this.preview_sheet_return_captured_gen = 0;
+                                        cx.notify();
+                                    } else {
+                                        this.start_winetricks_install(cx);
+                                    }
+                                } else {
+                                    this.preview_dismiss(cx);
+                                }
+                                if this.preview.sheet.is_none() && this.launch_chooser.is_none() {
+                                    this.restore_preview_sheet_focus(window, cx);
+                                }
+                            })),
                     ),
             )
-            .into_any_element()
+            },
+        )
+        .into_any_element()
     }
     /// Clipboard preflight. The helper refuses to launch until it is told
     /// whether to keep or clear the clipboard, so this sheet sits between the
@@ -5350,123 +5314,79 @@ impl WhiskyApp {
         let detail = crate::i18n::s().dialogs.clipboard_prompt_body(&content, &clipboard_size(prompt.size_bytes));
         let pw = 460_f32.min(width - 48.);
         let ph = 290_f32.min(height - 48.);
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .bg(rgba(crate::theme::overlay()))
-            .child(
-                div()
-                    .id("clipboard-dismiss")
-                    .absolute()
-                    .inset_0()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.dismiss_clipboard(cx);
-                        this.focus_handle.focus(window, cx);
-                    })),
-            )
-            .child(
-                col()
-                    .id("clipboard-dialog-card")
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .absolute()
-                    .left(px((width - pw) / 2.))
-                    .top(px((height - ph) / 2.))
-                    .w(px(pw))
-                    .h(px(ph))
-                    .rounded(px(RADIUS_XL))
-                    .overflow_hidden()
-                    .bg(rgb(crate::theme::surface_container_low()))
-                    .border_1()
-                    .border_color(rgba(crate::theme::card_border()))
-                    .shadow_xl()
-                    .child(
-                        row()
-                            .flex_shrink_0()
-                            .h(px(46.))
-                            .px(px(theme::SPACE_2XL))
-                            .gap(px(theme::SPACE_XL))
-                            .border_b_1()
-                            .border_color(rgba(crate::theme::surface_border()))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(crate::i18n::s().dialogs.clipboard_title),
-                            )
-                            .child(
-                                Button::new("clipboard-close")
-                                    .ghost()
-                                    .small()
-                                    .icon(icon("x", theme::ICON_MD))
-                                    .tooltip(crate::i18n::s().common.close_esc)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.dismiss_clipboard(cx);
-                                        this.focus_handle.focus(window, cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_h_0()
-                            .px(px(theme::SPACE_3XL))
-                            .py(px(theme::SPACE_2XL))
-                            .gap(px(theme::SPACE_LG))
-                            .child(muted(detail).line_height(relative(1.5)).line_clamp(3))
-                            .when_some(prompt.preview.clone(), |d, preview| {
-                                d.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .p(px(theme::SPACE_LG))
-                                        .rounded(px(theme::RADIUS_SM))
-                                        .bg(rgba(crate::theme::card_bg()))
-                                        .font_family("monospace")
-                                        .typ(theme::TypeRole::LabelLarge)
-                                        .text_color(rgb(crate::theme::muted_color()))
-                                        .line_clamp(4)
-                                        .child(preview),
-                                )
-                            }),
-                    )
-                    .child(
-                        row()
-                            .flex_shrink_0()
-                            .justify_end()
-                            .gap(px(theme::SPACE_MD))
-                            .px(px(theme::SPACE_2XL))
-                            .py(px(theme::SPACE_XL))
-                            .border_t_1()
-                            .border_color(rgba(crate::theme::surface_border()))
-                            .child(Button::new("clipboard-cancel").label(crate::i18n::s().common.cancel).ghost().on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.dismiss_clipboard(cx);
-                                    this.focus_handle.focus(window, cx);
-                                }),
-                            ))
-                            .child(
-                                Button::new("clipboard-keep")
-                                    .label(crate::i18n::s().dialogs.clipboard_keep_launch)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.resolve_clipboard(ClipboardDecision::Keep, cx);
-                                        this.focus_handle.focus(window, cx);
-                                    })),
-                            )
-                            .child(AutoFocusButton::new(
-                                "clipboard-clear",
-                                Button::new("clipboard-clear")
-                                    .label(crate::i18n::s().dialogs.clipboard_clear_launch)
-                                    .primary()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.resolve_clipboard(ClipboardDecision::Clear, cx);
-                                        this.focus_handle.focus(window, cx);
-                                    })),
-                            )),
+        dialog_frame(
+            "clipboard-dialog-card",
+            "clipboard-dismiss",
+            (pw, ph),
+            (width, height),
+            cx.listener(|this, _, window, cx| {
+                this.dismiss_clipboard(cx);
+                this.focus_handle.focus(window, cx);
+            }),
+            |card| {
+                card.child(
+                    dialog_header(crate::i18n::s().dialogs.clipboard_title).child(
+                        dialog_close_button("clipboard-close").on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.dismiss_clipboard(cx);
+                                this.focus_handle.focus(window, cx);
+                            },
+                        )),
                     ),
-            )
-            .into_any_element()
+                )
+                .child(
+                    col()
+                        .flex_1()
+                        .min_h_0()
+                        .px(px(theme::SPACE_3XL))
+                        .py(px(theme::SPACE_2XL))
+                        .gap(px(theme::SPACE_LG))
+                        .child(muted(detail).line_height(relative(1.5)).line_clamp(3))
+                        .when_some(prompt.preview.clone(), |d, preview| {
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .p(px(theme::SPACE_LG))
+                                    .rounded(px(theme::RADIUS_SM))
+                                    .bg(rgba(crate::theme::card_bg()))
+                                    .font_family("monospace")
+                                    .typ(theme::TypeRole::LabelLarge)
+                                    .text_color(rgb(crate::theme::muted_color()))
+                                    .line_clamp(4)
+                                    .child(preview),
+                            )
+                        }),
+                )
+                .child(
+                    dialog_footer()
+                        .child(Button::new("clipboard-cancel").label(crate::i18n::s().common.cancel).ghost().on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.dismiss_clipboard(cx);
+                                this.focus_handle.focus(window, cx);
+                            }),
+                        ))
+                        .child(
+                            Button::new("clipboard-keep")
+                                .label(crate::i18n::s().dialogs.clipboard_keep_launch)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.resolve_clipboard(ClipboardDecision::Keep, cx);
+                                    this.focus_handle.focus(window, cx);
+                                })),
+                        )
+                        .child(AutoFocusButton::new(
+                            "clipboard-clear",
+                            Button::new("clipboard-clear")
+                                .label(crate::i18n::s().dialogs.clipboard_clear_launch)
+                                .primary()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.resolve_clipboard(ClipboardDecision::Clear, cx);
+                                    this.focus_handle.focus(window, cx);
+                                })),
+                        )),
+                )
+            },
+        )
+        .into_any_element()
     }
 
     /// Post-run suggestion: the latest log recorded a rejected display-mode
@@ -5485,120 +5405,76 @@ impl WhiskyApp {
         let pw = 480_f32.min(width - 48.);
         let ph = 300_f32.min(height - 48.);
         let enable = prompt.enable;
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .bg(rgba(crate::theme::overlay()))
-            .child(
-                div()
-                    .id("legacy-fullscreen-dismiss")
-                    .absolute()
-                    .inset_0()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.dismiss_legacy_fullscreen(cx);
-                        this.focus_handle.focus(window, cx);
-                    })),
-            )
-            .child(
-                col()
-                    .id("legacy-fullscreen-dialog-card")
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .absolute()
-                    .left(px((width - pw) / 2.))
-                    .top(px((height - ph) / 2.))
-                    .w(px(pw))
-                    .h(px(ph))
-                    .rounded(px(RADIUS_XL))
-                    .overflow_hidden()
-                    .bg(rgb(crate::theme::surface_container_low()))
-                    .border_1()
-                    .border_color(rgba(crate::theme::card_border()))
-                    .shadow_xl()
-                    .child(
-                        row()
-                            .flex_shrink_0()
-                            .h(px(46.))
-                            .px(px(theme::SPACE_2XL))
-                            .gap(px(theme::SPACE_XL))
-                            .border_b_1()
-                            .border_color(rgba(crate::theme::surface_border()))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(crate::i18n::s().dialogs.legacy_fs_title),
-                            )
-                            .child(
-                                Button::new("legacy-fullscreen-close")
-                                    .ghost()
-                                    .small()
-                                    .icon(icon("x", theme::ICON_MD))
-                                    .tooltip(crate::i18n::s().common.close_esc)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.dismiss_legacy_fullscreen(cx);
-                                        this.focus_handle.focus(window, cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_h_0()
-                            .px(px(theme::SPACE_3XL))
-                            .py(px(theme::SPACE_2XL))
-                            .gap(px(theme::SPACE_LG))
-                            .child(muted(detail).line_height(relative(1.5)).line_clamp(4))
-                            .child(self.program_switch(
-                                "legacy-fullscreen-switch".into(),
-                                crate::i18n::s().dialogs.legacy_fs_label,
-                                enable,
-                                false,
-                                |this, on, _cx| this.legacy_fullscreen_set_enable(on),
-                                cx,
-                            )),
-                    )
-                    .child(
-                        row()
-                            .flex_shrink_0()
-                            .justify_end()
-                            .gap(px(theme::SPACE_MD))
-                            .px(px(theme::SPACE_2XL))
-                            .py(px(theme::SPACE_XL))
-                            .border_t_1()
-                            .border_color(rgba(crate::theme::surface_border()))
-                            .child(
-                                Button::new("legacy-fullscreen-never")
-                                    .label(crate::i18n::s().dialogs.legacy_fs_dont_ask)
-                                    .ghost()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.legacy_fullscreen_dismiss_forever(cx);
-                                        this.focus_handle.focus(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("legacy-fullscreen-apply")
-                                    .label(crate::i18n::s().common.apply)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.legacy_fullscreen_apply(false, cx);
-                                        this.focus_handle.focus(window, cx);
-                                    })),
-                            )
-                            .child(AutoFocusButton::new(
-                                "legacy-fullscreen-restart",
-                                Button::new("legacy-fullscreen-restart")
-                                    .label(crate::i18n::s().dialogs.legacy_fs_apply_restart)
-                                    .primary()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.legacy_fullscreen_apply(true, cx);
-                                        this.focus_handle.focus(window, cx);
-                                    })),
-                            )),
+        dialog_frame(
+            "legacy-fullscreen-dialog-card",
+            "legacy-fullscreen-dismiss",
+            (pw, ph),
+            (width, height),
+            cx.listener(|this, _, window, cx| {
+                this.dismiss_legacy_fullscreen(cx);
+                this.focus_handle.focus(window, cx);
+            }),
+            |card| {
+                card.child(
+                    dialog_header(crate::i18n::s().dialogs.legacy_fs_title).child(
+                        dialog_close_button("legacy-fullscreen-close").on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.dismiss_legacy_fullscreen(cx);
+                                this.focus_handle.focus(window, cx);
+                            },
+                        )),
                     ),
-            )
-            .into_any_element()
+                )
+                .child(
+                    col()
+                        .flex_1()
+                        .min_h_0()
+                        .px(px(theme::SPACE_3XL))
+                        .py(px(theme::SPACE_2XL))
+                        .gap(px(theme::SPACE_LG))
+                        .child(muted(detail).line_height(relative(1.5)).line_clamp(4))
+                        .child(self.program_switch(
+                            "legacy-fullscreen-switch".into(),
+                            crate::i18n::s().dialogs.legacy_fs_label,
+                            enable,
+                            false,
+                            |this, on, _cx| this.legacy_fullscreen_set_enable(on),
+                            cx,
+                        )),
+                )
+                .child(
+                    dialog_footer()
+                        .child(
+                            Button::new("legacy-fullscreen-never")
+                                .label(crate::i18n::s().dialogs.legacy_fs_dont_ask)
+                                .ghost()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.legacy_fullscreen_dismiss_forever(cx);
+                                    this.focus_handle.focus(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("legacy-fullscreen-apply")
+                                .label(crate::i18n::s().common.apply)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.legacy_fullscreen_apply(false, cx);
+                                    this.focus_handle.focus(window, cx);
+                                })),
+                        )
+                        .child(AutoFocusButton::new(
+                            "legacy-fullscreen-restart",
+                            Button::new("legacy-fullscreen-restart")
+                                .label(crate::i18n::s().dialogs.legacy_fs_apply_restart)
+                                .primary()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.legacy_fullscreen_apply(true, cx);
+                                    this.focus_handle.focus(window, cx);
+                                })),
+                        )),
+                )
+            },
+        )
+        .into_any_element()
     }
 
     /// Submit the create-bottle form.
@@ -5699,14 +5575,7 @@ impl WhiskyApp {
                 .into_any_element(),
         };
         let footer = if kind == BottleDialogKind::Remove {
-            row()
-                .flex_shrink_0()
-                .justify_end()
-                .gap(px(theme::SPACE_MD))
-                .px(px(theme::SPACE_3XL))
-                .py(px(theme::SPACE_2XL))
-                .border_t_1()
-                .border_color(rgba(crate::theme::surface_border()))
+            dialog_footer()
                 .child(
                     Button::new("bottle-remove-cancel")
                         .label(crate::i18n::s().common.cancel)
@@ -5738,14 +5607,7 @@ impl WhiskyApp {
             } else {
                 d.bottle_duplicate_btn
             };
-            row()
-                .flex_shrink_0()
-                .justify_end()
-                .gap(px(theme::SPACE_MD))
-                .px(px(theme::SPACE_3XL))
-                .py(px(theme::SPACE_2XL))
-                .border_t_1()
-                .border_color(rgba(crate::theme::surface_border()))
+            dialog_footer()
                 .child(
                     Button::new("bottle-dialog-cancel")
                         .label(crate::i18n::s().common.cancel)
@@ -5768,73 +5630,39 @@ impl WhiskyApp {
         };
         let pw = 460_f32.min(width - 48.);
         let ph = 260_f32.min(height - 48.);
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .bg(rgba(crate::theme::overlay()))
-            .child(
-                div()
-                    .id("bottle-dialog-dismiss")
-                    .absolute()
-                    .inset_0()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.dismiss_bottle_dialog(cx);
-                        this.focus_handle.focus(window, cx);
-                    })),
-            )
-            .child(
-                col()
-                    .id("bottle-dialog-card")
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                        if event.keystroke.key == "enter"
-                            && this.bottle_dialog.as_ref().is_some_and(|d| d.kind != BottleDialogKind::Remove)
-                        {
-                            this.command(Command::BottleDialogConfirm, cx);
-                            if this.bottle_dialog.is_none() {
-                                this.focus_handle.focus(window, cx);
-                            }
+        dialog_frame(
+            "bottle-dialog-card",
+            "bottle-dialog-dismiss",
+            (pw, ph),
+            (width, height),
+            cx.listener(|this, _, window, cx| {
+                this.dismiss_bottle_dialog(cx);
+                this.focus_handle.focus(window, cx);
+            }),
+            |card| {
+                card.on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "enter"
+                        && this.bottle_dialog.as_ref().is_some_and(|d| d.kind != BottleDialogKind::Remove)
+                    {
+                        this.command(Command::BottleDialogConfirm, cx);
+                        if this.bottle_dialog.is_none() {
+                            this.focus_handle.focus(window, cx);
                         }
-                    }))
-                    .absolute()
-                    .left(px((width - pw) / 2.))
-                    .top(px((height - ph) / 2.))
-                    .w(px(pw))
-                    .h(px(ph))
-                    .rounded(px(RADIUS_XL))
-                    .overflow_hidden()
-                    .bg(rgb(crate::theme::surface_container_low()))
-                    .border_1()
-                    .border_color(rgba(crate::theme::card_border()))
-                    .shadow_xl()
-                    .child(
-                        row()
-                            .flex_shrink_0()
-                            .h(px(46.))
-                            .px(px(theme::SPACE_2XL))
-                            .border_b_1()
-                            .border_color(rgba(crate::theme::surface_border()))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(title),
-                            ),
-                    )
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_h_0()
-                            .px(px(theme::SPACE_3XL))
-                            .py(px(theme::SPACE_3XL))
-                            .children([body]),
-                    )
-                    .child(footer),
-            )
-            .into_any_element()
+                    }
+                }))
+                .child(dialog_header(title))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_h_0()
+                        .px(px(theme::SPACE_3XL))
+                        .py(px(theme::SPACE_3XL))
+                        .children([body]),
+                )
+                .child(footer)
+            },
+        )
+        .into_any_element()
     }
 
     /// First-run WhiskyWine runtime setup. The helper owns the download and
@@ -6008,54 +5836,20 @@ impl WhiskyApp {
             });
         let pw = 480_f32.min(width - 48.);
         let ph = 320_f32.min(height - 48.);
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .bg(rgba(crate::theme::overlay()))
-            .child(
-                col()
-                    .id("setup-dialog-card")
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .absolute()
-                    .left(px((width - pw) / 2.))
-                    .top(px((height - ph) / 2.))
-                    .w(px(pw))
-                    .h(px(ph))
-                    .rounded(px(RADIUS_XL))
-                    .overflow_hidden()
-                    .bg(rgb(crate::theme::surface_container_low()))
-                    .border_1()
-                    .border_color(rgba(crate::theme::card_border()))
-                    .shadow_xl()
-                    .child(
-                        row()
-                            .flex_shrink_0()
-                            .h(px(46.))
-                            .px(px(theme::SPACE_2XL))
-                            .border_b_1()
-                            .border_color(rgba(crate::theme::surface_border()))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(d.setup_title),
-                            ),
-                    )
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_h_0()
-                            .px(px(theme::SPACE_3XL))
-                            .py(px(theme::SPACE_3XL))
-                            .gap(px(theme::SPACE_LG))
-                            .children(rows),
-                    )
-                    .child(footer),
-            )
-            .into_any_element()
+        dialog_frame_pinned("setup-dialog-card", (pw, ph), (width, height), |card| {
+            card.child(dialog_header(d.setup_title))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_h_0()
+                        .px(px(theme::SPACE_3XL))
+                        .py(px(theme::SPACE_3XL))
+                        .gap(px(theme::SPACE_LG))
+                        .children(rows),
+                )
+                .child(footer)
+        })
+        .into_any_element()
     }
 
     pub(crate) fn about_dialog(
@@ -6096,93 +5890,56 @@ impl WhiskyApp {
             ),
         };
 
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .bg(rgba(crate::theme::overlay()))
-            .child(
-                div()
-                    .id("about-dismiss")
-                    .absolute()
-                    .inset_0()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.dismiss_about();
-                        this.focus_handle.focus(window, cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                col()
-                    .id("about-dialog-card")
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .absolute()
-                    .left(px((width - pw) / 2.))
-                    .top(px((height - ph) / 2.))
-                    .w(px(pw))
-                    .h(px(ph))
-                    .rounded(px(RADIUS_XL))
-                    .overflow_hidden()
-                    .bg(rgb(crate::theme::surface_container_low()))
-                    .border_1()
-                    .border_color(rgba(crate::theme::card_border()))
-                    .shadow_xl()
-                    .child(
-                        row()
-                            .flex_shrink_0()
-                            .h(px(46.))
-                            .px(px(theme::SPACE_2XL))
-                            .gap(px(theme::SPACE_XL))
-                            .border_b_1()
-                            .border_color(rgba(crate::theme::surface_border()))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(crate::i18n::s().dialogs.about_title),
-                            )
-                            .child(
-                                Button::new("about-close")
-                                    .ghost()
-                                    .small()
-                                    .icon(icon("x", theme::ICON_MD))
-                                    .tooltip(crate::i18n::s().common.close_esc)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.dismiss_about();
-                                        this.focus_handle.focus(window, cx);
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(tab_strip)
-                    .child(body)
-                    .child(
-                        row()
-                            .flex_shrink_0()
-                            .justify_between()
-                            .items_center()
-                            .gap(px(theme::SPACE_XL))
-                            .px(px(theme::SPACE_3XL))
-                            .py(px(theme::SPACE_2XL))
-                            .border_t_1()
-                            .border_color(rgba(crate::theme::surface_border()))
-                            .child(muted(crate::i18n::s().dialogs.about_gpl_badge).typ(theme::TypeRole::LabelLarge))
-                            .child(AutoFocusButton::new(
-                                "about-done",
-                                Button::new("about-done")
-                                    .label(crate::i18n::s().common.close)
-                                    .primary()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.dismiss_about();
-                                        this.focus_handle.focus(window, cx);
-                                        cx.notify();
-                                    })),
-                            )),
+        dialog_frame(
+            "about-dialog-card",
+            "about-dismiss",
+            (pw, ph),
+            (width, height),
+            cx.listener(|this, _, window, cx| {
+                this.dismiss_about();
+                this.focus_handle.focus(window, cx);
+                cx.notify();
+            }),
+            |card| {
+                card.child(
+                    dialog_header(crate::i18n::s().dialogs.about_title).child(
+                        dialog_close_button("about-close").on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.dismiss_about();
+                                this.focus_handle.focus(window, cx);
+                                cx.notify();
+                            },
+                        )),
                     ),
-            )
-            .into_any_element()
+                )
+                .child(tab_strip)
+                .child(body)
+                .child(
+                    row()
+                        .flex_shrink_0()
+                        .justify_between()
+                        .items_center()
+                        .gap(px(theme::SPACE_XL))
+                        .px(px(theme::SPACE_3XL))
+                        .py(px(theme::SPACE_2XL))
+                        .border_t_1()
+                        .border_color(rgba(crate::theme::surface_border()))
+                        .child(muted(crate::i18n::s().dialogs.about_gpl_badge).typ(theme::TypeRole::LabelLarge))
+                        .child(AutoFocusButton::new(
+                            "about-done",
+                            Button::new("about-done")
+                                .label(crate::i18n::s().common.close)
+                                .primary()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.dismiss_about();
+                                    this.focus_handle.focus(window, cx);
+                                    cx.notify();
+                                })),
+                        )),
+                )
+            },
+        )
+        .into_any_element()
     }
 
     fn about_overview_tab(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -6364,113 +6121,74 @@ impl WhiskyApp {
         let retry = matches!(self.bridge_status, BridgeStatus::Failed { .. });
         let pw = 440_f32.min(width - 48.);
         let ph = 210_f32.min(height - 48.);
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .bg(rgba(crate::theme::overlay()))
-            .child(
-                div()
-                    .id("bridge-dialog-dismiss")
-                    .absolute()
-                    .inset_0()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.bridge_dialog = false;
-                        this.focus_handle.focus(window, cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                col()
-                    .id("bridge-dialog-card")
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .absolute()
-                    .left(px((width - pw) / 2.))
-                    .top(px((height - ph) / 2.))
-                    .w(px(pw))
-                    .h(px(ph))
-                    .rounded(px(RADIUS_XL))
-                    .overflow_hidden()
-                    .bg(rgb(crate::theme::surface_container_low()))
-                    .border_1()
-                    .border_color(rgba(crate::theme::card_border()))
-                    .shadow_xl()
-                    .child(
-                        row()
-                            .flex_shrink_0()
-                            .h(px(46.))
-                            .px(px(theme::SPACE_2XL))
-                            .gap(px(theme::SPACE_XL))
-                            .border_b_1()
-                            .border_color(rgba(crate::theme::surface_border()))
-                            .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(title))
-                            .child(
-                                Button::new("bridge-dialog-close")
-                                    .ghost()
-                                    .small()
-                                    .icon(icon("x", theme::ICON_MD))
-                                    .tooltip(crate::i18n::s().common.close_esc)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.bridge_dialog = false;
-                                        this.focus_handle.focus(window, cx);
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_h_0()
-                            .px(px(theme::SPACE_3XL))
-                            .py(px(theme::SPACE_2XL))
-                            .gap(px(theme::SPACE_LG))
-                            .child(
-                                muted(detail)
-                                    .line_height(relative(1.5))
-                                    .line_clamp(4),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .flex_shrink_0()
-                            .justify_end()
-                            .gap(px(theme::SPACE_MD))
-                            .px(px(theme::SPACE_2XL))
-                            .py(px(theme::SPACE_XL))
-                            .border_t_1()
-                            .border_color(rgba(crate::theme::surface_border()))
-                            .child(AutoFocusButton::new(
-                                "bridge-dialog-done",
-                                Button::new("bridge-dialog-done")
-                                    .label(crate::i18n::s().common.close)
-                                    .ghost()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.bridge_dialog = false;
-                                        this.focus_handle.focus(window, cx);
-                                        cx.notify();
-                                    })),
-                            ).when_focusable(!retry))
-                            .when(retry, |d| {
-                                d.child(AutoFocusButton::new(
-                                    "bridge-retry",
-                                    Button::new("bridge-retry")
-                                        .label(crate::i18n::s().common.retry)
-                                        .primary()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.bridge_retry(cx);
-                                        })),
-                                ))
-                            })
-                            .when(self.quit_error.is_some(), |row| {
-                                row.child(Button::new("quit-without-cleanup")
-                                    .label(d.force_quit_app)
-                                    .on_click(|_, _, cx| cx.quit()))
-                            }),
+        dialog_frame(
+            "bridge-dialog-card",
+            "bridge-dialog-dismiss",
+            (pw, ph),
+            (width, height),
+            cx.listener(|this, _, window, cx| {
+                this.bridge_dialog = false;
+                this.focus_handle.focus(window, cx);
+                cx.notify();
+            }),
+            |card| {
+                card.child(
+                    dialog_header(title).child(
+                        dialog_close_button("bridge-dialog-close").on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.bridge_dialog = false;
+                                this.focus_handle.focus(window, cx);
+                                cx.notify();
+                            },
+                        )),
                     ),
-            )
-            .into_any_element()
+                )
+                .child(
+                    col()
+                        .flex_1()
+                        .min_h_0()
+                        .px(px(theme::SPACE_3XL))
+                        .py(px(theme::SPACE_2XL))
+                        .gap(px(theme::SPACE_LG))
+                        .child(
+                            muted(detail)
+                                .line_height(relative(1.5))
+                                .line_clamp(4),
+                        ),
+                )
+                .child(
+                    dialog_footer()
+                        .child(AutoFocusButton::new(
+                            "bridge-dialog-done",
+                            Button::new("bridge-dialog-done")
+                                .label(crate::i18n::s().common.close)
+                                .ghost()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.bridge_dialog = false;
+                                    this.focus_handle.focus(window, cx);
+                                    cx.notify();
+                                })),
+                        ).when_focusable(!retry))
+                        .when(retry, |d| {
+                            d.child(AutoFocusButton::new(
+                                "bridge-retry",
+                                Button::new("bridge-retry")
+                                    .label(crate::i18n::s().common.retry)
+                                    .primary()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.bridge_retry(cx);
+                                    })),
+                            ))
+                        })
+                        .when(self.quit_error.is_some(), |row| {
+                            row.child(Button::new("quit-without-cleanup")
+                                .label(d.force_quit_app)
+                                .on_click(|_, _, cx| cx.quit()))
+                        }),
+                )
+            },
+        )
+        .into_any_element()
     }
 }
 
@@ -6915,50 +6633,35 @@ impl WhiskyApp {
                     })),
             ));
         let pw = 460_f32.min(width - 48.);
-        let ph = 280_f32.min(height - 48.);
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .bg(rgba(crate::theme::overlay()))
-            .child(
-                div()
-                    .id("engine-dialog-dismiss")
-                    .absolute()
-                    .inset_0()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.dismiss_engine_dialog(cx);
-                        this.focus_handle.focus(window, cx);
-                    })),
-            )
-            .child(
-                col()
-                    .id("engine-dialog-card")
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .absolute()
-                    .left(px((width - pw) / 2.))
-                    .top(px((height - ph) / 2.))
-                    .w(px(pw))
-                    .rounded(px(RADIUS_XL))
-                    .overflow_hidden()
-                    .bg(rgb(crate::theme::surface_container_low()))
-                    .border_1()
-                    .border_color(rgba(crate::theme::card_border()))
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_h_0()
-                            .px(px(theme::SPACE_3XL))
-                            .py(px(theme::SPACE_2XL))
-                            .gap(px(theme::SPACE_LG))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-                            .child(body),
-                    )
-                    .child(footer),
-            )
-            .into_any_element()
+        dialog_frame(
+            "engine-dialog-card",
+            "engine-dialog-dismiss",
+            (pw, 0.),
+            (width, height),
+            cx.listener(|this, _, window, cx| {
+                this.dismiss_engine_dialog(cx);
+                this.focus_handle.focus(window, cx);
+            }),
+            |card| {
+                card.child(
+                    col()
+                        .flex_1()
+                        .min_h_0()
+                        .px(px(theme::SPACE_3XL))
+                        .py(px(theme::SPACE_2XL))
+                        .gap(px(theme::SPACE_LG))
+                        .child(
+                            div()
+                                .typ(theme::TypeRole::TitleMedium)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                        .child(body),
+                )
+                .child(footer)
+            },
+        )
+        .into_any_element()
     }
 
     fn launch_entry_section(
@@ -7547,27 +7250,16 @@ impl WhiskyApp {
                     ),
             );
 
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .bg(rgba(crate::theme::overlay()))
-            .child(
-                div()
-                    .id("launch-chooser-dismiss")
-                    .absolute()
-                    .inset_0()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.close_launch_chooser(window, cx);
-                    })),
-            )
-            .child(
-                col()
-                    .id("launch-chooser-card")
-                    .tab_group()
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        dialog_frame(
+            "launch-chooser-card",
+            "launch-chooser-dismiss",
+            (pw, ph),
+            (width, height),
+            cx.listener(|this, _, window, cx| {
+                this.close_launch_chooser(window, cx);
+            }),
+            |card| {
+                card.tab_group()
                     .on_key_down(cx.listener(move |_, event: &KeyDownEvent, window, cx| {
                         if event.keystroke.modifiers.modified() || entry_handles.is_empty() {
                             return;
@@ -7623,17 +7315,6 @@ impl WhiskyApp {
                             _ => {}
                         }
                     }))
-                    .absolute()
-                    .left(px((width - pw) / 2.))
-                    .top(px((height - ph) / 2.))
-                    .w(px(pw))
-                    .h(px(ph))
-                    .rounded(px(RADIUS_XL))
-                    .overflow_hidden()
-                    .bg(rgb(crate::theme::surface_container_low()))
-                    .border_1()
-                    .border_color(rgba(crate::theme::card_border()))
-                    .shadow_xl()
                     .child(
                         row()
                             .flex_shrink_0()
@@ -7663,14 +7344,11 @@ impl WhiskyApp {
                                     ),
                             )
                             .child(
-                                Button::new("launch-chooser-close")
-                                    .ghost()
-                                    .small()
-                                    .icon(icon("x", theme::ICON_MD))
-                                    .tooltip(crate::i18n::s().common.close_esc)
-                                    .on_click(cx.listener(|this, _, window, cx| {
+                                dialog_close_button("launch-chooser-close").on_click(cx.listener(
+                                    |this, _, window, cx| {
                                         this.close_launch_chooser(window, cx);
-                                    })),
+                                    },
+                                )),
                             ),
                     )
                     .child(list_panel)
@@ -7697,9 +7375,10 @@ impl WhiskyApp {
                                         this.close_launch_chooser(window, cx);
                                     })),
                             ),
-                    ),
-            )
-            .into_any_element()
+                    )
+            },
+        )
+        .into_any_element()
     }
 
     fn game_tags_sheet(&self, index: usize, cx: &Context<Self>) -> AnyElement {

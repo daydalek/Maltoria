@@ -9,7 +9,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::*, *};
 
-use crate::controls::{col, energy_banner, energy_ribbon, icon, muted, row};
+use crate::controls::{
+    col, dialog_frame_pinned, energy_banner, energy_ribbon, icon, muted, row,
+};
 use crate::state::WhiskyApp;
 use crate::theme::*;
 use crate::translation::{
@@ -3269,77 +3271,64 @@ impl WhiskyApp {
             .p(px(theme::SPACE_3XL))
             .child(body);
 
-        div()
-            .absolute()
-            .inset_0()
-            .size_full()
-            .occlude()
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .bg(rgba(overlay()))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        dialog_frame_pinned(
+            "translation-wizard-card",
+            (640_f32.min(width - 32.), 0.),
+            (width, height),
+            |card| {
+                card.max_h(px(height - 32.))
+                    .border_color(rgba(energy_surface_border()))
+                    .child(energy_ribbon(3., false))
             .child(
                 col()
-                    .occlude()
-                    .overflow_hidden()
-                    .w(px(640_f32.min(width - 32.)))
-                    .max_h(px(height - 32.))
-                    .bg(rgb(surface_container_low()))
-                    .rounded(px(RADIUS_XL))
-                    .border_1()
-                    .border_color(rgba(energy_surface_border()))
-                    .shadow_xl()
-                    .child(energy_ribbon(3., false))
+                    .flex_shrink_0()
+                    .gap(px(theme::SPACE_XL))
+                    .p(px(theme::SPACE_3XL))
+                    .border_b_1()
+                    .border_color(rgba(surface_border()))
                     .child(
-                        col()
-                            .flex_shrink_0()
-                            .gap(px(theme::SPACE_XL))
-                            .p(px(theme::SPACE_3XL))
-                            .border_b_1()
-                            .border_color(rgba(surface_border()))
+                        row()
+                            .justify_between()
+                            .gap(px(theme::SPACE_LG))
                             .child(
                                 row()
-                                    .justify_between()
-                                    .gap(px(theme::SPACE_LG))
+                                    .gap(px(theme::SPACE_MD))
                                     .child(
-                                        row()
-                                            .gap(px(theme::SPACE_MD))
-                                            .child(
-                                                icon("wand-sparkles", theme::ICON_LG)
-                                                    .text_color(rgb(energy_violet())),
-                                            )
-                                            .child(
-                                                div()
-                                                    .typ(theme::TypeRole::HeadlineSmall)
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(rgb(text()))
-                                                    .child(crate::i18n::s().translation.wiz_modal_title),
-                                            ),
+                                        icon("wand-sparkles", theme::ICON_LG)
+                                            .text_color(rgb(energy_violet())),
                                     )
                                     .child(
-                                        Button::new("wiz-close")
-                                            .small()
-                                            .ghost()
-                                            .icon(icon("x", theme::ICON_MD))
-                                            .tooltip(crate::i18n::s().common.close_esc)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.translation_page
-                                                    .close_wizard(Some(window), Some(cx));
-                                                cx.notify();
-                                            })),
+                                        div()
+                                            .typ(theme::TypeRole::HeadlineSmall)
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(text()))
+                                            .child(crate::i18n::s().translation.wiz_modal_title),
                                     ),
                             )
-                            .child(stepper),
+                            .child(
+                                Button::new("wiz-close")
+                                    .small()
+                                    .ghost()
+                                    .icon(icon("x", theme::ICON_MD))
+                                    .tooltip(crate::i18n::s().common.close_esc)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.translation_page
+                                            .close_wizard(Some(window), Some(cx));
+                                        cx.notify();
+                                    })),
+                            ),
                     )
-                    .child(self.modal_auto_scroll(
-                        "translation-wizard-scroll",
-                        wizard_viewport,
-                        &wizard_scroll,
-                    ))
-                    .child(footer),
+                    .child(stepper),
             )
+            .child(self.modal_auto_scroll(
+                "translation-wizard-scroll",
+                wizard_viewport,
+                &wizard_scroll,
+            ))
+            .child(footer)
+            },
+        )
+        .into_any_element()
             .into_any_element()
     }
 

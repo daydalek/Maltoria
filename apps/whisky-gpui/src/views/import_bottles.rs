@@ -122,208 +122,187 @@ impl WhiskyApp {
         let no_candidates = state.candidates.is_empty();
         let pw = 740_f32.min(width - 48.);
         let ph = 620_f32.min(height - 48.);
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(rgba(overlay()))
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        dialog_frame(
+            "import-bottles-card",
+            "import-bottles-dismiss",
+            (pw, ph),
+            (width, height),
+            cx.listener(move |this, _, window, cx| {
+                if !busy {
+                    this.import_bottles = None;
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                }
+            }),
+            |card| {
+                card.child(energy_ribbon(3., false))
             .child(
-                div()
-                    .id("import-bottles-dismiss")
-                    .absolute()
-                    .inset_0()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if !busy {
-                            this.import_bottles = None;
-                            this.focus_handle.focus(window, cx);
-                            cx.notify();
-                        }
-                    })),
+                row()
+                    .flex_shrink_0()
+                    .h(px(54.))
+                    .px(px(theme::SPACE_4XL))
+                    .gap(px(theme::SPACE_LG))
+                    .border_b_1()
+                    .border_color(rgba(surface_border()))
+                    .child(icon("container", theme::ICON_LG).text_color(rgb(accent_fg())))
+                    .child(
+                        div()
+                            .flex_1()
+                            .typ(theme::TypeRole::TitleLarge)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(strings.import_bottles.title),
+                    )
+                    .child(
+                        Button::new("import-bottles-close")
+                            .ghost()
+                            .small()
+                            .icon(icon("x", theme::ICON_MD))
+                            .tooltip(strings.common.close_esc)
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.import_bottles = None;
+                                this.focus_handle.focus(window, cx);
+                                cx.notify();
+                            })),
+                    ),
             )
             .child(
                 col()
-                    .id("import-bottles-card")
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .absolute()
-                    .left(px((width - pw) / 2.))
-                    .top(px((height - ph) / 2.))
-                    .w(px(pw))
-                    .h(px(ph))
-                    .rounded(px(RADIUS_XL))
-                    .overflow_hidden()
-                    .bg(rgb(surface_container_low()))
-                    .border_1()
-                    .border_color(rgba(surface_border()))
-                    .shadow_xl()
-                    .child(energy_ribbon(3., false))
+                    .flex_shrink_0()
+                    .px(px(theme::SPACE_4XL))
+                    .py(px(theme::SPACE_2XL))
+                    .gap(px(theme::SPACE_LG))
                     .child(
-                        row()
-                            .flex_shrink_0()
-                            .h(px(54.))
-                            .px(px(theme::SPACE_4XL))
-                            .gap(px(theme::SPACE_LG))
-                            .border_b_1()
-                            .border_color(rgba(surface_border()))
-                            .child(icon("container", theme::ICON_LG).text_color(rgb(accent_fg())))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .typ(theme::TypeRole::TitleLarge)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(strings.import_bottles.title),
-                            )
-                            .child(
-                                Button::new("import-bottles-close")
-                                    .ghost()
-                                    .small()
-                                    .icon(icon("x", theme::ICON_MD))
-                                    .tooltip(strings.common.close_esc)
-                                    .disabled(busy)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.import_bottles = None;
-                                        this.focus_handle.focus(window, cx);
-                                        cx.notify();
-                                    })),
-                            ),
+                        muted(
+                            root.clone()
+                                .unwrap_or_else(|| strings.import_bottles.default_root_desc.into()),
+                        )
+                        .truncate(),
                     )
                     .child(
-                        col()
-                            .flex_shrink_0()
-                            .px(px(theme::SPACE_4XL))
-                            .py(px(theme::SPACE_2XL))
-                            .gap(px(theme::SPACE_LG))
-                            .child(
-                                muted(
-                                    root.clone()
-                                        .unwrap_or_else(|| strings.import_bottles.default_root_desc.into()),
-                                )
-                                .truncate(),
-                            )
-                            .child(
-                                row()
-                                    .gap(px(theme::SPACE_MD))
-                                    .flex_wrap()
-                                    .child(
-                                        Button::new("rescan-candidates")
-                                            .label(strings.import_bottles.rescan)
-                                            .disabled(busy || loading)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.begin_import_scan(root.clone(), cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("choose-scan-root")
-                                            .label(strings.import_bottles.choose_scan_root)
-                                            .disabled(busy || loading)
-                                            .on_click(cx.listener(|this, _, _, _| {
-                                                this.bridge.choose_path(
-                                                    "discover-bottles",
-                                                    "folder",
-                                                    None,
-                                                    None,
-                                                    &[],
-                                                );
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("choose-one-prefix")
-                                            .label(strings.import_bottles.choose_bottle_dir)
-                                            .disabled(busy || loading)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.import_bottles = None;
-                                                this.focus_handle.focus(window, cx);
-                                                this.bridge.choose_path(
-                                                    "import-bottle",
-                                                    "folder",
-                                                    None,
-                                                    None,
-                                                    &[],
-                                                );
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("select-candidates")
-                                            .label(select_label)
-                                            .disabled(busy || loading || no_candidates)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if let Some(state) = this.import_bottles.as_mut() {
-                                                    let paths = state
-                                                        .candidates
-                                                        .iter()
-                                                        .take(128)
-                                                        .map(|candidate| candidate.path.clone())
-                                                        .collect::<Vec<_>>();
-                                                    state.selected.clear();
-                                                    for path in paths {
-                                                        state.toggle(&path, true);
-                                                    }
-                                                }
-                                                cx.notify();
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .child(self.flex_scroll(
-                        "candidate-import-list",
-                        col().w_full().px(px(theme::SPACE_4XL)).pb(px(theme::SPACE_2XL)).gap(px(theme::SPACE_MD)).children(rows),
-                    ))
-                    .child(
                         row()
-                            .flex_shrink_0()
-                            .justify_end()
                             .gap(px(theme::SPACE_MD))
-                            .px(px(theme::SPACE_4XL))
-                            .py(px(theme::SPACE_2XL))
-                            .bg(rgb(surface_container()))
-                            .border_t_1()
-                            .border_color(rgba(surface_border()))
+                            .flex_wrap()
                             .child(
-                                Button::new("close-candidates")
-                                    .label(strings.common.close)
-                                    .disabled(busy)
+                                Button::new("rescan-candidates")
+                                    .label(strings.import_bottles.rescan)
+                                    .disabled(busy || loading)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.begin_import_scan(root.clone(), cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("choose-scan-root")
+                                    .label(strings.import_bottles.choose_scan_root)
+                                    .disabled(busy || loading)
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.bridge.choose_path(
+                                            "discover-bottles",
+                                            "folder",
+                                            None,
+                                            None,
+                                            &[],
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("choose-one-prefix")
+                                    .label(strings.import_bottles.choose_bottle_dir)
+                                    .disabled(busy || loading)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.import_bottles = None;
                                         this.focus_handle.focus(window, cx);
+                                        this.bridge.choose_path(
+                                            "import-bottle",
+                                            "folder",
+                                            None,
+                                            None,
+                                            &[],
+                                        );
                                         cx.notify();
                                     })),
                             )
                             .child(
-                                Button::new("import-candidates")
-                                    .label(if busy {
-                                        strings.import_bottles.importing.to_owned()
-                                    } else {
-                                        crate::i18n::s().import_bottles.import_selected_button(count)
-                                    })
-                                    .primary()
-                                    .disabled(busy || loading || count == 0 || !connected)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !matches!(
-                                            this.bridge_status,
-                                            crate::bridge::BridgeStatus::Connected { .. }
-                                        ) {
-                                            if let Some(state) = this.import_bottles.as_mut() {
-                                                state.failed(
-                                                    request,
-                                                    crate::i18n::s().import_bottles.bridge_disconnected.into(),
-                                                );
-                                            }
-                                            this.bridge.retry();
-                                            cx.notify();
-                                            return;
-                                        }
+                                Button::new("select-candidates")
+                                    .label(select_label)
+                                    .disabled(busy || loading || no_candidates)
+                                    .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(state) = this.import_bottles.as_mut() {
-                                            state.importing = true;
-                                            state.error = None;
+                                            let paths = state
+                                                .candidates
+                                                .iter()
+                                                .take(128)
+                                                .map(|candidate| candidate.path.clone())
+                                                .collect::<Vec<_>>();
+                                            state.selected.clear();
+                                            for path in paths {
+                                                state.toggle(&path, true);
+                                            }
                                         }
-                                        this.bridge.import_candidates(request, selected.clone());
                                         cx.notify();
                                     })),
                             ),
                     ),
             )
-            .into_any_element()
+            .child(self.flex_scroll(
+                "candidate-import-list",
+                col().w_full().px(px(theme::SPACE_4XL)).pb(px(theme::SPACE_2XL)).gap(px(theme::SPACE_MD)).children(rows),
+            ))
+            .child(
+                row()
+                    .flex_shrink_0()
+                    .justify_end()
+                    .gap(px(theme::SPACE_MD))
+                    .px(px(theme::SPACE_4XL))
+                    .py(px(theme::SPACE_2XL))
+                    .bg(rgb(surface_container()))
+                    .border_t_1()
+                    .border_color(rgba(surface_border()))
+                    .child(
+                        Button::new("close-candidates")
+                            .label(strings.common.close)
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.import_bottles = None;
+                                this.focus_handle.focus(window, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("import-candidates")
+                            .label(if busy {
+                                strings.import_bottles.importing.to_owned()
+                            } else {
+                                crate::i18n::s().import_bottles.import_selected_button(count)
+                            })
+                            .primary()
+                            .disabled(busy || loading || count == 0 || !connected)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !matches!(
+                                    this.bridge_status,
+                                    crate::bridge::BridgeStatus::Connected { .. }
+                                ) {
+                                    if let Some(state) = this.import_bottles.as_mut() {
+                                        state.failed(
+                                            request,
+                                            crate::i18n::s().import_bottles.bridge_disconnected.into(),
+                                        );
+                                    }
+                                    this.bridge.retry();
+                                    cx.notify();
+                                    return;
+                                }
+                                if let Some(state) = this.import_bottles.as_mut() {
+                                    state.importing = true;
+                                    state.error = None;
+                                }
+                                this.bridge.import_candidates(request, selected.clone());
+                                cx.notify();
+                            })),
+                    ),
+            )
+            },
+        )
+        .into_any_element()
     }
 }

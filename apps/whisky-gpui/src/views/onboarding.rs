@@ -7,7 +7,7 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::*, *};
 use serde_json::json;
 
-use crate::controls::{AutoFocusButton, col, muted, row};
+use crate::controls::{AutoFocusButton, col, dialog_frame_pinned, muted, row};
 use crate::onboarding::{CATEGORIES, COMPLETED, Onboarding, category_label, source_label};
 use crate::state::WhiskyApp;
 use crate::theme::surface_border;
@@ -425,28 +425,13 @@ impl WhiskyApp {
             .restrict_scroll_to_axis()
             .p(px(theme::SPACE_4XL))
             .child(content);
-        div()
-            .absolute()
-            .inset_0()
-            .size_full()
-            .occlude()
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .bg(rgba(crate::theme::overlay()))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                col()
-                    .occlude()
-                    .overflow_hidden()
-                    .w(px(580_f32.min(width - 32.)))
-                    .max_h(px(height - 32.))
-                    .bg(rgb(crate::theme::surface_container_low()))
-                    .rounded(px(crate::theme::RADIUS_XL))
-                    .border_1()
+        dialog_frame_pinned(
+            "onboarding-card",
+            (580_f32.min(width - 32.), 0.),
+            (width, height),
+            |card| {
+                card.max_h(px(height - 32.))
                     .border_color(rgba(crate::theme::energy_surface_border()))
-                    .shadow_xl()
                     .child(crate::controls::energy_ribbon(3.5, true))
                     .child(self.modal_auto_scroll("onboarding-scroll", viewport, &scroll))
                     .child(
@@ -457,8 +442,9 @@ impl WhiskyApp {
                             .bg(rgb(crate::theme::surface_container()))
                             .border_t_1()
                             .border_color(rgba(surface_border())),
-                    ),
-            )
-            .into_any_element()
+                    )
+            },
+        )
+        .into_any_element()
     }
 }
