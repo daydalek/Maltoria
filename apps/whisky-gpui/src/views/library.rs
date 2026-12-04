@@ -2682,33 +2682,101 @@ impl WhiskyApp {
         let artwork = self.artwork(index);
         let play_time_label = crate::model::format_play_time(g.play_time);
         let last_played_label = crate::model::format_last_played(g.last_played);
-        let mut meta_badges = row().flex_wrap().items_center().gap(px(theme::SPACE_SM));
-        if self.demo {
-            meta_badges = meta_badges
-                .child(badge("package", "galgame"))
-                .child(badge("star", "8 / 10"));
-        } else {
-            if g.bottle > 0 {
-                meta_badges = meta_badges.child(badge("package", self.bottle_name_at(g.bottle)));
-            }
-            if g.release.is_none() {
-                if let Some(year) = g.year() {
-                    meta_badges = meta_badges.child(badge("calendar", year));
-                }
-            }
-            if let Some(series) = g.series.as_deref() {
-                meta_badges = meta_badges.child(badge("tag", series));
+        let mut meta_items: Vec<AnyElement> = Vec::new();
+        if let Some(studio_name) = g.studio_name() {
+            let active = self.studio_filter.is_studio(&studio_name);
+            let studio_click = studio_name.clone();
+            meta_items.push(
+                row()
+                    .id(("detail-studio-link", index))
+                    .items_center()
+                    .gap(px(theme::SPACE_SM))
+                    .px(px(theme::SPACE_SM))
+                    .py(px(theme::SPACE_XXS))
+                    .rounded_full()
+                    .when(active, |el| el.bg(rgba(accent_subtle_bg())).interactive_accent())
+                    .when(!active, |el| el.interactive())
+                    .cursor_pointer()
+                    .tooltip(text_tip(crate::i18n::s().library.click_filter_studio_tip))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.click_studio_filter(&studio_click, cx);
+                        this.close_detail(window, cx);
+                    }))
+                    .child(icon("building-2", theme::ICON_SM).text_color(rgb(if active {
+                        accent_fg()
+                    } else {
+                        muted_color()
+                    })))
+                    .child(
+                        div()
+                            .typ(theme::TypeRole::BodyMedium)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(if active { accent_fg() } else { subtext() }))
+                            .child(studio_name),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if let Some(release) = g.release.clone().or_else(|| g.year().map(str::to_owned)) {
+            meta_items.push(
+                div()
+                    .typ(theme::TypeRole::BodyMedium)
+                    .text_color(rgb(muted_color()))
+                    .child(release)
+                    .into_any_element(),
+            );
+        }
+        if g.bottle > 0 {
+            let bottle_name = self.bottle_name_at(g.bottle).to_owned();
+            if !bottle_name.is_empty() {
+                meta_items.push(
+                    row()
+                        .items_center()
+                        .gap(px(theme::SPACE_XS))
+                        .child(icon("package", theme::ICON_SM).text_color(rgb(muted_color())))
+                        .child(
+                            div()
+                                .typ(theme::TypeRole::BodyMedium)
+                                .text_color(rgb(muted_color()))
+                                .child(bottle_name),
+                        )
+                        .into_any_element(),
+                );
             }
         }
+        if !self.demo {
+            if let Some(series) = g.series.as_deref() {
+                meta_items.push(
+                    div()
+                        .typ(theme::TypeRole::BodyMedium)
+                        .text_color(rgb(muted_color()))
+                        .child(series.to_owned())
+                        .into_any_element(),
+                );
+            }
+        }
+        let mut meta_line = row().flex_wrap().items_center().gap(px(theme::SPACE_MD));
+        for (mi, item) in meta_items.into_iter().enumerate() {
+            if mi > 0 {
+                meta_line = meta_line.child(
+                    div()
+                        .typ(theme::TypeRole::BodyMedium)
+                        .text_color(rgb(muted_color()))
+                        .opacity(0.45)
+                        .child("·"),
+                );
+            }
+            meta_line = meta_line.child(item);
+        }
         if let Some(state) = self.runtime_state(index) {
-            meta_badges = if state == RuntimeState::Running {
-                meta_badges.child(live_badge(self.runtime_badge_label(index, crate::i18n::s().runtime.running)))
+            meta_line = if state == RuntimeState::Running {
+                meta_line.child(live_badge(self.runtime_badge_label(index, crate::i18n::s().runtime.running)))
             } else if state.is_active() {
-                meta_badges.child(phase_badge(
+                meta_line.child(phase_badge(
                     self.runtime_badge_label(index, state.phase_label()),
                 ))
             } else {
-                meta_badges
+                meta_line
             };
         }
         let pw = (width - 100.).clamp(620., 920.).min(width - 36.);
@@ -2764,10 +2832,10 @@ impl WhiskyApp {
                             .when_some(backdrop, |d, path| {
                                 d.child(
                                     self.artwork_image(path)
-                                        .blur(self.backdrop_blur.max(24))
+                                        .blur(crate::artwork::BLUR_LEVELS - 1)
                                         .size_full()
                                         .object_fit(ObjectFit::Cover)
-                                        .opacity(if is_dark() { 0.36 } else { 0.24 }),
+                                        .opacity(if is_dark() { 0.28 } else { 0.18 }),
                                 )
                             })
                             .child(
@@ -2834,125 +2902,53 @@ impl WhiskyApp {
                                                 col()
                                                     .flex_1()
                                                     .min_w_0()
-                                                    .gap(px(theme::SPACE_2XL))
-                                                    .pt(px(theme::SPACE_SM))
+                                                    .min_h(px(286.))
+                                                    .justify_between()
+                                                    .gap(px(theme::SPACE_4XL))
+                                                    .pt(px(theme::SPACE_XS))
+                                                    .pb(px(theme::SPACE_XS))
                                                     .pr(px(theme::SPACE_6XL))
-                                                    // 1. Typographic title lockup
+                                                    // Upper block: title lockup + quiet inline metadata
                                                     .child(
                                                         col()
-                                                            .gap(px(theme::SPACE_XS))
+                                                            .gap(px(theme::SPACE_XL))
                                                             .child(
-                                                                div()
-                                                                    .typ(theme::TypeRole::DisplayLarge)
-                                                                    .font_weight(FontWeight::BOLD)
-                                                                    .line_height(relative(1.15))
-                                                                    .text_color(rgb(text()))
-                                                                    .child(g.title.clone()),
-                                                            )
-                                                            .when_some(
-                                                                g.original_title
-                                                                    .as_deref()
-                                                                    .filter(|orig| *orig != g.title)
-                                                                    .map(ToOwned::to_owned),
-                                                                |d, orig| {
-                                                                    d.child(
-                                                                        muted(orig)
-                                                                            .typ_leading(theme::TypeRole::BodyLarge),
+                                                                col()
+                                                                    .gap(px(theme::SPACE_SM))
+                                                                    .child(
+                                                                        div()
+                                                                            .typ(theme::TypeRole::DisplayLarge)
+                                                                            .font_weight(FontWeight::BOLD)
+                                                                            .line_height(relative(1.18))
+                                                                            .text_color(rgb(text()))
+                                                                            .child(g.title.clone()),
                                                                     )
-                                                                },
-                                                            ),
+                                                                    .when_some(
+                                                                        g.original_title
+                                                                            .as_deref()
+                                                                            .filter(|orig| *orig != g.title)
+                                                                            .map(ToOwned::to_owned),
+                                                                        |d, orig| {
+                                                                            d.child(
+                                                                                muted(orig)
+                                                                                    .typ_leading(theme::TypeRole::BodyLarge),
+                                                                            )
+                                                                        },
+                                                                    ),
+                                                            )
+                                                            .child(meta_line),
                                                     )
-                                                    // 2. Compact publisher + release + bottle/series metadata row
-                                                    .child(
-                                                        row()
-                                                            .flex_wrap()
-                                                            .items_center()
-                                                            .gap(px(theme::SPACE_MD))
-                                                            .when_some(g.studio_name(), |d, studio_name| {
-                                                                let active =
-                                                                    self.studio_filter.is_studio(&studio_name);
-                                                                let studio_click = studio_name.clone();
-                                                                d.child(
-                                                                    row()
-                                                                        .id(("detail-studio-link", index))
-                                                                        .items_center()
-                                                                        .gap(px(theme::SPACE_SM))
-                                                                        .px(px(theme::SPACE_XL))
-                                                                        .py(px(theme::SPACE_XS))
-                                                                        .rounded_full()
-                                                                        .bg(rgba(if active {
-                                                                            accent_subtle_bg()
-                                                                        } else {
-                                                                            card_bg()
-                                                                        }))
-                                                                        .border_1()
-                                                                        .border_color(rgba(if active {
-                                                                            accent_subtle_border()
-                                                                        } else {
-                                                                            card_border()
-                                                                        }))
-                                                                        .cursor_pointer()
-                                                                        .when(active, |el| el.interactive_accent())
-                                                                        .when(!active, |el| el.interactive())
-                                                                        .tooltip(text_tip(crate::i18n::s().library.click_filter_studio_tip))
-                                                                        .on_click(cx.listener(
-                                                                            move |this, _, window, cx| {
-                                                                                this.click_studio_filter(
-                                                                                    &studio_click,
-                                                                                    cx,
-                                                                                );
-                                                                                this.close_detail(window, cx);
-                                                                            },
-                                                                        ))
-                                                                        .child(
-                                                                            icon("building-2", theme::ICON_SM).text_color(
-                                                                                rgb(if active {
-                                                                                    accent_fg()
-                                                                                } else {
-                                                                                    muted_color()
-                                                                                }),
-                                                                            ),
-                                                                        )
-                                                                        .child(
-                                                                            div()
-                                                                                .typ(theme::TypeRole::BodyMedium)
-                                                                                .font_weight(FontWeight::MEDIUM)
-                                                                                .text_color(rgb(if active {
-                                                                                    accent_fg()
-                                                                                } else {
-                                                                                    subtext()
-                                                                                }))
-                                                                                .child(studio_name),
-                                                                        ),
-                                                                )
-                                                            })
-                                                            .when_some(g.release.clone(), |d, release| {
-                                                                d.child(
-                                                                    row()
-                                                                        .items_center()
-                                                                        .gap(px(theme::SPACE_XS))
-                                                                        .child(icon("calendar", theme::ICON_SM).text_color(rgb(muted_color())))
-                                                                        .child(
-                                                                            div()
-                                                                                .typ(theme::TypeRole::BodyMedium)
-                                                                                .text_color(rgb(muted_color()))
-                                                                                .child(release),
-                                                                        ),
-                                                                )
-                                                            })
-                                                            .child(meta_badges),
-                                                    )
-                                                    // 3. Unified M3 pill Action Bar (primary CTA + Energy AI pill + tonal secondary pills)
+                                                    // Lower block: primary action row + borderless secondary actions, bottom-aligned with poster
                                                     .child(
                                                         col()
-                                                            .gap(px(theme::SPACE_MD))
+                                                            .gap(px(theme::SPACE_LG))
                                                             .child(
                                                                 row()
                                                                     .flex_wrap()
                                                                     .items_center()
-                                                                    .gap(px(theme::SPACE_MD))
+                                                                    .gap(px(theme::SPACE_LG))
                                                                     .child(
-                                                                        div().flex_shrink_0().min_w(px(136.)).child(
+                                                                        div().flex_shrink_0().min_w(px(140.)).child(
                                                                             self.play_button(
                                                                                 "detail-play",
                                                                                 index,
@@ -3006,7 +3002,7 @@ impl WhiskyApp {
                                                                     row()
                                                                         .flex_wrap()
                                                                         .items_center()
-                                                                        .gap(px(theme::SPACE_SM))
+                                                                        .gap(px(theme::SPACE_XS))
                                                                         .child(
                                                                             detail_action_pill(
                                                                                 "detail-run-settings",
@@ -3052,64 +3048,65 @@ impl WhiskyApp {
                                                                         ),
                                                                 )
                                                             }),
-                                                    )
-                                                    // 4. Activity & Rating strip
-                                                    .when(!self.demo, |d| {
-                                                        let has_activity = play_time_label.is_some() || last_played_label.is_some();
-                                                        d.child(
-                                                            row()
-                                                                .flex_wrap()
-                                                                .items_center()
-                                                                .justify_between()
-                                                                .gap(px(theme::SPACE_XL))
-                                                                .px(px(theme::SPACE_2XL))
-                                                                .py(px(theme::SPACE_LG))
-                                                                .rounded(px(RADIUS_SM))
-                                                                .bg(rgba(card_bg()))
-                                                                .border_1()
-                                                                .border_color(rgba(card_border()))
-                                                                .when(has_activity, |strip| {
-                                                                    strip.child(
-                                                                        row()
-                                                                            .flex_wrap()
-                                                                            .items_center()
-                                                                            .gap(px(theme::SPACE_XL))
-                                                                            .when_some(play_time_label, |r, pt| {
-                                                                                r.child(
-                                                                                    row()
-                                                                                        .items_center()
-                                                                                        .gap(px(theme::SPACE_SM))
-                                                                                        .child(icon("clock-3", theme::ICON_SM).text_color(rgb(muted_color())))
-                                                                                        .child(
-                                                                                            div()
-                                                                                                .typ(theme::TypeRole::BodyMedium)
-                                                                                                .font_weight(FontWeight::MEDIUM)
-                                                                                                .text_color(rgb(subtext()))
-                                                                                                .child(pt),
-                                                                                        ),
-                                                                                )
-                                                                            })
-                                                                            .when_some(last_played_label, |r, lp| {
-                                                                                r.child(
-                                                                                    row()
-                                                                                        .items_center()
-                                                                                        .gap(px(theme::SPACE_SM))
-                                                                                        .child(icon("history", theme::ICON_SM).text_color(rgb(muted_color())))
-                                                                                        .child(
-                                                                                            div()
-                                                                                                .typ(theme::TypeRole::BodyMedium)
-                                                                                                .text_color(rgb(muted_color()))
-                                                                                                .child(lp),
-                                                                                        ),
-                                                                                )
-                                                                            }),
-                                                                    )
-                                                                })
-                                                                .child(self.rating_row(index, cx)),
-                                                        )
-                                                    }),
+                                                    ),
                                             ),
                                     )
+                                    // Full-width Activity & Rating band bridging the Hero and Synopsis
+                                    .when(!self.demo, |d| {
+                                        let has_activity = play_time_label.is_some() || last_played_label.is_some();
+                                        d.child(
+                                            row()
+                                                .flex_shrink_0()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(theme::SPACE_2XL))
+                                                .px(px(theme::SPACE_3XL))
+                                                .py(px(theme::SPACE_XL))
+                                                .rounded(px(RADIUS_MD))
+                                                .bg(rgb(surface_container_low()))
+                                                .border_1()
+                                                .border_color(rgba(card_border()))
+                                                .when(has_activity, |strip| {
+                                                    strip.child(
+                                                        row()
+                                                            .flex_wrap()
+                                                            .items_center()
+                                                            .gap(px(theme::SPACE_2XL))
+                                                            .when_some(play_time_label, |r, pt| {
+                                                                r.child(
+                                                                    row()
+                                                                        .items_center()
+                                                                        .gap(px(theme::SPACE_SM))
+                                                                        .child(icon("clock-3", theme::ICON_SM).text_color(rgb(muted_color())))
+                                                                        .child(
+                                                                            div()
+                                                                                .typ(theme::TypeRole::BodyMedium)
+                                                                                .font_weight(FontWeight::MEDIUM)
+                                                                                .text_color(rgb(subtext()))
+                                                                                .child(pt),
+                                                                        ),
+                                                                )
+                                                            })
+                                                            .when_some(last_played_label, |r, lp| {
+                                                                r.child(
+                                                                    row()
+                                                                        .items_center()
+                                                                        .gap(px(theme::SPACE_SM))
+                                                                        .child(icon("calendar", theme::ICON_SM).text_color(rgb(muted_color())))
+                                                                        .child(
+                                                                            div()
+                                                                                .typ(theme::TypeRole::BodyMedium)
+                                                                                .text_color(rgb(muted_color()))
+                                                                                .child(lp),
+                                                                        ),
+                                                                )
+                                                            }),
+                                                    )
+                                                })
+                                                .child(self.rating_row(index, cx)),
+                                        )
+                                    })
                                     .when_some(g.description.clone(), |d, description| {
                                         let cleaned = clean_synopsis_bbcode(&description);
                                         d.child(
@@ -4354,7 +4351,8 @@ fn strip_trailing_ellipsis(label: &str) -> &str {
         .trim_end()
 }
 
-/// Unified M3 tonal pill button for secondary actions inside the Game Detail panel.
+/// Quiet borderless ghost pill for secondary actions inside the Game Detail panel;
+/// stays visually silent at rest and lifts into a pill on hover/press.
 fn detail_action_pill(
     id: impl Into<ElementId>,
     symbol: &str,
@@ -4363,12 +4361,9 @@ fn detail_action_pill(
     row()
         .id(id)
         .h(px(28.))
-        .px(px(theme::SPACE_XL))
+        .px(px(theme::SPACE_MD))
         .gap(px(theme::SPACE_SM))
         .rounded_full()
-        .bg(rgb(surface_container_high()))
-        .border_1()
-        .border_color(rgba(card_border()))
         .text_color(rgb(subtext()))
         .typ(theme::TypeRole::BodyMedium)
         .font_weight(FontWeight::MEDIUM)
