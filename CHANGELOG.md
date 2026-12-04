@@ -7,30 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-04
+
 ### Added
 - Material Design 3 spacing, typography (`TypeRole`), icon, elevation, and motion token scales in the GPUI frontend, plus three-stop hue-shifted AI Energy gradients (`energy_intelligence_gradient`, `energy_malt_gradient`).
 - Conversational-cadence breathing animation on the AI Energy status pill while listening or thinking (static when idle, ready, or under Reduce Motion).
 - Bundled Maltoria app emblem (`brand_mark` / `brand_wordmark`) in the library sidebar footer and About Maltoria modal.
 - Design system documentation in `docs/DESIGN.md`.
-
-### Changed
-- Migrated GPUI layout spacing, font sizes, icon sizes, and corner radii onto the M3 token scales, and unified modals (`dialog_frame`), sidebar navigation rows (`nav_row`), tab strips (`segmented_track` / `segmented_item`), filter chips, badges, and section cards with shared hover, pressed, and focus-visible states.
-- Tokenized danger and warning banner color pairs across dark and light modes, and replaced hardcoded white selected-tab text with `pill_selected_text`.
-- Aligned `docs/LibraryPresentationUpdates.md` motion durations with the GPUI frontend's actual constants.
-
-### Fixed
-- Honoured the OS Reduce Motion accessibility preference (`cx.reduce_motion()`) alongside the in-app motion toggle across transitions, springs, scroll bounce, and the AI Energy status pulse.
-
-## [0.8.0] - 2026-12-02
-
-### Added
 - Tencent Hy-MT3 1.8B (Q4_K_M) as a downloadable built-in local translation model alongside PLaMo 3, with its own chat-template prompt path, per-model context window handling, and Apache-2.0 license labeling.
 - Expanded game metadata editing and library organization, with app-language-aware display text selection for scraped metadata.
 - Bottle-level `disableMouseCapture` toggle and promoted `emulateModeset` configuration for visual novel display and cursor compatibility.
 
 ### Changed
+- Migrated GPUI layout spacing, font sizes, icon sizes, and corner radii onto the M3 token scales, and unified modals (`dialog_frame`), sidebar navigation rows (`nav_row`), tab strips (`segmented_track` / `segmented_item`), filter chips, badges, and section cards with shared hover, pressed, and focus-visible states.
+- Redesigned the game detail panel with an editorial hero and unified actions.
+- Tokenized danger and warning banner color pairs across dark and light modes, and replaced hardcoded white selected-tab text with `pill_selected_text`.
+- Aligned `docs/LibraryPresentationUpdates.md` motion durations with the GPUI frontend's actual constants.
 - Migrated Wine runtime downloads to the full-source `daydalek/ge-proton-macos-wine` repository.
 - Refreshed the Maltoria GitHub Pages introduction site and multilingual user guide.
+
+### Fixed
+- Honoured the OS Reduce Motion accessibility preference (`cx.reduce_motion()`) alongside the in-app motion toggle across transitions, springs, scroll bounce, and the AI Energy status pulse.
 
 ### Build
 - Lowered the Linux packaged baseline to glibc 2.34 (RHEL 9 family compatibility).
