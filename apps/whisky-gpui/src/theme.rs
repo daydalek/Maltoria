@@ -776,6 +776,27 @@ pub(crate) fn danger_fg() -> u32 {
     if is_dark() { 0xff6b63 } else { 0xd93830 }
 }
 
+/// Translucent danger container: the fill of an error banner or inline
+/// failure row.
+pub(crate) fn danger_bg() -> u32 {
+    if is_dark() { 0xff5f571a } else { 0xd9383014 }
+}
+
+/// Border for a [`danger_bg`] container.
+pub(crate) fn danger_border() -> u32 {
+    if is_dark() { 0xff5f574d } else { 0xd9383040 }
+}
+
+/// Translucent warning container.
+pub(crate) fn warning_bg() -> u32 {
+    if is_dark() { 0xf5a62318 } else { 0xb86e0014 }
+}
+
+/// Border for a [`warning_bg`] container.
+pub(crate) fn warning_border() -> u32 {
+    if is_dark() { 0xf5a62344 } else { 0xb86e0040 }
+}
+
 pub(crate) fn slider_track_bg() -> u32 {
     if is_dark() { 0xffffff18 } else { 0x00000016 }
 }

@@ -10,7 +10,8 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::*, *};
 
 use crate::controls::{
-    col, dialog_frame_pinned, energy_banner, energy_ribbon, icon, muted, row,
+    SegmentedStyle, col, dialog_frame_pinned, energy_banner, energy_ribbon, icon, muted,
+    row, segmented_item, segmented_track,
 };
 use crate::state::WhiskyApp;
 use crate::theme::*;
@@ -180,24 +181,20 @@ impl WhiskyApp {
             }
         }
 
-        let mut providers_btn = Button::new("translation-tab-providers")
-            .small()
-            .icon(icon("layers", theme::ICON_SM))
-            .label(crate::i18n::s().translation.tab_providers);
-        providers_btn = if tab == TranslationTab::Providers {
-            providers_btn.primary()
-        } else {
-            providers_btn.ghost()
-        };
-        let mut settings_btn = Button::new("translation-tab-settings")
-            .small()
-            .icon(icon("sliders-horizontal", theme::ICON_SM))
-            .label(crate::i18n::s().translation.tab_global);
-        settings_btn = if tab == TranslationTab::Settings {
-            settings_btn.primary()
-        } else {
-            settings_btn.ghost()
-        };
+        let providers_btn = segmented_item(
+            "translation-tab-providers",
+            crate::i18n::s().translation.tab_providers,
+            tab == TranslationTab::Providers,
+            SegmentedStyle::Accent,
+            Some("layers"),
+        );
+        let settings_btn = segmented_item(
+            "translation-tab-settings",
+            crate::i18n::s().translation.tab_global,
+            tab == TranslationTab::Settings,
+            SegmentedStyle::Accent,
+            Some("sliders-horizontal"),
+        );
 
         row()
             .justify_between()
@@ -243,11 +240,7 @@ impl WhiskyApp {
                             })),
                     )
                     .child(
-                        row()
-                            .gap(px(theme::SPACE_XS))
-                            .p(px(theme::SPACE_XS))
-                            .rounded_full()
-                            .bg(rgb(surface_container_high()))
+                        segmented_track()
                             .border_1()
                             .border_color(rgba(card_border()))
                             .child(providers_btn.on_click(cx.listener(|this, _, _, cx| {
@@ -283,9 +276,9 @@ impl WhiskyApp {
                     .px(px(theme::SPACE_XL))
                     .py(px(theme::SPACE_LG))
                     .rounded(px(theme::RADIUS_SM))
-                    .bg(rgba(0xff5f571a))
+                    .bg(rgba(crate::theme::danger_bg()))
                     .border_1()
-                    .border_color(rgba(0xff5f574d))
+                    .border_color(rgba(crate::theme::danger_border()))
                     .child(icon("triangle-alert", theme::ICON_MD).text_color(rgb(danger_fg())))
                     .child(
                         div()
@@ -2031,9 +2024,9 @@ impl WhiskyApp {
                 .gap(px(theme::SPACE_SM))
                 .p(px(theme::SPACE_MD))
                 .rounded(px(theme::RADIUS_SM))
-                .bg(rgba(0xff5f571a))
+                .bg(rgba(crate::theme::danger_bg()))
                 .border_1()
-                .border_color(rgba(0xff5f574d))
+                .border_color(rgba(crate::theme::danger_border()))
                 .child(icon("triangle-alert", theme::ICON_SM).text_color(rgb(danger_fg())))
                 .child(
                     div()
@@ -3184,9 +3177,9 @@ impl WhiskyApp {
                                 .gap(px(theme::SPACE_SM))
                                 .p(px(theme::SPACE_LG))
                                 .rounded(px(theme::RADIUS_SM))
-                                .bg(rgba(0xff5f571a))
+                                .bg(rgba(crate::theme::danger_bg()))
                                 .border_1()
-                                .border_color(rgba(0xff5f574d))
+                                .border_color(rgba(crate::theme::danger_border()))
                                 .child(icon("triangle-alert", theme::ICON_SM).text_color(rgb(danger_fg())))
                                 .child(
                                     div()
@@ -3498,9 +3491,9 @@ impl WhiskyApp {
                         .px(px(theme::SPACE_LG))
                         .py(px(theme::SPACE_MD))
                         .rounded(px(theme::RADIUS_SM))
-                        .bg(rgba(0xff5f571a))
+                        .bg(rgba(crate::theme::danger_bg()))
                         .border_1()
-                        .border_color(rgba(0xff5f574d))
+                        .border_color(rgba(crate::theme::danger_border()))
                         .child(icon("triangle-alert", theme::ICON_SM).text_color(rgb(danger_fg())))
                         .child(
                             div()
@@ -3934,40 +3927,8 @@ fn selectable_chip(
     active: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    row()
-        .id(id)
-        .gap(px(theme::SPACE_SM))
-        .px(px(theme::SPACE_LG))
-        .py(px(theme::SPACE_SM))
-        .rounded(px(theme::RADIUS_SM))
-        .cursor_pointer()
-        .bg(rgba(if active {
-            accent_subtle_bg()
-        } else {
-            card_bg()
-        }))
-        .border_1()
-        .border_color(rgba(if active {
-            accent_subtle_border()
-        } else {
-            card_border()
-        }))
-        .hover(|s| if active { s } else { s.bg(rgba(hover())) })
+    crate::controls::filter_chip(id, label, active)
         .on_click(on_click)
-        .when(active, |d| {
-            d.child(icon("check", theme::ICON_SM).text_color(rgb(accent_fg())))
-        })
-        .child(
-            div()
-                .typ(theme::TypeRole::BodyMedium)
-                .font_weight(if active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(rgb(if active { accent_fg() } else { text() }))
-                .child(label.into()),
-        )
         .into_any_element()
 }
 
@@ -3977,24 +3938,11 @@ fn pill_badge(
     fg_rgb: u32,
     border_rgba: Option<u32>,
 ) -> Div {
-    let mut d = row()
-        .flex_shrink_0()
-        .px(px(theme::SPACE_MD))
-        .py(px(theme::SPACE_XXS))
-        .rounded_full()
-        .bg(rgba(bg_rgba))
-        .typ(theme::TypeRole::LabelLarge)
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(fg_rgb))
-        .child(label.into());
-    if let Some(border) = border_rgba {
-        d = d.border_1().border_color(rgba(border));
-    }
-    d
+    crate::controls::pill_badge(label, bg_rgba, fg_rgb, border_rgba)
 }
 
 fn divider_line() -> Div {
-    div().w_full().h(px(1.)).bg(rgba(divider()))
+    crate::controls::divider_line()
 }
 
 fn storage_mode_detail(mode: &str) -> &'static str {

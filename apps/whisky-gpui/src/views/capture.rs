@@ -1589,28 +1589,7 @@ fn capture_preset_bar(
 }
 
 fn section_card(title: &str, subtitle: Option<&str>, body: impl IntoElement) -> Div {
-    col()
-        .p(px(theme::SPACE_3XL))
-        .gap(px(theme::SPACE_XL))
-        .rounded(px(RADIUS_MD))
-        .bg(rgb(surface_container_low()))
-        .border_1()
-        .border_color(rgba(section_border()))
-        .child(
-            col()
-                .gap(px(theme::SPACE_XS))
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .typ(theme::TypeRole::TitleMedium)
-                        .text_color(rgb(text()))
-                        .child(title.to_owned()),
-                )
-                .when_some(subtitle, |d, sub| {
-                    d.child(muted(sub.to_owned()).line_height(relative(1.4)))
-                }),
-        )
-        .child(body)
+    crate::controls::section_card(title.to_owned(), subtitle.map(SharedString::from), body)
 }
 
 fn field_label(label: &str) -> Div {
@@ -1621,16 +1600,7 @@ fn field_label(label: &str) -> Div {
 }
 
 fn pill_badge(label: impl Into<SharedString>, bg_rgba: u32, fg_rgb: u32) -> Div {
-    row()
-        .flex_shrink_0()
-        .px(px(theme::SPACE_LG))
-        .py(px(theme::SPACE_XS))
-        .rounded_full()
-        .bg(rgba(bg_rgba))
-        .typ(theme::TypeRole::LabelLarge)
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(fg_rgb))
-        .child(label.into())
+    crate::controls::pill_badge(label, bg_rgba, fg_rgb, None)
 }
 
 fn dialogue_box(label: &str, text_value: &str, is_empty: bool, active_energy: bool) -> Div {
@@ -1679,9 +1649,9 @@ fn error_banner(message: String) -> Div {
         .px(px(theme::SPACE_XL))
         .py(px(theme::SPACE_MD))
         .rounded(px(theme::RADIUS_SM))
-        .bg(rgba(0xff5f571a))
+        .bg(rgba(crate::theme::danger_bg()))
         .border_1()
-        .border_color(rgba(0xff5f574d))
+        .border_color(rgba(crate::theme::danger_border()))
         .child(icon("triangle-alert", theme::ICON_MD).text_color(rgb(danger_fg())))
         .child(
             div()

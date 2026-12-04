@@ -814,7 +814,11 @@ pub(crate) fn card() -> Div {
 }
 
 /// A titled card section: heading, optional subtitle, then body content.
-pub(crate) fn section_card(title: impl Into<SharedString>, body: impl IntoElement) -> Div {
+pub(crate) fn section_card(
+    title: impl Into<SharedString>,
+    subtitle: Option<SharedString>,
+    body: impl IntoElement,
+) -> Div {
     col()
         .p(px(theme::SPACE_3XL))
         .gap(px(theme::SPACE_XL))
@@ -823,12 +827,49 @@ pub(crate) fn section_card(title: impl Into<SharedString>, body: impl IntoElemen
         .border_1()
         .border_color(rgba(theme::card_border()))
         .child(
-            div()
-                .typ(theme::TypeRole::TitleSmall)
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title.into()),
+            col()
+                .gap(px(theme::SPACE_XS))
+                .child(
+                    div()
+                        .typ(theme::TypeRole::TitleMedium)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::text()))
+                        .child(title.into()),
+                )
+                .when_some(subtitle, |d, sub| {
+                    d.child(muted(sub).line_height(relative(1.4)))
+                }),
         )
         .child(body)
+}
+
+/// M3 capsule badge: a tinted, non-interactive label. Used for status, source
+/// and category markers, which all share one shape.
+pub(crate) fn pill_badge(
+    label: impl Into<SharedString>,
+    bg_rgba: u32,
+    fg_rgb: u32,
+    border_rgba: Option<u32>,
+) -> Div {
+    let badge = row()
+        .flex_shrink_0()
+        .px(px(theme::SPACE_LG))
+        .py(px(theme::SPACE_XS))
+        .rounded_full()
+        .bg(rgba(bg_rgba))
+        .typ(theme::TypeRole::LabelLarge)
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(fg_rgb))
+        .child(label.into());
+    match border_rgba {
+        Some(border) => badge.border_1().border_color(rgba(border)),
+        None => badge,
+    }
+}
+
+/// Hairline separator between rows inside a card.
+pub(crate) fn divider_line() -> Div {
+    div().w_full().h(px(1.)).bg(rgba(theme::divider()))
 }
 
 // MARK: - Material Design 3 chips and tabs
@@ -850,22 +891,84 @@ pub(crate) fn chip_base(id: impl Into<ElementId>) -> Stateful<Div> {
 /// M3 chip height.
 pub(crate) const CHIP_HEIGHT: f32 = 26.;
 
-/// M3 segmented control: a tonal track holding full-radius segments, with the
-/// selected segment filled in the accent hue.
+/// M3 filter chip: accent-tinted when selected, tonal otherwise, carrying the
+/// hover and pressed state layers.
+///
+/// Every selectable chip in the app resolves to this, so a selected chip looks
+/// the same wherever it appears.
+pub(crate) fn filter_chip(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+) -> Stateful<Div> {
+    let chip = chip_base(id)
+        .typ(theme::TypeRole::BodyMedium)
+        .bg(rgba(if selected {
+            theme::accent_subtle_bg()
+        } else {
+            theme::card_bg()
+        }))
+        .border_color(rgba(if selected {
+            theme::accent_subtle_border()
+        } else {
+            theme::card_border()
+        }))
+        .font_weight(if selected {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(rgb(if selected {
+            theme::accent_fg()
+        } else {
+            theme::text()
+        }))
+        .when(selected, |d| d.interactive_accent())
+        .when(!selected, |d| d.interactive());
+    if selected {
+        chip.child(icon("check", theme::ICON_SM))
+    } else {
+        chip
+    }
+    .child(label.into())
+}
+
+/// M3 segmented control: a tonal track holding full-radius segments.
 ///
 /// Every tab strip in the app resolves to this, so a selected tab looks the
 /// same whether it is in the About dialog, the game info sheet or the library
-/// filter bar.
+/// toolbar.
 pub(crate) fn segmented_track() -> Div {
     row()
-        .p(px(theme::SPACE_XXS))
+        .p(px(theme::SPACE_XS))
         .gap(px(theme::SPACE_XXS))
         .rounded_full()
         .bg(rgb(theme::surface_container_high()))
 }
 
-/// One segment of a [`segmented_track`].
-pub(crate) fn segmented_item(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
+/// How a selected segment is marked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SegmentedStyle {
+    /// Filled with the accent hue: the segment is the primary action in view.
+    Accent,
+    /// A tonal lift only, for switches that sit inside an already accent-heavy
+    /// toolbar and must not compete with it.
+    Tonal,
+}
+
+/// One segment of a [`segmented_track`], with an optional leading glyph.
+pub(crate) fn segmented_item(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    style: SegmentedStyle,
+    leading_icon: Option<&str>,
+) -> Stateful<Div> {
+    let (fill, text) = match (style, selected) {
+        (SegmentedStyle::Accent, true) => (rgb(theme::accent_fg()), theme::pill_selected_text()),
+        (SegmentedStyle::Tonal, true) => (rgba(theme::hover_strong()), theme::text()),
+        (_, false) => (rgba(0x00000000), theme::muted_color()),
+    };
     let segment = row()
         .id(id)
         .h(px(theme::SPACE_5XL - theme::SPACE_XS))
@@ -879,17 +982,13 @@ pub(crate) fn segmented_item(id: impl Into<ElementId>, label: impl Into<SharedSt
         } else {
             FontWeight::MEDIUM
         })
-        .text_color(rgb(if selected {
-            theme::pill_selected_text()
-        } else {
-            theme::muted_color()
-        }))
-        .bg(if selected {
-            rgb(theme::accent_fg())
-        } else {
-            rgba(0x00000000)
-        })
-        .child(label.into());
+        .text_color(rgb(text))
+        .bg(fill);
+    let segment = match leading_icon {
+        Some(name) => segment.child(icon(name, theme::ICON_SM)),
+        None => segment,
+    };
+    let segment = segment.child(label.into());
     if selected {
         segment
     } else {

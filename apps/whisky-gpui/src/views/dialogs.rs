@@ -920,24 +920,7 @@ impl WhiskyApp {
         cx: &Context<Self>,
     ) -> AnyElement {
         let element_id = SharedString::from(id);
-        row()
-            .id(element_id.clone())
-            .gap(px(theme::SPACE_SM))
-            .items_center()
-            .h(px(26.))
-            .px(px(theme::SPACE_XL))
-            .rounded(px(theme::RADIUS_MD))
-            .border_1()
-            .cursor_pointer()
-            .typ(theme::TypeRole::BodyMedium)
-            .border_color(rgba(if selected { crate::theme::accent_subtle_border() } else { crate::theme::surface_border() }))
-            .bg(rgba(if selected { crate::theme::accent_subtle_bg() } else { crate::theme::card_bg() }))
-            .text_color(rgb(if selected { crate::theme::pill_selected_text() } else { crate::theme::subtext() }))
-            .hover(|s| s.bg(rgba(if selected { crate::theme::accent_subtle_hover() } else { crate::theme::hover_strong() })))
-            .when(selected, |d| {
-                d.child(icon("check", theme::ICON_XS).text_color(rgb(crate::theme::accent_fg())))
-            })
-            .child(label)
+        crate::controls::filter_chip(element_id.clone(), label, selected)
             .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
             .key_focus(element_id)
             .into_any_element()
@@ -3228,49 +3211,16 @@ impl WhiskyApp {
             (crate::metadata_editor::GameInfoTab::Sources, "game-info-tab-sources", m.tab_sources),
             (crate::metadata_editor::GameInfoTab::Organize, "game-info-tab-organize", m.tab_organize),
         ];
-        let mut segmented = row()
-            .p(px(theme::SPACE_XS))
-            .gap(px(theme::SPACE_XS))
-            .rounded_full()
-            .bg(rgb(crate::theme::surface_container_high()))
-            .border_1()
-            .border_color(rgba(crate::theme::card_border()));
+        let mut segmented = segmented_track().border_1().border_color(rgba(crate::theme::card_border()));
         for (tab, id, label) in tabs {
             let active = active_tab == tab;
             segmented = segmented.child(
-                div()
-                    .id(id)
-                    .px(px(theme::SPACE_2XL))
-                    .py(px(theme::SPACE_SM))
-                    .rounded_full()
-                    .cursor_pointer()
-                    .bg(if active {
-                        Hsla::from(rgb(crate::theme::ACCENT))
-                    } else {
-                        Hsla::transparent_black()
-                    })
-                    .when(!active, |s| s.hover(|h| h.bg(rgba(crate::theme::hover()))))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(page) = this.game_info.as_mut() {
-                            page.active_tab = tab;
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .typ(theme::TypeRole::BodyMedium)
-                            .font_weight(if active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(if active {
-                                rgb(0xffffff)
-                            } else {
-                                rgb(crate::theme::subtext())
-                            })
-                            .child(label),
-                    ),
+                segmented_item(id, label, active, SegmentedStyle::Accent, None).on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(page) = this.game_info.as_mut() {
+                        page.active_tab = tab;
+                    }
+                    cx.notify();
+                })),
             );
         }
         let tab_bar = row()
@@ -3294,9 +3244,9 @@ impl WhiskyApp {
                     .px(px(theme::SPACE_LG))
                     .py(px(theme::SPACE_MD))
                     .rounded(px(theme::RADIUS_SM))
-                    .bg(rgba(0xff5f571a))
+                    .bg(rgba(crate::theme::danger_bg()))
                     .border_1()
-                    .border_color(rgba(0xff5f574d))
+                    .border_color(rgba(crate::theme::danger_border()))
                     .child(icon("triangle-alert", theme::ICON_SM).text_color(rgb(crate::theme::danger_fg())))
                     .child(
                         div()
@@ -3948,9 +3898,9 @@ impl WhiskyApp {
                     .py(px(theme::SPACE_MD))
                     .mb(px(theme::SPACE_XS))
                     .rounded(px(theme::RADIUS_SM))
-                    .bg(rgba(0xf5a62318))
+                    .bg(rgba(crate::theme::warning_bg()))
                     .border_1()
-                    .border_color(rgba(0xf5a62344))
+                    .border_color(rgba(crate::theme::warning_border()))
                     .child(icon("triangle-alert", theme::ICON_SM).text_color(rgb(crate::theme::warning_fg())))
                     .child(
                         div()
@@ -6462,17 +6412,7 @@ impl WhiskyApp {
 }
 
 fn info_pill(label: impl Into<SharedString>, bg_rgba: u32, fg_rgb: u32) -> AnyElement {
-    row()
-        .flex_shrink_0()
-        .px(px(theme::SPACE_MD))
-        .py(px(theme::SPACE_XXS))
-        .rounded_full()
-        .bg(rgba(bg_rgba))
-        .typ(theme::TypeRole::LabelLarge)
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(fg_rgb))
-        .child(label.into())
-        .into_any_element()
+    crate::controls::pill_badge(label, bg_rgba, fg_rgb, None).into_any_element()
 }
 
 fn source_label(source: &str) -> &str {
@@ -7602,24 +7542,18 @@ fn about_tab_button(
     tab: AboutTab,
     cx: &mut Context<WhiskyApp>,
 ) -> AnyElement {
-    row()
-        .id(id)
-        .px(px(theme::SPACE_XL))
-        .py(px(theme::SPACE_SM))
-        .rounded(px(theme::RADIUS_SM))
+    chip_base(id)
         .bg(rgba(if active {
             crate::theme::accent_subtle_bg()
         } else {
             crate::theme::card_bg()
         }))
-        .border_1()
         .border_color(rgba(if active {
             crate::theme::accent_subtle_border()
         } else {
             crate::theme::card_border()
         }))
-        .cursor_pointer()
-        .when(!active, |d| d.hover(|s| s.bg(rgba(crate::theme::hover()))))
+        .when(!active, |d| d.interactive())
         .on_click(cx.listener(move |this, _, _, cx| {
             this.about_tab = tab;
             cx.notify();

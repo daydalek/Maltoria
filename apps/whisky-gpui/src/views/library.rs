@@ -1463,13 +1463,9 @@ impl WhiskyApp {
     /// switch just moves the mode slot between 1 and STAGGERED_MODE.
     fn timeline_layout_control(&self, cx: &mut Context<Self>) -> AnyElement {
         let staggered = self.mode == crate::preferences::STAGGERED_MODE;
-        let mut group = row()
-            .p(px(theme::SPACE_XS))
-            .gap(px(theme::SPACE_XXS))
-            .rounded_full()
+        let mut group = segmented_track()
             .border_1()
-            .border_color(rgba(divider()))
-            .bg(rgba(hover()));
+            .border_color(rgba(divider()));
         let lib = &crate::i18n::s().library;
         for (target, icon_name, label) in [
             (1usize, "rows-3", lib.column_single),
@@ -1481,25 +1477,17 @@ impl WhiskyApp {
         ] {
             let active = (target == crate::preferences::STAGGERED_MODE) == staggered;
             group = group.child(
-                row()
-                    .id(("timeline-layout", target))
-                    .h(px(22.))
-                    .px(px(theme::SPACE_LG))
-                    .gap(px(theme::SPACE_SM))
-                    .rounded_full()
-                    .typ(theme::TypeRole::LabelLarge)
-                    .cursor_pointer()
-                    .when(active, |d| d.bg(rgba(hover_strong())))
-                    .when(!active, |d| {
-                        d.text_color(rgb(muted_color()))
-                            .hover(|s| s.bg(rgba(hover())))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_mode(target, cx);
-                    }))
-                    .child(icon(icon_name, theme::ICON_SM))
-                    .child(label)
-                    .key_focus(("timeline-layout", target)),
+                segmented_item(
+                    ("timeline-layout", target),
+                    label,
+                    active,
+                    SegmentedStyle::Tonal,
+                    Some(icon_name),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_mode(target, cx);
+                }))
+                .key_focus(("timeline-layout", target)),
             );
         }
         group.into_any_element()
@@ -3859,12 +3847,8 @@ impl WhiskyApp {
             .border_color(rgba(divider()));
 
         if show_switcher {
-            let mut switcher = row()
+            let mut switcher = segmented_track()
                 .flex_shrink_0()
-                .p(px(theme::SPACE_XXS))
-                .gap(px(theme::SPACE_XXS))
-                .rounded_full()
-                .bg(rgba(hover()))
                 .border_1()
                 .border_color(rgba(divider()));
             for (tab, icon_name, label, has_dot) in [
@@ -3885,39 +3869,22 @@ impl WhiskyApp {
             ] {
                 let selected = active_tab == tab;
                 switcher = switcher.child(
-                    row()
-                        .id(match tab {
+                    segmented_item(
+                        match tab {
                             crate::ui_state::FilterBarTab::Tags => "filter-tab-tags",
                             crate::ui_state::FilterBarTab::Studios => "filter-tab-studios",
-                        })
-                        .h(px(22.))
-                        .px(px(theme::SPACE_LG))
-                        .gap(px(theme::SPACE_XS))
-                        .rounded_full()
-                        .items_center()
-                        .cursor_pointer()
-                        .when(selected, |d| d.bg(rgba(hover_strong())))
-                        .when(!selected, |d| {
-                            d.text_color(rgb(muted_color()))
-                                .hover(|s| s.bg(rgba(hover())))
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_filter_bar_tab(tab, cx);
-                        }))
-                        .child(icon(icon_name, theme::ICON_XS))
-                        .child(
-                            div()
-                                .typ(theme::TypeRole::LabelLarge)
-                                .font_weight(if selected {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .child(label),
-                        )
-                        .when(has_dot, |d| {
-                            d.child(div().size(px(5.)).rounded_full().bg(rgb(ACCENT)))
-                        }),
+                        },
+                        label,
+                        selected,
+                        SegmentedStyle::Tonal,
+                        Some(icon_name),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_filter_bar_tab(tab, cx);
+                    }))
+                    .when(has_dot, |d| {
+                        d.child(div().size(px(5.)).rounded_full().bg(rgb(ACCENT)))
+                    }),
                 );
             }
             bar = bar.child(switcher);
