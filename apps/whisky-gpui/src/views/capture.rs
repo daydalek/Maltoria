@@ -16,6 +16,8 @@ use crate::state::WhiskyApp;
 use crate::theme::*;
 use crate::translation::provider_kind_label;
 use crate::windows::capture_header_settings_button;
+use crate::theme;
+use crate::controls::TypeExt;
 
 fn thread_roles() -> [(&'static str, &'static str); 4] {
     let c = &crate::i18n::s().capture;
@@ -81,8 +83,8 @@ impl WhiskyApp {
             .h(px(52.))
             .flex_shrink_0()
             .pl(px(left_padding))
-            .pr(px(18.))
-            .gap(px(10.))
+            .pr(px(theme::SPACE_3XL))
+            .gap(px(theme::SPACE_LG))
             .items_center()
             .justify_between()
             .bg(rgba(toolbar_bg()))
@@ -92,12 +94,12 @@ impl WhiskyApp {
                 row()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(10.))
+                    .gap(px(theme::SPACE_LG))
                     .items_center()
-                    .child(icon("languages", 16.).text_color(rgb(module_translation_fg())))
+                    .child(icon("languages", theme::ICON_LG).text_color(rgb(module_translation_fg())))
                     .child(
                         div()
-                            .text_size(px(15.))
+                            .typ(theme::TypeRole::TitleLarge)
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(text()))
                             .child(crate::i18n::s().capture.title),
@@ -107,7 +109,7 @@ impl WhiskyApp {
             )
             .child(capture_header_settings_button(cx));
 
-        let body = col().w_full().gap(px(14.)).p(px(22.)).children(cards);
+        let body = col().w_full().gap(px(theme::SPACE_2XL)).p(px(theme::SPACE_4XL)).children(cards);
         col()
             .size_full()
             .child(header)
@@ -124,16 +126,16 @@ impl WhiskyApp {
             self.capture_cards_body(window, cx);
         let top_bar = row()
             .justify_between()
-            .gap(px(12.))
+            .gap(px(theme::SPACE_XL))
             .flex_wrap()
             .child(
                 row()
-                    .gap(px(10.))
+                    .gap(px(theme::SPACE_LG))
                     .flex_wrap()
                     .child(
                         round_button("capture-close", "chevron-left")
                             .size(px(28.))
-                            .rounded(px(7.))
+                            .rounded(px(theme::RADIUS_SM))
                             .tooltip(text_tip(crate::i18n::s().library.back_to_library))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.close_capture_window(cx);
@@ -141,7 +143,7 @@ impl WhiskyApp {
                     )
                     .child(
                         div()
-                            .text_size(px(18.))
+                            .typ(theme::TypeRole::HeadlineLarge)
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(text()))
                             .child(crate::i18n::s().capture.title),
@@ -173,8 +175,8 @@ impl WhiskyApp {
 
         let body = col()
             .w_full()
-            .gap(px(14.))
-            .p(px(22.))
+            .gap(px(theme::SPACE_2XL))
+            .p(px(theme::SPACE_4XL))
             .child(top_bar)
             .children(cards);
 
@@ -352,33 +354,33 @@ impl WhiskyApp {
             crate::i18n::s().capture.section_provider_control,
             active_session_subtitle.as_deref(),
             col()
-                .gap(px(12.))
+                .gap(px(theme::SPACE_XL))
                 .child(
                     col()
-                        .gap(px(6.))
+                        .gap(px(theme::SPACE_SM))
                         .child(field_label(crate::i18n::s().capture.translation_provider))
                         .child(if provider_pills.is_empty() {
                             row()
-                                .gap(px(8.))
-                                .p(px(10.))
-                                .rounded(px(8.))
+                                .gap(px(theme::SPACE_MD))
+                                .p(px(theme::SPACE_LG))
+                                .rounded(px(theme::RADIUS_SM))
                                 .bg(rgba(card_bg()))
                                 .border_1()
                                 .border_color(rgba(card_border()))
                                 .child(muted(crate::i18n::s().capture.no_provider_configured))
                                 .into_any_element()
                         } else {
-                            row().gap(px(6.)).flex_wrap().children(provider_pills).into_any_element()
+                            row().gap(px(theme::SPACE_SM)).flex_wrap().children(provider_pills).into_any_element()
                         }),
                 )
                 .child(
                     row()
                         .justify_between()
-                        .gap(px(16.))
+                        .gap(px(theme::SPACE_2XL))
                         .flex_wrap()
                         .child(
                             row()
-                                .gap(px(8.))
+                                .gap(px(theme::SPACE_MD))
                                 .child(field_label(crate::i18n::s().capture.target_architecture))
                                 .child(selectable_pill(
                                     "capture-arch-x64",
@@ -403,10 +405,10 @@ impl WhiskyApp {
                         )
                         .child(
                             row()
-                                .gap(px(8.))
+                                .gap(px(theme::SPACE_MD))
                                 .child(
                                     div()
-                                        .text_size(px(12.))
+                                        .typ(theme::TypeRole::BodyMedium)
                                         .text_color(rgb(subtext()))
                                         .child(crate::i18n::s().capture.restore_history),
                                 )
@@ -424,7 +426,7 @@ impl WhiskyApp {
                 .child(divider_line())
                 .child(
                     row()
-                        .gap(px(8.))
+                        .gap(px(theme::SPACE_MD))
                         .flex_wrap()
                         .child(
                             Button::new("capture-start")
@@ -496,7 +498,7 @@ impl WhiskyApp {
                 .when(auto_bound_count > 0 || preset_notice.is_some(), |d| {
                     d.child(
                         row()
-                            .gap(px(8.))
+                            .gap(px(theme::SPACE_MD))
                             .flex_wrap()
                             .items_center()
                             .when(auto_bound_count > 0, |r| {
@@ -514,15 +516,15 @@ impl WhiskyApp {
                 .when_some(guidance_hint, |d, hint| {
                     d.child(
                         row()
-                            .px(px(10.))
-                            .py(px(8.))
-                            .rounded(px(8.))
+                            .px(px(theme::SPACE_LG))
+                            .py(px(theme::SPACE_MD))
+                            .rounded(px(theme::RADIUS_SM))
                             .bg(rgba(accent_subtle_bg()))
                             .border_1()
                             .border_color(rgba(accent_subtle_border()))
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .typ(theme::TypeRole::BodyMedium)
                                     .text_color(rgb(accent_fg()))
                                     .line_height(relative(1.4))
                                     .child(hint),
@@ -543,10 +545,10 @@ impl WhiskyApp {
                         p.guest_pid, p.creation_time
                     ))
                     .justify_between()
-                    .gap(px(10.))
-                    .px(px(12.))
-                    .py(px(9.))
-                    .rounded(px(8.))
+                    .gap(px(theme::SPACE_LG))
+                    .px(px(theme::SPACE_XL))
+                    .py(px(theme::SPACE_LG))
+                    .rounded(px(theme::RADIUS_SM))
                     .cursor_pointer()
                     .bg(rgba(if chosen {
                         accent_subtle_bg()
@@ -566,11 +568,11 @@ impl WhiskyApp {
                     }))
                     .child(
                         row()
-                            .gap(px(8.))
+                            .gap(px(theme::SPACE_MD))
                             .flex_1()
                             .min_w_0()
                             .when(chosen, |d| {
-                                d.child(icon("check", 13.).text_color(rgb(accent_fg())))
+                                d.child(icon("check", theme::ICON_SM).text_color(rgb(accent_fg())))
                             })
                             .child(pill_badge(p.arch.clone(), badge_bg(), badge_text()))
                             .child(pill_badge(
@@ -583,7 +585,7 @@ impl WhiskyApp {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(12.))
+                                    .typ(theme::TypeRole::BodyMedium)
                                     .font_weight(if chosen {
                                         FontWeight::SEMIBOLD
                                     } else {
@@ -594,7 +596,7 @@ impl WhiskyApp {
                             ),
                     )
                     .when(!p.creation_time.is_empty(), |d| {
-                        d.child(muted(p.creation_time.clone()).text_size(px(11.)))
+                        d.child(muted(p.creation_time.clone()).typ(theme::TypeRole::LabelLarge))
                     })
                     .into_any_element()
             })
@@ -611,7 +613,7 @@ impl WhiskyApp {
                 muted(crate::i18n::s().capture.process_list_empty)
                     .into_any_element()
             } else {
-                col().gap(px(6.)).children(process_cards).into_any_element()
+                col().gap(px(theme::SPACE_SM)).children(process_cards).into_any_element()
             },
         );
 
@@ -647,10 +649,10 @@ impl WhiskyApp {
             crate::i18n::s().capture.live_preview_title,
             None,
             col()
-                .gap(px(10.))
+                .gap(px(theme::SPACE_LG))
                 .child(
                     row()
-                        .gap(px(6.))
+                        .gap(px(theme::SPACE_SM))
                         .flex_wrap()
                         .child(pill_badge(
                             crate::i18n::s().capture.capture_status_line(capture_status_label(&capture_status)),
@@ -696,7 +698,7 @@ impl WhiskyApp {
                     translating_now,
                 ))
                 .when(translation_truncated, |d| {
-                    d.child(muted(crate::i18n::s().capture.preview_truncated).text_size(px(11.)))
+                    d.child(muted(crate::i18n::s().capture.preview_truncated).typ(theme::TypeRole::LabelLarge))
                 })
                 .when(has_error, |d| {
                     d.child(error_banner(format_subtitle_error_banner(
@@ -748,22 +750,22 @@ impl WhiskyApp {
 
                 col()
                     .min_w_0()
-                    .gap(px(8.))
-                    .p(px(12.))
-                    .rounded(px(8.))
+                    .gap(px(theme::SPACE_MD))
+                    .p(px(theme::SPACE_XL))
+                    .rounded(px(theme::RADIUS_SM))
                     .bg(rgba(card_bg()))
                     .border_1()
                     .border_color(rgba(card_border()))
                     .child(
                         row()
                             .min_w_0()
-                            .gap(px(6.))
+                            .gap(px(theme::SPACE_SM))
                             .flex_wrap()
                             .child(
                                 div()
                                     .min_w_0()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(12.))
+                                    .typ(theme::TypeRole::BodyMedium)
                                     .text_color(rgb(text()))
                                     .child(name),
                             )
@@ -772,7 +774,7 @@ impl WhiskyApp {
                     .child(
                         div()
                             .min_w_0()
-                            .text_size(px(12.))
+                            .typ(theme::TypeRole::BodyMedium)
                             .text_color(rgb(subtext()))
                             .line_height(relative(1.4))
                             .child(if t.preview.is_empty() {
@@ -784,7 +786,7 @@ impl WhiskyApp {
                     .child(
                         row()
                             .min_w_0()
-                            .gap(px(4.))
+                            .gap(px(theme::SPACE_XS))
                             .flex_wrap()
                             .children(role_buttons),
                     )
@@ -796,10 +798,10 @@ impl WhiskyApp {
             &crate::i18n::s().capture.threads_section_title(self.capture.threads.len(), self.capture.thread_total),
             Some(crate::i18n::s().capture.threads_desc),
             col()
-                .gap(px(10.))
+                .gap(px(theme::SPACE_LG))
                 .child(
                     row()
-                        .gap(px(8.))
+                        .gap(px(theme::SPACE_MD))
                         .child(div().flex_1().min_w_0().child(Input::new(&hook_input)))
                         .child(
                             Button::new("capture-insert-hook")
@@ -824,13 +826,13 @@ impl WhiskyApp {
                 )
                 .child(
                     row()
-                        .gap(px(8.))
+                        .gap(px(theme::SPACE_MD))
                         .items_center()
                         .flex_wrap()
                         .child(
                             div().flex_1().min_w(px(180.)).child(
                                 Input::new(&thread_filter_input)
-                                    .prefix(icon("search", 13.).text_color(rgb(muted_color())))
+                                    .prefix(icon("search", theme::ICON_SM).text_color(rgb(muted_color())))
                                     .cleanable(true),
                             ),
                         )
@@ -848,7 +850,7 @@ impl WhiskyApp {
                         .when(hidden_empty_count > 0, |d| {
                             d.child(
                                 muted(crate::i18n::s().capture.hidden_empty_threads(hidden_empty_count))
-                                    .text_size(px(11.)),
+                                    .typ(theme::TypeRole::LabelLarge),
                             )
                         }),
                 )
@@ -866,11 +868,11 @@ impl WhiskyApp {
                     }
                     .into_any_element()
                 } else {
-                    col().gap(px(6.)).children(thread_cards).into_any_element()
+                    col().gap(px(theme::SPACE_SM)).children(thread_cards).into_any_element()
                 })
                 .child(
                     row()
-                        .gap(px(8.))
+                        .gap(px(theme::SPACE_MD))
                         .child(
                             Button::new("threads-prev")
                                 .label(crate::i18n::s().common.previous_page)
@@ -922,20 +924,20 @@ impl WhiskyApp {
                     .cloned();
 
                 col()
-                    .gap(px(6.))
-                    .p(px(12.))
-                    .rounded(px(8.))
+                    .gap(px(theme::SPACE_SM))
+                    .p(px(theme::SPACE_XL))
+                    .rounded(px(theme::RADIUS_SM))
                     .bg(rgba(card_bg()))
                     .border_1()
                     .border_color(rgba(card_border()))
                     .child(
                         row()
                             .justify_between()
-                            .gap(px(8.))
+                            .gap(px(theme::SPACE_MD))
                             .flex_wrap()
                             .child(
                                 row()
-                                    .gap(px(6.))
+                                    .gap(px(theme::SPACE_SM))
                                     .child(pill_badge(
                                         subtitle_status_label(&e.status),
                                         status_badge_bg(&e.status),
@@ -951,7 +953,7 @@ impl WhiskyApp {
                             )
                             .child(
                                 row()
-                                    .gap(px(4.))
+                                    .gap(px(theme::SPACE_XS))
                                     .child(
                                         Button::new(format!("history-include:{id}"))
                                             .label(if e.include_in_context {
@@ -1008,7 +1010,7 @@ impl WhiskyApp {
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .typ(theme::TypeRole::BodyMedium)
                             .text_color(rgb(text()))
                             .line_height(relative(1.4))
                             .child(source_text),
@@ -1016,14 +1018,14 @@ impl WhiskyApp {
                     .when(!translated.is_empty(), |d| {
                         d.child(
                             div()
-                                .text_size(px(12.))
+                                .typ(theme::TypeRole::BodyMedium)
                                 .text_color(rgb(subtext()))
                                 .line_height(relative(1.4))
                                 .child(translated),
                         )
                     })
                     .when(e.translation_truncated, |d| {
-                        d.child(muted(crate::i18n::s().capture.history_preview_truncated).text_size(px(11.)))
+                        d.child(muted(crate::i18n::s().capture.history_preview_truncated).typ(theme::TypeRole::LabelLarge))
                     })
                     .when_some(full_source, |d, full| {
                         d.child(dialogue_box(crate::i18n::s().capture.full_source_title, &full, false, false))
@@ -1055,20 +1057,20 @@ impl WhiskyApp {
             &crate::i18n::s().capture.history_section_title(self.capture.history.len(), history_total),
             None,
             col()
-                .gap(px(10.))
+                .gap(px(theme::SPACE_LG))
                 .child(if history_cards.is_empty() {
                     muted(crate::i18n::s().capture.history_empty).into_any_element()
                 } else {
-                    col().gap(px(6.)).children(history_cards).into_any_element()
+                    col().gap(px(theme::SPACE_SM)).children(history_cards).into_any_element()
                 })
                 .child(
                     row()
                         .justify_between()
-                        .gap(px(8.))
+                        .gap(px(theme::SPACE_MD))
                         .flex_wrap()
                         .child(
                             row()
-                                .gap(px(6.))
+                                .gap(px(theme::SPACE_SM))
                                 .child(
                                     Button::new("history-prev")
                                         .label(crate::i18n::s().common.previous_page)
@@ -1099,7 +1101,7 @@ impl WhiskyApp {
                         )
                         .child(
                             row()
-                                .gap(px(6.))
+                                .gap(px(theme::SPACE_SM))
                                 .flex_wrap()
                                 .child(
                                     Button::new("history-clear")
@@ -1168,11 +1170,11 @@ impl WhiskyApp {
         let overlay_disabled = !overlay_configure_available || overlay_pending;
         let overlay_card = if self.service_available("translation.overlay.read") {
             let overlay_body = col()
-                .gap(px(10.))
+                .gap(px(theme::SPACE_LG))
                 .child(
                     row()
                         .justify_between()
-                        .gap(px(8.))
+                        .gap(px(theme::SPACE_MD))
                         .child(muted(if overlay_configure_available {
                             crate::i18n::s().capture.overlay_desc
                         } else {
@@ -1199,7 +1201,7 @@ impl WhiskyApp {
                     };
                     d.child(
                         row()
-                            .gap(px(6.))
+                            .gap(px(theme::SPACE_SM))
                             .flex_wrap()
                             .child(overlay_toggle_pill(
                                 "visible",
@@ -1236,7 +1238,7 @@ impl WhiskyApp {
                     )
                     .child(
                         muted(crate::i18n::s().capture.overlay_hud_tip)
-                            .text_size(px(11.)),
+                            .typ(theme::TypeRole::LabelLarge),
                     )
                     .child(divider_line())
                     .child(overlay_adjust_row(
@@ -1307,7 +1309,7 @@ impl WhiskyApp {
                     ))
                 })
                 .when(!self.capture.overlay_platform.is_empty(), |d| {
-                    d.child(muted(self.capture.overlay_platform.clone()).text_size(px(11.)))
+                    d.child(muted(self.capture.overlay_platform.clone()).typ(theme::TypeRole::LabelLarge))
                 });
             section_card(
                 if cfg!(target_os = "linux") {
@@ -1426,26 +1428,26 @@ fn capture_preset_bar(
     let key_for_hud = game_key;
 
     col()
-        .gap(px(8.))
-        .p(px(10.))
-        .rounded(px(8.))
+        .gap(px(theme::SPACE_MD))
+        .p(px(theme::SPACE_LG))
+        .rounded(px(theme::RADIUS_SM))
         .bg(rgba(card_bg()))
         .border_1()
         .border_color(rgba(card_border()))
         .child(
             row()
                 .justify_between()
-                .gap(px(8.))
+                .gap(px(theme::SPACE_MD))
                 .flex_wrap()
                 .items_center()
                 .child(
                     row()
-                        .gap(px(6.))
+                        .gap(px(theme::SPACE_SM))
                         .flex_wrap()
                         .items_center()
                         .child(
                             div()
-                                .text_size(px(12.))
+                                .typ(theme::TypeRole::BodyMedium)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(text()))
                                 .child(crate::i18n::s().capture.game_preset_title),
@@ -1505,17 +1507,17 @@ fn capture_preset_bar(
             bar.child(divider_line()).child(
                 row()
                     .justify_between()
-                    .gap(px(8.))
+                    .gap(px(theme::SPACE_MD))
                     .flex_wrap()
                     .items_center()
                     .child(
                         row()
-                            .gap(px(6.))
+                            .gap(px(theme::SPACE_SM))
                             .flex_wrap()
                             .items_center()
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .typ(theme::TypeRole::BodyMedium)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(text()))
                                     .child(crate::i18n::s().capture.remembered_preset_title),
@@ -1537,7 +1539,7 @@ fn capture_preset_bar(
                     )
                     .child(
                         row()
-                            .gap(px(6.))
+                            .gap(px(theme::SPACE_SM))
                             .flex_wrap()
                             .items_center()
                             .child(selectable_pill(
@@ -1588,19 +1590,19 @@ fn capture_preset_bar(
 
 fn section_card(title: &str, subtitle: Option<&str>, body: impl IntoElement) -> Div {
     col()
-        .p(px(18.))
-        .gap(px(12.))
+        .p(px(theme::SPACE_3XL))
+        .gap(px(theme::SPACE_XL))
         .rounded(px(RADIUS_MD))
         .bg(rgb(surface_container_low()))
         .border_1()
         .border_color(rgba(section_border()))
         .child(
             col()
-                .gap(px(3.))
+                .gap(px(theme::SPACE_XS))
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(14.))
+                        .typ(theme::TypeRole::TitleMedium)
                         .text_color(rgb(text()))
                         .child(title.to_owned()),
                 )
@@ -1613,7 +1615,7 @@ fn section_card(title: &str, subtitle: Option<&str>, body: impl IntoElement) -> 
 
 fn field_label(label: &str) -> Div {
     div()
-        .text_size(px(12.))
+        .typ(theme::TypeRole::BodyMedium)
         .text_color(rgb(subtext()))
         .child(label.to_owned())
 }
@@ -1621,11 +1623,11 @@ fn field_label(label: &str) -> Div {
 fn pill_badge(label: impl Into<SharedString>, bg_rgba: u32, fg_rgb: u32) -> Div {
     row()
         .flex_shrink_0()
-        .px(px(9.))
-        .py(px(3.))
+        .px(px(theme::SPACE_LG))
+        .py(px(theme::SPACE_XS))
         .rounded_full()
         .bg(rgba(bg_rgba))
-        .text_size(px(11.))
+        .typ(theme::TypeRole::LabelLarge)
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(fg_rgb))
         .child(label.into())
@@ -1649,11 +1651,11 @@ fn dialogue_box(label: &str, text_value: &str, is_empty: bool, active_energy: bo
         .when(active_energy, |d| d.child(energy_ribbon(2.5, true)))
         .child(
             col()
-                .gap(px(4.))
-                .p(px(13.))
+                .gap(px(theme::SPACE_XS))
+                .p(px(theme::SPACE_2XL))
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .typ(theme::TypeRole::LabelLarge)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(if active_energy {
                             energy_violet()
@@ -1664,8 +1666,7 @@ fn dialogue_box(label: &str, text_value: &str, is_empty: bool, active_energy: bo
                 )
                 .child(
                     div()
-                        .text_size(px(13.))
-                        .line_height(relative(1.45))
+                        .typ_leading(theme::TypeRole::BodyLarge)
                         .text_color(rgb(if is_empty { muted_color() } else { text() }))
                         .child(text_value.to_owned()),
                 ),
@@ -1674,19 +1675,19 @@ fn dialogue_box(label: &str, text_value: &str, is_empty: bool, active_energy: bo
 
 fn error_banner(message: String) -> Div {
     row()
-        .gap(px(8.))
-        .px(px(12.))
-        .py(px(8.))
-        .rounded(px(8.))
+        .gap(px(theme::SPACE_MD))
+        .px(px(theme::SPACE_XL))
+        .py(px(theme::SPACE_MD))
+        .rounded(px(theme::RADIUS_SM))
         .bg(rgba(0xff5f571a))
         .border_1()
         .border_color(rgba(0xff5f574d))
-        .child(icon("triangle-alert", 14.).text_color(rgb(danger_fg())))
+        .child(icon("triangle-alert", theme::ICON_MD).text_color(rgb(danger_fg())))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_size(px(12.))
+                .typ(theme::TypeRole::BodyMedium)
                 .text_color(rgb(danger_fg()))
                 .child(message),
         )
@@ -1730,27 +1731,27 @@ fn overlay_adjust_row(
     });
     row()
         .justify_between()
-        .gap(px(12.))
+        .gap(px(theme::SPACE_XL))
         .flex_wrap()
         .child(
             row()
-                .gap(px(10.))
+                .gap(px(theme::SPACE_LG))
                 .child(
                     div()
                         .w(px(88.))
-                        .text_size(px(12.))
+                        .typ(theme::TypeRole::BodyMedium)
                         .text_color(rgb(subtext()))
                         .child(label.to_owned()),
                 )
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .typ(theme::TypeRole::BodyMedium)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(text()))
                         .child(value),
                 ),
         )
-        .child(row().gap(px(6.)).flex_wrap().children(buttons))
+        .child(row().gap(px(theme::SPACE_SM)).flex_wrap().children(buttons))
 }
 
 fn overlay_color_row(
@@ -1768,16 +1769,16 @@ fn overlay_color_row(
     row()
         .justify_between()
         .items_center()
-        .gap(px(12.))
+        .gap(px(theme::SPACE_XL))
         .flex_wrap()
         .child(
             div()
                 .w(px(88.))
-                .text_size(px(12.))
+                .typ(theme::TypeRole::BodyMedium)
                 .text_color(rgb(subtext()))
                 .child(label.to_owned()),
         )
-        .child(row().flex_1().min_w_0().gap(px(6.)).flex_wrap().children(chips))
+        .child(row().flex_1().min_w_0().gap(px(theme::SPACE_SM)).flex_wrap().children(chips))
 }
 
 fn overlay_color_chip(
@@ -1791,10 +1792,10 @@ fn overlay_color_chip(
     let swatch_rgb = u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap_or(0xffffff);
     let mut chip = row()
         .id(format!("overlay:{action_prefix}:{hex}"))
-        .gap(px(5.))
-        .px(px(10.))
-        .py(px(5.))
-        .rounded(px(7.))
+        .gap(px(theme::SPACE_SM))
+        .px(px(theme::SPACE_LG))
+        .py(px(theme::SPACE_SM))
+        .rounded(px(theme::RADIUS_SM))
         .bg(rgba(if active {
             accent_subtle_bg()
         } else {
@@ -1809,17 +1810,17 @@ fn overlay_color_chip(
         .child(
             div()
                 .size(px(10.))
-                .rounded(px(3.))
+                .rounded(px(theme::RADIUS_XS))
                 .bg(rgb(swatch_rgb))
                 .border_1()
                 .border_color(rgba(card_border())),
         )
         .when(active, |d| {
-            d.child(icon("check", 12.).text_color(rgb(accent_fg())))
+            d.child(icon("check", theme::ICON_SM).text_color(rgb(accent_fg())))
         })
         .child(
             div()
-                .text_size(px(12.))
+                .typ(theme::TypeRole::BodyMedium)
                 .font_weight(if active {
                     FontWeight::SEMIBOLD
                 } else {

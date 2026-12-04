@@ -28,6 +28,7 @@ use gpui_kit::{prelude::*, *};
 
 use crate::controls::*;
 use crate::state::{PreviewPage, PreviewSheet, WhiskyApp};
+use crate::theme;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Command {
@@ -564,14 +565,14 @@ impl WhiskyApp {
             _ => self.flag(key),
         };
         row()
-            .gap(px(20.))
-            .py(px(10.))
+            .gap(px(theme::SPACE_3XL))
+            .py(px(theme::SPACE_LG))
             .items_start()
             .child(
                 col()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(4.))
+                    .gap(px(theme::SPACE_XS))
                     .child(label)
                     .when(!description.is_empty(), |d| {
                         d.child(muted(description).line_height(relative(1.4)))
@@ -605,8 +606,8 @@ impl WhiskyApp {
         let current = selected.clone();
         let options: Vec<&'static str> = options.to_vec();
         row()
-            .py(px(10.))
-            .gap(px(16.))
+            .py(px(theme::SPACE_LG))
+            .gap(px(theme::SPACE_2XL))
             .child(div().flex_1().min_w_0().child(label))
             .child(
                 Button::new(key)
@@ -654,8 +655,8 @@ impl WhiskyApp {
         let current = SharedString::from(selected);
         let options: Vec<(&'static str, &'static str)> = options.to_vec();
         row()
-            .py(px(10.))
-            .gap(px(16.))
+            .py(px(theme::SPACE_LG))
+            .gap(px(theme::SPACE_2XL))
             .child(div().flex_1().min_w_0().child(label))
             .child(
                 Button::new(key)
@@ -682,16 +683,16 @@ impl WhiskyApp {
     }
     pub(crate) fn field(&self, key: &'static str, label: &'static str) -> AnyElement {
         col()
-            .gap(px(7.))
-            .py(px(8.))
+            .gap(px(theme::SPACE_MD))
+            .py(px(theme::SPACE_MD))
             .child(label)
             .child(Input::new(&self.preview.inputs[key]))
             .into_any_element()
     }
     pub(crate) fn info(&self, label: impl Into<SharedString>, value: impl Into<SharedString>) -> AnyElement {
         row()
-            .gap(px(18.))
-            .py(px(10.))
+            .gap(px(theme::SPACE_3XL))
+            .py(px(theme::SPACE_LG))
             .items_start()
             .child(div().flex_1().min_w_0().child(label.into()))
             .child(muted(value).max_w(relative(0.65)))
@@ -707,12 +708,12 @@ impl WhiskyApp {
         let collapsed = self.preview.collapsed.contains(key);
         col()
             .flex_shrink_0()
-            .gap(px(8.))
+            .gap(px(theme::SPACE_MD))
             .child(
                 row()
                     .id(SharedString::from(format!("section-{key}")))
-                    .gap(px(7.))
-                    .py(px(5.))
+                    .gap(px(theme::SPACE_MD))
+                    .py(px(theme::SPACE_SM))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.preview.collapsed.remove(key) {
@@ -726,8 +727,8 @@ impl WhiskyApp {
             .when(!collapsed, |d| {
                 d.child(
                     col()
-                        .px(px(18.))
-                        .py(px(6.))
+                        .px(px(theme::SPACE_3XL))
+                        .py(px(theme::SPACE_SM))
                         .rounded(px(crate::theme::RADIUS_MD))
                         .bg(rgb(crate::theme::surface_container_low()))
                         .border_1()
@@ -740,7 +741,7 @@ impl WhiskyApp {
     pub(crate) fn form(&self, id: &'static str, sections: Vec<AnyElement>) -> AnyElement {
         self.preview_scroll(
             id,
-            col().w_full().p(px(26.)).gap(px(22.)).children(sections),
+            col().w_full().p(px(theme::SPACE_4XL)).gap(px(theme::SPACE_4XL)).children(sections),
         )
     }
     pub(crate) fn preview_scroll(&self, id: &'static str, content: impl IntoElement) -> AnyElement {

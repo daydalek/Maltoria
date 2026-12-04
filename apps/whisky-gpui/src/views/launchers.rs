@@ -14,6 +14,7 @@ use super::Command;
 use crate::controls::*;
 use crate::state::WhiskyApp;
 use crate::theme;
+use crate::controls::TypeExt;
 
 impl WhiskyApp {
     /// `PreviewPage::Launchers`: every launcher entry across the bottles.
@@ -38,7 +39,7 @@ impl WhiskyApp {
         let content = if rows.is_empty() {
             Vec::new()
         } else {
-            vec![col().gap(px(10.)).children(rows).into_any_element()]
+            vec![col().gap(px(theme::SPACE_LG)).children(rows).into_any_element()]
         };
         self.form(
             "launchers-scroll",
@@ -73,9 +74,9 @@ impl WhiskyApp {
         });
         row()
             .id(("launcher-card", index))
-            .gap(px(14.))
-            .px(px(16.))
-            .py(px(14.))
+            .gap(px(theme::SPACE_2XL))
+            .px(px(theme::SPACE_2XL))
+            .py(px(theme::SPACE_2XL))
             .rounded(px(theme::RADIUS_MD))
             .bg(rgb(theme::surface_container_low()))
             .border_1()
@@ -98,7 +99,7 @@ impl WhiskyApp {
                     .justify_center()
                     .child(match artwork {
                         Some(image) => image,
-                        None => icon("store", 22.)
+                        None => icon("store", theme::ICON_2XL)
                             .text_color(rgb(theme::energy_violet()))
                             .into_any_element(),
                     }),
@@ -107,15 +108,15 @@ impl WhiskyApp {
                 col()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(5.))
+                    .gap(px(theme::SPACE_SM))
                     .child(
                         div()
-                            .text_size(px(14.))
+                            .typ(theme::TypeRole::TitleMedium)
                             .font_weight(FontWeight::SEMIBOLD)
                             .truncate()
                             .child(title),
                     )
-                    .child(muted(path).truncate().text_size(px(11.)))
+                    .child(muted(path).truncate().typ(theme::TypeRole::LabelLarge))
                     .child(
                         row().child(badge(
                             "package",
@@ -126,7 +127,7 @@ impl WhiskyApp {
             .child(
                 col()
                     .items_end()
-                    .gap(px(8.))
+                    .gap(px(theme::SPACE_MD))
                     .child(
                         Switch::new(("launcher-autostart", index))
                             .label(crate::i18n::s().launchers.autostart_switch)
@@ -137,7 +138,7 @@ impl WhiskyApp {
                     )
                     .child(
                         row()
-                            .gap(px(8.))
+                            .gap(px(theme::SPACE_MD))
                             .when(needs_executable, |d| {
                                 d.child(
                                     Button::new(("launcher-exe", index))

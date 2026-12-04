@@ -19,6 +19,7 @@ use crate::{
     LanguageSystem, LanguageZhHans, MinimizeWindow, QuitPreview, ShowSettings, ToggleFullScreen,
     ZoomWindow,
 };
+use crate::controls::TypeExt;
 
 /// macOS-style two-pane Settings window (`⌘,`).
 pub(crate) struct SettingsWindow {
@@ -231,16 +232,16 @@ fn render_secondary_notice(app: &WhiskyApp, window: &mut Window, cx: &mut App) -
             .absolute()
             .bottom(px(20.))
             .right(px(20.))
-            .gap(px(8.))
-            .px(px(16.))
-            .py(px(11.))
-            .rounded(px(12.))
+            .gap(px(theme::SPACE_MD))
+            .px(px(theme::SPACE_2XL))
+            .py(px(theme::SPACE_XL))
+            .rounded(px(theme::RADIUS_MD))
             .bg(rgb(toast_bg()))
             .border_1()
             .border_color(rgba(toast_border()))
             .shadow_lg()
             .opacity(notification.progress)
-            .child(icon("info", 16.).text_color(rgb(ACCENT)))
+            .child(icon("info", theme::ICON_LG).text_color(rgb(ACCENT)))
             .child(message)
             .into_any_element(),
     )
@@ -391,9 +392,9 @@ impl Render for SettingsWindow {
                     row()
                         .id(format!("settings-nav:{}", section.id()))
                         .h(px(32.))
-                        .px(px(10.))
-                        .gap(px(9.))
-                        .rounded(px(7.))
+                        .px(px(theme::SPACE_LG))
+                        .gap(px(theme::SPACE_LG))
+                        .rounded(px(theme::RADIUS_SM))
                         .cursor_pointer()
                         .bg(rgba(if selected { selected_bg() } else { 0x00000000 }))
                         .hover(|s| if selected { s } else { s.bg(rgba(hover())) })
@@ -410,7 +411,7 @@ impl Render for SettingsWindow {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(13.))
+                                .typ(theme::TypeRole::BodyLarge)
                                 .font_weight(if selected {
                                     FontWeight::SEMIBOLD
                                 } else {
@@ -422,11 +423,11 @@ impl Render for SettingsWindow {
                         .when_some(badge_text, |d, count| {
                             d.child(
                                 div()
-                                    .px(px(6.))
-                                    .py(px(1.))
+                                    .px(px(theme::SPACE_SM))
+                                    .py(px(theme::SPACE_XXS))
                                     .rounded_full()
                                     .bg(rgba(theme::badge_bg()))
-                                    .text_size(px(10.5))
+                                    .typ(theme::TypeRole::LabelMedium)
                                     .text_color(rgb(if selected { ACCENT } else { muted_color() }))
                                     .child(count),
                             )
@@ -447,16 +448,16 @@ impl Render for SettingsWindow {
                 .child(
                     col()
                         .flex_1()
-                        .px(px(10.))
-                        .gap(px(2.))
+                        .px(px(theme::SPACE_LG))
+                        .gap(px(theme::SPACE_XXS))
                         .children(nav_rows),
                 );
 
             let section_header = row()
                 .h(px(52.))
                 .flex_shrink_0()
-                .px(px(24.))
-                .gap(px(10.))
+                .px(px(theme::SPACE_4XL))
+                .gap(px(theme::SPACE_LG))
                 .items_center()
                 .bg(rgba(toolbar_bg()))
                 .border_b_1()
@@ -467,7 +468,7 @@ impl Render for SettingsWindow {
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(15.))
+                        .typ(theme::TypeRole::TitleLarge)
                         .font_weight(FontWeight::BOLD)
                         .child(active_section.label()),
                 );
@@ -521,7 +522,7 @@ impl Render for SettingsWindow {
                 .bg(rgb(theme::bg()))
                 .font_family(platform::ui_font())
                 .text_color(rgb(text()))
-                .text_size(px(13.)),
+                .typ(theme::TypeRole::BodyLarge),
             &self.app,
             cx,
         )
@@ -618,7 +619,7 @@ impl Render for CaptureWindow {
                 .bg(rgb(theme::bg()))
                 .font_family(platform::ui_font())
                 .text_color(rgb(text()))
-                .text_size(px(13.)),
+                .typ(theme::TypeRole::BodyLarge),
             &self.app,
             cx,
         )
@@ -664,7 +665,7 @@ pub(crate) fn capture_header_settings_button(
     let w = &crate::i18n::s().windows;
     Button::new("capture-provider-settings")
         .small()
-        .icon(icon("settings-2", 13.))
+        .icon(icon("settings-2", theme::ICON_SM))
         .label(w.capture_ai_settings_btn)
         .tooltip(w.capture_ai_settings_tip)
         .on_click(cx.listener(|this, _, _, cx| this.open_translation_settings(cx)))

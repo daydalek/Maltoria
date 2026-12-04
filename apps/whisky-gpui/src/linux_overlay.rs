@@ -13,6 +13,8 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::capture::{OverlaySettings, Subtitle};
 use crate::state::WhiskyApp;
+use crate::theme;
+use crate::controls::TypeExt;
 
 pub(crate) fn start(app: &Entity<WhiskyApp>, cx: &mut App) {
     app.update(cx, |_, cx| {
@@ -332,23 +334,23 @@ impl Render for SubtitleWindow {
         div()
             .size_full()
             .overflow_hidden()
-            .rounded(px(12.))
+            .rounded(px(theme::RADIUS_MD))
             .bg(rgba((opacity * 255.).round() as u32))
             .when(!settings.click_through, |d| {
                 d.border_1().border_color(rgba(0xFFFFFF59))
             })
-            .px(px(18.))
-            .py(px(12.))
+            .px(px(theme::SPACE_3XL))
+            .py(px(theme::SPACE_XL))
             .flex()
             .flex_col()
             .when(has_history, |d| d.justify_end())
-            .gap(px(8.))
+            .gap(px(theme::SPACE_MD))
             .font_family("Noto Sans CJK SC")
             .children(history_entries.into_iter().map(|entry| {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.))
+                    .gap(px(theme::SPACE_XS))
                     .when(settings.show_source && !entry.source.is_empty(), |d| {
                         d.child(
                             div()
@@ -371,7 +373,7 @@ impl Render for SubtitleWindow {
                             )
                         },
                     )
-                    .child(div().h(px(1.)).w_full().mt(px(4.)).bg(rgba(0xFFFFFF24)))
+                    .child(div().h(px(1.)).w_full().mt(px(theme::SPACE_XS)).bg(rgba(0xFFFFFF24)))
             }))
             .when(settings.show_source, |d| {
                 d.child(
@@ -402,7 +404,7 @@ impl Render for SubtitleWindow {
             .when(!status_text(&self.subtitle).is_empty(), |d| {
                 d.child(
                     div()
-                        .text_size(px(13.))
+                        .typ(theme::TypeRole::BodyLarge)
                         .text_color(rgb(0xAAAAAA))
                         .child(status_text(&self.subtitle)),
                 )

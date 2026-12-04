@@ -57,6 +57,7 @@ use crate::state::{PreviewPage, WhiskyApp};
 #[cfg(feature = "visual-test")]
 use crate::state::PreviewSheet;
 use crate::theme::{AppearanceMode, DETAIL_MS, NOTICE_MS, SIDEBAR_MS};
+use crate::controls::TypeExt;
 
 gpui_kit::actions!(
     whisky_preview,
@@ -153,7 +154,7 @@ impl Render for WhiskyApp {
             .bg(rgb(crate::theme::bg()))
             .font_family(platform::ui_font())
             .text_color(rgb(crate::theme::text()))
-            .text_size(px(13.))
+            .typ(theme::TypeRole::BodyLarge)
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 if this.onboarding.is_some() { return; }
                 if let Some(path) = paths.0.first() {
@@ -436,16 +437,16 @@ impl Render for WhiskyApp {
                     .absolute()
                     .bottom(px(24.))
                     .left(px(sw + 24.))
-                    .gap(px(8.))
-                    .px(px(18.))
-                    .py(px(12.))
+                    .gap(px(theme::SPACE_MD))
+                    .px(px(theme::SPACE_3XL))
+                    .py(px(theme::SPACE_XL))
                     .rounded(px(crate::theme::RADIUS_MD))
                     .bg(rgb(crate::theme::toast_bg()))
                     .border_1()
                     .border_color(rgba(crate::theme::toast_border()))
                     .shadow_lg()
                     .opacity(notification.progress)
-                    .child(icon("sparkles", 15.).text_color(rgb(crate::theme::energy_violet())))
+                    .child(icon("sparkles", theme::ICON_MD).text_color(rgb(crate::theme::energy_violet())))
                     .child(message),
             );
         }

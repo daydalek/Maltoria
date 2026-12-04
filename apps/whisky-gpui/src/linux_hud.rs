@@ -12,6 +12,7 @@ use crate::controls::{col, muted, row, selectable_pill};
 use crate::linux_overlay::X11Overlay;
 use crate::state::WhiskyApp;
 use crate::theme;
+use crate::controls::TypeExt;
 
 #[derive(Clone, Default)]
 pub(crate) struct HudState {
@@ -159,13 +160,13 @@ impl WhiskyApp {
         let header = row()
             .h(px(34.))
             .flex_shrink_0()
-            .px(px(8.))
+            .px(px(theme::SPACE_MD))
             .justify_between()
             .child(
                 div()
-                    .text_size(px(12.))
-                    .px(px(4.))
-                    .rounded(px(5.))
+                    .typ(theme::TypeRole::BodyMedium)
+                    .px(px(theme::SPACE_XS))
+                    .rounded(px(theme::RADIUS_XS))
                     .bg(rgba(if attached {
                         0x3ECF8E20
                     } else if selecting {
@@ -193,7 +194,7 @@ impl WhiskyApp {
             )
             .child(
                 row()
-                    .gap(px(4.))
+                    .gap(px(theme::SPACE_XS))
                     .when(collapsed, |r| {
                         r.child(
                             Button::new("hud-collapsed-overlay")
@@ -251,7 +252,7 @@ impl WhiskyApp {
             .size_full()
             .bg(rgb(theme::bg()))
             .text_color(rgb(theme::text()))
-            .text_size(px(12.))
+            .typ(theme::TypeRole::BodyMedium)
             .font_family(crate::platform::ui_font())
             .border_1()
             .border_color(rgba(theme::surface_border()))
@@ -262,8 +263,8 @@ impl WhiskyApp {
         let mut body = col()
             .w_full()
             .flex_shrink_0()
-            .p(px(10.))
-            .gap(px(8.));
+            .p(px(theme::SPACE_LG))
+            .gap(px(theme::SPACE_MD));
         body = body.child(muted(
             self.capture
                 .context
@@ -272,7 +273,7 @@ impl WhiskyApp {
                 .map(|g| g.2.clone())
                 .unwrap_or_else(|| strings.linux_hud.open_from_menu.into()),
         ));
-        let mut providers = row().gap(px(4.)).flex_wrap().child(strings.linux_hud.provider);
+        let mut providers = row().gap(px(theme::SPACE_XS)).flex_wrap().child(strings.linux_hud.provider);
         for provider in self.translation_page.providers.clone() {
             let id = provider.id.clone();
             providers = providers.child(selectable_pill(
@@ -291,7 +292,7 @@ impl WhiskyApp {
             providers = providers.child(muted(strings.translation.no_providers_generic));
         }
         body = body.child(providers);
-        let mut architecture = row().gap(px(4.)).child(strings.linux_hud.arch);
+        let mut architecture = row().gap(px(theme::SPACE_XS)).child(strings.linux_hud.arch);
         for arch in ["x64", "x86"] {
             architecture = architecture.child(selectable_pill(
                 arch,
@@ -308,7 +309,7 @@ impl WhiskyApp {
         body = body.child(architecture);
         body = body.child(
             row()
-                .gap(px(5.))
+                .gap(px(theme::SPACE_SM))
                 .child(strings.linux_hud.subtitle_overlay)
                 .child(
                     Button::new("hud-overlay-visible")
@@ -368,7 +369,7 @@ impl WhiskyApp {
                 body = body.child(muted(strings.linux_hud.waiting_text_output));
             }
             for thread in self.capture.threads.clone() {
-                let mut roles = row().gap(px(3.)).flex_wrap();
+                let mut roles = row().gap(px(theme::SPACE_XS)).flex_wrap();
                 for (role, label) in [
                     ("ignore", strings.capture.role_ignore),
                     ("body", strings.capture.role_body),
@@ -396,7 +397,7 @@ impl WhiskyApp {
                 }
                 body = body.child(
                     col()
-                        .gap(px(4.))
+                        .gap(px(theme::SPACE_XS))
                         .child(format!("{} · {}", thread.hook_name, thread.id))
                         .child(muted(thread.preview))
                         .child(roles),
@@ -405,7 +406,7 @@ impl WhiskyApp {
             if self.capture.thread_total > self.capture.threads.len() {
                 body = body.child(
                     row()
-                        .gap(px(4.))
+                        .gap(px(theme::SPACE_XS))
                         .child(
                             Button::new("hud-threads-prev")
                                 .label(strings.common.previous_page)
@@ -438,7 +439,7 @@ impl WhiskyApp {
         } else {
             body = body.child(
                 row()
-                    .gap(px(4.))
+                    .gap(px(theme::SPACE_XS))
                     .flex_wrap()
                     .child(
                         Button::new("hud-start")
@@ -537,7 +538,7 @@ impl WhiskyApp {
             col()
                 .h(px(52.))
                 .flex_shrink_0()
-                .p(px(10.))
+                .p(px(theme::SPACE_LG))
                 .child(
                     Button::new("hud-stop")
                         .label(strings.capture.stop_capture)

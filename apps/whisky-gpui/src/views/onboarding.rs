@@ -11,6 +11,8 @@ use crate::controls::{AutoFocusButton, col, muted, row};
 use crate::onboarding::{CATEGORIES, COMPLETED, Onboarding, category_label, source_label};
 use crate::state::WhiskyApp;
 use crate::theme::surface_border;
+use crate::theme;
+use crate::controls::TypeExt;
 
 impl WhiskyApp {
     pub(crate) fn open_onboarding(&mut self, welcome: bool, cx: &mut Context<Self>) {
@@ -133,11 +135,11 @@ impl WhiskyApp {
         let strings = crate::i18n::s();
         let state = self.onboarding.as_ref().expect("visible onboarding");
         let introduction = state.welcome && state.step == 0;
-        let mut content = col().gap(px(14.));
+        let mut content = col().gap(px(theme::SPACE_2XL));
         if state.welcome {
             content = content.child(
                 row()
-                    .gap(px(8.))
+                    .gap(px(theme::SPACE_MD))
                     .child(
                         div()
                             .h(px(4.))
@@ -186,7 +188,7 @@ impl WhiskyApp {
             content = content
                 .child(
                     div()
-                        .text_size(px(26.))
+                        .typ(theme::TypeRole::DisplayMedium)
                         .font_weight(FontWeight::BOLD)
                         .child(strings.onboarding.welcome_title),
                 )
@@ -194,12 +196,12 @@ impl WhiskyApp {
                     muted(strings.onboarding.welcome_sub)
                         .line_height(relative(1.6)),
                 )
-                .child(col().gap(px(10.)).children(steps.into_iter().map(
+                .child(col().gap(px(theme::SPACE_LG)).children(steps.into_iter().map(
                     |(icon_name, hue, title, desc)| {
                         row()
                             .items_start()
-                            .gap(px(12.))
-                            .p(px(14.))
+                            .gap(px(theme::SPACE_XL))
+                            .p(px(theme::SPACE_2XL))
                             .rounded(px(crate::theme::RADIUS_MD))
                             .bg(rgb(crate::theme::surface_container()))
                             .border_1()
@@ -213,13 +215,13 @@ impl WhiskyApp {
                                     .items_center()
                                     .justify_center()
                                     .flex_shrink_0()
-                                    .child(crate::controls::icon(icon_name, 16.).text_color(rgb(hue))),
+                                    .child(crate::controls::icon(icon_name, theme::ICON_LG).text_color(rgb(hue))),
                             )
                             .child(
                                 col()
                                     .flex_1()
                                     .min_w_0()
-                                    .gap(px(3.))
+                                    .gap(px(theme::SPACE_XS))
                                     .child(
                                         div()
                                             .font_weight(FontWeight::SEMIBOLD)
@@ -234,7 +236,7 @@ impl WhiskyApp {
             content = content
                 .child(
                     div()
-                        .text_size(px(24.))
+                        .typ(theme::TypeRole::DisplayMedium)
                         .font_weight(FontWeight::BOLD)
                         .child(strings.onboarding.choose_sources_title),
                 )
@@ -242,8 +244,8 @@ impl WhiskyApp {
                 .child(
                     row()
                         .justify_between()
-                        .px(px(14.))
-                        .py(px(10.))
+                        .px(px(theme::SPACE_2XL))
+                        .py(px(theme::SPACE_LG))
                         .rounded(px(crate::theme::RADIUS_MD))
                         .bg(rgb(crate::theme::surface_container()))
                         .border_1()
@@ -251,7 +253,7 @@ impl WhiskyApp {
                         .child(strings.onboarding.default_source)
                         .child(self.onboarding_source_menu(None, cx)),
                 )
-                .child(muted(strings.onboarding.sources_legend).text_size(px(11.)))
+                .child(muted(strings.onboarding.sources_legend).typ(theme::TypeRole::LabelLarge))
                 .child(
                     Button::new("onboarding-expand")
                         .label(if state.expanded {
@@ -270,8 +272,8 @@ impl WhiskyApp {
                 );
             if state.expanded {
                 let mut cat_card = col()
-                    .gap(px(8.))
-                    .p(px(14.))
+                    .gap(px(theme::SPACE_MD))
+                    .p(px(theme::SPACE_2XL))
                     .rounded(px(crate::theme::RADIUS_MD))
                     .bg(rgb(crate::theme::surface_container()))
                     .border_1()
@@ -286,9 +288,9 @@ impl WhiskyApp {
                 }
                 content = content
                     .child(cat_card)
-                    .child(muted(strings.onboarding.characters_support_note).text_size(px(11.)));
+                    .child(muted(strings.onboarding.characters_support_note).typ(theme::TypeRole::LabelLarge));
             }
-            let mut sources = row().gap(px(8.)).flex_wrap();
+            let mut sources = row().gap(px(theme::SPACE_MD)).flex_wrap();
             let listed = crate::onboarding::listed_sources(
                 crate::i18n::locale(),
                 &self.metadata_preferences.enabled_sources,
@@ -324,7 +326,7 @@ impl WhiskyApp {
                 ));
             }
             content = content
-                .child(muted(strings.onboarding.allowed_platforms).text_size(px(11.)))
+                .child(muted(strings.onboarding.allowed_platforms).typ(theme::TypeRole::LabelLarge))
                 .child(sources)
                 .child(
                     muted(if state.draft.enabled_sources.is_empty() {
@@ -332,14 +334,13 @@ impl WhiskyApp {
                     } else {
                         strings.onboarding.search_note
                     })
-                    .text_size(px(11.))
-                    .line_height(relative(1.5)),
+                    .typ_leading(theme::TypeRole::LabelLarge),
                 );
         }
         if let Some(error) = &state.error {
             content = content.child(muted(crate::i18n::s().onboarding.dialog_save_failed(error)));
         }
-        let mut footer = row().gap(px(8.)).justify_end();
+        let mut footer = row().gap(px(theme::SPACE_MD)).justify_end();
         if state.welcome {
             footer = footer.child(
                 Button::new("onboarding-skip")
@@ -422,7 +423,7 @@ impl WhiskyApp {
             .track_scroll(&scroll)
             .overflow_y_scroll()
             .restrict_scroll_to_axis()
-            .p(px(26.))
+            .p(px(theme::SPACE_4XL))
             .child(content);
         div()
             .absolute()
@@ -451,8 +452,8 @@ impl WhiskyApp {
                     .child(
                         footer
                             .flex_shrink_0()
-                            .px(px(22.))
-                            .py(px(16.))
+                            .px(px(theme::SPACE_4XL))
+                            .py(px(theme::SPACE_2XL))
                             .bg(rgb(crate::theme::surface_container()))
                             .border_t_1()
                             .border_color(rgba(surface_border())),

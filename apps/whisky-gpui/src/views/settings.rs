@@ -13,6 +13,8 @@ use crate::controls::{
 use crate::preferences;
 use crate::state::{SettingsSection, WhiskyApp};
 use crate::theme::*;
+use crate::theme;
+use crate::controls::TypeExt;
 
 const BLUR_SLIDER_WIDTH: f32 = 132.;
 const BLUR_SLIDER_THUMB: f32 = 12.;
@@ -94,22 +96,22 @@ impl WhiskyApp {
         let disabled = running.is_none()
             && (self.cover_upscale == crate::upscale::Factor::Off || !crate::upscale::ready());
         col()
-            .py(px(10.))
-            .gap(px(10.))
+            .py(px(theme::SPACE_LG))
+            .gap(px(theme::SPACE_LG))
             .when(running.is_some(), |d| d.child(energy_banner(detail.clone())))
             .child(
                 row()
-                    .gap(px(16.))
+                    .gap(px(theme::SPACE_2XL))
                     .items_start()
                     .child(
                         col()
                             .flex_1()
                             .min_w_0()
-                            .gap(px(4.))
+                            .gap(px(theme::SPACE_XS))
                             .child(
                                 row()
-                                    .gap(px(6.))
-                                    .child(icon("sparkles", 14.).text_color(rgb(energy_violet())))
+                                    .gap(px(theme::SPACE_SM))
+                                    .child(icon("sparkles", theme::ICON_MD).text_color(rgb(energy_violet())))
                                     .child(s.cover_batch_title),
                             )
                             .when(running.is_none(), |c| {
@@ -118,7 +120,7 @@ impl WhiskyApp {
                     )
                     .child(
                         Button::new("cover-batch")
-                            .icon(icon("sparkles", 13.))
+                            .icon(icon("sparkles", theme::ICON_SM))
                             .label(action)
                             .disabled(disabled)
                             .on_click(cx.listener(|this, _, _, cx| this.start_cover_batch(cx))),
@@ -241,14 +243,14 @@ impl WhiskyApp {
         let s = &crate::i18n::s().settings;
         let blur_names = crate::preferences::backdrop_blur_names();
         row()
-            .py(px(10.))
-            .gap(px(16.))
+            .py(px(theme::SPACE_LG))
+            .gap(px(theme::SPACE_2XL))
             .items_center()
             .child(
                 col()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(4.))
+                    .gap(px(theme::SPACE_XS))
                     .child(s.backdrop_blur)
                     .child(
                         muted(s.backdrop_blur_desc)
@@ -259,7 +261,7 @@ impl WhiskyApp {
             .child(
                 muted(blur_names[usize::from(level)])
                     .w(px(30.))
-                    .text_size(px(11.)),
+                    .typ(theme::TypeRole::LabelLarge),
             )
             .into_any_element()
     }
@@ -273,7 +275,7 @@ impl WhiskyApp {
             s.cover_upscale_linux_missing
         };
         row()
-            .py(px(10.))
+            .py(px(theme::SPACE_LG))
             .child(muted(text).line_height(relative(1.4)))
             .into_any_element()
     }
@@ -343,11 +345,11 @@ impl WhiskyApp {
                 && self.service_available("system.terminals")
                 && self.service_available("preferences.set");
             crate::controls::col()
-                .gap(px(6.))
+                .gap(px(theme::SPACE_SM))
                 .child(
                     row()
-                        .py(px(10.))
-                        .gap(px(16.))
+                        .py(px(theme::SPACE_LG))
+                        .gap(px(theme::SPACE_2XL))
                         .child(div().flex_1().child(s.preferred_terminal))
                         .child(
                             Button::new("linux-terminal")
@@ -379,7 +381,7 @@ impl WhiskyApp {
                                 ),
                         ),
                 )
-                .child(muted(status).text_size(px(11.)))
+                .child(muted(status).typ(theme::TypeRole::LabelLarge))
                 .into_any_element()
         }
     }
@@ -404,11 +406,11 @@ impl WhiskyApp {
                 .unwrap_or_else(|| s.desktop_reading.into())
         };
         crate::controls::col()
-            .gap(px(6.))
+            .gap(px(theme::SPACE_SM))
             .child(
                 row()
-                    .py(px(10.))
-                    .gap(px(16.))
+                    .py(px(theme::SPACE_LG))
+                    .gap(px(theme::SPACE_2XL))
                     .child(div().flex_1().child(s.desktop_entry_title))
                     .child(
                         Button::new("install-desktop")
@@ -437,7 +439,7 @@ impl WhiskyApp {
                             })),
                     ),
             )
-            .child(muted(message).text_size(px(11.)))
+            .child(muted(message).typ(theme::TypeRole::LabelLarge))
             .into_any_element()
     }
 
@@ -490,7 +492,7 @@ impl WhiskyApp {
         let terminal = self.terminal_preferences(cx);
         #[cfg(target_os = "linux")]
         let terminal = crate::controls::col()
-            .gap(px(8.))
+            .gap(px(theme::SPACE_MD))
             .child(terminal)
             .child(self.desktop_preferences(cx))
             .into_any_element();
@@ -527,8 +529,8 @@ impl WhiskyApp {
                 ),
                 terminal,
                 row()
-                    .py(px(10.))
-                    .gap(px(16.))
+                    .py(px(theme::SPACE_LG))
+                    .gap(px(theme::SPACE_2XL))
                     .child(div().flex_1().min_w_0().child(s.default_bottle_location))
                     .child(
                         muted(bottle_location)
@@ -585,14 +587,14 @@ impl WhiskyApp {
         if self.tag_bar_mode == crate::ui_state::TagBarMode::PullDown {
             rows.push(
                 row()
-                    .py(px(10.))
-                    .gap(px(16.))
+                    .py(px(theme::SPACE_LG))
+                    .gap(px(theme::SPACE_2XL))
                     .items_center()
                     .child(
                         col()
                             .flex_1()
                             .min_w_0()
-                            .gap(px(4.))
+                            .gap(px(theme::SPACE_XS))
                             .child(s.tag_bar_hint_title)
                             .child(
                                 muted(s.tag_bar_hint_desc)
@@ -696,15 +698,15 @@ impl WhiskyApp {
                     .child(energy_ribbon(2.5, true))
                     .child(
                         col()
-                            .p(px(14.))
-                            .gap(px(10.))
+                            .p(px(theme::SPACE_2XL))
+                            .gap(px(theme::SPACE_LG))
                             .child(
                                 row()
-                                    .gap(px(8.))
+                                    .gap(px(theme::SPACE_MD))
                                     .items_start()
                                     .child(
-                                        icon("sparkles", 15.)
-                                            .mt(px(2.))
+                                        icon("sparkles", theme::ICON_MD)
+                                            .mt(px(theme::SPACE_XXS))
                                             .text_color(rgb(module_translation_fg())),
                                     )
                                     .child(
@@ -717,7 +719,7 @@ impl WhiskyApp {
                             .child(
                                 row().child(
                                     Button::new("translation-settings-open")
-                                        .icon(icon("sparkles", 13.))
+                                        .icon(icon("sparkles", theme::ICON_SM))
                                         .label(s.translation_open)
                                         .primary()
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -746,10 +748,10 @@ impl WhiskyApp {
                     .line_height(relative(1.45))
                     .into_any_element(),
                 row()
-                    .gap(px(8.))
+                    .gap(px(theme::SPACE_MD))
                     .child(
                         Button::new("metadata-preferences-open")
-                            .icon(icon("wand-sparkles", 13.))
+                            .icon(icon("wand-sparkles", theme::ICON_SM))
                             .label(s.metadata_adjust)
                             .disabled(!self.service_available("preferences.setMany"))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -796,7 +798,7 @@ impl WhiskyApp {
                         ),
                     ),
                     row()
-                        .py(px(6.))
+                        .py(px(theme::SPACE_SM))
                         .child(
                             Button::new("runtime-install")
                                 .label(s.runtime_install_update)
@@ -833,7 +835,7 @@ impl WhiskyApp {
             ),
             self.toggle("app-updates", s.check_app_updates, s.check_app_updates_desc, cx),
             row()
-                .gap(px(8.))
+                .gap(px(theme::SPACE_MD))
                 .child(
                     Button::new("check-app-update")
                         .label(s.app_update_check_now)
@@ -899,8 +901,8 @@ impl WhiskyApp {
         if self.gptk_importing {
             rows.push(
                 row()
-                    .gap(px(8.))
-                    .py(px(10.))
+                    .gap(px(theme::SPACE_MD))
+                    .py(px(theme::SPACE_LG))
                     .child(Spinner::new().with_size(px(14.)))
                     .child(muted(s.gptk_importing))
                     .into_any_element(),
@@ -910,14 +912,14 @@ impl WhiskyApp {
             if unverified || error.is_some() {
                 rows.push(
                     muted(error.unwrap_or_else(|| s.gptk_unverified_default.into()))
-                        .text_size(px(12.))
+                        .typ(theme::TypeRole::BodyMedium)
                         .into_any_element(),
                 );
             }
             rows.push(
                 row()
-                    .py(px(6.))
-                    .gap(px(12.))
+                    .py(px(theme::SPACE_SM))
+                    .gap(px(theme::SPACE_XL))
                     .child(
                         Button::new("gptk-reimport")
                             .label(s.gptk_import_btn)
@@ -936,7 +938,7 @@ impl WhiskyApp {
             rows.push(self.info(strings.common.status, s.gptk_not_imported));
             rows.push(
                 row()
-                    .py(px(6.))
+                    .py(px(theme::SPACE_SM))
                     .child(
                         Button::new("gptk-import")
                             .label(s.gptk_import_btn)
@@ -952,7 +954,7 @@ impl WhiskyApp {
         } else {
             s.gptk_incapable_footer
         };
-        rows.push(muted(footer_text).text_size(px(11.)).into_any_element());
+        rows.push(muted(footer_text).typ(theme::TypeRole::LabelLarge).into_any_element());
 
         self.section("gptk", "Game Porting Toolkit", rows, cx)
     }
@@ -986,7 +988,7 @@ impl WhiskyApp {
                 }
                 rows.push(self.info(engine.name.clone(), status));
                 if let Some(reason) = &engine.error {
-                    rows.push(muted(reason.clone()).text_size(px(11.)).into_any_element());
+                    rows.push(muted(reason.clone()).typ(theme::TypeRole::LabelLarge).into_any_element());
                 }
                 // Static detection cannot prove a feature works — list what
                 // the tree carries unverified and what it lacks entirely.
@@ -1006,19 +1008,18 @@ impl WhiskyApp {
                     let summary = crate::i18n::fmt::engine_features_summary(&unverified, &unavailable);
                     rows.push(
                         muted(summary)
-                            .text_size(px(11.))
-                            .line_height(relative(1.4))
+                            .typ_leading(theme::TypeRole::LabelLarge)
                             .into_any_element(),
                     );
                 }
                 if !engine.managed {
                     rows.push(
-                        muted(engine.path.clone()).text_size(px(11.)).truncate().into_any_element(),
+                        muted(engine.path.clone()).typ(theme::TypeRole::LabelLarge).truncate().into_any_element(),
                     );
                     let id = engine.id.clone();
                     rows.push(
                         row()
-                            .py(px(4.))
+                            .py(px(theme::SPACE_XS))
                             .child(
                                 Button::new(format!("engine-remove:{id}"))
                                     .label(s.engine_remove_reg)
@@ -1036,8 +1037,8 @@ impl WhiskyApp {
             }
             rows.push(
                 row()
-                    .py(px(6.))
-                    .gap(px(12.))
+                    .py(px(theme::SPACE_SM))
+                    .gap(px(theme::SPACE_XL))
                     .child(
                         Button::new("engine-register")
                             .label(s.engine_add_dir)
@@ -1050,13 +1051,11 @@ impl WhiskyApp {
             rows.push(
                 #[cfg(not(target_os = "linux"))]
                 muted(s.engines_footer_mac)
-                    .text_size(px(11.))
-                    .line_height(relative(1.4))
+                    .typ_leading(theme::TypeRole::LabelLarge)
                     .into_any_element(),
                 #[cfg(target_os = "linux")]
                 muted(s.engines_footer_linux)
-                    .text_size(px(11.))
-                    .line_height(relative(1.4))
+                    .typ_leading(theme::TypeRole::LabelLarge)
                     .into_any_element(),
             );
         } else {

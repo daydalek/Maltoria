@@ -8,6 +8,8 @@ use crate::controls::*;
 use crate::preferences::{picker_mode, visible_modes};
 use crate::state::WhiskyApp;
 use crate::theme::*;
+use crate::theme;
+use crate::controls::TypeExt;
 
 fn preview_fill(selected: bool) -> Rgba {
     rgba(if selected {
@@ -32,18 +34,18 @@ fn layout_preview(mode: usize, selected: bool) -> AnyElement {
         1 => col()
             .size_full()
             .justify_center()
-            .gap(px(6.))
+            .gap(px(theme::SPACE_SM))
             .children((0..3).map(|_| {
                 row()
                     .w_full()
                     .flex_shrink_0()
-                    .gap(px(6.))
-                    .child(div().w(px(14.)).h(px(18.)).rounded(px(3.)).bg(fill))
+                    .gap(px(theme::SPACE_SM))
+                    .child(div().w(px(14.)).h(px(18.)).rounded(px(theme::RADIUS_XS)).bg(fill))
                     .child(
                         col()
                             .flex_1()
                             .justify_center()
-                            .gap(px(3.))
+                            .gap(px(theme::SPACE_XS))
                             .child(div().h(px(4.)).w(relative(0.7)).rounded_full().bg(accent))
                             .child(div().h(px(3.)).w(relative(0.45)).rounded_full().bg(fill)),
                     )
@@ -52,19 +54,19 @@ fn layout_preview(mode: usize, selected: bool) -> AnyElement {
             .into_any_element(),
         3 => col()
             .size_full()
-            .gap(px(6.))
-            .child(div().w_full().flex_1().min_h_0().rounded(px(5.)).bg(accent))
+            .gap(px(theme::SPACE_SM))
+            .child(div().w_full().flex_1().min_h_0().rounded(px(theme::RADIUS_XS)).bg(accent))
             .child(
                 row()
                     .w_full()
                     .h(px(18.))
                     .flex_shrink_0()
-                    .gap(px(5.))
+                    .gap(px(theme::SPACE_SM))
                     .children((0..3).map(|_| {
                         div()
                             .flex_1()
                             .h_full()
-                            .rounded(px(3.))
+                            .rounded(px(theme::RADIUS_XS))
                             .bg(fill)
                             .into_any_element()
                     })),
@@ -72,24 +74,24 @@ fn layout_preview(mode: usize, selected: bool) -> AnyElement {
             .into_any_element(),
         4 => row()
             .size_full()
-            .gap(px(6.))
+            .gap(px(theme::SPACE_SM))
             .child(
                 col()
                     .w(relative(0.44))
                     .h_full()
                     .flex_shrink_0()
-                    .gap(px(4.))
+                    .gap(px(theme::SPACE_XS))
                     .children((0..2).map(|_| {
                         row()
                             .w_full()
                             .flex_1()
                             .min_h_0()
-                            .gap(px(4.))
+                            .gap(px(theme::SPACE_XS))
                             .children((0..2).map(|_| {
                                 div()
                                     .flex_1()
                                     .h_full()
-                                    .rounded(px(3.))
+                                    .rounded(px(theme::RADIUS_XS))
                                     .bg(fill)
                                     .into_any_element()
                             }))
@@ -101,8 +103,8 @@ fn layout_preview(mode: usize, selected: bool) -> AnyElement {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .gap(px(4.))
-                    .child(div().w_full().flex_1().min_h_0().rounded(px(3.)).bg(fill))
+                    .gap(px(theme::SPACE_XS))
+                    .child(div().w_full().flex_1().min_h_0().rounded(px(theme::RADIUS_XS)).bg(fill))
                     .child(div().h(px(4.)).w(relative(0.8)).rounded_full().bg(accent))
                     .child(div().h(px(4.)).w(relative(0.55)).rounded_full().bg(fill)),
             )
@@ -133,37 +135,37 @@ fn layout_preview(mode: usize, selected: bool) -> AnyElement {
             .child(
                 row()
                     .size_full()
-                    .gap(px(14.))
+                    .gap(px(theme::SPACE_2XL))
                     .child(
                         col()
                             .flex_1()
                             .justify_center()
-                            .gap(px(5.))
-                            .child(div().h(px(18.)).w_full().rounded(px(4.)).bg(fill))
-                            .child(div().h(px(18.)).w_full().rounded(px(4.)).bg(fill)),
+                            .gap(px(theme::SPACE_SM))
+                            .child(div().h(px(18.)).w_full().rounded(px(theme::RADIUS_XS)).bg(fill))
+                            .child(div().h(px(18.)).w_full().rounded(px(theme::RADIUS_XS)).bg(fill)),
                     )
                     .child(
                         col()
                             .flex_1()
                             .justify_center()
-                            .child(div().h(px(26.)).w_full().rounded(px(4.)).bg(fill)),
+                            .child(div().h(px(26.)).w_full().rounded(px(theme::RADIUS_XS)).bg(fill)),
                     ),
             )
             .into_any_element(),
         _ => col()
             .size_full()
-            .gap(px(5.))
+            .gap(px(theme::SPACE_SM))
             .children((0..2).map(|_| {
                 row()
                     .w_full()
                     .flex_1()
                     .min_h_0()
-                    .gap(px(5.))
+                    .gap(px(theme::SPACE_SM))
                     .children((0..3).map(|_| {
                         div()
                             .flex_1()
                             .h_full()
-                            .rounded(px(4.))
+                            .rounded(px(theme::RADIUS_XS))
                             .bg(fill)
                             .into_any_element()
                     }))
@@ -175,9 +177,9 @@ fn layout_preview(mode: usize, selected: bool) -> AnyElement {
         .w_full()
         .h(px(76.))
         .flex_shrink_0()
-        .rounded(px(8.))
+        .rounded(px(theme::RADIUS_SM))
         .overflow_hidden()
-        .p(px(8.))
+        .p(px(theme::SPACE_MD))
         .bg(rgb(bg()))
         .child(content)
         .into_any_element()
@@ -229,9 +231,9 @@ impl WhiskyApp {
     pub(crate) fn library_mode_cards(&self, cx: &Context<Self>) -> AnyElement {
         let strings = crate::i18n::s();
         let modes = visible_modes();
-        let mut rows = col().w_full().flex_shrink_0().gap(px(12.));
+        let mut rows = col().w_full().flex_shrink_0().gap(px(theme::SPACE_XL));
         for pair in modes.chunks(2) {
-            let mut strip = row().w_full().gap(px(12.));
+            let mut strip = row().w_full().gap(px(theme::SPACE_XL));
             for &(index, name, label, description) in pair {
                 let selected = picker_mode(self.mode) == index;
                 strip = strip.child(
@@ -239,8 +241,8 @@ impl WhiskyApp {
                         .id(("view-choice", index))
                         .flex_1()
                         .min_w_0()
-                        .p(px(14.))
-                        .gap(px(8.))
+                        .p(px(theme::SPACE_2XL))
+                        .gap(px(theme::SPACE_MD))
                         .rounded(px(RADIUS_MD))
                         .border_2()
                         .border_color(if selected {
@@ -261,25 +263,25 @@ impl WhiskyApp {
                         .child(layout_preview(index, selected))
                         .child(
                             row()
-                                .gap(px(8.))
-                                .child(icon(name, 16.).text_color(rgb(if selected {
+                                .gap(px(theme::SPACE_MD))
+                                .child(icon(name, theme::ICON_LG).text_color(rgb(if selected {
                                     energy_violet()
                                 } else {
                                     muted_color()
                                 })))
                                 .child(
                                     div()
-                                        .text_size(px(13.))
+                                        .typ(theme::TypeRole::BodyLarge)
                                         .font_weight(FontWeight::BOLD)
                                         .truncate()
                                         .child(label),
                                 )
                                 .child(div().flex_1())
                                 .when(selected, |d| {
-                                    d.child(icon("check", 14.).text_color(rgb(energy_violet())))
+                                    d.child(icon("check", theme::ICON_MD).text_color(rgb(energy_violet())))
                                 }),
                         )
-                        .child(muted(description).text_size(px(11.)).line_clamp(2)),
+                        .child(muted(description).typ(theme::TypeRole::LabelLarge).line_clamp(2)),
                 );
             }
             rows = rows.child(strip);
@@ -287,11 +289,11 @@ impl WhiskyApp {
         col()
             .w_full()
             .flex_shrink_0()
-            .py(px(10.))
-            .gap(px(10.))
+            .py(px(theme::SPACE_LG))
+            .gap(px(theme::SPACE_LG))
             .child(
                 col()
-                    .gap(px(3.))
+                    .gap(px(theme::SPACE_XS))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(strings.settings.view_picker_heading))
                     .child(muted(strings.settings.view_picker_sub)),
             )

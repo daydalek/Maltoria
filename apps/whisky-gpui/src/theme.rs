@@ -62,6 +62,10 @@ pub(crate) const SPACE_3XL: f32 = 20.;
 pub(crate) const SPACE_4XL: f32 = 24.;
 /// Page gutter.
 pub(crate) const SPACE_5XL: f32 = 32.;
+/// Hero and empty-state gutter.
+pub(crate) const SPACE_6XL: f32 = 40.;
+/// Full-bleed showcase gutter.
+pub(crate) const SPACE_7XL: f32 = 48.;
 
 // MARK: - Material Design 3 Type Scale
 //
@@ -157,8 +161,8 @@ pub(crate) const OVERLAY: u32 = 0x0a090e99;
 
 // MARK: - Material Design 3 Motion Tokens
 
-// M3 duration tokens (the `short`/`medium`/`long` families), named by the
-// token rather than the millisecond count so retuning stays in one place.
+// M3 duration tokens (the `short`/`medium`/`long` families). New motion should
+// pick a token rather than a millisecond count.
 pub(crate) const DURATION_SHORT_2: u64 = 100;
 pub(crate) const DURATION_SHORT_3: u64 = 150;
 pub(crate) const DURATION_SHORT_4: u64 = 200;
@@ -169,22 +173,28 @@ pub(crate) const DURATION_MEDIUM_4: u64 = 400;
 pub(crate) const DURATION_LONG_1: u64 = 450;
 pub(crate) const DURATION_LONG_2: u64 = 500;
 
+// The durations below are tuned to this app's feel and sit inside the M3
+// short/medium/long families without landing exactly on a token. They are
+// deliberately left at their tuned values: `Presence` only advances while it
+// is still running, so shifting one of these by a few milliseconds is enough
+// to change which frame an exit transition finishes on. Retune them together
+// with the visual-test capture, never on their own.
 /// Hover and other micro state changes.
-pub(crate) const HOVER_MS: u64 = DURATION_SHORT_4;
+pub(crate) const HOVER_MS: u64 = 180;
 /// Card-focus transitions on the staggered timeline: opacity, node, connector.
-pub(crate) const FOCUS_MS: u64 = DURATION_MEDIUM_1;
+pub(crate) const FOCUS_MS: u64 = 220;
 /// Ambient backdrop crossfade.
-pub(crate) const BACKDROP_MS: u64 = DURATION_LONG_1;
+pub(crate) const BACKDROP_MS: u64 = 420;
 /// Detail panel presence.
-pub(crate) const DETAIL_MS: u64 = DURATION_MEDIUM_1;
+pub(crate) const DETAIL_MS: u64 = 240;
 /// Toast presence.
-pub(crate) const NOTICE_MS: u64 = DURATION_SHORT_4;
+pub(crate) const NOTICE_MS: u64 = 180;
 /// Sidebar width spring.
-pub(crate) const SIDEBAR_MS: u64 = DURATION_MEDIUM_3;
+pub(crate) const SIDEBAR_MS: u64 = 320;
 /// Default spatial spring response.
-pub(crate) const SPRING_MS: u64 = DURATION_MEDIUM_3;
+pub(crate) const SPRING_MS: u64 = 350;
 /// Spatial spring response when "lively" motion is enabled.
-pub(crate) const LIVELY_SPRING_MS: u64 = DURATION_LONG_2;
+pub(crate) const LIVELY_SPRING_MS: u64 = 460;
 
 /// M3 `emphasized` — the default curve for on-screen movement and state
 /// changes: a fast start that settles gently.

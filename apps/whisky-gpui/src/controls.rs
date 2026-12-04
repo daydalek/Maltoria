@@ -6,8 +6,8 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{prelude::*, *};
-
 use crate::theme;
+
 
 /// Wraps a `Button` so it receives focus once on mount without stealing focus
 /// back on subsequent re-renders, allowing keyboard Tab navigation afterward.
@@ -322,24 +322,24 @@ pub(crate) fn energy_status_pill(state: EnergyState, label: impl Into<SharedStri
     match state {
         EnergyState::Idle => row()
             .flex_shrink_0()
-            .gap(px(5.))
-            .px(px(9.))
-            .py(px(3.))
+            .gap(px(theme::SPACE_SM))
+            .px(px(theme::SPACE_LG))
+            .py(px(theme::SPACE_XS))
             .rounded_full()
             .bg(rgba(theme::badge_bg()))
-            .child(icon("sparkles", 11.).text_color(rgb(theme::muted_color())))
+            .child(icon("sparkles", theme::ICON_XS).text_color(rgb(theme::muted_color())))
             .child(
                 div()
-                    .text_size(px(11.))
+                    .typ(theme::TypeRole::LabelLarge)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(theme::badge_text()))
                     .child(label.into()),
             ),
         EnergyState::Listening => row()
             .flex_shrink_0()
-            .gap(px(5.))
-            .px(px(9.))
-            .py(px(3.))
+            .gap(px(theme::SPACE_SM))
+            .px(px(theme::SPACE_LG))
+            .py(px(theme::SPACE_XS))
             .rounded_full()
             .bg(rgba(theme::energy_surface_bg()))
             .border_1()
@@ -347,40 +347,40 @@ pub(crate) fn energy_status_pill(state: EnergyState, label: impl Into<SharedStri
             .child(div().size(px(6.)).rounded_full().bg(rgb(theme::energy_cyan())))
             .child(
                 div()
-                    .text_size(px(11.))
+                    .typ(theme::TypeRole::LabelLarge)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme::energy_violet()))
                     .child(label.into()),
             ),
         EnergyState::Thinking => row()
             .flex_shrink_0()
-            .gap(px(5.))
-            .px(px(10.))
-            .py(px(3.))
+            .gap(px(theme::SPACE_SM))
+            .px(px(theme::SPACE_LG))
+            .py(px(theme::SPACE_XS))
             .rounded_full()
             .bg(rgba(theme::energy_surface_bg()))
             .border_1()
             .border_color(rgba(theme::energy_surface_border()))
-            .child(icon("sparkles", 11.).text_color(rgb(theme::energy_spark())))
+            .child(icon("sparkles", theme::ICON_XS).text_color(rgb(theme::energy_spark())))
             .child(Spinner::new().with_size(px(10.)))
             .child(
                 div()
-                    .text_size(px(11.))
+                    .typ(theme::TypeRole::LabelLarge)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme::energy_violet()))
                     .child(label.into()),
             ),
         EnergyState::Ready => row()
             .flex_shrink_0()
-            .gap(px(5.))
-            .px(px(9.))
-            .py(px(3.))
+            .gap(px(theme::SPACE_SM))
+            .px(px(theme::SPACE_LG))
+            .py(px(theme::SPACE_XS))
             .rounded_full()
             .bg(rgba(theme::installed_bg()))
-            .child(icon("check", 11.).text_color(rgb(theme::installed_fg())))
+            .child(icon("check", theme::ICON_XS).text_color(rgb(theme::installed_fg())))
             .child(
                 div()
-                    .text_size(px(11.))
+                    .typ(theme::TypeRole::LabelLarge)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme::installed_fg()))
                     .child(label.into()),
@@ -401,14 +401,14 @@ pub(crate) fn energy_banner(label: impl Into<SharedString>) -> Div {
         .child(energy_ribbon(2.5, true))
         .child(
             row()
-                .gap(px(8.))
-                .px(px(12.))
-                .py(px(8.))
-                .child(icon("sparkles", 13.).text_color(rgb(theme::energy_spark())))
+                .gap(px(theme::SPACE_MD))
+                .px(px(theme::SPACE_XL))
+                .py(px(theme::SPACE_MD))
+                .child(icon("sparkles", theme::ICON_SM).text_color(rgb(theme::energy_spark())))
                 .child(Spinner::new().with_size(px(12.)))
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .typ(theme::TypeRole::BodyMedium)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(theme::text()))
                         .child(label.into()),
@@ -425,15 +425,15 @@ pub(crate) fn text_tip(
 
 pub(crate) fn badge(name: &str, text: impl Into<SharedString>) -> Div {
     row()
-        .gap(px(5.))
-        .px(px(10.))
-        .py(px(3.5))
+        .gap(px(theme::SPACE_SM))
+        .px(px(theme::SPACE_LG))
+        .py(px(theme::SPACE_XS))
         .rounded_full()
         .bg(rgba(theme::badge_bg()))
-        .text_size(px(11.))
+        .typ(theme::TypeRole::LabelLarge)
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(theme::badge_text()))
-        .child(icon(name, 12.))
+        .child(icon(name, theme::ICON_SM))
         .child(text.into())
 }
 pub(crate) fn round_button(id: &'static str, name: &str) -> Stateful<Div> {
@@ -447,7 +447,7 @@ pub(crate) fn round_button(id: &'static str, name: &str) -> Stateful<Div> {
         .border_color(rgba(theme::round_btn_border()))
         .cursor_pointer()
         .hover(|s| s.bg(rgba(theme::round_btn_hover())))
-        .child(icon(name, 17.))
+        .child(icon(name, theme::ICON_LG))
 }
 
 /// Running indicator: the status pill's live dot inside the existing badge
@@ -455,15 +455,15 @@ pub(crate) fn round_button(id: &'static str, name: &str) -> Stateful<Div> {
 pub(crate) fn live_badge(text: impl Into<SharedString>) -> Div {
     row()
         .flex_shrink_0()
-        .gap(px(5.))
-        .px(px(9.))
-        .py(px(3.5))
+        .gap(px(theme::SPACE_SM))
+        .px(px(theme::SPACE_LG))
+        .py(px(theme::SPACE_XS))
         .rounded_full()
         .bg(rgba(theme::art_chip_bg()))
         .child(div().size(px(6.)).rounded_full().bg(rgb(theme::live_dot())))
         .child(
             div()
-                .text_size(px(10.))
+                .typ(theme::TypeRole::LabelMedium)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(theme::live_dot()))
                 .child(text.into()),
@@ -474,15 +474,15 @@ pub(crate) fn live_badge(text: impl Into<SharedString>) -> Div {
 pub(crate) fn phase_badge(label: impl Into<SharedString>) -> Div {
     row()
         .flex_shrink_0()
-        .gap(px(5.))
-        .px(px(9.))
-        .py(px(3.5))
+        .gap(px(theme::SPACE_SM))
+        .px(px(theme::SPACE_LG))
+        .py(px(theme::SPACE_XS))
         .rounded_full()
         .bg(rgba(theme::art_chip_bg()))
         .child(Spinner::new().with_size(px(10.)))
         .child(
             div()
-                .text_size(px(10.))
+                .typ(theme::TypeRole::LabelMedium)
                 .text_color(rgb(theme::text()))
                 .child(label.into()),
         )
@@ -498,9 +498,9 @@ pub(crate) fn selectable_pill(
     let id = id.into();
     let pill = row()
         .id(id.clone())
-        .gap(px(5.))
-        .px(px(12.))
-        .py(px(5.5))
+        .gap(px(theme::SPACE_SM))
+        .px(px(theme::SPACE_XL))
+        .py(px(theme::SPACE_SM))
         .rounded_full()
         .bg(rgba(if active {
             theme::accent_subtle_bg()
@@ -514,11 +514,11 @@ pub(crate) fn selectable_pill(
             theme::card_border()
         }))
         .when(active, |d| {
-            d.child(icon("check", 12.).text_color(rgb(theme::accent_fg())))
+            d.child(icon("check", theme::ICON_SM).text_color(rgb(theme::accent_fg())))
         })
         .child(
             div()
-                .text_size(px(12.))
+                .typ(theme::TypeRole::BodyMedium)
                 .font_weight(if active {
                     FontWeight::SEMIBOLD
                 } else {
@@ -546,13 +546,13 @@ pub(crate) fn tag_badge_subtle(label: impl Into<SharedString>) -> Div {
     div()
         .flex_shrink_0()
         .max_w(px(120.))
-        .px(px(7.))
-        .py(px(2.))
+        .px(px(theme::SPACE_MD))
+        .py(px(theme::SPACE_XXS))
         .rounded(px(theme::RADIUS_XS))
         .bg(rgba(theme::card_bg()))
         .border_1()
         .border_color(rgba(theme::card_border()))
-        .text_size(px(10.5))
+        .typ(theme::TypeRole::LabelMedium)
         .line_height(px(14.))
         .text_color(rgb(theme::muted_color()))
         .truncate()
@@ -571,9 +571,9 @@ pub(crate) fn tag_chip(
         .id(id.clone())
         .flex_shrink_0()
         .items_center()
-        .gap(px(5.))
+        .gap(px(theme::SPACE_SM))
         .h(px(26.))
-        .px(px(10.))
+        .px(px(theme::SPACE_LG))
         .rounded_full()
         .bg(rgba(if active {
             theme::accent_subtle_bg()
@@ -591,7 +591,7 @@ pub(crate) fn tag_chip(
         .on_click(on_click)
         .child(
             div()
-                .text_size(px(11.5))
+                .typ(theme::TypeRole::LabelLarge)
                 .font_weight(if active {
                     FontWeight::SEMIBOLD
                 } else {
@@ -607,7 +607,7 @@ pub(crate) fn tag_chip(
         .when_some(count, |d, count| {
             d.child(
                 div()
-                    .text_size(px(10.5))
+                    .typ(theme::TypeRole::LabelMedium)
                     .text_color(rgb(if active {
                         theme::accent_fg()
                     } else {

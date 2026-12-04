@@ -19,6 +19,8 @@ use crate::theme::*;
 use crate::views::{
     ConnectorPaint, connector_curve, fade_rgb, mix_rgb, mix_rgba, paint_connectors,
 };
+use crate::theme;
+use crate::controls::TypeExt;
 
 /// The opacity an unfocused card fades to while another card holds focus.
 const DIMMED: f32 = 0.5;
@@ -249,7 +251,7 @@ impl WhiskyApp {
                     .top(px(chip_y - MARKER_HEIGHT / 2.))
                     .w(px(MARKER_WIDTH))
                     .h(px(MARKER_HEIGHT))
-                    .px(px(8.))
+                    .px(px(theme::SPACE_MD))
                     .rounded_full()
                     .bg(rgb(surface_container_high()))
                     .border_1()
@@ -257,7 +259,7 @@ impl WhiskyApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(11.))
+                    .typ(theme::TypeRole::LabelLarge)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(text()))
                     .child(label.clone()),
@@ -295,7 +297,7 @@ impl WhiskyApp {
         let mut meta = row()
             .flex_shrink_0()
             .flex_wrap()
-            .gap(px(6.))
+            .gap(px(theme::SPACE_SM))
             // Two rows of badges at most; a long bottle list clips rather
             // than overflowing the fixed-height card.
             .max_h(px(46.))
@@ -303,7 +305,7 @@ impl WhiskyApp {
         if self.demo {
             let lib = &crate::i18n::s().library;
             meta = meta
-                .child(icon("clock-3", 11.).text_color(rgb(muted_color())))
+                .child(icon("clock-3", theme::ICON_XS).text_color(rgb(muted_color())))
                 .child(muted(if index % 2 == 0 {
                     lib.demo_time_even
                 } else {
@@ -314,7 +316,7 @@ impl WhiskyApp {
         } else {
             if let Some(label) = crate::model::format_last_played(g.last_played) {
                 meta = meta
-                    .child(icon("clock-3", 11.).text_color(rgb(muted_color())))
+                    .child(icon("clock-3", theme::ICON_XS).text_color(rgb(muted_color())))
                     .child(muted(label));
             }
             if g.bottle > 0 {
@@ -391,8 +393,8 @@ impl WhiskyApp {
             .id(("staggered", index))
             .size_full()
             .items_start()
-            .gap(px(14.))
-            .p(px(14.))
+            .gap(px(theme::SPACE_2XL))
+            .p(px(theme::SPACE_2XL))
             .rounded(px(RADIUS_LG))
             .bg(rgba(background))
             .border_1()
@@ -442,7 +444,7 @@ impl WhiskyApp {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(icon("package", 24.).text_color(rgb(muted_color())))
+                                .child(icon("package", theme::ICON_2XL).text_color(rgb(muted_color())))
                                 .into_any_element()
                         }
                     }),
@@ -453,11 +455,10 @@ impl WhiskyApp {
                     .min_w_0()
                     .justify_center()
                     .h_full()
-                    .gap(px(6.))
+                    .gap(px(theme::SPACE_SM))
                     .child(
                         div()
-                            .text_size(px(15.))
-                            .line_height(relative(1.25))
+                            .typ_leading(theme::TypeRole::TitleLarge)
                             .font_weight(FontWeight::BOLD)
                             .flex_shrink_0()
                             .truncate()
@@ -470,8 +471,8 @@ impl WhiskyApp {
                     .when(!layout.compact && g.description.is_some(), |d| {
                         d.child(
                             div()
-                                .mt(px(2.))
-                                .text_size(px(12.))
+                                .mt(px(theme::SPACE_XXS))
+                                .typ(theme::TypeRole::BodyMedium)
                                 .text_color(rgb(subtext()))
                                 .line_height(relative(1.5))
                                 .flex_1()
@@ -494,7 +495,7 @@ impl WhiskyApp {
                 col()
                     .justify_center()
                     .items_end()
-                    .gap(px(9.))
+                    .gap(px(theme::SPACE_LG))
                     .w(px(if layout.compact { 82. } else { 96. }))
                     .flex_shrink_0()
                     .child(self.play_button_toned(

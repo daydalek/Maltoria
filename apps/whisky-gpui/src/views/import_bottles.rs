@@ -7,6 +7,8 @@ use gpui_kit::component::{
     switch::Switch,
 };
 use gpui_kit::{prelude::*, *};
+use crate::theme;
+use crate::controls::TypeExt;
 
 impl WhiskyApp {
     pub(crate) fn begin_import_scan(&mut self, root: Option<String>, cx: &mut Context<Self>) {
@@ -60,9 +62,9 @@ impl WhiskyApp {
             let is_selected = state.selected.contains(&candidate.path);
             rows.push(
                 row()
-                    .gap(px(12.))
-                    .px(px(14.))
-                    .py(px(12.))
+                    .gap(px(theme::SPACE_XL))
+                    .px(px(theme::SPACE_2XL))
+                    .py(px(theme::SPACE_XL))
                     .rounded(px(RADIUS_MD))
                     .bg(if is_selected {
                         rgba(accent_subtle_bg())
@@ -79,7 +81,7 @@ impl WhiskyApp {
                         col()
                             .flex_1()
                             .min_w_0()
-                            .gap(px(4.))
+                            .gap(px(theme::SPACE_XS))
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -160,15 +162,15 @@ impl WhiskyApp {
                         row()
                             .flex_shrink_0()
                             .h(px(54.))
-                            .px(px(22.))
-                            .gap(px(10.))
+                            .px(px(theme::SPACE_4XL))
+                            .gap(px(theme::SPACE_LG))
                             .border_b_1()
                             .border_color(rgba(surface_border()))
-                            .child(icon("container", 17.).text_color(rgb(accent_fg())))
+                            .child(icon("container", theme::ICON_LG).text_color(rgb(accent_fg())))
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_size(px(15.))
+                                    .typ(theme::TypeRole::TitleLarge)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(strings.import_bottles.title),
                             )
@@ -176,7 +178,7 @@ impl WhiskyApp {
                                 Button::new("import-bottles-close")
                                     .ghost()
                                     .small()
-                                    .icon(icon("x", 14.))
+                                    .icon(icon("x", theme::ICON_MD))
                                     .tooltip(strings.common.close_esc)
                                     .disabled(busy)
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -189,9 +191,9 @@ impl WhiskyApp {
                     .child(
                         col()
                             .flex_shrink_0()
-                            .px(px(22.))
-                            .py(px(14.))
-                            .gap(px(10.))
+                            .px(px(theme::SPACE_4XL))
+                            .py(px(theme::SPACE_2XL))
+                            .gap(px(theme::SPACE_LG))
                             .child(
                                 muted(
                                     root.clone()
@@ -201,7 +203,7 @@ impl WhiskyApp {
                             )
                             .child(
                                 row()
-                                    .gap(px(8.))
+                                    .gap(px(theme::SPACE_MD))
                                     .flex_wrap()
                                     .child(
                                         Button::new("rescan-candidates")
@@ -266,15 +268,15 @@ impl WhiskyApp {
                     )
                     .child(self.flex_scroll(
                         "candidate-import-list",
-                        col().w_full().px(px(22.)).pb(px(14.)).gap(px(8.)).children(rows),
+                        col().w_full().px(px(theme::SPACE_4XL)).pb(px(theme::SPACE_2XL)).gap(px(theme::SPACE_MD)).children(rows),
                     ))
                     .child(
                         row()
                             .flex_shrink_0()
                             .justify_end()
-                            .gap(px(8.))
-                            .px(px(22.))
-                            .py(px(14.))
+                            .gap(px(theme::SPACE_MD))
+                            .px(px(theme::SPACE_4XL))
+                            .py(px(theme::SPACE_2XL))
                             .bg(rgb(surface_container()))
                             .border_t_1()
                             .border_color(rgba(surface_border()))

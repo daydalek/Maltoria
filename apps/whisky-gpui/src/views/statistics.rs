@@ -15,6 +15,7 @@ use crate::controls::*;
 use crate::model::Game;
 use crate::state::{PreviewPage, WhiskyApp};
 use crate::theme;
+use crate::controls::TypeExt;
 
 #[derive(Default)]
 struct Journal {
@@ -97,8 +98,8 @@ fn duration(seconds: f64) -> String {
 
 fn panel() -> Div {
     col()
-        .gap(px(14.))
-        .p(px(20.))
+        .gap(px(theme::SPACE_2XL))
+        .p(px(theme::SPACE_3XL))
         .rounded(px(theme::RADIUS_LG))
         .bg(rgb(theme::surface_container_low()))
         .border_1()
@@ -107,7 +108,7 @@ fn panel() -> Div {
 
 fn heading(text: impl Into<SharedString>) -> Div {
     div()
-        .text_size(px(16.5))
+        .typ(theme::TypeRole::HeadlineSmall)
         .font_weight(FontWeight::SEMIBOLD)
         .child(text.into())
 }
@@ -158,13 +159,13 @@ impl WhiskyApp {
         let wide_bottom = width >= 960.;
 
         // 26-week activity heatmap
-        let mut calendar = row().items_start().gap(px(5.));
+        let mut calendar = row().items_start().gap(px(theme::SPACE_SM));
         calendar = calendar.child(
             col()
-                .gap(px(5.))
-                .pt(px(23.))
+                .gap(px(theme::SPACE_SM))
+                .pt(px(theme::SPACE_4XL))
                 .children(strings.statistics.weekdays.map(|day| {
-                    muted(day).h(px(17.)).w(px(18.)).text_size(px(10.))
+                    muted(day).h(px(17.)).w(px(18.)).typ(theme::TypeRole::LabelMedium)
                 })),
         );
         for week in 0..26 {
@@ -175,8 +176,8 @@ impl WhiskyApp {
                 String::new()
             };
             let mut column = col()
-                .gap(px(5.))
-                .child(muted(label).text_size(px(10.)).h(px(18.)));
+                .gap(px(theme::SPACE_SM))
+                .child(muted(label).typ(theme::TypeRole::LabelMedium).h(px(18.)));
             for day in 0..7 {
                 let date = first + Duration::days(day);
                 let seconds = journal.seconds(date);
@@ -189,7 +190,7 @@ impl WhiskyApp {
                         .p_0()
                         .w(px(17.))
                         .h(px(17.))
-                        .rounded(px(5.))
+                        .rounded(px(theme::RADIUS_XS))
                         .bg(heat_color(seconds))
                         .border_1()
                         .border_color(if is_selected {
@@ -254,13 +255,13 @@ impl WhiskyApp {
         let summary = div()
             .grid()
             .grid_cols(if width < 920. { 2 } else { 4 })
-            .gap(px(12.))
+            .gap(px(theme::SPACE_XL))
             .children(summaries.into_iter().map(
                 |(hero, icon_name, hue, label, value, subtitle)| {
                     let mut card = col()
                         .min_w_0()
-                        .gap(px(8.))
-                        .p(px(16.))
+                        .gap(px(theme::SPACE_MD))
+                        .p(px(theme::SPACE_2XL))
                         .rounded(px(theme::RADIUS_LG))
                         .bg(rgb(theme::surface_container_low()))
                         .border_1()
@@ -278,7 +279,7 @@ impl WhiskyApp {
                     }
                     card.child(
                         row()
-                            .gap(px(8.))
+                            .gap(px(theme::SPACE_MD))
                             .child(
                                 div()
                                     .size(px(26.))
@@ -287,17 +288,17 @@ impl WhiskyApp {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(icon(icon_name, 13.).text_color(rgb(hue))),
+                                    .child(icon(icon_name, theme::ICON_SM).text_color(rgb(hue))),
                             )
-                            .child(muted(label).text_size(px(12.)).font_weight(FontWeight::MEDIUM)),
+                            .child(muted(label).typ(theme::TypeRole::BodyMedium).font_weight(FontWeight::MEDIUM)),
                     )
                     .child(
                         div()
-                            .text_size(px(23.))
+                            .typ(theme::TypeRole::DisplaySmall)
                             .font_weight(FontWeight::BOLD)
                             .child(value),
                     )
-                    .child(muted(subtitle).text_size(px(11.)))
+                    .child(muted(subtitle).typ(theme::TypeRole::LabelLarge))
                 },
             ));
 
@@ -313,18 +314,18 @@ impl WhiskyApp {
             .child(energy_ribbon(3., true))
             .child(
                 col()
-                    .gap(px(14.))
-                    .p(px(20.))
+                    .gap(px(theme::SPACE_2XL))
+                    .p(px(theme::SPACE_3XL))
                     .child(
                         row()
                             .justify_between()
                             .flex_wrap()
-                            .gap(px(8.))
+                            .gap(px(theme::SPACE_MD))
                             .child(heading(strings.statistics.play_calendar))
                             .child(
                                 div()
-                                    .px(px(10.))
-                                    .py(px(3.))
+                                    .px(px(theme::SPACE_LG))
+                                    .py(px(theme::SPACE_XS))
                                     .rounded_full()
                                     .bg(rgb(theme::surface_container()))
                                     .border_1()
@@ -335,7 +336,7 @@ impl WhiskyApp {
                                             start.format("%Y.%m.%d"),
                                             today.format("%Y.%m.%d")
                                         ))
-                                        .text_size(px(11.)),
+                                        .typ(theme::TypeRole::LabelLarge),
                                     ),
                             ),
                     )
@@ -356,21 +357,21 @@ impl WhiskyApp {
                         row()
                             .justify_between()
                             .flex_wrap()
-                            .gap(px(10.))
+                            .gap(px(theme::SPACE_LG))
                             .child(
-                                muted(strings.statistics.calendar_legend).text_size(px(11.)),
+                                muted(strings.statistics.calendar_legend).typ(theme::TypeRole::LabelLarge),
                             )
                             .child(
                                 row()
-                                    .gap(px(5.))
-                                    .child(muted(strings.statistics.less).text_size(px(11.)))
+                                    .gap(px(theme::SPACE_SM))
+                                    .child(muted(strings.statistics.less).typ(theme::TypeRole::LabelLarge))
                                     .children([0., 600., 1800., 3600., 7200.].map(|seconds| {
                                         div()
                                             .size(px(11.))
-                                            .rounded(px(3.))
+                                            .rounded(px(theme::RADIUS_XS))
                                             .bg(heat_color(seconds))
                                     }))
-                                    .child(muted(strings.statistics.more).text_size(px(11.))),
+                                    .child(muted(strings.statistics.more).typ(theme::TypeRole::LabelLarge)),
                             ),
                     ),
             );
@@ -383,8 +384,8 @@ impl WhiskyApp {
             .w_full()
             .justify_between()
             .items_end()
-            .gap(px(8.))
-            .pt(px(4.))
+            .gap(px(theme::SPACE_MD))
+            .pt(px(theme::SPACE_XS))
             .children(week_seconds.into_iter().map(|(date, seconds)| {
                 let is_selected = date == selected;
                 let count = journal.days.get(&date).map_or(0, Vec::len);
@@ -424,7 +425,7 @@ impl WhiskyApp {
                         col()
                             .w_full()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(px(theme::SPACE_SM))
                             .child(
                                 div()
                                     .w(px(20.))
@@ -455,7 +456,7 @@ impl WhiskyApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .typ(theme::TypeRole::LabelMedium)
                                     .font_weight(if is_selected {
                                         FontWeight::BOLD
                                     } else {
@@ -472,17 +473,17 @@ impl WhiskyApp {
             }));
 
         let streak_pill = row()
-            .gap(px(5.))
-            .px(px(10.))
-            .py(px(3.))
+            .gap(px(theme::SPACE_SM))
+            .px(px(theme::SPACE_LG))
+            .py(px(theme::SPACE_XS))
             .rounded_full()
             .bg(rgba(theme::energy_surface_bg()))
             .border_1()
             .border_color(rgba(theme::energy_surface_border()))
-            .child(icon("flame", 12.).text_color(rgb(theme::accent_fg())))
+            .child(icon("flame", theme::ICON_SM).text_color(rgb(theme::accent_fg())))
             .child(
                 div()
-                    .text_size(px(11.))
+                    .typ(theme::TypeRole::LabelLarge)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme::text()))
                     .child(format!(
@@ -503,35 +504,35 @@ impl WhiskyApp {
                 col()
                     .flex_1()
                     .justify_between()
-                    .gap(px(14.))
-                    .p(px(20.))
+                    .gap(px(theme::SPACE_2XL))
+                    .p(px(theme::SPACE_3XL))
                     .child(
                         row()
                             .justify_between()
                             .flex_wrap()
-                            .gap(px(8.))
+                            .gap(px(theme::SPACE_MD))
                             .child(heading(strings.statistics.weekly_trend))
                             .child(streak_pill),
                     )
                     .child(trend_bars)
                     .child(
                         row()
-                            .gap(px(10.))
+                            .gap(px(theme::SPACE_LG))
                             .child(
                                 col()
                                     .flex_1()
                                     .min_w_0()
-                                    .gap(px(3.))
-                                    .px(px(12.))
-                                    .py(px(9.))
+                                    .gap(px(theme::SPACE_XS))
+                                    .px(px(theme::SPACE_XL))
+                                    .py(px(theme::SPACE_LG))
                                     .rounded(px(theme::RADIUS_MD))
                                     .bg(rgb(theme::surface_container()))
                                     .child(
-                                        muted(strings.statistics.daily_average).text_size(px(10.5)),
+                                        muted(strings.statistics.daily_average).typ(theme::TypeRole::LabelMedium),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(13.))
+                                            .typ(theme::TypeRole::BodyLarge)
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .truncate()
                                             .child(duration(daily_avg)),
@@ -541,15 +542,15 @@ impl WhiskyApp {
                                 col()
                                     .flex_1()
                                     .min_w_0()
-                                    .gap(px(3.))
-                                    .px(px(12.))
-                                    .py(px(9.))
+                                    .gap(px(theme::SPACE_XS))
+                                    .px(px(theme::SPACE_XL))
+                                    .py(px(theme::SPACE_LG))
                                     .rounded(px(theme::RADIUS_MD))
                                     .bg(rgb(theme::surface_container()))
-                                    .child(muted(strings.statistics.peak_day).text_size(px(10.5)))
+                                    .child(muted(strings.statistics.peak_day).typ(theme::TypeRole::LabelMedium))
                                     .child(
                                         div()
-                                            .text_size(px(13.))
+                                            .typ(theme::TypeRole::BodyLarge)
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .truncate()
                                             .child(duration(peak_7d)),
@@ -567,11 +568,11 @@ impl WhiskyApp {
             row()
                 .w_full()
                 .items_stretch()
-                .gap(px(14.))
+                .gap(px(theme::SPACE_2XL))
                 .child(calendar_card)
                 .child(trend_card)
         } else {
-            col().w_full().gap(px(14.)).child(calendar_card).child(trend_card)
+            col().w_full().gap(px(theme::SPACE_2XL)).child(calendar_card).child(trend_card)
         };
 
         // Bottom Left: Selected Day Details
@@ -581,10 +582,10 @@ impl WhiskyApp {
             .child(
                 row()
                     .justify_between()
-                    .gap(px(12.))
+                    .gap(px(theme::SPACE_XL))
                     .child(
                         col()
-                            .gap(px(4.))
+                            .gap(px(theme::SPACE_XS))
                             .child(heading(format!("{selected}")))
                             .child(muted(
                                 crate::i18n::s().statistics.statistics_day_summary(
@@ -609,9 +610,9 @@ impl WhiskyApp {
             details = details.child(
                 col()
                     .items_center()
-                    .gap(px(10.))
-                    .py(px(28.))
-                    .child(icon("package", 28.).text_color(rgb(theme::muted_color())))
+                    .gap(px(theme::SPACE_LG))
+                    .py(px(theme::SPACE_4XL))
+                    .child(icon("package", theme::ICON_3XL).text_color(rgb(theme::muted_color())))
                     .child(heading(strings.statistics.empty_day_title))
                     .child(muted(strings.statistics.empty_day_desc))
                     .child(
@@ -630,9 +631,9 @@ impl WhiskyApp {
             let game = &self.games()[index];
             let primary = self.primary_action(index);
             let mut entry = row()
-                .gap(px(14.))
-                .px(px(14.))
-                .py(px(11.))
+                .gap(px(theme::SPACE_2XL))
+                .px(px(theme::SPACE_2XL))
+                .py(px(theme::SPACE_XL))
                 .rounded(px(theme::RADIUS_MD))
                 .bg(rgb(theme::surface_container()))
                 .border_1()
@@ -653,7 +654,7 @@ impl WhiskyApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon("package", 20.))
+                    .child(icon("package", theme::ICON_XL))
                     .into_any_element(),
             });
             details = details.child(
@@ -662,11 +663,11 @@ impl WhiskyApp {
                         col()
                             .flex_1()
                             .min_w_0()
-                            .gap(px(7.))
+                            .gap(px(theme::SPACE_MD))
                             .child(
                                 row()
                                     .justify_between()
-                                    .gap(px(10.))
+                                    .gap(px(theme::SPACE_LG))
                                     .child(
                                         div()
                                             .truncate()
@@ -675,7 +676,7 @@ impl WhiskyApp {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(12.))
+                                            .typ(theme::TypeRole::BodyMedium)
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(theme::energy_cyan()))
                                             .child(duration(seconds)),
@@ -724,11 +725,11 @@ impl WhiskyApp {
         // Bottom Right: Top 5 Most Played Games Leaderboard
         let mut leaderboard = panel().child(
             col()
-                .gap(px(4.))
+                .gap(px(theme::SPACE_XS))
                 .child(
                     row()
-                        .gap(px(8.))
-                        .child(icon("trophy", 15.).text_color(rgb(theme::accent_fg())))
+                        .gap(px(theme::SPACE_MD))
+                        .child(icon("trophy", theme::ICON_MD).text_color(rgb(theme::accent_fg())))
                         .child(heading(strings.statistics.most_played)),
                 )
                 .child(muted(strings.statistics.most_played_sub)),
@@ -742,9 +743,9 @@ impl WhiskyApp {
             leaderboard = leaderboard.child(
                 col()
                     .items_center()
-                    .gap(px(8.))
-                    .py(px(28.))
-                    .child(icon("hourglass", 26.).text_color(rgb(theme::muted_color())))
+                    .gap(px(theme::SPACE_MD))
+                    .py(px(theme::SPACE_4XL))
+                    .child(icon("hourglass", theme::ICON_2XL).text_color(rgb(theme::muted_color())))
                     .child(muted(strings.statistics.most_played_empty)),
             );
         } else {
@@ -773,7 +774,7 @@ impl WhiskyApp {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(icon("package", 16.))
+                        .child(icon("package", theme::ICON_LG))
                         .into_any_element(),
                 };
                 leaderboard = leaderboard.child(
@@ -785,14 +786,14 @@ impl WhiskyApp {
                         .border_1()
                         .border_color(rgba(theme::card_border()))
                         .hover(|s| s.bg(rgb(theme::surface_container_high())))
-                        .px(px(12.))
-                        .py(px(10.))
+                        .px(px(theme::SPACE_XL))
+                        .py(px(theme::SPACE_LG))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.command(Command::Details(index), cx);
                         }))
                         .child(
                             row()
-                                .gap(px(11.))
+                                .gap(px(theme::SPACE_XL))
                                 .child(
                                     div()
                                         .w(px(24.))
@@ -803,7 +804,7 @@ impl WhiskyApp {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .text_size(px(11.))
+                                        .typ(theme::TypeRole::LabelLarge)
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(rgb(rank_hue))
                                         .child(format!("{}", rank + 1)),
@@ -813,22 +814,22 @@ impl WhiskyApp {
                                     col()
                                         .flex_1()
                                         .min_w_0()
-                                        .gap(px(5.))
+                                        .gap(px(theme::SPACE_SM))
                                         .child(
                                             row()
                                                 .justify_between()
-                                                .gap(px(8.))
+                                                .gap(px(theme::SPACE_MD))
                                                 .child(
                                                     div()
                                                         .truncate()
-                                                        .text_size(px(13.))
+                                                        .typ(theme::TypeRole::BodyLarge)
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .child(game.title.clone()),
                                                 )
                                                 .child(
                                                     div()
                                                         .flex_shrink_0()
-                                                        .text_size(px(11.5))
+                                                        .typ(theme::TypeRole::LabelLarge)
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(rgb(rank_hue))
                                                         .child(duration(total_secs as f64)),
@@ -850,30 +851,30 @@ impl WhiskyApp {
             row()
                 .w_full()
                 .items_start()
-                .gap(px(14.))
+                .gap(px(theme::SPACE_2XL))
                 .child(details)
                 .child(leaderboard)
         } else {
-            col().w_full().gap(px(14.)).child(details).child(leaderboard)
+            col().w_full().gap(px(theme::SPACE_2XL)).child(details).child(leaderboard)
         };
 
         self.preview_scroll(
             "statistics-scroll",
             col()
                 .w_full()
-                .p(px(24.))
-                .gap(px(18.))
+                .p(px(theme::SPACE_4XL))
+                .gap(px(theme::SPACE_3XL))
                 .child(
                     row()
                         .justify_between()
-                        .gap(px(12.))
+                        .gap(px(theme::SPACE_XL))
                         .flex_wrap()
                         .child(
                             col()
-                                .gap(px(4.))
+                                .gap(px(theme::SPACE_XS))
                                 .child(
                                     div()
-                                        .text_size(px(26.))
+                                        .typ(theme::TypeRole::DisplayMedium)
                                         .font_weight(FontWeight::BOLD)
                                         .child(strings.statistics.page_title),
                                 )
@@ -882,7 +883,7 @@ impl WhiskyApp {
                         .child(
                             Button::new("statistics-refresh")
                                 .label(strings.statistics.refresh_records)
-                                .icon(icon("refresh-cw", 13.))
+                                .icon(icon("refresh-cw", theme::ICON_SM))
                                 .rounded_full()
                                 .outline()
                                 .disabled(!self.command_available(Command::RefreshLibrary))
