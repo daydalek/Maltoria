@@ -18,17 +18,17 @@
 
 目前提供面向macOS(aarch64)和Linux(x86_64)用户的安装包,点击下方链接即可直接下载最新版本
 
-当前版本：[**v0.7.0（预发布）**](https://github.com/daydalek/Maltoria/releases/tag/v0.7.0) · [官网与界面预览](https://daydalek.github.io/Maltoria/)
+当前版本：[**v0.8.0（预发布）**](https://github.com/daydalek/Maltoria/releases/tag/v0.8.0) · [官网与界面预览](https://daydalek.github.io/Maltoria/)
 
-本版新增全界面九语言国际化（中/日/韩/法/西/意/德/俄）与翻译弹窗本地化，LunaHook 构建不再依赖 Windows，并修复 Linux 文本捕获 attach 崩溃。
+本版将界面迁到 Material 3（间距、字体、对话框与导航统一，并跟随系统「减少动态效果」），游戏详情改为编辑式头图；同时加入腾讯 Hy-MT3 1.8B 本地翻译模型，并扩展游戏元数据编辑。
 
 <!-- 每次发布新版本后,请同步更新下表中的版本号与直链. -->
 | 平台 | 安装包 |
 | --- | --- |
-| macOS (Apple Silicon) | [Maltoria-0.7.0-arm64.zip](https://github.com/daydalek/Maltoria/releases/download/v0.7.0/Maltoria-0.7.0-arm64.zip) |
-| Linux · deb (Ubuntu 24.04) | [whisky_0.7.0_amd64.deb](https://github.com/daydalek/Maltoria/releases/download/v0.7.0/whisky_0.7.0_amd64.deb) |
-| Linux · rpm (Fedora 44) | [whisky-0.7.0-1.x86_64.rpm](https://github.com/daydalek/Maltoria/releases/download/v0.7.0/whisky-0.7.0-1.x86_64.rpm) |
-| Linux · AppImage | [Maltoria-0.7.0-x86_64.AppImage](https://github.com/daydalek/Maltoria/releases/download/v0.7.0/Maltoria-0.7.0-x86_64.AppImage) |
+| macOS (Apple Silicon) | [Maltoria-0.8.0-arm64.zip](https://github.com/daydalek/Maltoria/releases/download/v0.8.0/Maltoria-0.8.0-arm64.zip) |
+| Linux · deb (Ubuntu 24.04) | [whisky_0.8.0_amd64.deb](https://github.com/daydalek/Maltoria/releases/download/v0.8.0/whisky_0.8.0_amd64.deb) |
+| Linux · rpm (Fedora 44) | [whisky-0.8.0-1.x86_64.rpm](https://github.com/daydalek/Maltoria/releases/download/v0.8.0/whisky-0.8.0-1.x86_64.rpm) |
+| Linux · AppImage | [Maltoria-0.8.0-x86_64.AppImage](https://github.com/daydalek/Maltoria/releases/download/v0.8.0/Maltoria-0.8.0-x86_64.AppImage) |
 
 由于缺少Apple开发者证书,目前应用以ad-hoc方式签名,打开时会提示无法验证应用安全性,请至设置-隐私与安全性中信任应用.
 
