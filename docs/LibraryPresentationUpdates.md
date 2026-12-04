@@ -24,9 +24,9 @@ Metadata task identity uses sorted catalogue IDs plus the explicit metadata revi
 
 ## Presentation
 
-Cover appearance uses an approximately 180 ms opacity transition. State changes use 180 ms; filtering and view changes use 220 ms; timeline order changes use 280 ms. Search applies after 150 ms of quiet input. Scroll layouts share an item anchor across presentation modes. Mixed-cover rows anchor to their first entry.
+In the GPUI frontend (`apps/whisky-gpui/src/theme.rs`), hover and micro state changes use `HOVER_MS` (180 ms), toast presence uses `NOTICE_MS` (180 ms), staggered timeline card-focus transitions use `FOCUS_MS` (220 ms), the detail panel uses `DETAIL_MS` (240 ms), the sidebar width spring uses `SIDEBAR_MS` (320 ms), default spatial springs use `SPRING_MS` (350 ms; `LIVELY_SPRING_MS` 460 ms when lively motion is enabled), and ambient backdrop crossfades use `BACKDROP_MS` (420 ms). New motion picks from the M3 duration tokens (`DURATION_SHORT_2` 100 ms through `DURATION_LONG_2` 500 ms). Scroll layouts share an item anchor across presentation modes, and mixed-cover rows anchor to their first entry.
 
-The system Reduce Motion setting disables these transitions, including hover background changes. The layout keeps lazy containers and uses stable entry IDs. Animation runs on changes to order, visibility or state.
+The system Reduce Motion preference (`cx.reduce_motion()`) combines with the in-app motion toggle (`WhiskyApp::motion_enabled`) to disable transitions, spring travel, scroll bounce, and the AI Energy status pulse. The layout keeps lazy containers and uses stable entry IDs. Animation runs on changes to order, visibility or state.
 
 ## Image work and budgets
 
