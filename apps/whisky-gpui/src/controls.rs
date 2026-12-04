@@ -1,5 +1,7 @@
 //! Small shared widgets used by more than one surface.
 
+use std::time::Duration;
+
 use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -367,8 +369,58 @@ pub(crate) fn energy_ribbon(height: f32, intelligence_spectrum: bool) -> Div {
         .child(energy_gradient_fill(90., &stops))
 }
 
+/// How long one breath of an active energy surface takes.
+const ENERGY_PULSE_PERIOD: Duration = Duration::from_millis(2400);
+
+/// Breathing phase for an active AI energy surface, in `0..=1`.
+///
+/// The Google AI-era cadence is "motion illuminates the surface": a listening
+/// or reasoning surface should read as alive without animating for decoration.
+/// The phase comes from the wall clock rather than stored state, and
+/// `request_animation_frame` keeps the surface repainting while it breathes.
+/// Returns a steady `1.0` when the OS asks for reduced motion.
+pub(crate) fn energy_pulse(id: impl Into<ElementId>, window: &mut Window, cx: &mut App) -> f32 {
+    if cx.reduce_motion() {
+        return 1.0;
+    }
+    let started = *window
+        .use_keyed_state((id.into(), "energy-pulse"), cx, |_, cx| {
+            cx.background_executor().now()
+        })
+        .read(cx);
+    window.request_animation_frame();
+    let elapsed = cx
+        .background_executor()
+        .now()
+        .saturating_duration_since(started);
+    let phase = elapsed.as_secs_f32() / ENERGY_PULSE_PERIOD.as_secs_f32();
+    0.5 + 0.5 * (phase * std::f32::consts::TAU).sin()
+}
+
 /// Material 3 capsule conveying the current AI Energy cadence state.
-pub(crate) fn energy_status_pill(state: EnergyState, label: impl Into<SharedString>) -> Div {
+///
+/// `Idle` and `Ready` are the receded states: they hold still, because energy
+/// should step back once the assistant is no longer working. `Listening` and
+/// `Thinking` breathe — the former slowly, as presence gathering, the latter
+/// faster, as processing.
+pub(crate) fn energy_status_pill(
+    id: impl Into<ElementId>,
+    state: EnergyState,
+    label: impl Into<SharedString>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    let pulse = match state {
+        EnergyState::Idle | EnergyState::Ready => 1.0,
+        EnergyState::Listening | EnergyState::Thinking => energy_pulse(id, window, cx),
+    };
+    // `Thinking` breathes twice as fast as `Listening` by folding the phase.
+    let pulse = if state == EnergyState::Thinking {
+        0.5 + 0.5 * (pulse * 2. - 1.).abs()
+    } else {
+        pulse
+    };
+    let breath = 0.55 + 0.45 * pulse;
     match state {
         EnergyState::Idle => row()
             .flex_shrink_0()
@@ -394,7 +446,13 @@ pub(crate) fn energy_status_pill(state: EnergyState, label: impl Into<SharedStri
             .bg(rgba(theme::energy_surface_bg()))
             .border_1()
             .border_color(rgba(theme::energy_surface_border()))
-            .child(div().size(px(6.)).rounded_full().bg(rgb(theme::energy_cyan())))
+            .child(
+                div()
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(rgb(theme::energy_cyan()))
+                    .opacity(breath),
+            )
             .child(
                 div()
                     .typ(theme::TypeRole::LabelLarge)
@@ -411,7 +469,11 @@ pub(crate) fn energy_status_pill(state: EnergyState, label: impl Into<SharedStri
             .bg(rgba(theme::energy_surface_bg()))
             .border_1()
             .border_color(rgba(theme::energy_surface_border()))
-            .child(icon("sparkles", theme::ICON_XS).text_color(rgb(theme::energy_spark())))
+            .child(
+                icon("sparkles", theme::ICON_XS)
+                    .text_color(rgb(theme::energy_spark()))
+                    .opacity(breath),
+            )
             .child(Spinner::new().with_size(px(10.)))
             .child(
                 div()

@@ -63,6 +63,7 @@ impl WhiskyApp {
             self.capture_cards_body(window, cx);
         let status_badge = if is_live {
             energy_status_pill(
+                "capture-window-status",
                 if attached {
                     EnergyState::Listening
                 } else {
@@ -73,11 +74,19 @@ impl WhiskyApp {
                 } else {
                     crate::i18n::s().capture.badge_scanning
                 },
+                window,
+                cx,
             )
             .into_any_element()
         } else {
-            energy_status_pill(EnergyState::Idle, capture_status_label(&capture_status))
-                .into_any_element()
+            energy_status_pill(
+                "capture-window-status",
+                EnergyState::Idle,
+                capture_status_label(&capture_status),
+                window,
+                cx,
+            )
+            .into_any_element()
         };
         let header = row()
             .h(px(52.))
@@ -151,6 +160,7 @@ impl WhiskyApp {
                     .child(pill_badge(game_title, badge_bg(), badge_text()))
                     .child(if is_live {
                         energy_status_pill(
+                            "capture-panel-status",
                             if attached {
                                 EnergyState::Listening
                             } else {
@@ -161,12 +171,17 @@ impl WhiskyApp {
                             } else {
                                 crate::i18n::s().capture.badge_scanning
                             },
+                            window,
+                            cx,
                         )
                         .into_any_element()
                     } else {
                         energy_status_pill(
+                            "capture-panel-status",
                             EnergyState::Idle,
                             capture_status_label(&capture_status),
+                            window,
+                            cx,
                         )
                         .into_any_element()
                     }),
@@ -637,10 +652,13 @@ impl WhiskyApp {
                     _ => EnergyState::Idle,
                 };
                 energy_status_pill(
+                    "capture-translation-status",
                     cadence,
                     crate::i18n::s()
                         .capture
                         .translation_status_line(subtitle_status_label(&subtitle_status)),
+                    window,
+                    cx,
                 )
                 .into_any_element()
             }
