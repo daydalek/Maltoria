@@ -896,7 +896,8 @@ impl WhiskyApp {
             )
             .context_menu(self.container_menu(cx)),
         );
-        let rail_tags = crate::library_view::collect_tag_counts(games, self.show_hidden());
+        let rail_tags_cached = self.cached_tag_counts(self.show_hidden());
+        let rail_tags = &rail_tags_cached.0;
         if !rail_tags.is_empty() || self.tag_filter.is_active() {
             let tag_tip = if self.tag_filter.is_active() {
                 crate::i18n::s().library.rail_tag_active_tooltip(&self.tag_filter.display_label())
@@ -1040,7 +1041,8 @@ impl WhiskyApp {
                 .context_menu(self.bottle_menu(index, cx)),
             );
         }
-        let sidebar_tags = crate::library_view::collect_tag_counts(games, self.show_hidden());
+        let sidebar_tags_cached = self.cached_tag_counts(self.show_hidden());
+        let sidebar_tags = &sidebar_tags_cached.0;
         if !sidebar_tags.is_empty() || self.tag_filter.is_active() {
             entries = entries.child(
                 row()
@@ -1068,7 +1070,8 @@ impl WhiskyApp {
                         )
                     }),
             );
-            for (ti, (tag, count)) in sidebar_tags.into_iter().enumerate() {
+            for (ti, (tag, count)) in sidebar_tags.iter().enumerate() {
+                let count = *count;
                 let active = self.tag_filter.contains(&tag);
                 let tag_click = tag.clone();
                 let tag_menu = tag.clone();
@@ -1084,7 +1087,7 @@ impl WhiskyApp {
                         .context_menu(self.tag_context_menu(tag_menu, cx)),
                 );
             }
-            let untagged = crate::library_view::untagged_count(games, self.show_hidden());
+            let untagged = sidebar_tags_cached.1;
             if untagged > 0 || self.tag_filter == crate::library_view::TagFilter::Untagged {
                 let active = self.tag_filter == crate::library_view::TagFilter::Untagged;
                 entries = entries.child(
@@ -1587,12 +1590,27 @@ impl WhiskyApp {
             .into_any_element()
     }
     pub(crate) fn backdrop(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        // Per-image channels preserve continuous blending even during rapid A → B → C hovers.
+        // Track only hovered + currently fading-out channels (typically 0-3 instead of all N games),
+        // preserving identical continuous A → B → C cross-fading with O(1) per-frame cost and RAM.
         let mut layers = div().absolute().size_full().overflow_hidden().bg(rgb(bg()));
         if !self.flag("backdrop-fill") {
             return layers.into_any_element();
         }
-        for i in 0..self.games().len() {
+        let total = self.games().len();
+        let mut active = self.ambient_active.borrow_mut();
+        active.retain(|&i| i < total);
+        if self.hovered.is_some()
+            && self.ambient_index < total
+            && !active.contains(&self.ambient_index)
+        {
+            active.push(self.ambient_index);
+        }
+        if active.is_empty() {
+            return layers.into_any_element();
+        }
+        let timing = self.timing(BACKDROP_MS, cx);
+        let mut keep = Vec::with_capacity(active.len());
+        for &i in active.iter() {
             let target = if self.hovered.is_some() && self.ambient_index == i {
                 0.24_f32
             } else {
@@ -1601,10 +1619,13 @@ impl WhiskyApp {
             let alpha = transition(
                 ElementId::from(("ambient", i)),
                 target,
-                self.timing(BACKDROP_MS, cx),
+                timing.clone(),
                 window,
                 cx,
             );
+            if alpha > 0.001 || target > 0.0 {
+                keep.push(i);
+            }
             if alpha > 0.001
                 && let Some(path) = self.ambient_art(i)
             {
@@ -1618,6 +1639,7 @@ impl WhiskyApp {
                 );
             }
         }
+        *active = keep;
         layers.into_any_element()
     }
     pub(crate) fn cover(
@@ -1641,10 +1663,13 @@ impl WhiskyApp {
         let iw = width * (1. + amount * 0.025);
         let ih = height * (1. + amount * 0.025);
         let artwork = self.artwork(index);
-        let title = self
-            .game(index)
-            .map(|game| game.title.clone())
-            .unwrap_or_default();
+        let title = if title_overlay {
+            self.game(index)
+                .map(|game| game.title.clone())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let (ph_start, ph_end) = placeholder_gradient();
         track_key_focus(
             div()
@@ -1664,13 +1689,20 @@ impl WhiskyApp {
                 .when(hovering, |d| d.shadow_md())
                 .cursor_pointer()
                 .on_hover(cx.listener(move |this, active, _, cx| {
-                    if *active {
+                    let changed = if *active {
+                        let prev = (this.hovered, this.ambient_index);
                         this.ambient_index = index;
                         this.hovered = Some(index);
+                        prev != (this.hovered, this.ambient_index)
                     } else if this.hovered == Some(index) {
                         this.hovered = None;
+                        true
+                    } else {
+                        false
+                    };
+                    if changed {
+                        cx.notify();
                     }
-                    cx.notify();
                 }))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_detail_from(index, window, cx)
@@ -1752,7 +1784,8 @@ impl WhiskyApp {
                         .right(px(9.))
                         .into_any_element()
                 }
-                _ => self.cover_play_circle(index, amount, cx),
+                _ if amount > 0.001 => self.cover_play_circle(index, amount, cx),
+                _ => div().into_any_element(),
             })
             .context_menu(self.game_menu(index, cx))
             .into_any_element()
@@ -1969,18 +2002,68 @@ impl WhiskyApp {
             .into_any_element()
     }
 
+    /// Returns `(vis_top, vis_bottom, overscan)` when viewport culling should run for large libraries.
+    /// Small libraries (`<= 60` cards), unmeasured first frames (`viewport_h <= 0`), and `visual-test`
+    /// builds return `None` so every card renders unconditionally.
+    pub(crate) fn virtual_window(&self, mode: usize, total_cards: usize) -> Option<(f32, f32, f32)> {
+        if cfg!(feature = "visual-test") || total_cards <= 60 {
+            return None;
+        }
+        let handle = &self.library_scroll[mode];
+        let viewport_h = f32::from(handle.bounds().size.height);
+        if viewport_h <= 0.0 {
+            return None;
+        }
+        let scroll_y = (-f32::from(handle.offset().y)).max(0.0);
+        self.rendered_scroll_y[mode].set(scroll_y);
+        let overscan = (viewport_h * 1.25).max(900.0);
+        Some(((scroll_y - overscan).max(0.0), scroll_y + viewport_h + overscan, overscan))
+    }
+
+    /// Lightweight zero-size canvas that watches `library_scroll[mode]` during paint and requests a
+    /// refresh once scrolling moves 40% into the pre-rendered overscan margin (covering wheel,
+    /// trackpad, keyboard, and scrollbar thumb drags alike with zero blank frames).
+    pub(crate) fn virtual_scroll_sentinel(
+        &self,
+        mode: usize,
+        overscan: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let handle = self.library_scroll[mode].clone();
+        let rendered_y = self.rendered_scroll_y[mode].get();
+        let trigger = (overscan * 0.35).max(200.0);
+        let view = cx.entity().downgrade();
+        canvas(
+            move |_, _, cx| {
+                let current_y = (-f32::from(handle.offset().y)).max(0.0);
+                if (current_y - rendered_y).abs() > trigger {
+                    let _ = view.update(cx, |_, cx| cx.notify());
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .w_0()
+        .h_0()
+        .into_any_element()
+    }
+
     pub(crate) fn shelf(&self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let indices = self.ordered(cx);
+        let indices = self.ordered_arc(cx);
         if indices.is_empty() {
             return self.library_viewport(0, self.library_empty_surface(cx), cx);
         }
+        let virt = self.virtual_window(0, indices.len());
         if self.group_by_studio {
-            let clusters = crate::library_view::group_indices_by_studio(self.games(), &indices);
+            let clusters = self.cached_studio_clusters(cx);
             let mut y_cursor = 14_f32;
             let mut items: Vec<AnyElement> = Vec::new();
             let mut updated_cover_metrics = false;
             for (ci, cluster) in clusters.iter().enumerate() {
-                items.push(self.studio_cluster_header(ci, cluster, y_cursor, cx));
+                let header_visible = virt.is_none_or(|(vt, vb, _)| y_cursor + 34. >= vt && y_cursor <= vb);
+                if header_visible {
+                    items.push(self.studio_cluster_header(ci, cluster, y_cursor, cx));
+                }
                 y_cursor += 34.;
                 if !self.collapsed_studios.contains(&cluster.key) {
                     let layout = LibraryLayout::shelf_with_width(
@@ -1997,6 +2080,12 @@ impl WhiskyApp {
                     let y_shift = y_cursor + 10. - 18.;
                     for (index, mut target) in layout.cards {
                         target.y += y_shift;
+                        if let Some((vt, vb, _)) = virt
+                            && self.hovered != Some(index)
+                            && (target.y + target.height < vt || target.y > vb)
+                        {
+                            continue;
+                        }
                         let rect = self.animated_rect(index, target, window, cx);
                         items.push(
                             self.card_slot(
@@ -2013,11 +2102,12 @@ impl WhiskyApp {
                 }
             }
             if !updated_cover_metrics {
-                let fallback = LibraryLayout::shelf_with_width(&indices, width, self.cover_width, |i| {
-                    self.mixed && self.game(i).is_some_and(|game| game.landscape)
-                });
+                let fallback = self.cached_shelf_layout(width, cx);
                 self.cover_unit.set(fallback.cover_width);
                 self.cover_span.set(crate::library_layout::shelf_available(width));
+            }
+            if let Some((_, _, overscan)) = virt {
+                items.push(self.virtual_scroll_sentinel(0, overscan, cx));
             }
             let content = div()
                 .relative()
@@ -2027,9 +2117,7 @@ impl WhiskyApp {
                 .children(items);
             return self.library_viewport(0, content, cx);
         }
-        let layout = LibraryLayout::shelf_with_width(&indices, width, self.cover_width, |i| {
-            self.mixed && self.game(i).is_some_and(|game| game.landscape)
-        });
+        let layout = self.cached_shelf_layout(width, cx);
         // The control reads these to show the size an automatic shelf picked
         // and which flush levels the current row width offers.
         self.cover_unit.set(layout.cover_width);
@@ -2039,7 +2127,16 @@ impl WhiskyApp {
             .w_full()
             .h(px(layout.height.max(100.)))
             .flex_shrink_0();
-        for (index, target) in layout.cards {
+        if let Some((_, _, overscan)) = virt {
+            content = content.child(self.virtual_scroll_sentinel(0, overscan, cx));
+        }
+        for &(index, target) in &layout.cards {
+            if let Some((vt, vb, _)) = virt
+                && self.hovered != Some(index)
+                && (target.y + target.height < vt || target.y > vb)
+            {
+                continue;
+            }
             let rect = self.animated_rect(index, target, window, cx);
             content = content.child(self.card_slot(
                 index,
@@ -2165,30 +2262,41 @@ impl WhiskyApp {
             self.ordered(cx)
         };
         if self.group_by_studio {
-            indices = crate::library_view::group_indices_by_studio(games, &indices)
-                .into_iter()
-                .flat_map(|cluster| cluster.indices)
-                .collect();
+            if !(self.demo && self.preview.sort == 0) {
+                let clusters = self.cached_studio_clusters(cx);
+                indices = clusters
+                    .iter()
+                    .flat_map(|cluster| cluster.indices.iter().copied())
+                    .collect();
+            } else {
+                indices = crate::library_view::group_indices_by_studio(games, &indices)
+                    .into_iter()
+                    .flat_map(|cluster| cluster.indices)
+                    .collect();
+            }
         }
         indices
     }
     pub(crate) fn timeline(&self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let games = self.games();
-        let indices = self.timeline_ordered(cx);
         let rail = if width > 1000. { 100. } else { 48. };
         let cw = if width > 1000. { 145. } else { 125. };
         let ch = cw * 1.5 + 26.;
-        let layout = LibraryLayout::timeline(&indices, width);
+        let layout = self.cached_timeline_layout(width, cx);
+        let virt = self.virtual_window(1, layout.cards.len());
         let mut content = div()
             .relative()
             .w_full()
             .h(px(layout.height.max(100.)))
             .flex_shrink_0();
+        if let Some((_, _, overscan)) = virt {
+            content = content.child(self.virtual_scroll_sentinel(1, overscan, cx));
+        }
         // Node → card links, collected while the rows build and painted by one
         // overlay canvas afterwards (the canvas has no hitboxes).
         let mut links = Vec::new();
         let mut previous_group: Option<String> = None;
-        for (position, (index, target)) in layout.cards.into_iter().enumerate() {
+        for (position, &(index, target)) in layout.cards.iter().enumerate() {
             let group = self.staggered_group_label(index, position);
             let rail_label = if position == 0 || group != previous_group {
                 group.clone().unwrap_or_default()
@@ -2196,6 +2304,12 @@ impl WhiskyApp {
                 String::new()
             };
             previous_group = group;
+            if let Some((vt, vb, _)) = virt
+                && self.hovered != Some(index)
+                && (target.y + target.height < vt || target.y > vb)
+            {
+                continue;
+            }
             let rect = self.animated_rect(index, target, window, cx);
             let g = &games[index];
             let mut meta = row().flex_shrink_0().flex_wrap().gap(px(theme::SPACE_MD)).mt(px(theme::SPACE_XS));
@@ -2348,9 +2462,20 @@ impl WhiskyApp {
                                     card_border()
                                 }))
                                 .on_hover(cx.listener(move |this, active, _, cx| {
-                                    this.hovered = if *active { Some(index) } else { None };
-                                    this.ambient_index = index;
-                                    cx.notify();
+                                    let changed = if *active {
+                                        let prev = (this.hovered, this.ambient_index);
+                                        this.hovered = Some(index);
+                                        this.ambient_index = index;
+                                        prev != (this.hovered, this.ambient_index)
+                                    } else if this.hovered == Some(index) {
+                                        this.hovered = None;
+                                        true
+                                    } else {
+                                        false
+                                    };
+                                    if changed {
+                                        cx.notify();
+                                    }
                                 }))
                                 .child(
                                     div()
@@ -2466,7 +2591,7 @@ impl WhiskyApp {
                 ),
             );
         }
-        if indices.is_empty() {
+        if layout.cards.is_empty() {
             return self.library_viewport(1, self.library_empty_surface(cx), cx);
         }
         content = content.child(
@@ -2482,22 +2607,34 @@ impl WhiskyApp {
         self.library_viewport(1, content, cx)
     }
     pub(crate) fn classic(&self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let indices = self.ordered(cx);
+        let indices = self.ordered_arc(cx);
         if indices.is_empty() {
             return self.library_viewport(2, self.library_empty_surface(cx), cx);
         }
+        let virt = self.virtual_window(2, indices.len());
         if self.group_by_studio {
-            let clusters = crate::library_view::group_indices_by_studio(self.games(), &indices);
+            let clusters = self.cached_studio_clusters(cx);
             let mut y_cursor = 14_f32;
             let mut items: Vec<AnyElement> = Vec::new();
+            if let Some((_, _, overscan)) = virt {
+                items.push(self.virtual_scroll_sentinel(2, overscan, cx));
+            }
             for (ci, cluster) in clusters.iter().enumerate() {
-                items.push(self.studio_cluster_header(ci, cluster, y_cursor, cx));
+                if virt.is_none_or(|(vt, vb, _)| y_cursor + 34. >= vt && y_cursor <= vb) {
+                    items.push(self.studio_cluster_header(ci, cluster, y_cursor, cx));
+                }
                 y_cursor += 34.;
                 if !self.collapsed_studios.contains(&cluster.key) {
                     let layout = LibraryLayout::classic(&cluster.indices, width);
                     let y_shift = y_cursor + 10. - 18.;
                     for (i, mut target) in layout.cards {
                         target.y += y_shift;
+                        if let Some((vt, vb, _)) = virt
+                            && self.hovered != Some(i)
+                            && (target.y + target.height < vt || target.y > vb)
+                        {
+                            continue;
+                        }
                         let rect = self.animated_rect(i, target, window, cx);
                         let hover = transition(
                             ElementId::from(("classic-hover", i)),
@@ -2548,13 +2685,22 @@ impl WhiskyApp {
                 .children(items);
             return self.library_viewport(2, content, cx);
         }
-        let layout = LibraryLayout::classic(&indices, width);
+        let layout = self.cached_classic_layout(width, cx);
         let mut content = div()
             .relative()
             .w_full()
             .h(px(layout.height.max(100.)))
             .flex_shrink_0();
-        for (i, target) in layout.cards {
+        if let Some((_, _, overscan)) = virt {
+            content = content.child(self.virtual_scroll_sentinel(2, overscan, cx));
+        }
+        for &(i, target) in &layout.cards {
+            if let Some((vt, vb, _)) = virt
+                && self.hovered != Some(i)
+                && (target.y + target.height < vt || target.y > vb)
+            {
+                continue;
+            }
             let rect = self.animated_rect(i, target, window, cx);
             let hover = transition(
                 ElementId::from(("classic-hover", i)),
@@ -4009,8 +4155,8 @@ impl WhiskyApp {
         cx: &Context<Self>,
     ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
         let view = cx.entity().downgrade();
-        let tags = crate::library_view::collect_tag_counts(self.games(), self.show_hidden());
-        let untagged = crate::library_view::untagged_count(self.games(), self.show_hidden());
+        let cached_tags = self.cached_tag_counts(self.show_hidden());
+        let untagged = cached_tags.1;
         let current = self.tag_filter.clone();
         move |mut menu, _, _| {
             menu = menu.scrollable(true);
@@ -4022,10 +4168,11 @@ impl WhiskyApp {
                         let _ = v.update(cx, |this, cx| this.clear_tag_filter(cx));
                     }),
             );
+            let tags = &cached_tags.0;
             if !tags.is_empty() {
                 menu = menu.separator();
             }
-            for (tag, count) in &tags {
+            for (tag, count) in tags.iter() {
                 let checked = current.contains(tag);
                 let tag_click = tag.clone();
                 let v = view.clone();
@@ -4104,13 +4251,12 @@ impl WhiskyApp {
     }
 
     fn library_filter_drawer(&self, cx: &Context<Self>) -> AnyElement {
-        let games = self.games();
         let show_hidden = self.show_hidden();
         let slot = self.bottle_slot();
-        let tags = crate::library_view::collect_tag_counts(games, show_hidden);
-        let untagged = crate::library_view::untagged_count(games, show_hidden);
-        let studios = crate::library_view::collect_studio_counts(games, slot, show_hidden);
-        let unknown_studios = crate::library_view::unknown_studio_count(games, slot, show_hidden);
+        let cached_tags = self.cached_tag_counts(show_hidden);
+        let (tags, untagged) = (&cached_tags.0, cached_tags.1);
+        let cached_studios = self.cached_studio_counts(slot, show_hidden);
+        let (studios, unknown_studios) = (&cached_studios.0, cached_studios.1);
         let has_tags = !tags.is_empty() || self.tag_filter.is_active();
         let has_studios = !studios.is_empty() || self.studio_filter.is_active();
         let active_tab = self.effective_filter_bar_tab(has_tags, has_studios);
@@ -4135,14 +4281,14 @@ impl WhiskyApp {
                         this.clear_tag_filter(cx);
                     }),
                 ));
-                for (ti, (tag, count)) in tags.into_iter().enumerate() {
+                for (ti, (tag, count)) in tags.iter().enumerate() {
                     let active = self.tag_filter.contains(&tag);
                     let tag_click = tag.clone();
                     strip = strip.child(tag_chip(
                         ("library-tag-pill", ti),
                         tag,
                         active,
-                        Some(count),
+                        Some(*count),
                         cx.listener(move |this, event: &ClickEvent, _, cx| {
                             this.click_tag_filter(
                                 &tag_click,
@@ -4180,14 +4326,14 @@ impl WhiskyApp {
                         this.clear_studio_filter(cx);
                     }),
                 ));
-                for (si, (studio, count)) in studios.into_iter().enumerate() {
+                for (si, (studio, count)) in studios.iter().enumerate() {
                     let active = self.studio_filter.is_studio(&studio);
                     let studio_click = studio.clone();
                     strip = strip.child(tag_chip(
                         ("library-studio-pill", si),
                         studio,
                         active,
-                        Some(count),
+                        Some(*count),
                         cx.listener(move |this, _, _, cx| {
                             this.click_studio_filter(&studio_click, cx);
                         }),

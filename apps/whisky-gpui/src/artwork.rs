@@ -6,6 +6,9 @@ use gpui_kit::{prelude::*, *};
 use image::ImageDecoder;
 
 const CACHE_BYTES: usize = 96 * 1024 * 1024;
+/// Production memory budget: keeps steady-state cover/backdrop RAM ~42% lower while
+/// holding enough visible + prefetched covers for zero pop-in during scrolling.
+const PROD_CACHE_BYTES: usize = 56 * 1024 * 1024;
 const CACHE_ENTRIES: usize = 192;
 const MAX_DECODES: usize = 2;
 const MAX_QUEUED: usize = 64;
@@ -56,11 +59,28 @@ struct Entry {
     waiters: HashSet<EntityId>,
 }
 
+const FINGERPRINT_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+const MAX_FINGERPRINTS: usize = 512;
+
+fn production_decode_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 6))
+        .unwrap_or(4)
+}
+
 pub(crate) struct ArtworkCache {
     entries: HashMap<Key, Entry>,
+    /// Secondary index by `original` path (typically 1-2 variants per path) for zero-alloc O(1) hits & supersede.
+    slot_index: HashMap<PathBuf, Vec<Key>>,
+    slot_indexed_count: usize,
+    fingerprints: HashMap<PathBuf, (std::time::Instant, (u64, u128))>,
     queue: VecDeque<Key>,
     jobs: HashMap<Key, Task<()>>,
+    pending_notify: HashSet<EntityId>,
+    notify_scheduled: bool,
     bytes: usize,
+    byte_budget: usize,
+    max_decodes: usize,
     clock: u64,
     frame: u64,
 }
@@ -124,12 +144,12 @@ fn decode(path: &Path, edge: u32, blur: u8) -> Option<Arc<RenderImage>> {
     if decoded.width().max(decoded.height()) > edge {
         decoded = decoded.resize(edge, edge, image::imageops::FilterType::Triangle);
     }
-    let mut rgba = decoded.to_rgba8();
+    let mut rgba = decoded.into_rgba8();
     if let Some(sigma) = blur_sigma(blur) {
         rgba = image::imageops::fast_blur(&rgba, sigma);
     }
-    for pixel in rgba.pixels_mut() {
-        pixel.0.swap(0, 2);
+    for chunk in (&mut *rgba).chunks_exact_mut(4) {
+        chunk.swap(0, 2);
     }
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
 }
@@ -160,16 +180,23 @@ fn release_decode_scratch() {
     }
 }
 
-fn eviction_keys(entries: &HashMap<Key, Entry>, mut bytes: usize) -> Vec<Key> {
+fn eviction_keys_with_budget(
+    entries: &HashMap<Key, Entry>,
+    mut bytes: usize,
+    budget: usize,
+    current_frame: u64,
+) -> Vec<Key> {
     let mut keys = Vec::new();
-    if entries.len() <= CACHE_ENTRIES && bytes <= CACHE_BYTES {
+    if entries.len() <= CACHE_ENTRIES && bytes <= budget {
         return keys;
     }
     let mut sorted: Vec<_> = entries.iter().collect();
-    sorted.sort_by_key(|(_, entry)| entry.touched);
+    // Evict off-screen entries before entries seen in the current/previous frame, then LRU.
+    let active_floor = current_frame.saturating_sub(1);
+    sorted.sort_by_key(|(_, entry)| (entry.seen_frame >= active_floor, entry.touched));
     let mut remaining = entries.len();
     for (key, entry) in sorted {
-        if remaining <= CACHE_ENTRIES && bytes <= CACHE_BYTES {
+        if remaining <= CACHE_ENTRIES && bytes <= budget {
             break;
         }
         keys.push(key.clone());
@@ -179,13 +206,25 @@ fn eviction_keys(entries: &HashMap<Key, Entry>, mut bytes: usize) -> Vec<Key> {
     keys
 }
 
+#[cfg(test)]
+fn eviction_keys(entries: &HashMap<Key, Entry>, bytes: usize) -> Vec<Key> {
+    eviction_keys_with_budget(entries, bytes, CACHE_BYTES, 0)
+}
+
 impl ArtworkCache {
     pub(crate) fn new(cx: &mut App) -> Entity<Self> {
         let cache = cx.new(|_| Self {
             entries: HashMap::new(),
+            slot_index: HashMap::new(),
+            slot_indexed_count: 0,
+            fingerprints: HashMap::new(),
             queue: VecDeque::new(),
             jobs: HashMap::new(),
+            pending_notify: HashSet::new(),
+            notify_scheduled: false,
             bytes: 0,
+            byte_budget: PROD_CACHE_BYTES,
+            max_decodes: production_decode_concurrency(),
             clock: 0,
             frame: 0,
         });
@@ -204,6 +243,77 @@ impl ArtworkCache {
         self.frame = self.frame.wrapping_add(1);
     }
 
+    fn cached_fingerprint(&mut self, path: &Path) -> (u64, u128) {
+        let now = std::time::Instant::now();
+        if let Some(&(at, fp)) = self.fingerprints.get(path)
+            && now.saturating_duration_since(at) < FINGERPRINT_TTL
+        {
+            return fp;
+        }
+        let fp = fingerprint(path);
+        if self.fingerprints.len() >= MAX_FINGERPRINTS {
+            self.fingerprints.clear();
+        }
+        self.fingerprints.insert(path.to_path_buf(), (now, fp));
+        fp
+    }
+
+    /// Fast O(1) zero-allocation cache hit check without eviction work.
+    fn touch_hit(
+        &mut self,
+        original: &Path,
+        upscale_variant: bool,
+        resolved: &Path,
+        edge: u32,
+        blur: u8,
+        length: u64,
+        modified_ns: u128,
+        view: Option<EntityId>,
+    ) -> Option<Option<Arc<RenderImage>>> {
+        if self.slot_indexed_count != self.entries.len() {
+            return None;
+        }
+        let keys = self.slot_index.get(original)?;
+        let existing_key = keys.iter().find(|k| {
+            k.upscale_variant == upscale_variant
+                && k.edge == edge
+                && k.blur == blur
+                && k.resolved == resolved
+                && k.length == length
+                && k.modified_ns == modified_ns
+        })?;
+        let entry = self.entries.get_mut(existing_key)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.touched = self.clock;
+        entry.seen_frame = self.frame;
+        if !entry.finished
+            && let Some(view) = view
+        {
+            entry.waiters.insert(view);
+        }
+        Some(entry.image.clone())
+    }
+
+    fn index_insert(&mut self, key: &Key) {
+        let bucket = self.slot_index.entry(key.original.clone()).or_default();
+        if !bucket.contains(key) {
+            bucket.push(key.clone());
+            self.slot_indexed_count += 1;
+        }
+    }
+
+    fn index_remove(&mut self, key: &Key) {
+        if let Some(bucket) = self.slot_index.get_mut(&key.original) {
+            if let Some(pos) = bucket.iter().position(|k| k == key) {
+                bucket.swap_remove(pos);
+                self.slot_indexed_count = self.slot_indexed_count.saturating_sub(1);
+            }
+            if bucket.is_empty() {
+                self.slot_index.remove(&key.original);
+            }
+        }
+    }
+
     fn request(
         &mut self,
         original: &Path,
@@ -215,7 +325,22 @@ impl ArtworkCache {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Arc<RenderImage>> {
-        let (length, modified_ns) = fingerprint(&resolved);
+        let (length, modified_ns) = self.cached_fingerprint(&resolved);
+        if let Some(hit) = self.touch_hit(
+            original,
+            upscale_variant,
+            &resolved,
+            edge,
+            blur,
+            length,
+            modified_ns,
+            Some(view),
+        ) {
+            if !self.queue.is_empty() && self.can_start_job() {
+                self.start_jobs(cx);
+            }
+            return hit;
+        }
         let key = Key {
             original: original.to_path_buf(),
             upscale_variant,
@@ -228,7 +353,7 @@ impl ArtworkCache {
         for image in self.supersede(&key) {
             cx.drop_image(image, Some(&mut *window));
         }
-        if !self.enqueue(key.clone(), view) {
+        if !self.enqueue_with_priority(key.clone(), Some(view), true) {
             return None;
         }
         self.start_jobs(cx);
@@ -238,22 +363,101 @@ impl ArtworkCache {
         self.entries.get(&key).and_then(|entry| entry.image.clone())
     }
 
+    /// Background lookahead decode for cards in the scroll overscan margin:
+    /// low priority (back of queue) and no UI waiter so completions never cause mid-scroll re-renders.
+    fn prefetch(
+        &mut self,
+        original: &Path,
+        upscale_variant: bool,
+        resolved: PathBuf,
+        edge: u32,
+        blur: u8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (length, modified_ns) = self.cached_fingerprint(&resolved);
+        if self
+            .touch_hit(
+                original,
+                upscale_variant,
+                &resolved,
+                edge,
+                blur,
+                length,
+                modified_ns,
+                None,
+            )
+            .is_some()
+        {
+            return;
+        }
+        // Leave headroom in the queue for visible requests so prefetch never starves on-screen cards.
+        if self.queue.len() >= MAX_QUEUED.saturating_sub(16) {
+            return;
+        }
+        let key = Key {
+            original: original.to_path_buf(),
+            upscale_variant,
+            resolved,
+            edge,
+            blur,
+            length,
+            modified_ns,
+        };
+        for image in self.supersede(&key) {
+            cx.drop_image(image, Some(&mut *window));
+        }
+        if self.enqueue_with_priority(key, None, false) {
+            self.start_jobs(cx);
+        }
+    }
+
+    #[cfg(test)]
     fn enqueue(&mut self, key: Key, view: EntityId) -> bool {
+        self.enqueue_with_priority(key, Some(view), false)
+    }
+
+    fn enqueue_with_priority(&mut self, key: Key, view: Option<EntityId>, high_priority: bool) -> bool {
         self.clock = self.clock.wrapping_add(1);
         let touched = self.clock;
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.touched = touched;
             entry.seen_frame = self.frame;
             if !entry.finished {
-                entry.waiters.insert(view);
+                if let Some(view) = view {
+                    entry.waiters.insert(view);
+                }
+                // Promote a queued prefetch job to the front once the card enters the viewport.
+                if high_priority && !self.jobs.contains_key(&key) {
+                    if let Some(pos) = self.queue.iter().position(|q| *q == key)
+                        && pos > 0
+                    {
+                        self.queue.remove(pos);
+                        self.queue.push_front(key);
+                    }
+                }
             }
             return true;
         }
         if self.queue.len() >= MAX_QUEUED {
-            return false;
+            if !high_priority {
+                return false;
+            }
+            // Evict the lowest-priority queued item at the back so visible cards are never dropped.
+            if let Some(dropped) = self.queue.pop_back() {
+                if let Some(entry) = self.entries.remove(&dropped) {
+                    self.index_remove(&dropped);
+                    self.bytes = self.bytes.saturating_sub(entry.bytes);
+                }
+            } else {
+                return false;
+            }
         }
         let mut waiters = HashSet::new();
-        waiters.insert(view);
+        if let Some(view) = view {
+            waiters.insert(view);
+        }
+        self.index_insert(&key);
         self.entries.insert(
             key.clone(),
             Entry {
@@ -265,15 +469,41 @@ impl ArtworkCache {
                 waiters,
             },
         );
-        self.queue.push_back(key);
+        if high_priority {
+            self.queue.push_front(key);
+        } else {
+            self.queue.push_back(key);
+        }
         true
     }
 
     fn can_start_job(&self) -> bool {
-        self.jobs.len() < MAX_DECODES
+        self.jobs.len() < self.max_decodes
     }
 
     fn supersede(&mut self, key: &Key) -> Vec<Arc<RenderImage>> {
+        if self.slot_indexed_count == self.entries.len() {
+            let stale: Vec<Key> = self
+                .slot_index
+                .get(&key.original)
+                .map(|bucket| {
+                    bucket
+                        .iter()
+                        .filter(|candidate| {
+                            **candidate != *key
+                                && candidate.upscale_variant == key.upscale_variant
+                                && candidate.edge == key.edge
+                                && candidate.blur == key.blur
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            if stale.is_empty() {
+                return Vec::new();
+            }
+            return self.remove_entries(stale);
+        }
         let stale: Vec<Key> = self
             .entries
             .keys()
@@ -294,6 +524,7 @@ impl ArtworkCache {
         for key in keys {
             self.queue.retain(|queued| *queued != key);
             if let Some(entry) = self.entries.remove(&key) {
+                self.index_remove(&key);
                 self.bytes = self.bytes.saturating_sub(entry.bytes);
                 if let Some(image) = entry.image {
                     released.push(image);
@@ -304,7 +535,10 @@ impl ArtworkCache {
     }
 
     fn evict_to_budget(&mut self) -> Vec<Arc<RenderImage>> {
-        let keys = eviction_keys(&self.entries, self.bytes);
+        if self.entries.len() <= CACHE_ENTRIES && self.bytes <= self.byte_budget {
+            return Vec::new();
+        }
+        let keys = eviction_keys_with_budget(&self.entries, self.bytes, self.byte_budget, self.frame);
         self.remove_entries(keys)
     }
 
@@ -318,6 +552,7 @@ impl ArtworkCache {
                 }
                 Some(entry) => {
                     self.bytes = self.bytes.saturating_sub(entry.bytes);
+                    self.index_remove(&key);
                     self.entries.remove(&key);
                 }
                 None => {}
@@ -378,8 +613,20 @@ impl ArtworkCache {
         for image in released {
             cx.drop_image(image, None);
         }
-        for waiter in waiters {
-            App::notify(cx, waiter);
+        if !waiters.is_empty() {
+            self.pending_notify.extend(waiters);
+            if !self.notify_scheduled {
+                self.notify_scheduled = true;
+                cx.spawn(async move |this, cx| {
+                    let _ = this.update(cx, |cache, cx| {
+                        cache.notify_scheduled = false;
+                        for waiter in cache.pending_notify.drain() {
+                            App::notify(cx, waiter);
+                        }
+                    });
+                })
+                .detach();
+            }
         }
         self.start_jobs(cx);
         #[cfg(target_os = "macos")]
@@ -452,8 +699,20 @@ impl IntoElement for Artwork {
         outer.child(
             canvas(
                 move |bounds, window, cx| {
-                    if own_opacity <= 0.001 || !visible(bounds, window.content_mask().bounds) {
+                    if own_opacity <= 0.001 {
                         return None;
+                    }
+                    let clip = window.content_mask().bounds;
+                    let is_visible = visible(bounds, clip);
+                    if !is_visible {
+                        let margin = (clip.size.height * 1.25).max(px(900.));
+                        let prefetch_clip = Bounds {
+                            origin: point(clip.origin.x, clip.origin.y - margin),
+                            size: size(clip.size.width, clip.size.height + margin * 2.),
+                        };
+                        if !visible(bounds, prefetch_clip) {
+                            return None;
+                        }
                     }
                     let path = resolver
                         .as_ref()
@@ -465,6 +724,20 @@ impl IntoElement for Artwork {
                     );
                     if blur > 0 {
                         edge = edge.min(BLUR_EDGE);
+                    }
+                    if !is_visible {
+                        cache.update(cx, |cache, cx| {
+                            cache.prefetch(
+                                &original,
+                                upscale_variant,
+                                path,
+                                edge,
+                                blur,
+                                window,
+                                cx,
+                            );
+                        });
+                        return None;
                     }
                     let view = window.current_view();
                     cache.update(cx, |cache, cx| {
@@ -498,6 +771,7 @@ impl IntoElement for Artwork {
         )
     }
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -564,9 +838,16 @@ mod tests {
     fn cache() -> ArtworkCache {
         ArtworkCache {
             entries: HashMap::new(),
+            slot_index: HashMap::new(),
+            slot_indexed_count: 0,
+            fingerprints: HashMap::new(),
             queue: VecDeque::new(),
             jobs: HashMap::new(),
+            pending_notify: HashSet::new(),
+            notify_scheduled: false,
             bytes: 0,
+            byte_budget: CACHE_BYTES,
+            max_decodes: super::MAX_DECODES,
             clock: 0,
             frame: 0,
         }
@@ -1021,5 +1302,39 @@ mod tests {
         drop(released);
         assert!(weak.upgrade().is_none());
         assert_eq!(cache.bytes, 0);
+    }
+
+    #[test]
+    fn high_priority_promotes_and_preempts_prefetch() {
+        let mut cache = cache();
+        cache.frame = 5;
+        let view = EntityId::from(9);
+        let prefetch_a = key("/a.png", false, "/a.png", 512, 1, 1);
+        let prefetch_b = key("/b.png", false, "/b.png", 512, 1, 1);
+        let visible_c = key("/c.png", false, "/c.png", 512, 1, 1);
+        assert!(cache.enqueue_with_priority(prefetch_a.clone(), None, false));
+        assert!(cache.enqueue_with_priority(prefetch_b.clone(), None, false));
+        // Visible card C preempts queued prefetches.
+        assert!(cache.enqueue_with_priority(visible_c.clone(), Some(view), true));
+        assert_eq!(cache.next_job(), Some(visible_c));
+        // Promoting already-queued prefetch B moves it ahead of A.
+        assert!(cache.enqueue_with_priority(prefetch_b.clone(), Some(view), true));
+        assert_eq!(cache.next_job(), Some(prefetch_b));
+        assert_eq!(cache.next_job(), Some(prefetch_a));
+    }
+
+    #[test]
+    fn eviction_prefers_offscreen_over_visible_entries() {
+        let mut entries = HashMap::new();
+        let visible_older = key("/vis.png", false, "/vis.png", 512, 1, 1);
+        let offscreen_newer = key("/off.png", false, "/off.png", 512, 1, 1);
+        let mut e_vis = entry(CACHE_BYTES, 1, true);
+        e_vis.seen_frame = 10;
+        let mut e_off = entry(1024, 99, true);
+        e_off.seen_frame = 2;
+        entries.insert(visible_older, e_vis);
+        entries.insert(offscreen_newer.clone(), e_off);
+        let evicted = super::eviction_keys_with_budget(&entries, CACHE_BYTES + 1024, CACHE_BYTES, 10);
+        assert_eq!(evicted, vec![offscreen_newer]);
     }
 }

@@ -713,12 +713,52 @@ struct OrderKey {
     view: ViewKey,
     sort: usize,
     reversed: bool,
+    groups_launchers: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ShelfLayoutKey {
+    order: OrderKey,
+    width_bits: u32,
+    cover_width_bits: u32,
+    mixed: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ClassicLayoutKey {
+    order: OrderKey,
+    width_bits: u32,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TimelineLayoutKey {
+    order: OrderKey,
+    demo: bool,
+    group_by_studio: bool,
+    width_bits: u32,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct StaggeredLayoutKey {
+    order: OrderKey,
+    demo: bool,
+    group_by_studio: bool,
+    width_bits: u32,
+    locale: crate::i18n::Locale,
 }
 
 #[derive(Default)]
 struct ViewCache {
-    view: Option<(ViewKey, Vec<usize>)>,
-    ordered: Option<(OrderKey, Vec<usize>)>,
+    view: Option<(ViewKey, std::sync::Arc<Vec<usize>>)>,
+    ordered: Option<(OrderKey, std::sync::Arc<Vec<usize>>)>,
+    tag_counts: Option<(bool, std::sync::Arc<(Vec<(String, usize)>, usize)>)>,
+    studio_counts: Option<((usize, bool), std::sync::Arc<(Vec<(String, usize)>, usize)>)>,
+    studio_clusters: Option<(OrderKey, std::sync::Arc<Vec<library_view::StudioCluster>>)>,
+    shelf_layout: Option<(ShelfLayoutKey, std::sync::Arc<crate::library_layout::LibraryLayout>)>,
+    classic_layout: Option<(ClassicLayoutKey, std::sync::Arc<crate::library_layout::LibraryLayout>)>,
+    timeline_layout: Option<(TimelineLayoutKey, std::sync::Arc<crate::library_layout::LibraryLayout>)>,
+    staggered_layout: Option<(StaggeredLayoutKey, std::sync::Arc<crate::library_layout::StaggeredLayout>)>,
+    statistics: Option<(chrono::NaiveDate, std::sync::Arc<crate::views::statistics::CachedStatistics>)>,
 }
 
 pub(crate) struct WhiskyApp {
@@ -968,6 +1008,9 @@ pub(crate) struct WhiskyApp {
     pub(crate) lively: bool,
     pub(crate) reversed: bool,
     pub(crate) library_scroll: [ScrollHandle; 6],
+    pub(crate) rendered_scroll_y: [std::cell::Cell<f32>; 6],
+    /// Active backdrop channels (hovered + currently fading out), avoiding O(N) per-frame transitions.
+    pub(crate) ambient_active: RefCell<Vec<usize>>,
     pub(crate) detail_scroll: ScrollHandle,
     pub(crate) scroll_needs_measurement: std::cell::Cell<bool>,
     #[cfg(feature = "visual-test")]
@@ -1315,6 +1358,8 @@ impl WhiskyApp {
             lively: false,
             reversed: false,
             library_scroll: std::array::from_fn(|_| ScrollHandle::new()),
+            rendered_scroll_y: std::array::from_fn(|_| std::cell::Cell::new(0.0)),
+            ambient_active: RefCell::new(Vec::with_capacity(4)),
             detail_scroll: ScrollHandle::new(),
             scroll_needs_measurement: Default::default(),
             #[cfg(feature = "visual-test")]
@@ -3801,6 +3846,7 @@ impl WhiskyApp {
     fn invalidate_view(&mut self) {
         self.library_revision = self.library_revision.wrapping_add(1);
         *self.view_cache.get_mut() = ViewCache::default();
+        self.ambient_active.get_mut().clear();
     }
 
     pub(crate) fn games(&self) -> &[Game] {
@@ -3985,27 +4031,45 @@ impl WhiskyApp {
         }
     }
 
-    /// Filtered indices, memoised per `(query, tag_filter, studio_filter, scope, hidden filter, revision)`.
-    pub(crate) fn filtered(&self, cx: &App) -> Vec<usize> {
+    fn order_key(&self, cx: &App) -> OrderKey {
+        OrderKey {
+            view: self.view_key(cx),
+            sort: self.preview.sort,
+            reversed: self.reversed,
+            groups_launchers: ![
+                preferences::mode_index("timeline"),
+                Some(preferences::STAGGERED_MODE),
+            ]
+            .contains(&Some(self.mode)),
+        }
+    }
+
+    /// Filtered indices as a shared `Arc`, memoised per `(query, tag_filter, studio_filter, scope, hidden filter, revision)`.
+    pub(crate) fn filtered_arc(&self, cx: &App) -> std::sync::Arc<Vec<usize>> {
         let key = self.view_key(cx);
         {
             let cache = self.view_cache.borrow();
             if let Some((cached, indices)) = &cache.view
                 && *cached == key
             {
-                return indices.clone();
+                return std::sync::Arc::clone(indices);
             }
         }
-        let indices = library_view::filter_indices_with_filters(
+        let indices = std::sync::Arc::new(library_view::filter_indices_with_filters(
             self.games(),
             &key.query,
             &key.tag_filter,
             &key.studio_filter,
             key.slot,
             key.show_hidden,
-        );
-        self.view_cache.borrow_mut().view = Some((key, indices.clone()));
+        ));
+        self.view_cache.borrow_mut().view = Some((key, std::sync::Arc::clone(&indices)));
         indices
+    }
+
+    /// Filtered indices, memoised per `(query, tag_filter, studio_filter, scope, hidden filter, revision)`.
+    pub(crate) fn filtered(&self, cx: &App) -> Vec<usize> {
+        (*self.filtered_arc(cx)).clone()
     }
 
     /// Reverses the current order. Only the visual-test capture harness
@@ -4018,23 +4082,19 @@ impl WhiskyApp {
         cx.notify();
     }
 
-    /// Filtered and sorted indices, memoised per
-    /// `(query, scope, hidden filter, sort, reverse, revision)`.
-    pub(crate) fn ordered(&self, cx: &App) -> Vec<usize> {
-        let key = OrderKey {
-            view: self.view_key(cx),
-            sort: self.preview.sort,
-            reversed: self.reversed,
-        };
+    /// Filtered and sorted indices as a shared `Arc`, memoised per
+    /// `(query, scope, hidden filter, sort, reverse, groups_launchers, revision)`.
+    pub(crate) fn ordered_arc(&self, cx: &App) -> std::sync::Arc<Vec<usize>> {
+        let key = self.order_key(cx);
         {
             let cache = self.view_cache.borrow();
             if let Some((cached, indices)) = &cache.ordered
                 && *cached == key
             {
-                return indices.clone();
+                return std::sync::Arc::clone(indices);
             }
         }
-        let mut indices = self.filtered(cx);
+        let mut indices = (*self.filtered_arc(cx)).clone();
         library_view::sort_indices(
             self.games(),
             &mut indices,
@@ -4042,17 +4102,228 @@ impl WhiskyApp {
             &self.bottles,
             // `groupsLaunchers: displayMode != .timeline` (LibraryView.swift);
             // the staggered rail is a timeline too, so launchers interleave.
-            ![
-                preferences::mode_index("timeline"),
-                Some(preferences::STAGGERED_MODE),
-            ]
-            .contains(&Some(self.mode)),
+            key.groups_launchers,
         );
         if self.reversed {
             indices.reverse();
         }
-        self.view_cache.borrow_mut().ordered = Some((key, indices.clone()));
+        let indices = std::sync::Arc::new(indices);
+        self.view_cache.borrow_mut().ordered = Some((key, std::sync::Arc::clone(&indices)));
         indices
+    }
+
+    /// Filtered and sorted indices, memoised per
+    /// `(query, scope, hidden filter, sort, reverse, revision)`.
+    pub(crate) fn ordered(&self, cx: &App) -> Vec<usize> {
+        (*self.ordered_arc(cx)).clone()
+    }
+
+    /// Memoised `(tag_counts, untagged_count)` for the current `library_revision`.
+    pub(crate) fn cached_tag_counts(
+        &self,
+        show_hidden: bool,
+    ) -> std::sync::Arc<(Vec<(String, usize)>, usize)> {
+        {
+            let cache = self.view_cache.borrow();
+            if let Some((cached_hidden, data)) = &cache.tag_counts
+                && *cached_hidden == show_hidden
+            {
+                return std::sync::Arc::clone(data);
+            }
+        }
+        let data = std::sync::Arc::new(library_view::collect_tag_counts_and_untagged(
+            self.games(),
+            show_hidden,
+        ));
+        self.view_cache.borrow_mut().tag_counts =
+            Some((show_hidden, std::sync::Arc::clone(&data)));
+        data
+    }
+
+    /// Memoised `(studio_counts, unknown_studio_count)` for the current `library_revision`.
+    pub(crate) fn cached_studio_counts(
+        &self,
+        slot: usize,
+        show_hidden: bool,
+    ) -> std::sync::Arc<(Vec<(String, usize)>, usize)> {
+        let key = (slot, show_hidden);
+        {
+            let cache = self.view_cache.borrow();
+            if let Some((cached_key, data)) = &cache.studio_counts
+                && *cached_key == key
+            {
+                return std::sync::Arc::clone(data);
+            }
+        }
+        let data = std::sync::Arc::new(library_view::collect_studio_counts_and_unknown(
+            self.games(),
+            slot,
+            show_hidden,
+        ));
+        self.view_cache.borrow_mut().studio_counts = Some((key, std::sync::Arc::clone(&data)));
+        data
+    }
+
+    /// Memoised studio clusters for the current ordered library view.
+    pub(crate) fn cached_studio_clusters(
+        &self,
+        cx: &App,
+    ) -> std::sync::Arc<Vec<library_view::StudioCluster>> {
+        let key = self.order_key(cx);
+        {
+            let cache = self.view_cache.borrow();
+            if let Some((cached_key, clusters)) = &cache.studio_clusters
+                && *cached_key == key
+            {
+                return std::sync::Arc::clone(clusters);
+            }
+        }
+        let indices = self.ordered_arc(cx);
+        let clusters = std::sync::Arc::new(library_view::group_indices_by_studio(
+            self.games(),
+            &indices,
+        ));
+        self.view_cache.borrow_mut().studio_clusters =
+            Some((key, std::sync::Arc::clone(&clusters)));
+        clusters
+    }
+
+    /// Memoised ungrouped shelf layout for the current ordered library view & width.
+    pub(crate) fn cached_shelf_layout(
+        &self,
+        width: f32,
+        cx: &App,
+    ) -> std::sync::Arc<crate::library_layout::LibraryLayout> {
+        let key = ShelfLayoutKey {
+            order: self.order_key(cx),
+            width_bits: width.to_bits(),
+            cover_width_bits: self.cover_width.to_bits(),
+            mixed: self.mixed,
+        };
+        {
+            let cache = self.view_cache.borrow();
+            if let Some((cached_key, layout)) = &cache.shelf_layout
+                && *cached_key == key
+            {
+                return std::sync::Arc::clone(layout);
+            }
+        }
+        let indices = self.ordered_arc(cx);
+        let layout = std::sync::Arc::new(crate::library_layout::LibraryLayout::shelf_with_width(
+            &indices,
+            width,
+            self.cover_width,
+            |i| self.mixed && self.game(i).is_some_and(|game| game.landscape),
+        ));
+        self.view_cache.borrow_mut().shelf_layout = Some((key, std::sync::Arc::clone(&layout)));
+        layout
+    }
+
+    /// Memoised ungrouped classic grid layout for the current ordered library view & width.
+    pub(crate) fn cached_classic_layout(
+        &self,
+        width: f32,
+        cx: &App,
+    ) -> std::sync::Arc<crate::library_layout::LibraryLayout> {
+        let key = ClassicLayoutKey {
+            order: self.order_key(cx),
+            width_bits: width.to_bits(),
+        };
+        {
+            let cache = self.view_cache.borrow();
+            if let Some((cached_key, layout)) = &cache.classic_layout
+                && *cached_key == key
+            {
+                return std::sync::Arc::clone(layout);
+            }
+        }
+        let indices = self.ordered_arc(cx);
+        let layout = std::sync::Arc::new(crate::library_layout::LibraryLayout::classic(
+            &indices, width,
+        ));
+        self.view_cache.borrow_mut().classic_layout = Some((key, std::sync::Arc::clone(&layout)));
+        layout
+    }
+
+    /// Memoised timeline layout for the current timeline-ordered library view & width.
+    pub(crate) fn cached_timeline_layout(
+        &self,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> std::sync::Arc<crate::library_layout::LibraryLayout> {
+        let key = TimelineLayoutKey {
+            order: self.order_key(cx),
+            demo: self.demo,
+            group_by_studio: self.group_by_studio,
+            width_bits: width.to_bits(),
+        };
+        {
+            let cache = self.view_cache.borrow();
+            if let Some((cached_key, layout)) = &cache.timeline_layout
+                && *cached_key == key
+            {
+                return std::sync::Arc::clone(layout);
+            }
+        }
+        let indices = self.timeline_ordered(cx);
+        let layout = std::sync::Arc::new(crate::library_layout::LibraryLayout::timeline(
+            &indices, width,
+        ));
+        self.view_cache.borrow_mut().timeline_layout = Some((key, std::sync::Arc::clone(&layout)));
+        layout
+    }
+
+    /// Memoised staggered timeline layout for the current timeline-ordered library view & width.
+    pub(crate) fn cached_staggered_layout(
+        &self,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> std::sync::Arc<crate::library_layout::StaggeredLayout> {
+        let key = StaggeredLayoutKey {
+            order: self.order_key(cx),
+            demo: self.demo,
+            group_by_studio: self.group_by_studio,
+            width_bits: width.to_bits(),
+            locale: crate::i18n::locale(),
+        };
+        {
+            let cache = self.view_cache.borrow();
+            if let Some((cached_key, layout)) = &cache.staggered_layout
+                && *cached_key == key
+            {
+                return std::sync::Arc::clone(layout);
+            }
+        }
+        let indices = self.timeline_ordered(cx);
+        let layout = std::sync::Arc::new(crate::library_layout::LibraryLayout::staggered(
+            &indices,
+            width,
+            |index, position| self.staggered_group_label(index, position),
+        ));
+        self.view_cache.borrow_mut().staggered_layout =
+            Some((key, std::sync::Arc::clone(&layout)));
+        layout
+    }
+
+    /// Memoised statistics journal & top games for the current `library_revision` and date.
+    pub(crate) fn cached_statistics(
+        &self,
+        today: chrono::NaiveDate,
+    ) -> std::sync::Arc<crate::views::statistics::CachedStatistics> {
+        {
+            let cache = self.view_cache.borrow();
+            if let Some((cached_day, stats)) = &cache.statistics
+                && *cached_day == today
+            {
+                return std::sync::Arc::clone(stats);
+            }
+        }
+        let stats = std::sync::Arc::new(crate::views::statistics::CachedStatistics::build(
+            self.games(),
+            today,
+        ));
+        self.view_cache.borrow_mut().statistics = Some((today, std::sync::Arc::clone(&stats)));
+        stats
     }
 
     pub(crate) fn command_available(&self, command: Command) -> bool {
@@ -10042,10 +10313,11 @@ impl WhiskyApp {
         if self.has_active_library_filter() {
             return true;
         }
-        let games = self.games();
         let show_hidden = self.show_hidden();
-        !library_view::collect_tag_counts(games, show_hidden).is_empty()
-            || !library_view::collect_studio_counts(games, self.bottle_slot(), show_hidden)
+        !self.cached_tag_counts(show_hidden).0.is_empty()
+            || !self
+                .cached_studio_counts(self.bottle_slot(), show_hidden)
+                .0
                 .is_empty()
     }
 

@@ -6,7 +6,8 @@
 //! frame.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crate::model::{BottleVm, Game};
@@ -35,12 +36,19 @@ pub(crate) fn merge_bottles(
     bottles: &[BottleVm],
     caches: &BTreeMap<String, Vec<Game>>,
 ) -> Vec<Game> {
-    let mut seen: BTreeSet<(String, Option<String>)> = BTreeSet::new();
-    let mut merged = Vec::new();
+    let total: usize = bottles
+        .iter()
+        .filter_map(|b| caches.get(&b.path))
+        .map(Vec::len)
+        .sum();
+    let mut seen: HashSet<(&str, Option<Cow<'_, str>>)> = HashSet::with_capacity(total);
+    let mut merged = Vec::with_capacity(total);
     for bottle in bottles {
-        for game in caches.get(&bottle.path).into_iter().flatten() {
-            if seen.insert((game.title.clone(), artwork_key(game))) {
-                merged.push(game.clone());
+        if let Some(games) = caches.get(&bottle.path) {
+            for game in games {
+                if seen.insert((game.title.as_str(), artwork_key(game))) {
+                    merged.push(game.clone());
+                }
             }
         }
     }
@@ -48,19 +56,26 @@ pub(crate) fn merge_bottles(
 }
 
 /// Artwork identity without the bottle prefix: `None` when there is no art.
-fn artwork_key(game: &Game) -> Option<String> {
+fn artwork_key(game: &Game) -> Option<Cow<'_, str>> {
     let art = game.art.as_ref()?;
+    if let Some(path) = art.to_str() {
+        let container = game.container.trim_end_matches('/');
+        if !container.is_empty()
+            && let Some(relative) = path.strip_prefix(container)
+        {
+            return Some(Cow::Borrowed(relative.trim_start_matches('/')));
+        }
+        return art.file_name().and_then(|n| n.to_str()).map(Cow::Borrowed);
+    }
     let path = art.to_string_lossy();
     let container = game.container.trim_end_matches('/');
     if !container.is_empty()
         && let Some(relative) = path.strip_prefix(container)
     {
-        return Some(relative.trim_start_matches('/').to_owned());
+        return Some(Cow::Owned(relative.trim_start_matches('/').to_owned()));
     }
-    // Artwork outside the bottle (a test fixture, or a future shared cache):
-    // the file name is the only stable part.
     art.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
+        .map(|name| Cow::Owned(name.to_string_lossy().into_owned()))
 }
 
 /// `LibrarySort` (`WhiskyCore/LibraryOrdering.swift:21`).
@@ -189,34 +204,102 @@ impl TagFilter {
     }
 }
 
-/// Case-insensitive match over the name, original title, aliases, developer, series, release year, notes, and tags.
-pub(crate) fn matches_query(game: &Game, query: &str) -> bool {
-    let query = query.trim().to_lowercase();
-    if query.is_empty() {
+/// Zero-allocation case-insensitive substring check where `lower_needle` is already lowercased.
+#[inline]
+fn contains_lower(haystack: &str, lower_needle: &str) -> bool {
+    if lower_needle.is_empty() {
         return true;
     }
-    game.title.to_lowercase().contains(&query)
+    if haystack.len() < lower_needle.len() {
+        // Note: a few rare Unicode chars expand on lowercase, so only short-circuit pure ASCII.
+        if haystack.is_ascii() {
+            return false;
+        }
+    }
+    if lower_needle.is_ascii() {
+        let nb = lower_needle.as_bytes();
+        let hb = haystack.as_bytes();
+        if hb.len() >= nb.len() {
+            let first_lo = nb[0];
+            let first_hi = first_lo.to_ascii_uppercase();
+            let last_start = hb.len() - nb.len();
+            let mut i = 0;
+            while i <= last_start {
+                let b = hb[i];
+                if b == first_lo || b == first_hi {
+                    let mut j = 1;
+                    while j < nb.len() && hb[i + j].to_ascii_lowercase() == nb[j] {
+                        j += 1;
+                    }
+                    if j == nb.len() {
+                        return true;
+                    }
+                }
+                i += 1;
+            }
+        }
+        // Only U+0130 ('İ') -> 'i' and U+212A ('K') -> 'k' fold non-ASCII -> ASCII.
+        if !haystack.is_ascii()
+            && ((nb.contains(&b'i') && haystack.contains('\u{0130}'))
+                || (nb.contains(&b'k') && haystack.contains('\u{212A}')))
+        {
+            return haystack.to_lowercase().contains(lower_needle);
+        }
+        return false;
+    }
+    if haystack.is_ascii() {
+        return false;
+    }
+    if haystack.contains(lower_needle) {
+        return true;
+    }
+    // Only allocate `.to_lowercase()` if haystack actually contains an uppercase char.
+    if haystack.chars().any(char::is_uppercase) {
+        return haystack.to_lowercase().contains(lower_needle);
+    }
+    false
+}
+
+#[inline]
+fn matches_query_lower(game: &Game, lower_query: &str) -> bool {
+    if lower_query.is_empty() {
+        return true;
+    }
+    contains_lower(&game.title, lower_query)
         || game
             .original_title
             .as_deref()
-            .is_some_and(|t| t.to_lowercase().contains(&query))
+            .is_some_and(|t| contains_lower(t, lower_query))
         || game
             .alternate_titles
             .iter()
-            .any(|t| t.to_lowercase().contains(&query))
-        || game.studio().to_lowercase().contains(&query)
+            .any(|t| contains_lower(t, lower_query))
+        || contains_lower(game.studio(), lower_query)
         || game
             .series
             .as_deref()
-            .is_some_and(|s| s.to_lowercase().contains(&query))
+            .is_some_and(|s| contains_lower(s, lower_query))
         || game
             .notes
             .as_deref()
-            .is_some_and(|n| n.to_lowercase().contains(&query))
+            .is_some_and(|n| contains_lower(n, lower_query))
         || game
             .year()
-            .is_some_and(|year| year.to_lowercase().contains(&query))
-        || game.tags.iter().any(|tag| tag.to_lowercase().contains(&query))
+            .is_some_and(|year| contains_lower(year, lower_query))
+        || game.tags.iter().any(|tag| contains_lower(tag, lower_query))
+}
+
+/// Case-insensitive match over the name, original title, aliases, developer, series, release year, notes, and tags.
+pub(crate) fn matches_query(game: &Game, query: &str) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.is_ascii() && !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        return matches_query_lower(game, trimmed);
+    }
+    let lower = trimmed.to_lowercase();
+    matches_query_lower(game, &lower)
 }
 
 pub(crate) fn matches_tag_filter(game: &Game, filter: &TagFilter) -> bool {
@@ -302,14 +385,14 @@ pub(crate) struct StudioCluster {
     pub(crate) indices: Vec<usize>,
 }
 
-/// Collect studio counts in the visible scope, ordered by count desc then natural name asc.
-pub(crate) fn collect_studio_counts(
+/// Collect studio counts and unknown-studio count in a single pass.
+pub(crate) fn collect_studio_counts_and_unknown(
     games: &[Game],
     slot: usize,
     show_hidden: bool,
-) -> Vec<(String, usize)> {
-    let mut counts: std::collections::HashMap<String, (String, usize)> =
-        std::collections::HashMap::new();
+) -> (Vec<(String, usize)>, usize) {
+    let mut counts: HashMap<String, (String, usize)> = HashMap::with_capacity(64);
+    let mut unknown = 0usize;
     for game in games {
         if (slot != 0 && game.bottle != slot)
             || game.is_launcher
@@ -318,6 +401,7 @@ pub(crate) fn collect_studio_counts(
             continue;
         }
         let Some(studio) = game.studio_name() else {
+            unknown += 1;
             continue;
         };
         let key = studio.to_lowercase();
@@ -328,7 +412,16 @@ pub(crate) fn collect_studio_counts(
     }
     let mut list: Vec<(String, usize)> = counts.into_values().collect();
     list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| natural_cmp(&a.0, &b.0)));
-    list
+    (list, unknown)
+}
+
+/// Collect studio counts in the visible scope, ordered by count desc then natural name asc.
+pub(crate) fn collect_studio_counts(
+    games: &[Game],
+    slot: usize,
+    show_hidden: bool,
+) -> Vec<(String, usize)> {
+    collect_studio_counts_and_unknown(games, slot, show_hidden).0
 }
 
 /// Collect series counts across games, ordered by count desc then natural name asc.
@@ -600,46 +693,72 @@ pub(crate) fn filter_indices_with_filters(
     slot: usize,
     show_hidden: bool,
 ) -> Vec<usize> {
-    (0..games.len())
-        .filter(|&index| {
-            let game = &games[index];
-            // Launchers are storefront clients, not games: they live on the
-            // dedicated 启动器 page instead of any game grid.
-            (slot == 0 || game.bottle == slot)
-                && !game.is_launcher
-                && (show_hidden || !game.hidden)
-                && matches_query(game, query)
-                && matches_tag_filter(game, tag_filter)
-                && studio_filter.matches(game)
-        })
-        .collect()
+    let trimmed = query.trim();
+    let owned_lower;
+    let lower_query = if trimmed.is_empty()
+        || (trimmed.is_ascii() && !trimmed.bytes().any(|b| b.is_ascii_uppercase()))
+    {
+        trimmed
+    } else {
+        owned_lower = trimmed.to_lowercase();
+        owned_lower.as_str()
+    };
+    let mut out = Vec::with_capacity(if lower_query.is_empty() { games.len() } else { 64 });
+    for (index, game) in games.iter().enumerate() {
+        // Launchers are storefront clients, not games: they live on the
+        // dedicated 启动器 page instead of any game grid.
+        if (slot == 0 || game.bottle == slot)
+            && !game.is_launcher
+            && (show_hidden || !game.hidden)
+            && matches_tag_filter(game, tag_filter)
+            && studio_filter.matches(game)
+            && matches_query_lower(game, lower_query)
+        {
+            out.push(index);
+        }
+    }
+    out
 }
 
-pub(crate) fn collect_tag_counts(games: &[Game], show_hidden: bool) -> Vec<(String, usize)> {
-    let mut counts: std::collections::HashMap<String, (String, usize)> =
-        std::collections::HashMap::new();
+pub(crate) fn collect_tag_counts_and_untagged(
+    games: &[Game],
+    show_hidden: bool,
+) -> (Vec<(String, usize)>, usize) {
+    let mut counts: HashMap<String, (String, usize)> = HashMap::with_capacity(64);
+    let mut seen_in_game: Vec<String> = Vec::with_capacity(8);
+    let mut untagged = 0usize;
     for game in games {
         if game.is_launcher || (!show_hidden && game.hidden) {
             continue;
         }
-        let mut seen_in_game = std::collections::HashSet::new();
+        if game.tags.is_empty() {
+            untagged += 1;
+            continue;
+        }
+        seen_in_game.clear();
         for tag in &game.tags {
             let key = tag.to_lowercase();
-            if !seen_in_game.insert(key.clone()) {
+            if seen_in_game.iter().any(|seen| *seen == key) {
                 continue;
             }
+            seen_in_game.push(key.clone());
             counts
                 .entry(key)
                 .and_modify(|(_, count)| *count += 1)
                 .or_insert_with(|| (tag.clone(), 1));
         }
     }
-    let mut list: Vec<(String, usize)> = counts.into_values().collect();
-    list.sort_by(|a, b| {
-        b.1.cmp(&a.1)
-            .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
-    });
-    list
+    let mut keyed: Vec<(String, String, usize)> = counts
+        .into_iter()
+        .map(|(lower, (label, count))| (lower, label, count))
+        .collect();
+    keyed.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    let list = keyed.into_iter().map(|(_, label, count)| (label, count)).collect();
+    (list, untagged)
+}
+
+pub(crate) fn collect_tag_counts(games: &[Game], show_hidden: bool) -> Vec<(String, usize)> {
+    collect_tag_counts_and_untagged(games, show_hidden).0
 }
 
 pub(crate) fn untagged_count(games: &[Game], show_hidden: bool) -> usize {
@@ -727,43 +846,172 @@ fn bottle_name<'a>(game: &Game, bottles: &'a [BottleVm]) -> &'a str {
 /// uses `localizedStandardCompare`; for the ASCII and CJK titles in the
 /// library this matches it, with the documented difference that collation is
 /// by scalar value rather than the user's locale.
+#[derive(Clone)]
+struct LowerChars<'a> {
+    chars: std::str::Chars<'a>,
+    pending: Option<std::char::ToLowercase>,
+}
+
+impl<'a> LowerChars<'a> {
+    #[inline]
+    fn new(s: &'a str) -> Self {
+        Self {
+            chars: s.chars(),
+            pending: None,
+        }
+    }
+
+    #[inline]
+    fn next_char(&mut self) -> Option<char> {
+        loop {
+            if let Some(ref mut lower) = self.pending {
+                if let Some(c) = lower.next() {
+                    return Some(c);
+                }
+                self.pending = None;
+            }
+            let c = self.chars.next()?;
+            if c.is_ascii() {
+                return Some(c.to_ascii_lowercase());
+            }
+            let mut lower = c.to_lowercase();
+            let first = lower.next();
+            self.pending = Some(lower);
+            if first.is_some() {
+                return first;
+            }
+        }
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<char> {
+        let mut copy = self.clone();
+        copy.next_char()
+    }
+}
+
 pub(crate) fn natural_cmp(first: &str, second: &str) -> Ordering {
-    let first: Vec<char> = first.to_lowercase().chars().collect();
-    let second: Vec<char> = second.to_lowercase().chars().collect();
-    let (mut left, mut right) = (0, 0);
-    while left < first.len() && right < second.len() {
-        if first[left].is_ascii_digit() && second[right].is_ascii_digit() {
-            let first_start = left;
-            while left < first.len() && first[left].is_ascii_digit() {
-                left += 1;
+    let fb = first.as_bytes();
+    let sb = second.as_bytes();
+    let (mut li, mut ri) = (0usize, 0usize);
+    // Fast byte-level loop for ASCII segments (handles pure ASCII and ASCII prefixes of CJK titles!).
+    while li < fb.len() && ri < sb.len() {
+        let a = fb[li];
+        let b = sb[ri];
+        if a >= 0x80 || b >= 0x80 {
+            break;
+        }
+        if a.is_ascii_digit() && b.is_ascii_digit() {
+            let l_start = li;
+            while li < fb.len() && fb[li].is_ascii_digit() {
+                li += 1;
             }
-            let second_start = right;
-            while right < second.len() && second[right].is_ascii_digit() {
-                right += 1;
+            let r_start = ri;
+            while ri < sb.len() && sb[ri].is_ascii_digit() {
+                ri += 1;
             }
-            let first_number: String = first[first_start..left].iter().collect();
-            let second_number: String = second[second_start..right].iter().collect();
-            let first_trimmed = first_number.trim_start_matches('0');
-            let second_trimmed = second_number.trim_start_matches('0');
-            let ordering = first_trimmed
+            let l_num = &fb[l_start..li];
+            let r_num = &sb[r_start..ri];
+            let l_nz = l_num.iter().position(|&c| c != b'0').unwrap_or(l_num.len());
+            let r_nz = r_num.iter().position(|&c| c != b'0').unwrap_or(r_num.len());
+            let l_trim = &l_num[l_nz..];
+            let r_trim = &r_num[r_nz..];
+            let ordering = l_trim
                 .len()
-                .cmp(&second_trimmed.len())
-                .then_with(|| first_trimmed.cmp(second_trimmed))
-                .then_with(|| first_number.len().cmp(&second_number.len()));
+                .cmp(&r_trim.len())
+                .then_with(|| l_trim.cmp(r_trim))
+                .then_with(|| l_num.len().cmp(&r_num.len()));
             if ordering != Ordering::Equal {
                 return ordering;
             }
             continue;
         }
-        match first[left].cmp(&second[right]) {
+        match a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()) {
             Ordering::Equal => {
-                left += 1;
-                right += 1;
+                li += 1;
+                ri += 1;
             }
             ordering => return ordering,
         }
     }
-    first.len().cmp(&second.len())
+    if li == fb.len() || ri == sb.len() {
+        return (fb.len() - li).cmp(&(sb.len() - ri));
+    }
+    let mut left = LowerChars::new(&first[li..]);
+    let mut right = LowerChars::new(&second[ri..]);
+    loop {
+        match (left.peek(), right.peek()) {
+            (Some(a), Some(b)) if a.is_ascii_digit() && b.is_ascii_digit() => {
+                let mut l_total = 0usize;
+                let mut l_zeros = 0usize;
+                let mut l_nz_iter = None;
+                while let Some(c) = left.peek() {
+                    if !c.is_ascii_digit() {
+                        break;
+                    }
+                    if l_nz_iter.is_none() {
+                        if c == '0' {
+                            l_zeros += 1;
+                        } else {
+                            l_nz_iter = Some(left.clone());
+                        }
+                    }
+                    left.next_char();
+                    l_total += 1;
+                }
+                let mut r_total = 0usize;
+                let mut r_zeros = 0usize;
+                let mut r_nz_iter = None;
+                while let Some(c) = right.peek() {
+                    if !c.is_ascii_digit() {
+                        break;
+                    }
+                    if r_nz_iter.is_none() {
+                        if c == '0' {
+                            r_zeros += 1;
+                        } else {
+                            r_nz_iter = Some(right.clone());
+                        }
+                    }
+                    right.next_char();
+                    r_total += 1;
+                }
+                let l_sig = l_total - l_zeros;
+                let r_sig = r_total - r_zeros;
+                match l_sig.cmp(&r_sig) {
+                    Ordering::Equal => {
+                        if l_sig > 0 {
+                            let mut li = l_nz_iter.unwrap();
+                            let mut ri = r_nz_iter.unwrap();
+                            for _ in 0..l_sig {
+                                let lc = li.next_char().unwrap();
+                                let rc = ri.next_char().unwrap();
+                                match lc.cmp(&rc) {
+                                    Ordering::Equal => {}
+                                    ord => return ord,
+                                }
+                            }
+                        }
+                        match l_total.cmp(&r_total) {
+                            Ordering::Equal => {}
+                            ord => return ord,
+                        }
+                    }
+                    ord => return ord,
+                }
+            }
+            (Some(a), Some(b)) => match a.cmp(&b) {
+                Ordering::Equal => {
+                    left.next_char();
+                    right.next_char();
+                }
+                ord => return ord,
+            },
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+        }
+    }
 }
 
 #[cfg(test)]

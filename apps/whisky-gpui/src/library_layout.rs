@@ -5,8 +5,6 @@
 //! WhiskyCore's `LibraryCoverGrid.swift`; keep the two in step when either
 //! changes so macOS and Linux present identical rows.
 
-use std::collections::{BTreeMap, BTreeSet};
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CardRect {
     pub x: f32,
@@ -171,28 +169,30 @@ impl LibraryLayout {
             .iter()
             .map(|&index| if landscape(index) { columns.min(2) as u32 } else { 1 })
             .collect();
-        let rows = pack(&spans, columns);
         let mut cards = Vec::with_capacity(indices.len());
-        for (row_index, row) in rows.iter().enumerate() {
-            let mut column = 0;
+        let mut row_count = 0usize;
+        pack_for_each(&spans, columns, |row| {
+            let y = SHELF_MARGIN + row_count as f32 * (card_height + SHELF_GAP);
+            let mut column = 0usize;
             for &index in row {
                 let span = spans[index] as usize;
                 cards.push((
                     indices[index],
                     CardRect {
                         x: SHELF_MARGIN + column as f32 * (unit + SHELF_GAP),
-                        y: SHELF_MARGIN + row_index as f32 * (card_height + SHELF_GAP),
+                        y,
                         width: unit * span as f32 + SHELF_GAP * (span - 1) as f32,
                         height: card_height,
                     },
                 ));
                 column += span;
             }
-        }
+            row_count += 1;
+        });
         Self {
             cards,
-            height: SHELF_MARGIN * 2. + rows.len() as f32 * (card_height + SHELF_GAP)
-                - if rows.is_empty() { 0. } else { SHELF_GAP },
+            height: SHELF_MARGIN * 2. + row_count as f32 * (card_height + SHELF_GAP)
+                - if row_count == 0 { 0. } else { SHELF_GAP },
             cover_width: unit,
         }
     }
@@ -338,188 +338,277 @@ impl LibraryLayout {
     }
 }
 
-#[derive(Clone, Debug)]
-struct Choice {
-    positions: Vec<usize>,
+const MAX_PACK_WINDOW: usize = 12;
+const MAX_PACK_USED: usize = MAX_PACK_WINDOW * 2;
+const EMPTY_COST: i64 = i64::MAX;
+
+#[derive(Clone, Copy, Debug)]
+struct FastChoice {
+    mask: u16,
     cost: i64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Capacity {
-    used: usize,
-    count: usize,
+impl FastChoice {
+    const EMPTY: Self = Self {
+        mask: 0,
+        cost: EMPTY_COST,
+    };
+}
+
+/// Lexicographical `<` on ascending position lists represented as `u16` bitmasks.
+#[inline]
+fn mask_lex_lt(lhs: u16, rhs: u16) -> bool {
+    let diff = lhs ^ rhs;
+    if diff == 0 {
+        return false;
+    }
+    let first_diff = diff.trailing_zeros();
+    let bit = 1u16 << first_diff;
+    let after_mask = !((bit << 1).wrapping_sub(1));
+    if (lhs & bit) != 0 {
+        (rhs & after_mask) != 0
+    } else {
+        (lhs & after_mask) == 0
+    }
+}
+
+#[inline]
+fn fast_precedes(lhs: FastChoice, rhs: FastChoice) -> bool {
+    lhs.cost < rhs.cost || (lhs.cost == rhs.cost && mask_lex_lt(lhs.mask, rhs.mask))
+}
+
+#[inline]
+fn offset_bit(column: usize) -> u64 {
+    if column < 64 { 1u64 << column } else { 0 }
 }
 
 /// Compact rows of one- and two-column covers with bounded local reordering,
 /// mirroring `LibraryCoverGrid.pack` in WhiskyCore.
+#[cfg(test)]
 fn pack(spans: &[u32], columns: usize) -> Vec<Vec<usize>> {
-    let mut consumed = vec![false; spans.len()];
-    let mut head = 0;
     let mut rows = Vec::new();
-    let mut previous_landscape_offsets = BTreeSet::new();
-    let window = 12.min((columns + 2).max(4));
-    while head < spans.len() {
-        let mut candidates = Vec::with_capacity(window);
-        let mut cursor = head;
-        while cursor < spans.len() && candidates.len() < window {
-            if !consumed[cursor] {
-                candidates.push(cursor);
-            }
-            cursor += 1;
-        }
-        let selected = select_row(&candidates, spans, columns, &previous_landscape_offsets);
-        let row = stagger_row(selected, spans, &previous_landscape_offsets);
-        previous_landscape_offsets = landscape_offsets(&row, spans);
-        for &index in &row {
-            consumed[index] = true;
-        }
-        while head < spans.len() && consumed[head] {
-            head += 1;
-        }
-        rows.push(row);
-    }
+    pack_for_each(spans, columns, |row| rows.push(row.to_vec()));
     rows
 }
 
-/// Each row includes the oldest pending item. A small knapsack DP then
-/// fills the row with nearby entries, minimizing inversions and adjacent-row
-/// landscape alignment among equally full choices.
-fn select_row(
+fn pack_for_each(spans: &[u32], columns: usize, mut on_row: impl FnMut(&[usize])) {
+    let n = spans.len();
+    if n == 0 {
+        return;
+    }
+    let mut consumed = vec![false; n];
+    let mut head = 0usize;
+    let mut previous_landscape_offsets = 0u64;
+    let window = MAX_PACK_WINDOW.min((columns + 2).max(4));
+    let mut candidates = [0usize; MAX_PACK_WINDOW];
+    let mut row_buf = [0usize; MAX_PACK_WINDOW];
+
+    while head < n {
+        let mut cand_len = 0usize;
+        let mut cursor = head;
+        while cursor < n && cand_len < window {
+            if !consumed[cursor] {
+                candidates[cand_len] = cursor;
+                cand_len += 1;
+            }
+            cursor += 1;
+        }
+        let cand_slice = &candidates[..cand_len];
+        let row_len = select_row_fast(
+            cand_slice,
+            spans,
+            columns,
+            previous_landscape_offsets,
+            &mut row_buf,
+        );
+        stagger_row_fast(&mut row_buf[..row_len], spans, previous_landscape_offsets);
+        let row = &row_buf[..row_len];
+        previous_landscape_offsets = landscape_offsets_mask(row, spans);
+        for &index in row {
+            consumed[index] = true;
+        }
+        while head < n && consumed[head] {
+            head += 1;
+        }
+        on_row(row);
+    }
+}
+
+/// Zero-allocation stack DP equivalent to `LibraryCoverGrid.pack`'s sliding-window knapsack.
+fn select_row_fast(
     candidates: &[usize],
     spans: &[u32],
     columns: usize,
-    previous_landscape_offsets: &BTreeSet<usize>,
-) -> Vec<usize> {
+    previous_landscape_offsets: u64,
+    out: &mut [usize; MAX_PACK_WINDOW],
+) -> usize {
+    let cand_len = candidates.len();
     let first_span = spans[candidates[0]] as usize;
-    let first_penalty = i64::from(first_span > 1 && previous_landscape_offsets.contains(&0)) * 2;
-    let first = Capacity {
-        used: first_span,
-        count: 1,
-    };
-    let mut choices = BTreeMap::from([(
-        first,
-        Choice {
-            positions: vec![0],
+    let first_penalty =
+        i64::from(first_span > 1 && (previous_landscape_offsets & 1) != 0) * 2;
+
+    // `dp[used][count]` stores the best choice with exact `(used, count)`.
+    // Since `cand_len <= 12` and each span is `1..=2`, `used <= 24` and `count <= 12`.
+    let max_used = columns.min(MAX_PACK_USED);
+    let mut dp = [[FastChoice::EMPTY; MAX_PACK_WINDOW + 1]; MAX_PACK_USED + 1];
+    let mut count_masks = [0u16; MAX_PACK_USED + 1];
+
+    let mut current_max_used = first_span.min(max_used);
+    if first_span <= max_used {
+        dp[first_span][1] = FastChoice {
+            mask: 1u16,
             cost: first_penalty,
-        },
-    )]);
-    for position in 1..candidates.len() {
-        let mut updated = choices.clone();
+        };
+        count_masks[first_span] = 1u16 << 1;
+    }
+
+    for position in 1..cand_len {
         let span = spans[candidates[position]] as usize;
-        for (&capacity, choice) in &choices {
-            let start_column = capacity.used;
-            let used = start_column + span;
-            if used > columns {
+        if span == 0 || span > max_used {
+            continue;
+        }
+        let pos_bit = 1u16 << position;
+        let max_start = current_max_used.min(max_used - span);
+        // Iterate `start_column` descending so in-place updates never read new states.
+        for start_column in (1..=max_start).rev() {
+            let mut cmask = count_masks[start_column];
+            if cmask == 0 {
                 continue;
             }
-            let key = Capacity {
-                used,
-                count: capacity.count + 1,
-            };
-            let overlap_penalty =
-                i64::from(span > 1 && previous_landscape_offsets.contains(&start_column)) * 2;
-            let mut positions = choice.positions.clone();
-            positions.push(position);
-            let proposal = Choice {
-                positions,
-                cost: choice.cost + (position as i64 - capacity.count as i64) + overlap_penalty,
-            };
-            match updated.get(&key) {
-                Some(existing) => {
-                    if precedes(&proposal, existing) {
-                        updated.insert(key, proposal);
-                    }
-                }
-                None => {
-                    updated.insert(key, proposal);
+            let used = start_column + span;
+            let overlap_penalty = i64::from(
+                span > 1 && (previous_landscape_offsets & offset_bit(start_column)) != 0,
+            ) * 2;
+            while cmask != 0 {
+                let count = cmask.trailing_zeros() as usize;
+                cmask &= cmask - 1;
+                let choice = dp[start_column][count];
+                let next_count = count + 1;
+                let proposal = FastChoice {
+                    mask: choice.mask | pos_bit,
+                    cost: choice.cost + (position as i64 - count as i64) + overlap_penalty,
+                };
+                let slot = &mut dp[used][next_count];
+                if slot.cost == EMPTY_COST || fast_precedes(proposal, *slot) {
+                    *slot = proposal;
+                    count_masks[used] |= 1u16 << next_count;
                 }
             }
         }
-        choices = updated;
+        current_max_used = (current_max_used + span).min(max_used);
     }
-    let mut best_capacity = first;
-    let mut best = choices
-        .get(&first)
-        .cloned()
-        .unwrap_or(Choice {
-            positions: vec![0],
-            cost: first_penalty,
-        });
-    for (&capacity, choice) in &choices {
-        if capacity.used > best_capacity.used
-            || (capacity.used == best_capacity.used && precedes(choice, &best))
-        {
-            best_capacity = capacity;
-            best = choice.clone();
+
+    let mut best_used = first_span;
+    let mut best = FastChoice {
+        mask: 1u16,
+        cost: first_penalty,
+    };
+    for used in 1..=current_max_used {
+        let mut cmask = count_masks[used];
+        if cmask == 0 {
+            continue;
+        }
+        while cmask != 0 {
+            let count = cmask.trailing_zeros() as usize;
+            cmask &= cmask - 1;
+            let choice = dp[used][count];
+            if used > best_used || (used == best_used && fast_precedes(choice, best)) {
+                best_used = used;
+                best = choice;
+            }
         }
     }
-    best.positions.iter().map(|&position| candidates[position]).collect()
+
+    let mut out_len = 0usize;
+    let mut m = best.mask;
+    while m != 0 {
+        let pos = m.trailing_zeros() as usize;
+        m &= m - 1;
+        out[out_len] = candidates[pos];
+        out_len += 1;
+    }
+    out_len
 }
 
 /// Shifts a wide card within `row[1..]` when it would land on the exact same
 /// column index as a wide card in the preceding row, staggering visual weight.
-fn stagger_row(
-    row: Vec<usize>,
-    spans: &[u32],
-    previous_landscape_offsets: &BTreeSet<usize>,
-) -> Vec<usize> {
-    if row.len() <= 2 || previous_landscape_offsets.is_empty() {
-        return row;
+fn stagger_row_fast(row: &mut [usize], spans: &[u32], previous_landscape_offsets: u64) {
+    let len = row.len();
+    if len <= 2 || previous_landscape_offsets == 0 {
+        return;
     }
-    let current_offsets = landscape_offsets(&row, spans);
-    if current_offsets.is_disjoint(previous_landscape_offsets) {
-        return row;
+    let current_offsets = landscape_offsets_mask(row, spans);
+    if (current_offsets & previous_landscape_offsets) == 0 {
+        return;
     }
-    let Some(wide_position) = (1..row.len()).find(|&position| spans[row[position]] > 1) else {
-        return row;
+    let Some(wide_position) = (1..len).find(|&position| spans[row[position]] > 1) else {
+        return;
     };
-    let mut best_order = row.clone();
+    let mut best_order = [0usize; MAX_PACK_WINDOW];
+    best_order[..len].copy_from_slice(row);
     let mut best_clearance = -1i64;
-    for target in 1..row.len() {
+    let mut candidate = [0usize; MAX_PACK_WINDOW];
+
+    for target in 1..len {
         if target == wide_position {
             continue;
         }
-        let mut candidate = row.clone();
-        let item = candidate.remove(wide_position);
-        candidate.insert(target, item);
-        let offsets = landscape_offsets(&candidate, spans);
-        if !offsets.is_disjoint(previous_landscape_offsets) {
+        // Copy `row` with `row[wide_position]` moved to `target`.
+        candidate[..len].copy_from_slice(row);
+        let item = candidate[wide_position];
+        if wide_position < target {
+            candidate.copy_within(wide_position + 1..=target, wide_position);
+        } else {
+            candidate.copy_within(target..wide_position, target + 1);
+        }
+        candidate[target] = item;
+
+        let offsets = landscape_offsets_mask(&candidate[..len], spans);
+        if (offsets & previous_landscape_offsets) != 0 {
             continue;
         }
-        let clearance = offsets
-            .iter()
-            .map(|&offset| {
-                previous_landscape_offsets
-                    .iter()
-                    .map(|previous| (offset as i64 - *previous as i64).abs())
-                    .min()
-                    .unwrap_or(0)
-            })
-            .min()
-            .unwrap_or(0);
+        let mut clearance = i64::MAX;
+        let mut om = offsets;
+        while om != 0 {
+            let offset = om.trailing_zeros() as i64;
+            om &= om - 1;
+            let mut min_dist = i64::MAX;
+            let mut pm = previous_landscape_offsets;
+            while pm != 0 {
+                let prev = pm.trailing_zeros() as i64;
+                pm &= pm - 1;
+                let d = (offset - prev).abs();
+                if d < min_dist {
+                    min_dist = d;
+                }
+            }
+            if min_dist < clearance {
+                clearance = min_dist;
+            }
+        }
+        if clearance == i64::MAX {
+            clearance = 0;
+        }
         if clearance > best_clearance {
             best_clearance = clearance;
-            best_order = candidate;
+            best_order[..len].copy_from_slice(&candidate[..len]);
         }
     }
-    best_order
+    row.copy_from_slice(&best_order[..len]);
 }
 
-fn landscape_offsets(row: &[usize], spans: &[u32]) -> BTreeSet<usize> {
-    let mut offsets = BTreeSet::new();
-    let mut column = 0;
+#[inline]
+fn landscape_offsets_mask(row: &[usize], spans: &[u32]) -> u64 {
+    let mut offsets = 0u64;
+    let mut column = 0usize;
     for &index in row {
         let span = spans[index] as usize;
         if span > 1 {
-            offsets.insert(column);
+            offsets |= offset_bit(column);
         }
         column += span;
     }
     offsets
-}
-
-fn precedes(lhs: &Choice, rhs: &Choice) -> bool {
-    lhs.cost < rhs.cost || (lhs.cost == rhs.cost && lhs.positions < rhs.positions)
 }
 
 #[cfg(test)]

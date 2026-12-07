@@ -55,7 +55,7 @@ impl WhiskyApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let games = self.games();
-        let indices = self.ordered(cx);
+        let indices = self.ordered_arc(cx);
         let Some(selected) =
             crate::gallery::selected_index(games, &indices, self.gallery_selection.as_ref())
         else {
@@ -127,9 +127,8 @@ impl WhiskyApp {
         };
         let mut grid = col().w_full().flex_shrink_0().gap(px(if self.group_by_studio { 18. } else { 12. }));
         if self.group_by_studio {
-            for (ci, cluster) in crate::library_view::group_indices_by_studio(self.games(), indices)
-                .into_iter()
-                .enumerate()
+            let clusters = self.cached_studio_clusters(cx);
+            for (ci, cluster) in clusters.iter().enumerate()
             {
                 let mut cluster_col = col().w_full().flex_shrink_0().gap(px(theme::SPACE_LG));
                 let is_filtered = if cluster.is_unknown {
@@ -194,9 +193,28 @@ impl WhiskyApp {
                 grid = grid.child(cluster_col);
             }
         } else {
-            for strip_indices in indices.chunks(layout.columns) {
+            let row_pitch = layout.card_height + 12.0;
+            let total_rows = indices.len().div_ceil(layout.columns);
+            let virt = self.virtual_window(4, indices.len());
+            let (first_row, last_row_excl) = if let Some((vt, vb, _)) = virt {
+                let start = ((vt / row_pitch).floor() as usize).min(total_rows);
+                let end = (((vb / row_pitch).ceil() as usize) + 1).min(total_rows);
+                (start, end.max(start))
+            } else {
+                (0, total_rows)
+            };
+            if let Some((_, _, overscan)) = virt {
+                grid = grid.child(self.virtual_scroll_sentinel(4, overscan, cx));
+            }
+            if first_row > 0 {
+                let top_h = (first_row as f32 * row_pitch - 12.0).max(0.0);
+                grid = grid.child(div().w_full().h(px(top_h)).flex_shrink_0());
+            }
+            for row_idx in first_row..last_row_excl {
+                let start = row_idx * layout.columns;
+                let end = (start + layout.columns).min(indices.len());
                 let mut strip = row().items_start().gap(px(theme::SPACE_XL));
-                for &index in strip_indices {
+                for &index in &indices[start..end] {
                     strip = strip.child(self.gallery_card(
                         index,
                         index == selected,
@@ -207,6 +225,11 @@ impl WhiskyApp {
                     ));
                 }
                 grid = grid.child(strip);
+            }
+            if last_row_excl < total_rows {
+                let remaining = total_rows - last_row_excl;
+                let bottom_h = (remaining as f32 * row_pitch - 12.0).max(0.0);
+                grid = grid.child(div().w_full().h(px(bottom_h)).flex_shrink_0());
             }
         }
         col()
@@ -267,12 +290,19 @@ impl WhiskyApp {
                 })
                 .cursor_pointer()
                 .on_hover(cx.listener(move |this, active, _, cx| {
-                    if *active {
+                    let changed = if *active {
+                        let prev = this.hovered;
                         this.hovered = Some(index);
+                        prev != this.hovered
                     } else if this.hovered == Some(index) {
                         this.hovered = None;
+                        true
+                    } else {
+                        false
+                    };
+                    if changed {
+                        cx.notify();
                     }
-                    cx.notify();
                 }))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.select_gallery_game(index, cx);

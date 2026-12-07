@@ -17,10 +17,45 @@ use crate::state::{PreviewPage, WhiskyApp};
 use crate::theme;
 use crate::controls::TypeExt;
 
+/// Fast `YYYY-MM-DD` parser avoiding `chrono` format-string parsing on the hot path.
+#[inline]
+pub(crate) fn parse_ymd(key: &str) -> Option<NaiveDate> {
+    let b = key.as_bytes();
+    if b.len() == 10 && b[4] == b'-' && b[7] == b'-' {
+        let d = |i: usize| -> Option<u32> {
+            let v = b[i].wrapping_sub(b'0');
+            (v <= 9).then_some(v as u32)
+        };
+        if let (Some(y0), Some(y1), Some(y2), Some(y3), Some(m0), Some(m1), Some(d0), Some(d1)) =
+            (d(0), d(1), d(2), d(3), d(5), d(6), d(8), d(9))
+        {
+            let year = (y0 * 1000 + y1 * 100 + y2 * 10 + y3) as i32;
+            let month = m0 * 10 + m1;
+            let day = d0 * 10 + d1;
+            return NaiveDate::from_ymd_opt(year, month, day);
+        }
+    }
+    NaiveDate::parse_from_str(key, "%Y-%m-%d").ok()
+}
+
 #[derive(Default)]
-struct Journal {
+pub(crate) struct Journal {
     days: BTreeMap<NaiveDate, Vec<(usize, f64)>>,
     lifetime: u64,
+}
+
+pub(crate) struct CachedStatistics {
+    pub(crate) journal: Journal,
+    pub(crate) top_games: Vec<(usize, u64)>,
+}
+
+impl CachedStatistics {
+    pub(crate) fn build(games: &[Game], today: NaiveDate) -> Self {
+        Self {
+            journal: Journal::build(games, today),
+            top_games: top_games(games, 5),
+        }
+    }
 }
 
 impl Journal {
@@ -29,7 +64,7 @@ impl Journal {
         for (index, game) in games.iter().enumerate().filter(|(_, game)| !game.is_launcher) {
             journal.lifetime = journal.lifetime.saturating_add(game.play_time.unwrap_or(0));
             for (key, &seconds) in &game.daily_play_time {
-                let Ok(date) = NaiveDate::parse_from_str(key, "%Y-%m-%d") else { continue };
+                let Some(date) = parse_ymd(key) else { continue };
                 if date > today || !seconds.is_finite() || seconds <= 0. {
                     continue;
                 }
@@ -132,7 +167,8 @@ fn heat_color(seconds: f64) -> Rgba {
 impl WhiskyApp {
     pub(crate) fn statistics_page(&self, width: f32, cx: &Context<Self>) -> AnyElement {
         let today = Local::now().date_naive();
-        let journal = Journal::build(self.games(), today);
+        let cached_stats = self.cached_statistics(today);
+        let journal = &cached_stats.journal;
         let selected = self.preview.statistics_day.unwrap_or(today).min(today);
         // Monday-first calendar: 26 complete columns, with future cells disabled.
         let start = today - Duration::days(today.weekday().num_days_from_monday() as i64 + 25 * 7);
@@ -152,7 +188,7 @@ impl WhiskyApp {
         let streak = journal.current_streak(today);
         let active = journal.days.range(start..=today).count();
         let daily_games = journal.days.get(&selected).cloned().unwrap_or_default();
-        let ranked_games = top_games(self.games(), 5);
+        let ranked_games = &cached_stats.top_games;
 
         let strings = crate::i18n::s();
         let wide_middle = width >= 1060.;
@@ -750,7 +786,7 @@ impl WhiskyApp {
             );
         } else {
             let max_total = ranked_games[0].1.max(1) as f64;
-            for (rank, (index, total_secs)) in ranked_games.into_iter().enumerate() {
+            for (rank, &(index, total_secs)) in ranked_games.iter().enumerate() {
                 let game = &self.games()[index];
                 let rank_hue = match rank {
                     0 => theme::accent_fg(),

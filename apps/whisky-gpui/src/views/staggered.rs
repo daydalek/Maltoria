@@ -11,7 +11,7 @@ use gpui_kit::{prelude::*, *};
 
 use crate::controls::*;
 use crate::library_layout::{
-    CardRect, LibraryLayout, StaggeredCard, StaggeredLayout, StaggeredSide,
+    CardRect, StaggeredCard, StaggeredLayout, StaggeredSide,
 };
 use crate::runtime::RuntimeState;
 use crate::state::WhiskyApp;
@@ -124,12 +124,11 @@ impl WhiskyApp {
     ) -> AnyElement {
         // Same order the single-column list draws — the column switch
         // reshapes the rail, it never reshuffles the games.
-        let indices = self.timeline_ordered(cx);
+        let layout = self.cached_staggered_layout(width, cx);
+        let indices: Vec<usize> = layout.cards.iter().map(|c| c.index).collect();
         let selected = self.staggered_selected_index(&indices);
         let focus = self.timing(FOCUS_MS, cx);
-        let layout = LibraryLayout::staggered(&indices, width, |index, position| {
-            self.staggered_group_label(index, position)
-        });
+        let virt = self.virtual_window(5, layout.cards.len());
         // A click that lands between cards (not on one) clears the selection.
         let mut content = div()
             .id("staggered-content")
@@ -138,7 +137,10 @@ impl WhiskyApp {
             .h(px(layout.height.max(100.)))
             .flex_shrink_0()
             .on_click(cx.listener(|this, _, _, cx| this.clear_staggered(cx)));
-        let mut nodes = Vec::with_capacity(layout.cards.len());
+        if let Some((_, _, overscan)) = virt {
+            content = content.child(self.virtual_scroll_sentinel(5, overscan, cx));
+        }
+        let mut nodes = Vec::with_capacity(layout.cards.len().min(64));
         let mut connectors = Vec::with_capacity(2);
         for card in &layout.cards {
             let StaggeredCard {
@@ -147,6 +149,13 @@ impl WhiskyApp {
                 side,
                 ..
             } = *card;
+            if let Some((vt, vb, _)) = virt
+                && selected != Some(index)
+                && self.hovered != Some(index)
+                && (target.y + target.height < vt || target.y > vb)
+            {
+                continue;
+            }
             let rect = self.animated_rect(index, target, window, cx);
             let focused = selected == Some(index);
             // The node and its connector light while the card is hot —
@@ -400,9 +409,20 @@ impl WhiskyApp {
             .border_1()
             .border_color(rgba(border))
             .on_hover(cx.listener(move |this, active, _, cx| {
-                this.hovered = if *active { Some(index) } else { None };
-                this.ambient_index = index;
-                cx.notify();
+                let changed = if *active {
+                    let prev = (this.hovered, this.ambient_index);
+                    this.hovered = Some(index);
+                    this.ambient_index = index;
+                    prev != (this.hovered, this.ambient_index)
+                } else if this.hovered == Some(index) {
+                    this.hovered = None;
+                    true
+                } else {
+                    false
+                };
+                if changed {
+                    cx.notify();
+                }
             }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.select_staggered(index, cx);
