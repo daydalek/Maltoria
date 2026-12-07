@@ -249,6 +249,9 @@ public struct ProgramSettings: Codable, Equatable, Sendable {
     /// that prompt permanently; the toggle stays reachable in run settings.
     public var legacyFullscreenDismissed: Bool = false
 
+    /// Whether the user dismissed the native 32-bit D3DX9 Rosetta x87 performance suggestion.
+    public var nativeD3dx9Dismissed: Bool = false
+
     /// Creates a new ProgramSettings with default values.
     public init() {}
 
@@ -274,6 +277,10 @@ public struct ProgramSettings: Codable, Equatable, Sendable {
         self.legacyFullscreenDismissed = try container.decodeIfPresent(
             Bool.self,
             forKey: .legacyFullscreenDismissed
+        ) ?? false
+        self.nativeD3dx9Dismissed = try container.decodeIfPresent(
+            Bool.self,
+            forKey: .nativeD3dx9Dismissed
         ) ?? false
     }
 

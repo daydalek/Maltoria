@@ -245,3 +245,130 @@ final class MetadataJobProtocol: URLProtocol, @unchecked Sendable {
 
     override func stopLoading() {}
 }
+
+@Test @MainActor func manualSyncSkipsExistingMultilingualSnapshotsUntilLanguageChanges() async throws {
+    let fixture = try MetadataFixture()
+    defer { fixture.remove() }
+    LocalizedIncrementalSyncProtocol.reset()
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [LocalizedIncrementalSyncProtocol.self]
+    let session = URLSession(configuration: configuration)
+    defer { session.invalidateAndCancel() }
+
+    let folder = fixture.bottle.appendingPathComponent("Games/CLANNAD")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    var library = FolderGameLibrary()
+    library.automaticMetadata = true
+    library.roots = ["Games"]
+    library.initializedRoots = ["Games"]
+    library.knownFolders = ["Games/CLANNAD"]
+    try library.save(bottleURL: fixture.bottle)
+
+    let jobs = BridgeJobStore()
+    let service = LibraryMetadataService(jobs: jobs, session: session, networkAccess: {})
+    var params = fixture.params
+    params["automatic"] = .bool(false)
+    params["includeCharacters"] = .bool(false)
+    params["sources"] = .array([.string("vndb")])
+    params["language"] = .string("zh-Hans")
+
+    // Initial manual sync matches the missing entry and stamps `zh-Hans`.
+    let first = try await waitForMetadataJob(
+        service.call("metadata.sync", params: params, workspace: fixture.workspace),
+        jobs: jobs
+    )
+    #expect(first.object?["matched"] == .integer(1))
+    #expect(LocalizedIncrementalSyncProtocol.requestCount == 1)
+
+    let folderEntry = try #require(try await fixture.workspace.entries(in: fixture.bottle)
+        .first { $0.source == .folder })
+    let store = GameMetadataStore(directory: folderEntry.metadataDirectory, networkAccess: {})
+    let initialRecord = try #require(await store.loadRecord(for: folderEntry.metadataIdentity))
+    #expect(initialRecord.snapshots["vndb"]?.displayLanguage == "zh-Hans")
+    #expect(initialRecord.snapshots["vndb"]?.title == "CLANNAD 中文")
+
+    // Repeating manual sync in the same language makes zero network requests.
+    LocalizedIncrementalSyncProtocol.reset()
+    let sameLanguage = try await waitForMetadataJob(
+        service.call("metadata.sync", params: params, workspace: fixture.workspace),
+        jobs: jobs
+    )
+    #expect(sameLanguage.object?["matched"] == .integer(0))
+    #expect(LocalizedIncrementalSyncProtocol.requestCount == 0)
+
+    // Legacy snapshots without `displayLanguage` default to `zh-Hans` and are skipped in `zh-Hans`.
+    var legacyRecord = initialRecord
+    legacyRecord.snapshots["vndb"]?.displayLanguage = nil
+    try await store.saveRecord(legacyRecord, for: folderEntry.metadataIdentity)
+    LocalizedIncrementalSyncProtocol.reset()
+    let legacySameLanguage = try await waitForMetadataJob(
+        service.call("metadata.sync", params: params, workspace: fixture.workspace),
+        jobs: jobs
+    )
+    #expect(legacySameLanguage.object?["matched"] == .integer(0))
+    #expect(LocalizedIncrementalSyncProtocol.requestCount == 0)
+
+    // Switching the app language to English triggers a single localized refresh and stamps `en`.
+    params["language"] = .string("en")
+    LocalizedIncrementalSyncProtocol.reset()
+    let englishRefresh = try await waitForMetadataJob(
+        service.call("metadata.sync", params: params, workspace: fixture.workspace),
+        jobs: jobs
+    )
+    #expect(englishRefresh.object?["matched"] == .integer(1))
+    #expect(LocalizedIncrementalSyncProtocol.requestCount == 1)
+    let englishRecord = try #require(await store.loadRecord(for: folderEntry.metadataIdentity))
+    #expect(englishRecord.snapshots["vndb"]?.displayLanguage == "en")
+    #expect(englishRecord.snapshots["vndb"]?.title == "CLANNAD EN")
+
+    // Repeating manual sync in English is now incremental and makes zero requests.
+    LocalizedIncrementalSyncProtocol.reset()
+    let repeatedEnglish = try await waitForMetadataJob(
+        service.call("metadata.sync", params: params, workspace: fixture.workspace),
+        jobs: jobs
+    )
+    #expect(repeatedEnglish.object?["matched"] == .integer(0))
+    #expect(LocalizedIncrementalSyncProtocol.requestCount == 0)
+}
+
+private final class LocalizedIncrementalSyncProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var count = 0
+
+    static var requestCount: Int { lock.withLock { count } }
+    static func reset() { lock.withLock { count = 0 } }
+    override static func canInit(with request: URLRequest) -> Bool { true }
+    override static func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        Self.lock.withLock { Self.count += 1 }
+        let body = """
+        {
+          "results": [
+            {
+              "id": "v4",
+              "title": "CLANNAD",
+              "alttitle": "CLANNAD",
+              "titles": [
+                {"title": "CLANNAD", "lang": "ja", "main": true},
+                {"title": "CLANNAD EN", "lang": "en", "main": false},
+                {"title": "CLANNAD 中文", "lang": "zh-Hans", "main": false}
+              ]
+            }
+          ]
+        }
+        """
+        guard let response = HTTPURLResponse(
+            url: url,
+            statusCode: 200,
+            httpVersion: nil,
+            headerFields: ["Content-Type": "application/json"]
+        )
+        else { return }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}

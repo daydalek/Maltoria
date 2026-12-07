@@ -21,6 +21,9 @@ pub(crate) struct ProgramSettingsDto {
     pub(crate) arguments: String,
     #[serde(default)]
     pub(crate) environment: BTreeMap<String, String>,
+    /// Selected user-registered native engine ID; `None` runs via Wine.
+    #[serde(default, rename = "nativeEngineID")]
+    pub(crate) native_engine_id: Option<String>,
     /// `null` means the program inherits every override.
     #[serde(default)]
     pub(crate) overrides: Option<OverridesDto>,
@@ -34,6 +37,13 @@ pub(crate) struct ProgramSettingsDto {
     /// The latest finished run logged a failed `ChangeDisplaySettings` call.
     #[serde(default)]
     pub(crate) display_mode_change_failed: bool,
+    /// The user permanently dismissed the native 32-bit D3DX9 Rosetta x87 suggestion.
+    #[serde(default)]
+    pub(crate) native_d3dx9_dismissed: bool,
+    /// 32-bit Microsoft-native `d3dx9_XX` DLL stems imported by this executable
+    /// on Apple Silicon that are not yet overridden to Wine builtin.
+    #[serde(default)]
+    pub(crate) native_d3dx9_dlls: Vec<String>,
 }
 
 impl ProgramSettingsDto {
@@ -89,6 +99,36 @@ impl ProgramSettingsDto {
             .or(self.defaults.emulate_modeset)
             .unwrap_or(false);
         self.display_mode_change_failed && !self.legacy_fullscreen_dismissed && !effective
+    }
+
+    /// Whether the native 32-bit D3DX9 Rosetta x87 performance prompt should
+    /// pop for this program.
+    pub(crate) fn native_d3dx9_suggested(&self) -> bool {
+        !self.native_d3dx9_dlls.is_empty() && !self.native_d3dx9_dismissed
+    }
+
+    /// Returns the program's existing DLL overrides merged with `mode = "b"`
+    /// entries for every stem in `dlls`.
+    pub(crate) fn merge_builtin_dll_overrides(
+        existing: &[DllOverrideDto],
+        dlls: &[String],
+    ) -> Vec<DllOverrideDto> {
+        let mut merged: Vec<DllOverrideDto> = existing
+            .iter()
+            .filter(|entry| {
+                let name = entry.dll_name.trim().to_ascii_lowercase();
+                let normalized = name.strip_suffix(".dll").unwrap_or(&name);
+                !dlls.iter().any(|stem| stem.eq_ignore_ascii_case(normalized))
+            })
+            .cloned()
+            .collect();
+        for stem in dlls {
+            merged.push(DllOverrideDto {
+                dll_name: stem.clone(),
+                mode: "b".to_owned(),
+            });
+        }
+        merged
     }
 
     pub(crate) fn dll_enabled(&self) -> bool {
@@ -152,7 +192,7 @@ pub(crate) struct OverridesDto {
     pub(crate) tagged_verbs: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DllOverrideDto {
     pub(crate) dll_name: String,
@@ -520,6 +560,7 @@ pub(crate) fn settings_patch(
         "locale": settings.locale,
         "arguments": arguments,
         "environment": environment,
+        "nativeEngineID": settings.native_engine_id,
     });
     patch["overrides"] = match &settings.overrides {
         None => Value::Null,
@@ -893,5 +934,78 @@ mod tests {
             normalized_patch_for_dirty_check(&base, &base.arguments, &base.environment),
             normalized_patch_for_dirty_check(&mouse_draft, &mouse_draft.arguments, &mouse_draft.environment),
         );
+    }
+
+    #[test]
+    fn native_d3dx9_suggestion_and_override_merge() {
+        let mut s = settings();
+        assert!(!s.native_d3dx9_suggested());
+
+        s.native_d3dx9_dlls = vec!["d3dx9_43".into()];
+        assert!(s.native_d3dx9_suggested());
+
+        s.native_d3dx9_dismissed = true;
+        assert!(!s.native_d3dx9_suggested());
+
+        let existing = vec![
+            DllOverrideDto {
+                dll_name: "d3d9".into(),
+                mode: "n,b".into(),
+            },
+            DllOverrideDto {
+                dll_name: "d3dx9_43".into(),
+                mode: "n,b".into(),
+            },
+        ];
+        let merged = ProgramSettingsDto::merge_builtin_dll_overrides(
+            &existing,
+            &["d3dx9_43".into(), "d3dx9_42".into()],
+        );
+        assert_eq!(
+            merged,
+            vec![
+                DllOverrideDto {
+                    dll_name: "d3d9".into(),
+                    mode: "n,b".into(),
+                },
+                DllOverrideDto {
+                    dll_name: "d3dx9_43".into(),
+                    mode: "b".into(),
+                },
+                DllOverrideDto {
+                    dll_name: "d3dx9_42".into(),
+                    mode: "b".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn native_engine_id_patch_and_dirty_check() {
+        let base = settings();
+        let base_patch = settings_patch(&base, &base.arguments, &base.environment);
+        assert_eq!(base_patch["nativeEngineID"], serde_json::Value::Null);
+
+        let mut draft = base.clone();
+        draft.native_engine_id = Some("engine-abc".into());
+        let draft_patch = settings_patch(&draft, &draft.arguments, &draft.environment);
+        assert_eq!(draft_patch["nativeEngineID"], json!("engine-abc"));
+        assert_ne!(
+            normalized_patch_for_dirty_check(&base, &base.arguments, &base.environment),
+            normalized_patch_for_dirty_check(&draft, &draft.arguments, &draft.environment),
+        );
+
+        let deserialized: ProgramSettingsDto = serde_json::from_value(json!({
+            "container": "/tmp/bottle",
+            "executable": "/tmp/bottle/drive_c/game/game.exe",
+            "programName": "game.exe",
+            "available": true,
+            "locale": "",
+            "arguments": "",
+            "environment": {},
+            "nativeEngineID": "engine-abc"
+        }))
+        .unwrap();
+        assert_eq!(deserialized.native_engine_id.as_deref(), Some("engine-abc"));
     }
 }

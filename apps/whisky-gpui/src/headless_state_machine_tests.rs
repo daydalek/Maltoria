@@ -74,6 +74,9 @@ fn make_test_game(
         bottle,
         hidden,
         rating,
+        play_status: None,
+        bangumi_subject_id: None,
+        bangumi_sync: None,
         play_time: last_session.map(|_| 3600),
         daily_play_time: BTreeMap::new(),
         last_played: last_session,
@@ -1403,6 +1406,101 @@ fn engine_window(
     cx.add_window(|window, cx| {
         crate::state::WhiskyApp::new_with_bridge(window, cx, bridge, events_rx, false)
     })
+}
+
+#[gpui_kit::test]
+fn escape_clears_library_search_then_leaves_the_field(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::Focusable;
+    let window = engine_window(cx);
+    let draw = |cx: &mut gpui_kit::TestAppContext| {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+    };
+    window
+        .update(cx, |this, window, cx| {
+            this.search.update(cx, |state, cx| {
+                state.set_value("alpha".to_string(), window, cx);
+            });
+            let handle = this.search.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        })
+        .unwrap();
+    draw(cx);
+
+    cx.simulate_keystrokes(window.into(), "escape");
+    window
+        .update(cx, |this, window, cx| {
+            assert!(
+                this.search.read(cx).value().is_empty(),
+                "first Escape clears the library search"
+            );
+            assert!(
+                this.search.read(cx).focus_handle(cx).is_focused(window),
+                "first Escape keeps the search field focused"
+            );
+        })
+        .unwrap();
+
+    draw(cx);
+    cx.simulate_keystrokes(window.into(), "escape");
+    window
+        .update(cx, |this, window, cx| {
+            assert!(
+                this.search.read(cx).value().is_empty(),
+                "second Escape leaves the cleared query"
+            );
+            assert!(
+                !this.search.read(cx).focus_handle(cx).is_focused(window),
+                "second Escape leaves the search field"
+            );
+            assert!(
+                this.focus_handle.is_focused(window),
+                "second Escape returns focus to the window"
+            );
+        })
+        .unwrap();
+
+    // An empty field leaves on the first press. A query that is not focused
+    // stays put, so Escape still dismisses whatever else is open.
+    window
+        .update(cx, |this, window, cx| {
+            this.search.update(cx, |state, cx| {
+                state.set_value("  ".to_string(), window, cx);
+            });
+            let handle = this.search.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        })
+        .unwrap();
+    draw(cx);
+    cx.simulate_keystrokes(window.into(), "escape");
+    window
+        .update(cx, |this, window, cx| {
+            assert!(
+                this.search.read(cx).value().is_empty(),
+                "whitespace-only search is cleared when leaving the field"
+            );
+            assert!(
+                this.focus_handle.is_focused(window),
+                "an empty search leaves on the first Escape"
+            );
+            this.search.update(cx, |state, cx| {
+                state.set_value("keep".to_string(), window, cx);
+            });
+        })
+        .unwrap();
+    draw(cx);
+    cx.simulate_keystrokes(window.into(), "escape");
+    window
+        .update(cx, |this, _, cx| {
+            assert_eq!(
+                this.search.read(cx).value().as_ref(),
+                "keep",
+                "Escape outside the search field must not clear the query"
+            );
+        })
+        .unwrap();
 }
 
 fn external_selection() -> Box<WineEngineSelectionDto> {

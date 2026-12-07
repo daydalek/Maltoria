@@ -92,6 +92,7 @@ public final class ApplicationService {
     /// Retained across scans so per-URL failure cooldowns outlive a single pass.
     private var repairStores: [URL: GameMetadataStore] = [:]
     public let jobs: BridgeJobStore
+    public let nativeEngines: NativeEngineStore
     public let native: (any NativeApplicationServices)?
     public let runtime: RuntimeService?
     public let processes: ProcessService?
@@ -128,6 +129,7 @@ public final class ApplicationService {
         "launchers.read",
         "launchers.setAutoStart",
         "entry.rating",
+        "entry.playStatus",
         "entry.hidden",
         "entry.tags",
         "entry.launchOptions",
@@ -147,7 +149,7 @@ public final class ApplicationService {
         "environment.read",
         "environment.set"
     ] + LibraryMetadataService.methods + GameReferenceService.methods + ApplicationTranslationService
-        .methods + ApplicationCaptureService.methods + AppUpdateService.methods
+        .methods + ApplicationCaptureService.methods + AppUpdateService.methods + NativeEngineStore.methods
     public init(
         workspace: ApplicationWorkspace,
         native: (any NativeApplicationServices)? = nil,
@@ -156,9 +158,11 @@ public final class ApplicationService {
         preferences: PreferencesService? = nil,
         jobs: BridgeJobStore? = nil,
         translationService: ApplicationTranslationService? = nil,
+        nativeEngines: NativeEngineStore? = nil,
         metadataSession: URLSession = .shared
     ) {
         self.workspace = workspace
+        self.nativeEngines = nativeEngines ?? NativeEngineStore(registryURL: workspace.registry)
         self.native = native
         self.runtime = runtime
         self.processes = processes
@@ -177,6 +181,7 @@ public final class ApplicationService {
             jobs: jobStore,
             session: metadataSession,
             preferences: preferences,
+            bangumiCredentials: BangumiAccessCredentials.platform(),
             networkAccess: { [weak preferences] in
                 let values = try await preferences?.call("preferences.read", params: [:])
                 if values?.object?["offlineMode"] == .bool(true) { throw URLError(.notConnectedToInternet) }
@@ -238,6 +243,7 @@ public final class ApplicationService {
         case "bottle": return try await lifecycleCall(method, params: params)
         case "metadata": return try await metadataService.call(method, params: params, workspace: workspace)
         case "gameConfig": return try await gameConfigCall(method, params: params)
+        case "native": return try nativeEngines.call(method, params: params)
         default:
             if let result = try await scopedCall(scope, method: method, params: params) {
                 return result
@@ -603,6 +609,9 @@ extension ApplicationService {
         case "entry.rating":
             let entry = try await workspace.entry(params)
             return try .encoded(workspace.setRating(rating(params), entry: entry))
+        case "entry.playStatus":
+            let entry = try await workspace.entry(params)
+            return try .encoded(workspace.setPlayStatus(playStatus(params), entry: entry))
         case "entry.hidden":
             let entry = try await workspace.entry(params)
             _ = try workspace.setHidden(params.flag("hidden"), entry: entry)
@@ -722,6 +731,19 @@ extension ApplicationService {
             ) }
             return rating
         default: throw BridgeFailure("invalid_params", "Expected integer or null: rating")
+        }
+    }
+
+    private func playStatus(_ params: [String: JSONValue]) throws -> GamePlayStatus? {
+        switch params["status"] {
+        case .null: return nil
+        case let .string(raw):
+            guard let status = GamePlayStatus(rawValue: raw) else {
+                throw BridgeFailure("invalid_params", "Invalid play status: \(raw)")
+            }
+            return status
+        default:
+            throw BridgeFailure("invalid_params", "Expected string or null: status")
         }
     }
 

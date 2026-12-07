@@ -179,6 +179,7 @@ mod tests {
             launch_executables: Vec::new(),
             last_executable: None,
             metadata: None,
+            bangumi_subject_id: None,
             character_images: Default::default(),
             activity: Default::default(),
             cover: None,

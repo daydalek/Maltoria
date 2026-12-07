@@ -126,10 +126,33 @@ enum ProgramSettingsCodec {
 
     static func patch(_ patch: [String: JSONValue], into raw: inout [String: Any]) throws {
         guard patch.keys.allSatisfy({
-            ["locale", "arguments", "environment", "overrides", "legacyFullscreenDismissed"].contains($0)
+            [
+                "locale",
+                "arguments",
+                "environment",
+                "overrides",
+                "nativeEngineID",
+                "legacyFullscreenDismissed",
+                "nativeD3dx9Dismissed"
+            ].contains($0)
         })
         else {
             throw BridgeFailure("invalid_params", "Unknown program setting")
+        }
+        if let value = patch["nativeEngineID"] {
+            if case .null = value {
+                raw.removeValue(forKey: "nativeEngineID")
+            } else {
+                guard let id = value.string, !id.contains("\0"), id.utf8.count <= 128 else {
+                    throw BridgeFailure("invalid_params", "Expected nativeEngineID string or null")
+                }
+                let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty {
+                    raw.removeValue(forKey: "nativeEngineID")
+                } else {
+                    raw["nativeEngineID"] = trimmed
+                }
+            }
         }
         if let value = patch["legacyFullscreenDismissed"] {
             if case .null = value {
@@ -140,6 +163,17 @@ enum ProgramSettingsCodec {
                     "Expected legacyFullscreenDismissed boolean"
                 ) }
                 raw["legacyFullscreenDismissed"] = dismissed
+            }
+        }
+        if let value = patch["nativeD3dx9Dismissed"] {
+            if case .null = value {
+                raw.removeValue(forKey: "nativeD3dx9Dismissed")
+            } else {
+                guard let dismissed = value.bool else { throw BridgeFailure(
+                    "invalid_params",
+                    "Expected nativeD3dx9Dismissed boolean"
+                ) }
+                raw["nativeD3dx9Dismissed"] = dismissed
             }
         }
         if let value = patch["locale"] {

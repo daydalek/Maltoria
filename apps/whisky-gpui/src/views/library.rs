@@ -7,7 +7,7 @@ use gpui_kit::component::{
     Disableable, Sizable,
     button::{Button, ButtonVariants},
     input::Input,
-    menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
+    menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
     spinner::Spinner,
 };
 use gpui_kit::{IntoElement, prelude::*, *};
@@ -2660,6 +2660,262 @@ impl WhiskyApp {
             .into_any_element()
     }
 
+    fn detail_play_status_control(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(game) = self.game(index) else {
+            return div().into_any_element();
+        };
+        let lib = &crate::i18n::s().library;
+        let current = game.play_status;
+        let subject_id = game.bangumi_subject_id.clone();
+        let has_token = self.bangumi_token.has_token;
+        let sync_info = game.bangumi_sync.clone();
+        let is_syncing = self.bangumi_token.is_entry_syncing(&game.container, &game.id);
+        let auth_failed = self.bangumi_token.sync_paused_due_to_auth
+            || sync_info
+                .as_ref()
+                .and_then(|s| s.last_error_code.as_deref())
+                .is_some_and(|code| {
+                    matches!(
+                        code,
+                        "token_expired" | "scope_missing_read" | "scope_missing_write" | "scope_missing" | "email_unverified"
+                    )
+                });
+        let label = current.map_or(lib.play_status_unset, |status| status.label());
+        let symbol = current.map_or("bookmark", |status| status.icon_name());
+        let view = cx.entity().downgrade();
+        let menu_subject_id = subject_id.clone();
+        let pill = Button::new(("detail-play-status-btn", index))
+            .small()
+            .ghost()
+            .icon(icon(symbol, theme::ICON_SM))
+            .label(label)
+            .dropdown_menu(move |mut menu, _, _| {
+                let lib = &crate::i18n::s().library;
+                for status in crate::model::PlayStatus::ALL {
+                    let v = view.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(status.label())
+                            .checked(current == Some(status))
+                            .on_click(move |_, _, cx| {
+                                let _ = v.update(cx, |this, cx| {
+                                    this.set_play_status(index, Some(status), cx);
+                                });
+                            }),
+                    );
+                }
+                if current.is_some() {
+                    let v = view.clone();
+                    menu = menu.separator().item(
+                        PopupMenuItem::new(lib.play_status_clear).on_click(move |_, _, cx| {
+                            let _ = v.update(cx, |this, cx| {
+                                this.set_play_status(index, None, cx);
+                            });
+                        }),
+                    );
+                }
+                menu = menu.separator();
+                if let Some(sid) = menu_subject_id.clone() {
+                    if has_token {
+                        let v = view.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(lib.bangumi_pull_now).on_click(move |_, _, cx| {
+                                let _ = v.update(cx, |this, cx| {
+                                    this.pull_bangumi_status(index, cx);
+                                });
+                            }),
+                        );
+                        let v = view.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(lib.bangumi_push_now)
+                                .disabled(current.is_none())
+                                .on_click(move |_, _, cx| {
+                                    let _ = v.update(cx, |this, cx| {
+                                        this.push_bangumi_status(index, cx);
+                                    });
+                                }),
+                        );
+                    } else {
+                        let v = view.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(lib.bangumi_configure_token).on_click(
+                                move |_, _, cx| {
+                                    let _ = v.update(cx, |this, cx| {
+                                        this.open_bangumi_settings(cx);
+                                    });
+                                },
+                            ),
+                        );
+                    }
+                    let url = format!("https://bgm.tv/subject/{sid}");
+                    menu = menu.item(PopupMenuItem::new(lib.bangumi_open_page).on_click(
+                        move |_, _, cx| {
+                            cx.open_url(&url);
+                        },
+                    ));
+                } else {
+                    menu = menu.item(PopupMenuItem::new(lib.bangumi_not_bound_menu).disabled(true));
+                }
+                menu
+            });
+
+        let indicator: Option<AnyElement> = if subject_id.is_none() {
+            None
+        } else if is_syncing {
+            Some(
+                div()
+                    .id(("detail-bgm-syncing", index))
+                    .flex()
+                    .items_center()
+                    .tooltip(text_tip(lib.bangumi_syncing_tip))
+                    .child(Spinner::new().with_size(px(14.)))
+                    .into_any_element(),
+            )
+        } else if sync_info.as_ref().is_some_and(|s| s.conflict) {
+            Some(
+                div()
+                    .id(("detail-bgm-conflict", index))
+                    .flex()
+                    .items_center()
+                    .tooltip(text_tip(lib.bangumi_sync_conflict_tip))
+                    .child(icon("triangle-alert", 14.).text_color(rgb(warning_fg())))
+                    .into_any_element(),
+            )
+        } else if auth_failed && has_token {
+            Some(
+                div()
+                    .id(("detail-bgm-auth-err", index))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .tooltip(text_tip(lib.bangumi_sync_auth_tip))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_bangumi_settings(cx)))
+                    .child(icon("circle-alert", 14.).text_color(rgb(warning_fg())))
+                    .into_any_element(),
+            )
+        } else if sync_info.as_ref().is_some_and(|s| s.pending_push) && has_token {
+            let tip = sync_info
+                .as_ref()
+                .and_then(|s| s.last_error_code.as_deref())
+                .map(|code| {
+                    crate::bangumi_token::describe_bangumi_error(
+                        code,
+                        sync_info.as_ref().and_then(|s| s.last_error_message.as_deref()),
+                    )
+                })
+                .unwrap_or_else(|| lib.bangumi_sync_pending_tip.to_owned());
+            Some(
+                div()
+                    .id(("detail-bgm-pending", index))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .tooltip(text_tip(tip))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.push_bangumi_status(index, cx);
+                    }))
+                    .child(icon("cloud-upload", 14.).text_color(rgb(muted_color())))
+                    .into_any_element(),
+            )
+        } else if current.is_some()
+            && sync_info
+                .as_ref()
+                .is_some_and(|s| s.synced_status == current && !s.pending_push && !s.conflict)
+        {
+            Some(
+                div()
+                    .id(("detail-bgm-synced", index))
+                    .flex()
+                    .items_center()
+                    .tooltip(text_tip(lib.bangumi_sync_synced_tip))
+                    .child(icon("cloud-check", 14.).text_color(rgb(muted_color())))
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        row()
+            .items_center()
+            .gap(px(theme::SPACE_XS))
+            .child(pill)
+            .when_some(indicator, |r, ind| r.child(ind))
+            .into_any_element()
+    }
+
+    fn detail_bangumi_conflict_bar(&self, index: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.demo {
+            return None;
+        }
+        let game = self.game(index)?;
+        let sync = game.bangumi_sync.as_ref()?;
+        if !sync.conflict {
+            return None;
+        }
+        let lib = &crate::i18n::s().library;
+        let format_side = |status: Option<crate::model::PlayStatus>, rating: Option<u8>| {
+            let mut parts = vec![status.map_or(lib.play_status_unset, |s| s.label()).to_owned()];
+            if self.flag("bangumi-sync-rating") && game.rating != sync.remote_rating {
+                let rate_str = rating.map_or_else(|| lib.unrated.to_owned(), |r| format!("{r}/10"));
+                parts.push(rate_str);
+            }
+            parts.join(" · ")
+        };
+        let local_label = format_side(game.play_status, game.rating);
+        let remote_label = format_side(sync.remote_status, sync.remote_rating);
+        let busy = self.bangumi_token.is_entry_syncing(&game.container, &game.id);
+        Some(
+            row()
+                .flex_shrink_0()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(theme::SPACE_LG))
+                .px(px(theme::SPACE_3XL))
+                .py(px(theme::SPACE_MD))
+                .rounded(px(RADIUS_MD))
+                .bg(rgb(badge_bg()))
+                .border_1()
+                .border_color(rgba(card_border()))
+                .child(
+                    row()
+                        .items_center()
+                        .gap(px(theme::SPACE_SM))
+                        .child(icon("triangle-alert", theme::ICON_SM).text_color(rgb(warning_fg())))
+                        .child(
+                            div()
+                                .typ(theme::TypeRole::BodyMedium)
+                                .text_color(rgb(warning_fg()))
+                                .child(lib.bangumi_conflict_summary(&local_label, &remote_label)),
+                        ),
+                )
+                .child(
+                    row()
+                        .items_center()
+                        .gap(px(theme::SPACE_SM))
+                        .child(
+                            Button::new(("detail-bgm-keep-local", index))
+                                .small()
+                                .label(lib.bangumi_keep_local)
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.resolve_bangumi_conflict(index, "keep_local", cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(("detail-bgm-use-remote", index))
+                                .small()
+                                .ghost()
+                                .label(lib.bangumi_use_remote)
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.resolve_bangumi_conflict(index, "use_remote", cx);
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     pub(crate) fn detail_panel(
         &self,
         index: usize,
@@ -3053,7 +3309,6 @@ impl WhiskyApp {
                                     )
                                     // Full-width Activity & Rating band bridging the Hero and Synopsis
                                     .when(!self.demo, |d| {
-                                        let has_activity = play_time_label.is_some() || last_played_label.is_some();
                                         d.child(
                                             row()
                                                 .flex_shrink_0()
@@ -3067,45 +3322,47 @@ impl WhiskyApp {
                                                 .bg(rgb(surface_container_low()))
                                                 .border_1()
                                                 .border_color(rgba(card_border()))
-                                                .when(has_activity, |strip| {
-                                                    strip.child(
-                                                        row()
-                                                            .flex_wrap()
-                                                            .items_center()
-                                                            .gap(px(theme::SPACE_2XL))
-                                                            .when_some(play_time_label, |r, pt| {
-                                                                r.child(
-                                                                    row()
-                                                                        .items_center()
-                                                                        .gap(px(theme::SPACE_SM))
-                                                                        .child(icon("clock-3", theme::ICON_SM).text_color(rgb(muted_color())))
-                                                                        .child(
-                                                                            div()
-                                                                                .typ(theme::TypeRole::BodyMedium)
-                                                                                .font_weight(FontWeight::MEDIUM)
-                                                                                .text_color(rgb(subtext()))
-                                                                                .child(pt),
-                                                                        ),
-                                                                )
-                                                            })
-                                                            .when_some(last_played_label, |r, lp| {
-                                                                r.child(
-                                                                    row()
-                                                                        .items_center()
-                                                                        .gap(px(theme::SPACE_SM))
-                                                                        .child(icon("calendar", theme::ICON_SM).text_color(rgb(muted_color())))
-                                                                        .child(
-                                                                            div()
-                                                                                .typ(theme::TypeRole::BodyMedium)
-                                                                                .text_color(rgb(muted_color()))
-                                                                                .child(lp),
-                                                                        ),
-                                                                )
-                                                            }),
-                                                    )
-                                                })
+                                                .child(
+                                                    row()
+                                                        .flex_wrap()
+                                                        .items_center()
+                                                        .gap(px(theme::SPACE_2XL))
+                                                        .child(self.detail_play_status_control(index, cx))
+                                                        .when_some(play_time_label, |r, pt| {
+                                                            r.child(
+                                                                row()
+                                                                    .items_center()
+                                                                    .gap(px(theme::SPACE_SM))
+                                                                    .child(icon("clock-3", theme::ICON_SM).text_color(rgb(muted_color())))
+                                                                    .child(
+                                                                        div()
+                                                                            .typ(theme::TypeRole::BodyMedium)
+                                                                            .font_weight(FontWeight::MEDIUM)
+                                                                            .text_color(rgb(subtext()))
+                                                                            .child(pt),
+                                                                    ),
+                                                            )
+                                                        })
+                                                        .when_some(last_played_label, |r, lp| {
+                                                            r.child(
+                                                                row()
+                                                                    .items_center()
+                                                                    .gap(px(theme::SPACE_SM))
+                                                                    .child(icon("calendar", theme::ICON_SM).text_color(rgb(muted_color())))
+                                                                    .child(
+                                                                        div()
+                                                                            .typ(theme::TypeRole::BodyMedium)
+                                                                            .text_color(rgb(muted_color()))
+                                                                            .child(lp),
+                                                                    ),
+                                                            )
+                                                        }),
+                                                )
                                                 .child(self.rating_row(index, cx)),
                                         )
+                                        .when_some(self.detail_bangumi_conflict_bar(index, cx), |d, bar| {
+                                            d.child(bar)
+                                        })
                                     })
                                     .when_some(g.description.clone(), |d, description| {
                                         let cleaned = clean_synopsis_bbcode(&description);
@@ -3153,6 +3410,14 @@ impl WhiskyApp {
                                         )
                                     })
                                     .when_some(g.notes.clone(), |d, notes| {
+                                        let can_send_bgm = !self.demo
+                                            && g.bangumi_subject_id.is_some()
+                                            && self.bangumi_token.has_token
+                                            && self.service_available("metadata.bangumiSync.pushComment");
+                                        let sending_bgm = self
+                                            .bangumi_token
+                                            .is_entry_syncing(&g.container, &g.id);
+                                        let offline = self.offline();
                                         d.child(
                                             col()
                                                 .flex_shrink_0()
@@ -3163,11 +3428,30 @@ impl WhiskyApp {
                                                 .border_1()
                                                 .border_color(rgba(card_border()))
                                                 .child(
-                                                    div()
-                                                        .typ(theme::TypeRole::TitleMedium)
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(rgb(text()))
-                                                        .child(crate::i18n::s().metadata.detail_notes_title),
+                                                    row()
+                                                        .justify_between()
+                                                        .items_center()
+                                                        .gap(px(theme::SPACE_MD))
+                                                        .child(
+                                                            div()
+                                                                .typ(theme::TypeRole::TitleMedium)
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(rgb(text()))
+                                                                .child(crate::i18n::s().metadata.detail_notes_title),
+                                                        )
+                                                        .when(can_send_bgm, |r| {
+                                                            r.child(
+                                                                Button::new(("detail-notes-send-bgm", index))
+                                                                    .xsmall()
+                                                                    .ghost()
+                                                                    .icon(icon("send", theme::ICON_XS))
+                                                                    .label(crate::i18n::s().library.bangumi_send_comment)
+                                                                    .disabled(sending_bgm || offline)
+                                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                                        this.push_bangumi_comment(index, cx);
+                                                                    })),
+                                                            )
+                                                        }),
                                                 )
                                                 .child(
                                                     div()

@@ -18,11 +18,35 @@
 
 import Foundation
 
+func decodeLossyURL<K: CodingKey>(
+    _ container: KeyedDecodingContainer<K>,
+    forKey key: K
+) -> URL? {
+    guard let raw = try? container.decodeIfPresent(String.self, forKey: key) else {
+        return nil
+    }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    return URL(string: trimmed)
+}
+
 struct BangumiImages: Decodable {
     let large: URL?
     let common: URL?
     let medium: URL?
     let grid: URL?
+
+    private enum CodingKeys: String, CodingKey {
+        case large, common, medium, grid
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        large = decodeLossyURL(container, forKey: .large)
+        common = decodeLossyURL(container, forKey: .common)
+        medium = decodeLossyURL(container, forKey: .medium)
+        grid = decodeLossyURL(container, forKey: .grid)
+    }
 }
 
 struct BangumiSubject: Decodable {
@@ -115,7 +139,7 @@ struct VNDBCharInfoPage: Decodable {
 
 struct BangumiActor: Decodable {
     let id: Int?
-    let name: String
+    let name: String?
 }
 
 struct BangumiCharacterFull: Decodable {
@@ -134,7 +158,16 @@ struct VNDBTitle: Decodable {
     let main: Bool?
 }
 
-struct VNDBImage: Decodable { let url: URL? }
+struct VNDBImage: Decodable {
+    let url: URL?
+
+    private enum CodingKeys: String, CodingKey { case url }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        url = decodeLossyURL(container, forKey: .url)
+    }
+}
 
 struct VNDBDeveloper: Decodable {
     let name: String
@@ -165,6 +198,13 @@ struct SteamItem: Decodable {
     enum CodingKeys: String, CodingKey {
         case id, name
         case tinyImage = "tiny_image"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(Int.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        tinyImage = decodeLossyURL(container, forKey: .tinyImage)
     }
 }
 

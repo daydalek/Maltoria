@@ -33,7 +33,7 @@ extension MacOSApplicationServices {
         }
         return try await LibraryMetadataService(jobs: jobs, preferences: PreferencesService(
             defaults: .standard, defaultBottleDirectory: FileManager.default.homeDirectoryForCurrentUser
-        ), networkAccess: {
+        ), bangumiCredentials: BangumiAccessCredentials.platform(), networkAccess: {
             try NetworkSettings.requireNetwork()
         }).call(method, params: params, workspace: workspace)
     }

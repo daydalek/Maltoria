@@ -422,11 +422,15 @@ impl WhiskyApp {
                 cx,
             ));
         }
+        let is_native_backend = settings
+            .native_engine_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty());
         sections.push(self.program_config_section(index, &settings, window, cx));
         if let Some(translation_section) = self.program_translation_section(index, cx) {
             sections.push(translation_section);
         }
-        if cfg!(target_os = "macos") {
+        if cfg!(target_os = "macos") && !is_native_backend {
             let p = &crate::i18n::s().program_settings;
             let mode = self.program_settings.region_picker_mode();
             let status = if mode == "off" { p.upscale_region_off }
@@ -452,8 +456,10 @@ impl WhiskyApp {
                         }))).into_any_element(),
             ], cx));
         }
-        sections.push(self.program_env_section(window, cx));
-        sections.extend(self.program_override_sections(&settings, window, cx));
+        sections.push(self.program_env_section(is_native_backend, window, cx));
+        if !is_native_backend {
+            sections.extend(self.program_override_sections(&settings, window, cx));
+        }
         sections.push(self.program_history_section(cx));
         sections.push(self.program_shortcut_section(window, cx));
         self.form("run-settings-scroll", sections, cx)
@@ -804,21 +810,26 @@ impl WhiskyApp {
             window,
             cx,
         );
-        let locale = self.program_choice(
-            "ps-locale".into(),
-            program_settings::locale_label(&settings.locale).to_owned(),
-            &settings.locale,
-            &program_locales(),
-            "locale",
-            cx,
-        );
+        let strings = crate::i18n::s();
+        let p = &strings.program_settings;
+        let selected_native_id = settings
+            .native_engine_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let is_native_backend = selected_native_id.is_some();
+        let selected_native_engine = selected_native_id
+            .as_deref()
+            .and_then(|id| self.native_engines.iter().find(|e| e.id == id))
+            .cloned();
+
         let game = self.game(index);
         let multi_exe = game.is_some_and(|g| g.multi_executable && g.launch_executables.len() >= 2);
         let folder = game
             .and_then(|g| g.game_directory())
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let p = &crate::i18n::s().program_settings;
         let mut rows = vec![self.info(p.program_label, settings.program_name.clone())];
         if multi_exe && !folder.is_empty() {
             let (rel_dir, _) =
@@ -833,7 +844,90 @@ impl WhiskyApp {
                 p.file_missing
             },
         ));
-        rows.push(self.program_choice_row(p.locale_label, locale));
+
+        if self.service_available("native.engines.list") || is_native_backend {
+            let backend_label = match (&selected_native_id, &selected_native_engine) {
+                (None, _) => p.backend_wine_default.to_owned(),
+                (Some(_), Some(engine)) => engine.name.clone(),
+                (Some(_), None) => p.backend_native_missing.to_owned(),
+            };
+            let native_engines = self.native_engines.clone();
+            let wine_label = p.backend_wine_default;
+            let unavailable_label = strings.common.unavailable;
+            let view = cx.entity().downgrade();
+            let backend_control = Button::new("ps-backend")
+                .label(format!("{backend_label}  ⌄"))
+                .dropdown_menu(move |mut menu, _, _| {
+                    menu = menu.scrollable(true);
+                    let wine_view = view.clone();
+                    menu = menu.item(PopupMenuItem::new(wine_label).on_click(move |_, _, cx| {
+                        let _ = wine_view.update(cx, |this, cx| {
+                            this.set_program_native_engine(None, cx);
+                        });
+                    }));
+                    for engine in &native_engines {
+                        let engine_view = view.clone();
+                        let engine_id = engine.id.clone();
+                        let title = if engine.available {
+                            engine.name.clone()
+                        } else {
+                            format!("{} ({})", engine.name, unavailable_label)
+                        };
+                        menu = menu.item(PopupMenuItem::new(title).on_click(move |_, _, cx| {
+                            let _ = engine_view.update(cx, |this, cx| {
+                                this.set_program_native_engine(Some(engine_id.clone()), cx);
+                            });
+                        }));
+                    }
+                    menu
+                })
+                .into_any_element();
+            rows.push(self.program_choice_row(p.backend_label, backend_control));
+        }
+
+        if is_native_backend {
+            rows.push(
+                muted(p.backend_native_info)
+                    .typ_leading(theme::TypeRole::LabelLarge)
+                    .py(px(theme::SPACE_XS))
+                    .into_any_element(),
+            );
+            match &selected_native_engine {
+                None => {
+                    rows.push(
+                        muted(p.backend_native_unavailable)
+                            .typ_leading(theme::TypeRole::LabelLarge)
+                            .into_any_element(),
+                    );
+                }
+                Some(engine) if !engine.available => {
+                    rows.push(
+                        muted(p.backend_native_unavailable)
+                            .typ_leading(theme::TypeRole::LabelLarge)
+                            .into_any_element(),
+                    );
+                }
+                Some(engine) if engine.quarantined => {
+                    rows.push(
+                        muted(p.backend_native_quarantined)
+                            .typ_leading(theme::TypeRole::LabelLarge)
+                            .into_any_element(),
+                    );
+                }
+                Some(_) => {}
+            }
+        } else {
+            let locale = self.program_choice(
+                "ps-locale".into(),
+                program_settings::locale_label(&settings.locale).to_owned(),
+                &settings.locale,
+                &program_locales(),
+                "locale",
+                cx,
+            );
+            rows.push(self.program_choice_row(p.locale_label, locale));
+        }
+
         rows.push(
             col()
                 .gap(px(theme::SPACE_MD))
@@ -855,12 +949,17 @@ impl WhiskyApp {
 
     fn program_env_section(
         &mut self,
+        is_native_backend: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let rows: Vec<_> = self.program_settings.env_rows.iter()
             .filter(|row| row.key != "WINE_GDI_UPSCALER_PICK").cloned().collect();
-        let mut children: Vec<AnyElement> = vec![self.program_env_presets(cx)];
+        let mut children: Vec<AnyElement> = if is_native_backend {
+            Vec::new()
+        } else {
+            vec![self.program_env_presets(cx)]
+        };
         if rows.is_empty() {
             children.push(muted(crate::i18n::s().program_settings.no_program_env).py(px(theme::SPACE_MD)).into_any_element());
         }
@@ -5418,6 +5517,102 @@ impl WhiskyApp {
                                 .primary()
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.legacy_fullscreen_apply(true, cx);
+                                    this.focus_handle.focus(window, cx);
+                                })),
+                        )),
+                )
+            },
+        )
+        .into_any_element()
+    }
+
+    /// Post-run suggestion: a 32-bit executable on Apple Silicon imports a
+    /// Microsoft-native `d3dx9_XX.dll` without a Wine builtin override, which
+    /// runs x87 floating-point instructions in Rosetta 2 software emulation.
+    pub(crate) fn native_d3dx9_dialog(
+        &self,
+        width: f32,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(prompt) = &self.native_d3dx9_prompt else {
+            return div().into_any_element();
+        };
+        let dlls = prompt
+            .dlls
+            .iter()
+            .map(|stem| format!("{stem}.dll"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let detail = crate::i18n::s()
+            .dialogs
+            .native_d3dx9_body(&dlls, &prompt.program_name);
+        let pw = 500_f32.min(width - 48.);
+        let ph = 320_f32.min(height - 48.);
+        let enable = prompt.enable;
+        dialog_frame(
+            "native-d3dx9-dialog-card",
+            "native-d3dx9-dismiss",
+            (pw, ph),
+            (width, height),
+            cx.listener(|this, _, window, cx| {
+                this.dismiss_native_d3dx9(cx);
+                this.focus_handle.focus(window, cx);
+            }),
+            |card| {
+                card.child(
+                    dialog_header(crate::i18n::s().dialogs.native_d3dx9_title).child(
+                        dialog_close_button("native-d3dx9-close").on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.dismiss_native_d3dx9(cx);
+                                this.focus_handle.focus(window, cx);
+                            },
+                        )),
+                    ),
+                )
+                .child(
+                    col()
+                        .flex_1()
+                        .min_h_0()
+                        .px(px(theme::SPACE_3XL))
+                        .py(px(theme::SPACE_2XL))
+                        .gap(px(theme::SPACE_LG))
+                        .child(muted(detail).line_height(relative(1.5)).line_clamp(5))
+                        .child(self.program_switch(
+                            "native-d3dx9-switch".into(),
+                            crate::i18n::s().dialogs.native_d3dx9_label,
+                            enable,
+                            false,
+                            |this, on, _cx| this.native_d3dx9_set_enable(on),
+                            cx,
+                        )),
+                )
+                .child(
+                    dialog_footer()
+                        .child(
+                            Button::new("native-d3dx9-never")
+                                .label(crate::i18n::s().dialogs.legacy_fs_dont_ask)
+                                .ghost()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.native_d3dx9_dismiss_forever(cx);
+                                    this.focus_handle.focus(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("native-d3dx9-apply")
+                                .label(crate::i18n::s().common.apply)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.native_d3dx9_apply(false, cx);
+                                    this.focus_handle.focus(window, cx);
+                                })),
+                        )
+                        .child(AutoFocusButton::new(
+                            "native-d3dx9-restart",
+                            Button::new("native-d3dx9-restart")
+                                .label(crate::i18n::s().dialogs.legacy_fs_apply_restart)
+                                .primary()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.native_d3dx9_apply(true, cx);
                                     this.focus_handle.focus(window, cx);
                                 })),
                         )),

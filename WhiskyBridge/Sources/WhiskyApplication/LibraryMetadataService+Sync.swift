@@ -26,11 +26,12 @@ import WhiskyMetadata
 
 extension LibraryMetadataService {
     /// Automatic matching for every folder entry that has no metadata yet.
-    /// The manual "scan and sync game info" action passes `automatic: false`
-    /// and keeps its "everything missing" meaning; `automatic: true` honours
-    /// the folder library's own switch and only touches entries still pending
-    /// their initial match, retiring the marker once providers answered
-    /// (`LibraryView.loadMetadata`).
+    /// The manual "scan and sync game info" action passes `automatic: false`,
+    /// matching missing entries and refreshing existing multilingual snapshots
+    /// only when their recorded display language differs from the requested
+    /// app language; `automatic: true` honours the folder library's own switch
+    /// and only touches entries still pending their initial match, retiring
+    /// the marker once providers answered (`LibraryView.loadMetadata`).
     /// The retained job owns the scan counters and pending-marker commit.
     func syncMetadata(
         params: [String: JSONValue],
@@ -56,7 +57,9 @@ extension LibraryMetadataService {
                 entries: entries,
                 container: container,
                 automatic: automatic,
-                library: library
+                library: library,
+                providers: providers,
+                language: language
             )
             let batch = await runConcurrentSync(
                 candidates: filtered.candidates,
@@ -116,7 +119,9 @@ extension LibraryMetadataService {
         entries: [LibraryEntry],
         container: URL,
         automatic: Bool,
-        library: FolderGameLibrary?
+        library: FolderGameLibrary?,
+        providers: [PublicGameMetadataProvider],
+        language: MetadataDisplayLanguage
     ) async throws -> SyncFilterResult {
         var candidates: [SyncCandidate] = []
         var completedKeys: Set<String> = []
@@ -138,13 +143,14 @@ extension LibraryMetadataService {
             if automatic, !Self.isPending(folderKey, in: library) {
                 continue
             }
-            let hasMetadata = await (try? candidateStore.load(
+            let record = await (try? candidateStore.loadRecord(
                 for: candidateEntry.metadataIdentity
-            )) != nil
-            if hasMetadata {
+            ))
+            if let record, record.resolved().metadata != nil {
                 if automatic, let folderKey {
                     completedKeys.insert(folderKey)
-                } else if !automatic {
+                } else if !automatic,
+                          Self.needsLocalizedRefresh(record, providers: providers, language: language) {
                     candidates.append(SyncCandidate(
                         entry: candidateEntry,
                         store: candidateStore,
@@ -166,6 +172,36 @@ extension LibraryMetadataService {
             ))
         }
         return SyncFilterResult(candidates: candidates, completedKeys: completedKeys, scanned: scanned)
+    }
+
+    private nonisolated static func needsLocalizedRefresh(
+        _ record: GameMetadataRecord,
+        providers: [PublicGameMetadataProvider],
+        language: MetadataDisplayLanguage
+    ) -> Bool {
+        providers.contains {
+            snapshotNeedsLanguageRefresh(record, source: $0.source, language: language)
+        }
+    }
+
+    /// Multilingual snapshots (VNDB, Steam, NextMoe) are only refreshed during
+    /// manual sync when their recorded display language differs from the active
+    /// app language. Legacy snapshots without `displayLanguage` default to
+    /// Simplified Chinese, matching the historical scrape default.
+    private nonisolated static func snapshotNeedsLanguageRefresh(
+        _ record: GameMetadataRecord,
+        source: GameMetadataSource,
+        language: MetadataDisplayLanguage
+    ) -> Bool {
+        guard MetadataDisplayLanguage.multilingualSources.contains(source),
+              let id = record.bindings[source.rawValue]
+        else { return false }
+        guard let snapshot = record.snapshots[source.rawValue],
+              snapshot.source == source,
+              snapshot.sourceID == id
+        else { return true }
+        let snapshotLanguage = snapshot.displayLanguage ?? MetadataDisplayLanguage.simplifiedChinese.code
+        return snapshotLanguage != language.code
     }
 
     private func runConcurrentSync(
@@ -318,20 +354,31 @@ extension LibraryMetadataService {
             )
         }
         var refreshed = false
+        var refreshedVNDB = false
         var attempted = 0
         var failures = 0
-        for provider in providers where MetadataDisplayLanguage.multilingualSources.contains(provider.source) {
+        for provider in providers where Self.snapshotNeedsLanguageRefresh(
+            record,
+            source: provider.source,
+            language: language
+        ) {
             guard let id = record.bindings[provider.source.rawValue] else { continue }
             attempted += 1
             do {
                 var snapshot = try await provider.refresh(sourceID: id, includeCharacters: includeCharacters)
                 guard snapshot.sourceID == id else { throw URLError(.badServerResponse) }
+                if snapshot.displayLanguage == nil {
+                    snapshot.displayLanguage = language.code
+                }
                 if !includeCharacters {
                     snapshot.characters = record.snapshots[provider.source.rawValue]?.characters
                 }
                 record.snapshots[provider.source.rawValue] = snapshot
                 if let cover = snapshot.coverURL {
                     try? await candidateItem.store.cacheCover(from: cover, session: session)
+                }
+                if provider.source == .vndb {
+                    refreshedVNDB = true
                 }
                 refreshed = true
             } catch {
@@ -350,7 +397,7 @@ extension LibraryMetadataService {
                 allProvidersFailed: false
             )
         }
-        if let vndb = record.snapshots[GameMetadataSource.vndb.rawValue] {
+        if refreshedVNDB, let vndb = record.snapshots[GameMetadataSource.vndb.rawValue] {
             applyFolderTitle(&record, details: vndb, entryName: candidateItem.entry.name, language: language)
         }
         do {
@@ -425,12 +472,13 @@ extension LibraryMetadataService {
             )
         }
         do {
-            let details = try await PublicGameMetadataProvider(
+            let detailProvider = providers.first { $0.source == candidate.source } ?? PublicGameMetadataProvider(
                 source: candidate.source,
                 session: session,
                 networkAccess: networkAccess,
                 displayLanguage: language
-            ).details(for: candidate, includeCharacters: includeCharacters)
+            )
+            let details = try await detailProvider.details(for: candidate, includeCharacters: includeCharacters)
             var metadataRecord = baseRecord
             metadataRecord.defaultSource = details.source
             metadataRecord.bindings[details.source.rawValue] = details.sourceID

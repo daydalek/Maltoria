@@ -1,6 +1,7 @@
 //! Application settings surface.
 
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::Input;
 #[cfg(target_os = "linux")]
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
@@ -8,8 +9,9 @@ use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::{prelude::*, *};
 
 use crate::controls::{
-    col, energy_banner, energy_gradient_fill, energy_ribbon, icon, muted, row,
+    col, energy_banner, energy_gradient_fill, energy_ribbon, icon, muted, pill_badge, row,
 };
+use crate::translation::credential_storage_label;
 use crate::preferences;
 use crate::state::{SettingsSection, WhiskyApp};
 use crate::theme::*;
@@ -443,20 +445,27 @@ impl WhiskyApp {
             .into_any_element()
     }
 
-    pub(crate) fn application_settings(&mut self, cx: &Context<Self>) -> AnyElement {
+    pub(crate) fn application_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let metadata = self.metadata_section(window, cx);
         let network = self.network_section(cx);
+        let native_engines = self.native_engines_section(window, cx);
         self.form(
             "app-settings-scroll",
             vec![
                 self.general_section(cx),
                 self.library_prefs_section(cx),
                 self.translation_entry_section(cx),
-                self.metadata_section(cx),
+                metadata,
                 self.runtime_section(cx),
                 network,
                 #[cfg(not(target_os = "linux"))]
                 self.gptk_section(cx),
                 self.engines_section(cx),
+                native_engines,
             ], cx,
         )
     }
@@ -464,18 +473,20 @@ impl WhiskyApp {
     pub(crate) fn settings_section_page(
         &mut self,
         section: SettingsSection,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let sections = match section {
             SettingsSection::General => vec![self.general_section(cx)],
             SettingsSection::Library => vec![self.library_prefs_section(cx)],
             SettingsSection::Translation => vec![self.translation_entry_section(cx)],
-            SettingsSection::Metadata => vec![self.metadata_section(cx)],
+            SettingsSection::Metadata => vec![self.metadata_section(window, cx)],
             SettingsSection::Runtime => vec![
                 self.runtime_section(cx),
                 #[cfg(not(target_os = "linux"))]
                 self.gptk_section(cx),
                 self.engines_section(cx),
+                self.native_engines_section(window, cx),
             ],
             SettingsSection::Network => vec![self.network_section(cx)],
         };
@@ -734,43 +745,265 @@ impl WhiskyApp {
         )
     }
 
-    fn metadata_section(&self, cx: &Context<Self>) -> AnyElement {
-        let s = &crate::i18n::s().settings;
-        self.section(
-            "metadata-preferences",
-            s.metadata_title,
-            vec![
-                self.info(
-                    s.metadata_default_source,
-                    crate::onboarding::source_label(&self.metadata_preferences.default_source),
+    fn metadata_section(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let strings = crate::i18n::s();
+        let s = &strings.settings;
+        let has_token = self.bangumi_token.has_token;
+        let storage = self.bangumi_token.storage.clone();
+        let message = self.bangumi_token.message.clone();
+        let error = self.bangumi_token.error.clone();
+        let health = self.bangumi_token.health.clone();
+        let busy = self.bangumi_token.is_busy();
+        let syncing_all = self.bangumi_token.syncing_all;
+        let available = !self.demo && self.service_available("metadata.bangumiToken.set");
+        let can_verify = !self.demo && self.service_available("metadata.bangumiToken.verify");
+        let can_sync_all = !self.demo && self.service_available("metadata.bangumiSync.syncAll");
+        let offline = self.offline();
+        let badge = if !has_token {
+            pill_badge(
+                strings.translation.key_unset_badge,
+                badge_bg(),
+                warning_fg(),
+                None,
+            )
+        } else {
+            match &health {
+                crate::bangumi_token::BangumiTokenHealth::Verifying => pill_badge(
+                    s.bangumi_badge_verifying,
+                    surface_container_high(),
+                    subtext(),
+                    None,
                 ),
-                muted(s.metadata_desc)
+                crate::bangumi_token::BangumiTokenHealth::Valid {
+                    username,
+                    nickname,
+                    can_read_collection,
+                } => {
+                    if *can_read_collection {
+                        let display = if !username.is_empty() {
+                            format!("@{username}")
+                        } else if !nickname.is_empty() {
+                            nickname.clone()
+                        } else {
+                            strings.translation.key_saved_badge.to_owned()
+                        };
+                        pill_badge(display, installed_bg(), installed_fg(), None)
+                    } else {
+                        pill_badge(
+                            s.bangumi_badge_missing_scope,
+                            badge_bg(),
+                            warning_fg(),
+                            None,
+                        )
+                    }
+                }
+                crate::bangumi_token::BangumiTokenHealth::AuthFailed { .. } => pill_badge(
+                    s.bangumi_badge_auth_failed,
+                    badge_bg(),
+                    warning_fg(),
+                    None,
+                ),
+                crate::bangumi_token::BangumiTokenHealth::Unknown
+                | crate::bangumi_token::BangumiTokenHealth::TransientError(_) => pill_badge(
+                    strings.translation.key_saved_badge,
+                    installed_bg(),
+                    installed_fg(),
+                    None,
+                ),
+            }
+        };
+        let mut rows = vec![
+            self.info(
+                s.metadata_default_source,
+                crate::onboarding::source_label(&self.metadata_preferences.default_source),
+            ),
+            muted(s.metadata_desc)
+                .line_height(relative(1.45))
+                .into_any_element(),
+            row()
+                .gap(px(theme::SPACE_MD))
+                .child(
+                    Button::new("metadata-preferences-open")
+                        .icon(icon("wand-sparkles", theme::ICON_SM))
+                        .label(s.metadata_adjust)
+                        .disabled(!self.service_available("preferences.setMany"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_onboarding(false, cx)
+                        })),
+                )
+                .child(
+                    Button::new("welcome-reopen")
+                        .label(s.metadata_guide)
+                        .ghost()
+                        .disabled(!self.service_available("preferences.setMany"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_onboarding(true, cx)
+                        })),
+                )
+                .into_any_element(),
+            row()
+                .gap(px(theme::SPACE_MD))
+                .items_center()
+                .justify_between()
+                .child(
+                    row()
+                        .gap(px(theme::SPACE_MD))
+                        .items_center()
+                        .child(icon("key-round", theme::ICON_SM).text_color(rgb(subtext())))
+                        .child(s.bangumi_token_title)
+                        .child(badge),
+                )
+                .child(
+                    Button::new("bangumi-open-token-page")
+                        .small()
+                        .ghost()
+                        .icon(icon("external-link", theme::ICON_XS))
+                        .label(s.bangumi_open_token_page)
+                        .on_click(|_, _, cx| {
+                            cx.open_url(crate::bangumi_token::BANGUMI_TOKEN_PAGE_URL);
+                        }),
+                )
+                .into_any_element(),
+            muted(s.bangumi_token_desc)
+                .line_height(relative(1.45))
+                .into_any_element(),
+            muted(s.bangumi_token_scope_tip)
+                .line_height(relative(1.45))
+                .into_any_element(),
+        ];
+        if available {
+            let hint = if has_token {
+                s.bangumi_token_hint_saved
+            } else {
+                s.bangumi_token_hint_empty
+            };
+            let storage_label = credential_storage_label(&storage);
+            rows.push(
+                muted(hint)
                     .line_height(relative(1.45))
                     .into_any_element(),
+            );
+            rows.push(
+                muted(strings.translation.storage_secure_tip(storage_label))
+                    .line_height(relative(1.45))
+                    .into_any_element(),
+            );
+            let field = self.bangumi_token.input(window, cx);
+            let empty = field.read(cx).value().trim().is_empty();
+            rows.push(
                 row()
                     .gap(px(theme::SPACE_MD))
+                    .items_center()
+                    .child(div().flex_1().min_w_0().child(Input::new(&field)))
                     .child(
-                        Button::new("metadata-preferences-open")
-                            .icon(icon("wand-sparkles", theme::ICON_SM))
-                            .label(s.metadata_adjust)
-                            .disabled(!self.service_available("preferences.setMany"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_onboarding(false, cx)
+                        Button::new("bangumi-token-save")
+                            .small()
+                            .label(s.bangumi_token_save)
+                            .disabled(busy || empty)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.bangumi_token.save(&this.bridge, window, cx);
+                                cx.notify();
                             })),
                     )
-                    .child(
-                        Button::new("welcome-reopen")
-                            .label(s.metadata_guide)
-                            .ghost()
-                            .disabled(!self.service_available("preferences.setMany"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_onboarding(true, cx)
-                            })),
-                    )
+                    .when(has_token && can_verify, |row| {
+                        row.child(
+                            Button::new("bangumi-token-verify")
+                                .small()
+                                .ghost()
+                                .label(s.bangumi_token_verify)
+                                .disabled(busy || offline)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.bangumi_token.verify(&this.bridge);
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when(has_token, |row| {
+                        row.child(
+                            Button::new("bangumi-token-remove")
+                                .small()
+                                .danger()
+                                .label(s.bangumi_token_remove)
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.bangumi_token.remove(&this.bridge);
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .into_any_element(),
-            ],
-            cx,
-        )
+            );
+            if let Some(message) = message {
+                rows.push(
+                    muted(message)
+                        .text_color(rgb(installed_fg()))
+                        .into_any_element(),
+                );
+            }
+            if let Some(error) = error {
+                rows.push(
+                    muted(error)
+                        .text_color(rgb(warning_fg()))
+                        .into_any_element(),
+                );
+            }
+            if has_token {
+                rows.push(self.toggle(
+                    "bangumi-auto-sync",
+                    s.bangumi_auto_sync_title,
+                    s.bangumi_auto_sync_desc,
+                    cx,
+                ));
+                rows.push(self.toggle(
+                    "bangumi-sync-rating",
+                    s.bangumi_sync_rating_title,
+                    s.bangumi_sync_rating_desc,
+                    cx,
+                ));
+                rows.push(self.toggle(
+                    "bangumi-sync-comment",
+                    s.bangumi_sync_comment_title,
+                    s.bangumi_sync_comment_desc,
+                    cx,
+                ));
+                rows.push(self.toggle(
+                    "bangumi-auto-playing",
+                    s.bangumi_auto_playing_title,
+                    s.bangumi_auto_playing_desc,
+                    cx,
+                ));
+                rows.push(
+                    row()
+                        .gap(px(theme::SPACE_MD))
+                        .items_center()
+                        .child(
+                            Button::new("bangumi-sync-all-now")
+                                .small()
+                                .icon(icon("refresh-cw", theme::ICON_SM))
+                                .label(if syncing_all {
+                                    s.bangumi_syncing_all
+                                } else {
+                                    s.bangumi_sync_all_now
+                                })
+                                .disabled(syncing_all || offline || !can_sync_all)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.sync_all_bangumi_status(cx);
+                                })),
+                        )
+                        .when(syncing_all, |r| {
+                            r.child(Spinner::new().with_size(px(14.)))
+                        })
+                        .into_any_element(),
+                );
+            }
+        } else {
+            rows.push(
+                muted(s.bangumi_token_unavailable)
+                    .line_height(relative(1.45))
+                    .into_any_element(),
+            );
+        }
+        self.section("metadata-preferences", s.metadata_title, rows, cx)
     }
 
     fn runtime_section(&self, cx: &Context<Self>) -> AnyElement {
@@ -1063,5 +1296,215 @@ impl WhiskyApp {
         }
 
         self.section("wine-engines", s.engines_title, rows, cx)
+    }
+
+    /// User-registered native engine runtimes (engine-agnostic, never bundled
+    /// or downloaded by Maltoria). Removal only drops the registration.
+    fn native_engines_section(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let strings = crate::i18n::s();
+        let s = &strings.settings;
+        let mut rows = Vec::new();
+
+        if self.service_available("native.engines.list") {
+            let engines = self.native_engines.clone();
+            let editing_id = self.editing_native_engine.clone();
+            let edit_wd = self.native_engine_edit_wd.clone();
+
+            if engines.is_empty() {
+                rows.push(
+                    muted(s.native_engine_empty)
+                        .typ_leading(theme::TypeRole::LabelLarge)
+                        .py(px(theme::SPACE_XS))
+                        .into_any_element(),
+                );
+            }
+
+            for engine in engines {
+                let status = if !engine.available {
+                    strings.common.unavailable.to_owned()
+                } else if engine.quarantined {
+                    s.native_engine_quarantined.to_owned()
+                } else {
+                    s.native_engine_ready.to_owned()
+                };
+                rows.push(self.info(engine.name.clone(), status));
+                if let Some(reason) = &engine.error {
+                    rows.push(
+                        muted(reason.clone())
+                            .typ(theme::TypeRole::LabelLarge)
+                            .into_any_element(),
+                    );
+                }
+                rows.push(
+                    muted(engine.path.clone())
+                        .typ(theme::TypeRole::LabelLarge)
+                        .truncate()
+                        .into_any_element(),
+                );
+
+                let id = engine.id.clone();
+                if editing_id.as_deref() == Some(id.as_str()) {
+                    let name_input = self.native_engine_input(
+                        &format!("ne-name:{id}"),
+                        &engine.name,
+                        s.native_engine_name_placeholder,
+                        window,
+                        cx,
+                    );
+                    let args_input = self.native_engine_input(
+                        &format!("ne-args:{id}"),
+                        &engine.arguments_template,
+                        "--project-dir {game_dir}",
+                        window,
+                        cx,
+                    );
+                    let save_id = id.clone();
+                    let wd_game_selected = edit_wd != "engineDir";
+                    rows.push(
+                        col()
+                            .gap(px(theme::SPACE_SM))
+                            .py(px(theme::SPACE_SM))
+                            .child(
+                                col()
+                                    .gap(px(theme::SPACE_XS))
+                                    .child(muted(s.native_engine_name_label).typ(theme::TypeRole::LabelLarge))
+                                    .child(Input::new(&name_input)),
+                            )
+                            .child(
+                                col()
+                                    .gap(px(theme::SPACE_XS))
+                                    .child(muted(s.native_engine_args_label).typ(theme::TypeRole::LabelLarge))
+                                    .child(Input::new(&args_input))
+                                    .child(
+                                        muted(s.native_engine_args_hint("{game_dir}, {executable}, {game_name}, {data_dir}"))
+                                            .typ_leading(theme::TypeRole::LabelLarge),
+                                    ),
+                            )
+                            .child(
+                                row()
+                                    .gap(px(theme::SPACE_MD))
+                                    .items_center()
+                                    .child(muted(s.native_engine_wd_label).typ(theme::TypeRole::LabelLarge))
+                                    .child(
+                                        crate::controls::filter_chip(
+                                            SharedString::from(format!("ne-wd-game:{id}")),
+                                            s.native_engine_wd_game,
+                                            wd_game_selected,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.native_engine_edit_wd = "gameDir".to_owned();
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        crate::controls::filter_chip(
+                                            SharedString::from(format!("ne-wd-engine:{id}")),
+                                            s.native_engine_wd_engine,
+                                            !wd_game_selected,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.native_engine_edit_wd = "engineDir".to_owned();
+                                            cx.notify();
+                                        })),
+                                    ),
+                            )
+                            .child(
+                                row()
+                                    .gap(px(theme::SPACE_MD))
+                                    .pt(px(theme::SPACE_XS))
+                                    .child(
+                                        Button::new(format!("native-engine-save:{save_id}"))
+                                            .label(strings.common.save)
+                                            .primary()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.save_edit_native_engine(&save_id, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(format!("native-engine-cancel:{id}"))
+                                            .label(strings.common.cancel)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cancel_edit_native_engine(cx);
+                                            })),
+                                    ),
+                            )
+                            .into_any_element(),
+                    );
+                } else {
+                    let wd_label = if engine.working_directory_mode == "engineDir" {
+                        s.native_engine_wd_engine
+                    } else {
+                        s.native_engine_wd_game
+                    };
+                    let summary = format!(
+                        "{} · {}: {}",
+                        engine.arguments_template, s.native_engine_wd_label, wd_label
+                    );
+                    rows.push(
+                        muted(summary)
+                            .typ(theme::TypeRole::LabelLarge)
+                            .truncate()
+                            .into_any_element(),
+                    );
+                    let edit_btn_id = id.clone();
+                    let remove_btn_id = id.clone();
+                    rows.push(
+                        row()
+                            .gap(px(theme::SPACE_MD))
+                            .py(px(theme::SPACE_XS))
+                            .child(
+                                Button::new(format!("native-engine-edit:{edit_btn_id}"))
+                                    .label(s.native_engine_edit_btn)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.start_edit_native_engine(&edit_btn_id, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(format!("native-engine-remove:{remove_btn_id}"))
+                                    .label(s.engine_remove_reg)
+                                    .danger()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.remove_native_engine(&remove_btn_id, cx);
+                                    })),
+                            )
+                            .into_any_element(),
+                    );
+                }
+            }
+
+            if let Some(error) = &self.native_engines_error {
+                rows.push(
+                    muted(s.engine_registry_read_failed(error))
+                        .into_any_element(),
+                );
+            }
+
+            rows.push(
+                row()
+                    .py(px(theme::SPACE_SM))
+                    .gap(px(theme::SPACE_XL))
+                    .child(
+                        Button::new("native-engine-register")
+                            .label(s.native_engine_add_btn)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.choose_native_engine_binary(cx);
+                            })),
+                    )
+                    .into_any_element(),
+            );
+            rows.push(
+                muted(s.native_engines_footer)
+                    .typ_leading(theme::TypeRole::LabelLarge)
+                    .into_any_element(),
+            );
+        } else {
+            rows.push(self.info(s.current_service, s.native_engines_service_unavailable));
+        }
+
+        self.section("native-engines", s.native_engines_title, rows, cx)
     }
 }

@@ -20,6 +20,7 @@ import Foundation
 import WhiskyBridgeProtocol
 import WhiskyCore
 import WhiskyMetadata
+import WhiskyTranslation
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -30,23 +31,28 @@ public final class LibraryMetadataService {
         "metadata.search", "metadata.sync", "metadata.apply", "metadata.clear",
         "metadata.configuration.get", "metadata.configuration.save", "metadata.refresh",
         "metadata.cover.import", "metadata.cover.reset"
-    ]
+    ] + bangumiTokenMethods + bangumiSyncMethods
     private static let searchThumbnailLimit = 8
     let jobs: BridgeJobStore
     let session: URLSession
     let networkAccess: MetadataNetworkAccess
     let preferences: PreferencesService?
+    let bangumiCredentials: (any CredentialStore)?
+    /// Token loaded for the current call. Providers copy it; the value is never returned on the wire.
+    var bangumiAccessToken: String?
 
     public init(
         jobs: BridgeJobStore,
         session: URLSession = .shared,
         preferences: PreferencesService? = nil,
+        bangumiCredentials: (any CredentialStore)? = nil,
         networkAccess: @escaping MetadataNetworkAccess
     ) {
         self.jobs = jobs
         self.session = session
         self.networkAccess = networkAccess
         self.preferences = preferences
+        self.bangumiCredentials = bangumiCredentials
     }
 
     /// Metadata operations are addressed by library entry, so the bridge reads
@@ -57,6 +63,13 @@ public final class LibraryMetadataService {
         params: [String: JSONValue],
         workspace: ApplicationWorkspace
     ) async throws -> JSONValue {
+        if Self.bangumiTokenMethods.contains(method) {
+            return try await bangumiToken(method, params: params)
+        }
+        if Self.bangumiSyncMethods.contains(method) {
+            return try await bangumiSync(method, params: params, workspace: workspace)
+        }
+        bangumiAccessToken = await loadBangumiAccessToken()
         if method == "metadata.sync" {
             return try syncMetadata(params: params, workspace: workspace)
         }
@@ -132,6 +145,10 @@ public final class LibraryMetadataService {
             }
             current.characters = metadata.characters
             metadata = current
+        }
+        if MetadataDisplayLanguage.multilingualSources.contains(metadata.source),
+           metadata.displayLanguage == nil {
+            metadata.displayLanguage = language.code
         }
         var record = try await store.loadRecord(for: entry.metadataIdentity) ?? defaultRecord(language: language)
         record.bindings[metadata.source.rawValue] = metadata.sourceID
@@ -271,7 +288,8 @@ public final class LibraryMetadataService {
             source: source,
             session: session,
             networkAccess: networkAccess,
-            displayLanguage: language
+            displayLanguage: language,
+            bangumiAccessToken: source == .bangumi ? bangumiAccessToken : nil
         )
     }
 

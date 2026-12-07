@@ -90,6 +90,20 @@ public extension GameActivity {
         self.rating = rating
     }
 
+    mutating func setPlayStatus(_ status: GamePlayStatus?, at date: Date = Date()) {
+        self.playStatus = status
+        self.playStatusUpdatedAt = status == nil ? nil : date
+        if var sync = self.bangumiSync {
+            sync.conflict = false
+            sync.pendingPush = status != nil && sync.syncedStatus != status
+            if status == nil {
+                sync.lastErrorCode = nil
+                sync.lastErrorMessage = nil
+            }
+            self.bangumiSync = sync
+        }
+    }
+
     @discardableResult
     mutating func record(_ seconds: TimeInterval, at date: Date) -> Bool {
         guard seconds.isFinite, seconds >= 0 else { return false }

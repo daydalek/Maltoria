@@ -831,6 +831,8 @@ pub(crate) struct EntryDto {
     pub(crate) last_executable: Option<String>,
     #[serde(default)]
     pub(crate) metadata: Option<MetadataDto>,
+    #[serde(default, rename = "bangumiSubjectID")]
+    pub(crate) bangumi_subject_id: Option<String>,
     #[serde(default)]
     pub(crate) character_images: std::collections::BTreeMap<String, String>,
     #[serde(default)]
@@ -907,6 +909,64 @@ pub(crate) struct MetadataProvenanceDto {
     pub(crate) manual: bool,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BangumiSyncDto {
+    #[serde(default, rename = "subjectID")]
+    pub(crate) subject_id: Option<String>,
+    #[serde(default)]
+    pub(crate) synced_status: Option<String>,
+    #[serde(default)]
+    pub(crate) remote_status: Option<String>,
+    #[serde(default)]
+    pub(crate) synced_rating: Option<i64>,
+    #[serde(default)]
+    pub(crate) remote_rating: Option<i64>,
+    #[serde(default)]
+    pub(crate) synced_comment: Option<String>,
+    #[serde(default)]
+    pub(crate) remote_comment: Option<String>,
+    #[serde(default)]
+    pub(crate) remote_updated_at: Option<String>,
+    #[serde(default)]
+    pub(crate) last_synced_at: Option<f64>,
+    #[serde(default)]
+    pub(crate) pending_push: bool,
+    #[serde(default)]
+    pub(crate) conflict: bool,
+    #[serde(default)]
+    pub(crate) last_error_code: Option<String>,
+    #[serde(default)]
+    pub(crate) last_error_message: Option<String>,
+}
+
+impl BangumiSyncDto {
+    pub(crate) fn into_info(self) -> crate::model::BangumiSyncInfo {
+        let clamp_rating = |raw: Option<i64>| {
+            raw.and_then(|v| u8::try_from(v).ok())
+                .filter(|v| (1..=10).contains(v))
+        };
+        crate::model::BangumiSyncInfo {
+            subject_id: non_empty(self.subject_id),
+            synced_status: self.synced_status.as_deref().and_then(crate::model::PlayStatus::from_wire),
+            remote_status: self.remote_status.as_deref().and_then(crate::model::PlayStatus::from_wire),
+            synced_rating: clamp_rating(self.synced_rating),
+            remote_rating: clamp_rating(self.remote_rating),
+            synced_comment: non_empty(self.synced_comment),
+            remote_comment: non_empty(self.remote_comment),
+            remote_updated_at: non_empty(self.remote_updated_at),
+            last_synced_at: self
+                .last_synced_at
+                .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+                .map(|seconds| seconds as u64),
+            pending_push: self.pending_push,
+            conflict: self.conflict,
+            last_error_code: non_empty(self.last_error_code),
+            last_error_message: non_empty(self.last_error_message),
+        }
+    }
+}
+
 /// `GameActivity`; dates arrive as Unix seconds (`dateEncodingStrategy`).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -922,6 +982,10 @@ pub(crate) struct ActivityDto {
     /// Confirmed session completion; the Swift library sorts `recent` by it.
     #[serde(default)]
     pub(crate) last_session_ended_at: Option<f64>,
+    #[serde(default)]
+    pub(crate) play_status: Option<String>,
+    #[serde(default)]
+    pub(crate) bangumi_sync: Option<BangumiSyncDto>,
 }
 
 impl ActivityDto {
@@ -930,6 +994,16 @@ impl ActivityDto {
         self.rating
             .and_then(|rating| u8::try_from(rating).ok())
             .filter(|rating| *rating <= 10)
+    }
+
+    pub(crate) fn play_status(&self) -> Option<crate::model::PlayStatus> {
+        self.play_status
+            .as_deref()
+            .and_then(crate::model::PlayStatus::from_wire)
+    }
+
+    pub(crate) fn bangumi_sync(&self) -> Option<crate::model::BangumiSyncInfo> {
+        self.bangumi_sync.clone().map(BangumiSyncDto::into_info)
     }
 
     pub(crate) fn play_time(&self) -> Option<u64> {
@@ -1028,6 +1102,9 @@ impl EntryDto {
             bottle,
             hidden: self.hidden,
             rating: self.activity.rating(),
+            play_status: self.activity.play_status(),
+            bangumi_subject_id: non_empty(self.bangumi_subject_id),
+            bangumi_sync: self.activity.bangumi_sync(),
             play_time: self.activity.play_time(),
             daily_play_time: self.activity.daily_play_time.clone(),
             last_played: self.activity.last_played(),
@@ -1503,6 +1580,7 @@ mod tests {
             launch_executables: Vec::new(),
             last_executable: None,
             metadata: None,
+            bangumi_subject_id: None,
             character_images: Default::default(),
             activity: ActivityDto::default(),
             cover: Some(cover.into()),
@@ -2007,6 +2085,40 @@ pub(crate) struct WineEngineListDto {
     pub(crate) load_error: Option<String>,
 }
 
+/// One user-registered native engine record from `native.engines.list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NativeEngineDto {
+    #[serde(default)]
+    pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) path: String,
+    #[serde(default)]
+    pub(crate) resolved_executable: Option<String>,
+    #[serde(default)]
+    pub(crate) arguments_template: String,
+    #[serde(default)]
+    pub(crate) working_directory_mode: String,
+    #[serde(default)]
+    pub(crate) available: bool,
+    #[serde(default)]
+    pub(crate) quarantined: bool,
+    #[serde(default)]
+    pub(crate) error: Option<String>,
+}
+
+/// `native.engines.list` reply.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NativeEngineListDto {
+    #[serde(default)]
+    pub(crate) engines: Vec<NativeEngineDto>,
+    #[serde(default)]
+    pub(crate) load_error: Option<String>,
+}
+
 /// One field or one choice inside `fieldPolicy`: whether the engine blocks
 /// the setting and why. `state`/`can_override` tell the UI whether an
 /// explicit confirmation can still enable it.
@@ -2062,4 +2174,37 @@ pub(crate) struct WineEngineSelectionDto {
     pub(crate) features: Vec<WineEngineFeatureDto>,
     #[serde(default)]
     pub(crate) field_policy: BTreeMap<String, EngineFieldPolicyDto>,
+}
+
+#[cfg(test)]
+mod native_engine_dto_tests {
+    use super::*;
+
+    #[test]
+    fn native_engine_list_deserializes_camel_case() {
+        let json = serde_json::json!({
+            "engines": [
+                {
+                    "id": "eng-1",
+                    "name": "Sample Runtime",
+                    "path": "/Applications/SampleRuntime.app",
+                    "resolvedExecutable": "/Applications/SampleRuntime.app/Contents/MacOS/SampleRuntime",
+                    "argumentsTemplate": "--project-dir {game_dir}",
+                    "workingDirectoryMode": "gameDir",
+                    "available": true,
+                    "quarantined": false
+                }
+            ],
+            "loadError": null
+        });
+        let list: NativeEngineListDto = serde_json::from_value(json).unwrap();
+        assert_eq!(list.engines.len(), 1);
+        let engine = &list.engines[0];
+        assert_eq!(engine.id, "eng-1");
+        assert_eq!(engine.name, "Sample Runtime");
+        assert_eq!(engine.arguments_template, "--project-dir {game_dir}");
+        assert_eq!(engine.working_directory_mode, "gameDir");
+        assert!(engine.available);
+        assert!(!engine.quarantined);
+    }
 }

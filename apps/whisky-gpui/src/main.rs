@@ -10,6 +10,7 @@ use gpui_kit::{prelude::*, *};
 
 mod app_update;
 mod artwork;
+mod bangumi_token;
 mod bridge;
 mod capture;
 mod config;
@@ -129,7 +130,7 @@ impl Render for WhiskyApp {
             if self.translation_page.active {
                 self.translation_settings(window, cx)
             } else {
-                self.application_settings(cx)
+                self.application_settings(window, cx)
             }
         } else if self.preview.page == PreviewPage::Statistics {
             self.statistics_page(width, cx)
@@ -220,6 +221,7 @@ impl Render for WhiskyApp {
                     || this.launch_chooser.is_some()
                     || this.clipboard_prompt.is_some()
                     || this.legacy_fullscreen_prompt.is_some()
+                    || this.native_d3dx9_prompt.is_some()
                     || this.import_bottles.is_some()
                 {
                     return;
@@ -301,6 +303,8 @@ impl Render for WhiskyApp {
                     this.dismiss_bottle_dialog(cx);
                 } else if this.legacy_fullscreen_prompt.is_some() {
                     this.dismiss_legacy_fullscreen(cx);
+                } else if this.native_d3dx9_prompt.is_some() {
+                    this.dismiss_native_d3dx9(cx);
                 } else if this.clipboard_prompt.is_some() {
                     this.dismiss_clipboard(cx);
                 } else if this.launch_chooser.is_some() {
@@ -334,6 +338,11 @@ impl Render for WhiskyApp {
                     this.translation_page.close_wizard(Some(window), Some(cx));
                 } else if this.settings {
                     this.close_settings(Some(window), cx);
+                } else if this.clear_focused_library_search(window, cx) {
+                    // The query is gone and the caret stays, so a second Escape
+                    // takes the empty-field path and leaves the search.
+                    cx.notify();
+                    return;
                 }
                 this.focus_handle.focus(window, cx);
                 cx.notify();
@@ -401,6 +410,9 @@ impl Render for WhiskyApp {
         }
         if self.legacy_fullscreen_prompt.is_some() {
             root = root.child(self.legacy_fullscreen_dialog(ww, wh, cx));
+        }
+        if self.native_d3dx9_prompt.is_some() {
+            root = root.child(self.native_d3dx9_dialog(ww, wh, cx));
         }
         if self.bottle_dialog.is_some() {
             root = root.child(self.bottle_dialog_view(ww, wh, window, cx));

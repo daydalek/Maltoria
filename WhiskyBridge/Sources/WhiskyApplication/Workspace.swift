@@ -189,6 +189,8 @@ public struct EntryRecord: Codable, Sendable {
     public let launchExecutables: [String]
     public let lastExecutable: String?
     public let metadata: GameMetadata?
+    /// Bound Bangumi subject ID from metadata record bindings (even when another source is active).
+    public let bangumiSubjectID: String?
     /// Cached portraits, keyed by provider character ID. Remote URLs stay in metadata.
     public let characterImages: [String: String]?
     public let activity: GameActivity
@@ -253,6 +255,7 @@ public struct EntryRecord: Codable, Sendable {
             lastExecutable = resolvedLast?.path
         }
         metadata = presentation.metadata
+        bangumiSubjectID = presentation.bangumiSubjectID
         let store = GameMetadataStore(directory: entry.metadataDirectory, networkAccess: {})
         characterImages = Dictionary(
             (metadata?.characters ?? []).compactMap { character in
@@ -362,18 +365,33 @@ public final class ApplicationWorkspace: Sendable {
         return entry
     }
 
-    public func setRating(_ rating: Int?, entry: LibraryEntry) throws -> GameActivity {
+    public func mutateActivity(
+        for entry: LibraryEntry,
+        _ transform: (inout GameActivity) throws -> Void
+    ) throws -> GameActivity {
         let url = LibraryStorageLayout.activity(for: entry)
         return try HostFileLock().withExclusiveLock(at: url.deletingPathExtension().appendingPathExtension("lock")) {
             var activity = FileManager.default.fileExists(atPath: url.path)
                 ? try JSONDecoder().decode(GameActivity.self, from: Self.read(url)) : GameActivity()
-            try activity.setRating(rating)
+            try transform(&activity)
             try FileManager.default.createDirectory(
                 at: url.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
             try JSONEncoder().encode(activity).write(to: url, options: .atomic)
             return activity
+        }
+    }
+
+    public func setRating(_ rating: Int?, entry: LibraryEntry) throws -> GameActivity {
+        try mutateActivity(for: entry) { activity in
+            try activity.setRating(rating)
+        }
+    }
+
+    public func setPlayStatus(_ status: GamePlayStatus?, entry: LibraryEntry) throws -> GameActivity {
+        try mutateActivity(for: entry) { activity in
+            activity.setPlayStatus(status)
         }
     }
 

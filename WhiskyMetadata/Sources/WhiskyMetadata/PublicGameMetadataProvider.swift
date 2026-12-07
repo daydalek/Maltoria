@@ -31,18 +31,23 @@ public struct PublicGameMetadataProvider: GameMetadataProvider {
     private let ymgalClient: YMGalClient
     let gatekeeper: SourceGatekeeper
     let transportGate: SourceGatekeeper
+    /// Personal Bangumi access token. Empty means the public, unauthenticated API.
+    let bangumiAccessToken: String?
 
     public init(
         source: GameMetadataSource,
         session: URLSession = .shared,
         networkAccess: @escaping MetadataNetworkAccess,
         transportMinimumInterval: TimeInterval? = nil,
-        displayLanguage: MetadataDisplayLanguage = .simplifiedChinese
+        displayLanguage: MetadataDisplayLanguage = .simplifiedChinese,
+        bangumiAccessToken: String? = nil
     ) {
         self.source = source
         self.networkAccess = networkAccess
         self.session = session
         self.displayLanguage = displayLanguage
+        let trimmed = bangumiAccessToken?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.bangumiAccessToken = (trimmed?.isEmpty == false) ? trimmed : nil
         let isShared = session === URLSession.shared
         self.ymgalClient = isShared ? .shared : YMGalClient(session: session, minInterval: 0)
         self.gatekeeper = isShared ? SourceGatekeeper.shared(for: source) : SourceGatekeeper(minInterval: 0)
@@ -53,6 +58,18 @@ public struct PublicGameMetadataProvider: GameMetadataProvider {
         }
     }
 
+    /// Distinguishes anonymous Bangumi results from a signed-in catalog without
+    /// putting the token itself into the cache key.
+    func bangumiAuthMark() -> String {
+        guard let bangumiAccessToken else { return "anon" }
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in bangumiAccessToken.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1_099_511_628_211
+        }
+        return String(hash, radix: 16)
+    }
+
     /// Language-sensitive sources must not reuse a Simplified Chinese payload
     /// after the app language changes. Bangumi and 月幕 ignore the locale.
     func searchCacheKey(for query: String) -> String {
@@ -60,7 +77,9 @@ public struct PublicGameMetadataProvider: GameMetadataProvider {
         switch source {
         case .vndb, .steam, .nextmoe:
             return "\(displayLanguage.code)\u{1f}\(base)"
-        case .bangumi, .ymgal, .hikarinagi:
+        case .bangumi:
+            return "\(bangumiAuthMark())\u{1f}\(base)"
+        case .ymgal, .hikarinagi:
             return base
         }
     }
@@ -131,6 +150,7 @@ public struct PublicGameMetadataProvider: GameMetadataProvider {
             game.summary = data.shortDescription ?? ""
             game.developer = data.developers?.joined(separator: ", ") ?? ""
             game.releaseDate = data.releaseDate?.date ?? ""
+            game.displayLanguage = displayLanguage.code
             game.fetchedAt = Date()
             return game
         }
@@ -161,7 +181,7 @@ public struct PublicGameMetadataProvider: GameMetadataProvider {
         else {
             throw URLError(.badURL)
         }
-        return try await gatekeeper.details("\(sourceID):characters=\(includeCharacters)") {
+        return try await gatekeeper.details("\(sourceID):characters=\(includeCharacters):\(bangumiAuthMark())") {
             let subject = try await request(url, as: BangumiSubject.self)
             var game = GameMetadata(
                 source: .bangumi, sourceID: String(subject.id),

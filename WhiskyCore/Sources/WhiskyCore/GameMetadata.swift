@@ -86,6 +86,7 @@ public struct GameMetadata: Codable, Hashable, Sendable, Identifiable {
     /// Optional fields keep snapshots written by older app versions readable.
     public var alternateTitles: [String]?
     public var titleLanguage: String?
+    public var displayLanguage: String?
     public var series: String?
     public var sortTitle: String?
     public var notes: String?
@@ -111,6 +112,7 @@ public struct GameMetadata: Codable, Hashable, Sendable, Identifiable {
         fetchedAt: Date = Date(),
         alternateTitles: [String]? = nil,
         titleLanguage: String? = nil,
+        displayLanguage: String? = nil,
         series: String? = nil,
         sortTitle: String? = nil,
         notes: String? = nil,
@@ -129,6 +131,7 @@ public struct GameMetadata: Codable, Hashable, Sendable, Identifiable {
         self.fetchedAt = fetchedAt
         self.alternateTitles = alternateTitles
         self.titleLanguage = titleLanguage
+        self.displayLanguage = displayLanguage
         self.series = series
         self.sortTitle = sortTitle
         self.notes = notes

@@ -109,17 +109,20 @@ public enum LibraryStorageLayout {
 
 public struct LibraryPresentation: Sendable {
     public let metadata: GameMetadata?
+    public let bangumiSubjectID: String?
     public let activity: GameActivity
     public let coverURL: URL?
     public let coverAspectRatio: Double?
 
     public init(
         metadata: GameMetadata? = nil,
+        bangumiSubjectID: String? = nil,
         activity: GameActivity = GameActivity(),
         coverURL: URL? = nil,
         coverAspectRatio: Double? = nil
     ) {
         self.metadata = metadata
+        self.bangumiSubjectID = bangumiSubjectID
         self.activity = activity
         self.coverURL = coverURL
         self.coverAspectRatio = coverAspectRatio
@@ -129,12 +132,26 @@ public struct LibraryPresentation: Sendable {
     public static func load(for entry: LibraryEntry) throws -> LibraryPresentation {
         let metadataURL = LibraryStorageLayout.metadata(for: entry)
         let metadata: GameMetadata?
+        let bangumiSubjectID: String?
         if FileManager.default.fileExists(atPath: metadataURL.path) {
             let size = try metadataURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
             guard size <= 16 * 1_024 * 1_024 else { throw CocoaError(.fileReadTooLarge) }
-            metadata = try GameMetadataRecord.decode(Data(contentsOf: metadataURL)).resolved().metadata
+            let record = try GameMetadataRecord.decode(Data(contentsOf: metadataURL))
+            let resolved = record.resolved().metadata
+            metadata = resolved
+            let bound = record.bindings[GameMetadataSource.bangumi.rawValue]?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if let bound, !bound.isEmpty {
+                bangumiSubjectID = bound
+            } else if resolved?.source == .bangumi {
+                let id = resolved?.sourceID.trimmingCharacters(in: .whitespacesAndNewlines)
+                bangumiSubjectID = (id?.isEmpty == false) ? id : nil
+            } else {
+                bangumiSubjectID = nil
+            }
         } else {
             metadata = nil
+            bangumiSubjectID = nil
         }
         let activity: GameActivity = try read(LibraryStorageLayout.activity(for: entry)) ?? GameActivity()
         let settings: CoverSelection? = try read(
@@ -162,7 +179,13 @@ public struct LibraryPresentation: Sendable {
                 aspect = Double(dimensions.width) / Double(dimensions.height)
             }
         }
-        return LibraryPresentation(metadata: metadata, activity: activity, coverURL: selected, coverAspectRatio: aspect)
+        return LibraryPresentation(
+            metadata: metadata,
+            bangumiSubjectID: bangumiSubjectID,
+            activity: activity,
+            coverURL: selected,
+            coverAspectRatio: aspect
+        )
     }
 
     private struct CoverSelection: Decodable {

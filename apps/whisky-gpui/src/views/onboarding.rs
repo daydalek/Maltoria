@@ -336,6 +336,12 @@ impl WhiskyApp {
                     })
                     .typ_leading(theme::TypeRole::LabelLarge),
                 );
+            if state.welcome {
+                content = content.child(
+                    muted(strings.onboarding.bangumi_token_note)
+                        .typ_leading(theme::TypeRole::LabelLarge),
+                );
+            }
         }
         if let Some(error) = &state.error {
             content = content.child(muted(crate::i18n::s().onboarding.dialog_save_failed(error)));

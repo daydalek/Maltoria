@@ -31,19 +31,27 @@ public actor SecretServiceCredentialStore: CredentialStore {
     typealias Runner = @Sendable ([String], Data?) throws -> SecretToolResult
     private let run: Runner
     private let service: String
+    private let label: String
     private let executableAvailable: @Sendable () -> Bool
 
     public init(
         service: String = "com.daydalek.Maltoria.translation",
+        label: String = "Maltoria translation credential",
         executableURL: URL = URL(fileURLWithPath: "/usr/bin/secret-tool")
     ) {
         self.service = service
+        self.label = label
         self.run = { try Self.execute($0, $1, executableURL: executableURL) }
         self.executableAvailable = { FileManager.default.isExecutableFile(atPath: executableURL.path) }
     }
 
-    init(service: String = "com.daydalek.Maltoria.translation", runner: @escaping Runner) {
+    init(
+        service: String = "com.daydalek.Maltoria.translation",
+        label: String = "Maltoria translation credential",
+        runner: @escaping Runner
+    ) {
         self.service = service
+        self.label = label
         self.run = runner
         self.executableAvailable = { true }
     }
@@ -59,7 +67,7 @@ public actor SecretServiceCredentialStore: CredentialStore {
             throw TranslationError.credentialUnavailable
         }
         let result = try invoke(
-            ["store", "--label=Maltoria translation credential"] + attributes(reference),
+            ["store", "--label=\(label)"] + attributes(reference),
             Data(secret.utf8)
         )
         guard result.status == 0 else { throw TranslationError.credentialOperationFailed(Int(result.status)) }

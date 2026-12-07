@@ -81,7 +81,43 @@ public enum ProgramSettingsService {
         payload["displayModeChangeFailed"] = .bool(
             (try? displayModeChangeFailed(executable: executable, containerURL: container)) ?? false
         )
+        let metadata = (try? load(container.appendingPathComponent("Metadata.plist"))) ?? [:]
+        let nativeD3dx9Dlls = NativeD3DX9Detector.detect(
+            executable: executable,
+            containerURL: container,
+            programRaw: raw,
+            containerMetadata: metadata
+        )
+        payload["nativeEngineID"] = (raw["nativeEngineID"] as? String)
+            .flatMap { $0.isEmpty ? nil : .string($0) } ?? .null
+        payload["nativeD3dx9Dismissed"] = .bool(raw["nativeD3dx9Dismissed"] as? Bool ?? false)
+        payload["nativeD3dx9Dlls"] = .array(nativeD3dx9Dlls.map(JSONValue.string))
         return .object(payload)
+    }
+
+    public struct NativeLaunchSettings: Sendable {
+        public let nativeEngineID: String?
+        public let arguments: String
+        public let environment: [String: String]
+    }
+
+    public nonisolated static func nativeLaunchSettings(
+        executable: URL,
+        containerURL: URL
+    ) -> NativeLaunchSettings {
+        let locations = ProgramStorageLayout.locations(for: executable, containerURL: containerURL)
+        let source = FileManager.default.fileExists(atPath: locations.identity.path)
+            ? locations.identity : locations.legacy
+        guard let raw = try? load(source) else {
+            return NativeLaunchSettings(nativeEngineID: nil, arguments: "", environment: [:])
+        }
+        let engineID = (raw["nativeEngineID"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return NativeLaunchSettings(
+            nativeEngineID: (engineID?.isEmpty == false) ? engineID : nil,
+            arguments: raw["arguments"] as? String ?? "",
+            environment: raw["environment"] as? [String: String] ?? [:]
+        )
     }
 
     nonisolated static func load(_ source: URL) throws -> [String: Any] {

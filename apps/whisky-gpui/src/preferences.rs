@@ -114,6 +114,14 @@ pub(crate) const BACKDROP_FILL: &str = "libraryBackdropFill";
 /// Backdrop blur level: 0 draws the sharp image, `artwork::BLUR_LEVELS - 1`
 /// the heaviest. GPUI-only like `libraryCoverWidth`.
 pub(crate) const BACKDROP_BLUR: &str = "libraryBackdropBlur";
+/// Automatically push play-status edits to Bangumi when a token is saved.
+pub(crate) const BANGUMI_AUTO_SYNC_STATUS: &str = "bangumiAutoSyncStatus";
+/// Include 1-10 ratings in bidirectional Bangumi collection sync.
+pub(crate) const BANGUMI_SYNC_RATING: &str = "bangumiSyncRating";
+/// Include personal notes <-> Bangumi short review comments in bidirectional sync.
+pub(crate) const BANGUMI_SYNC_COMMENT: &str = "bangumiSyncComment";
+/// Automatically mark unset/wish games as playing when launched.
+pub(crate) const BANGUMI_AUTO_PLAYING_ON_LAUNCH: &str = "bangumiAutoPlayingOnLaunch";
 
 /// SwiftUI defaults, used before the bridge answers and for keys the bridge
 /// does not expose.
@@ -149,6 +157,10 @@ pub(crate) const DEFAULT_CHECK_APP_UPDATES: bool = false;
 pub(crate) const DEFAULT_BACKDROP_FILL: bool = true;
 /// Mid-range: text stays legible while the art still reads as art.
 pub(crate) const DEFAULT_BACKDROP_BLUR: u8 = 2;
+pub(crate) const DEFAULT_BANGUMI_AUTO_SYNC_STATUS: bool = true;
+pub(crate) const DEFAULT_BANGUMI_SYNC_RATING: bool = true;
+pub(crate) const DEFAULT_BANGUMI_SYNC_COMMENT: bool = false;
+pub(crate) const DEFAULT_BANGUMI_AUTO_PLAYING_ON_LAUNCH: bool = false;
 
 /// Index of a `LibraryDisplayMode` raw value; unknown values keep the default.
 pub(crate) fn mode_index(raw: &str) -> Option<usize> {

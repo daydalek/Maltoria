@@ -34,7 +34,9 @@ public final class PreferencesService {
         "checkWhiskyWineUpdates": true, "checkMaltoriaAppUpdates": false, "libraryRefreshAfterExit": true,
         "libraryDetailBlurredBackground": true, "librarySingleLineTitles": false,
         "libraryCenterWideCoverText": false, "libraryMixedCoverLayout": true, "libraryBlurredCoverFill": true,
-        "libraryMetadataScrapeCharacters": true, "libraryBackdropFill": true
+        "libraryMetadataScrapeCharacters": true, "libraryBackdropFill": true,
+        "bangumiAutoSyncStatus": true, "bangumiSyncRating": true, "bangumiSyncComment": false,
+        "bangumiAutoPlayingOnLaunch": false
     ]
     /// String-backed preferences. Values mirror the Swift enums (`LibraryDisplayMode`,
     /// `LibrarySort`, `LibraryDetailLayoutStyle`) and `TerminalApp` raw values.

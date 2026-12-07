@@ -107,7 +107,16 @@ private struct Page<T: Decodable & Sendable>: Decodable, Sendable {
 
 private struct Work: Decodable, Sendable {
     struct Text: Decodable, Sendable { let value: String }
-    struct Image: Decodable, Sendable { let url: URL }
+    struct Image: Decodable, Sendable {
+        let url: URL?
+
+        private enum CodingKeys: String, CodingKey { case url }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            url = decodeLossyURL(container, forKey: .url)
+        }
+    }
     struct Intro: Decodable, Sendable { let lang: String
         let value: String
     }
@@ -138,6 +147,7 @@ private struct Work: Decodable, Sendable {
                 .joined(separator: ", "),
             releaseDate: releaseDate ?? "", coverURL: cover?.url,
             alternateTitles: (titles ?? []).map(\.title) + localized.values.map(\.value),
+            displayLanguage: language.code,
             characters: characters?.map { $0.metadata(language: language) }
         )
     }

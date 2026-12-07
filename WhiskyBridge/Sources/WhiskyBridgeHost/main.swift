@@ -131,9 +131,13 @@ struct BridgeHost {
         )
         #endif
         let jobs = BridgeJobStore()
+        let nativeEngines = NativeEngineStore(registryURL: workspace.registry)
         #if os(macOS)
         let native = MacOSApplicationServices(
-            wineEnabled: arguments.contains("--enable-wine"), preferencesDomain: preferencesDomain, jobs: jobs
+            wineEnabled: arguments.contains("--enable-wine"),
+            preferencesDomain: preferencesDomain,
+            jobs: jobs,
+            nativeEngineStore: nativeEngines
         )
         // Runtime reads stay available without --enable-wine; the native service
         // keeps gating Wine host effects.
@@ -142,7 +146,9 @@ struct BridgeHost {
             native: native,
             runtime: native.runtimeService,
             processes: native.processService,
-            preferences: preferences, jobs: jobs
+            preferences: preferences,
+            jobs: jobs,
+            nativeEngines: nativeEngines
         )
         #elseif os(Linux)
         let environment = ProcessInfo.processInfo.environment
@@ -157,7 +163,22 @@ struct BridgeHost {
         let wineRuntimeURL = wineSetup?.runtimeURL
         let engineStore = wineSetup.map { LinuxWineEngineStore(setup: $0) }
         let wineDriver = engineStore.map { LinuxWineRuntimeDriver(engineStore: $0) }
-        let wineRuntimeService = wineDriver.map { RuntimeService(driver: $0) }
+        let logsDir = HostPaths.logs()
+        let compositeDriver = wineDriver.map {
+            CompositeRuntimeDriver(
+                wineDriver: $0,
+                nativeEngines: nativeEngines,
+                logsDirectory: logsDir
+            )
+        }
+        let wineRuntimeService = compositeDriver.map { driver in
+            RuntimeService(
+                driver: driver,
+                nativeBackendResolver: { entry, executable in
+                    driver.nativeBackendName(for: entry, executableURL: executable)
+                }
+            )
+        }
         let wineProcessService = ProcessService(
             host: engineStore.map { LinuxWineProcessHost(engineStore: $0) }
         )
@@ -176,10 +197,16 @@ struct BridgeHost {
             runtime: wineRuntimeService,
             processes: wineProcessService,
             preferences: preferences,
-            jobs: jobs
+            jobs: jobs,
+            nativeEngines: nativeEngines
         )
         #else
-        return ApplicationService(workspace: workspace, preferences: preferences, jobs: jobs)
+        return ApplicationService(
+            workspace: workspace,
+            preferences: preferences,
+            jobs: jobs,
+            nativeEngines: nativeEngines
+        )
         #endif
     }
 

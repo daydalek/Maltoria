@@ -36,7 +36,7 @@ use super::{
         PathReplyDto, PreferencesSchemaDto, ProcessDto, ProgramDto, RUNTIME_METHODS,
         RUNTIME_SESSION_METHODS, RuntimeEntryDto, RuntimeEventBatchDto, RuntimeEventPayloadDto,
         RuntimeSnapshotDto, ScanResultDto, SetupStatusDto, SystemInfoDto, TagDeleteReplyDto,
-        TagRenameReplyDto, WineEngineListDto, WineEngineSelectionDto,
+        NativeEngineListDto, TagRenameReplyDto, WineEngineListDto, WineEngineSelectionDto,
     },
 };
 use crate::config::{self, ConfigField};
@@ -65,6 +65,11 @@ fn translation_call_timeout(method: &str) -> Duration {
         "translation.capture.start"
         | "translation.capture.attach"
         | "translation.capture.autoAttach" => CAPTURE_OPERATION_TIMEOUT,
+        "metadata.bangumiToken.verify"
+        | "metadata.bangumiSync.pullEntry"
+        | "metadata.bangumiSync.pushEntry"
+        | "metadata.bangumiSync.resolveConflict" => Duration::from_secs(20),
+        "metadata.bangumiSync.syncAll" => Duration::from_secs(120),
         _ => CALL_TIMEOUT,
     }
 }
@@ -75,6 +80,7 @@ const PARK: Duration = Duration::from_secs(3_600);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EntryMutation {
     Rating,
+    PlayStatus,
     Hidden,
     Tags,
     LaunchOptions,
@@ -432,6 +438,17 @@ pub(crate) enum BridgeEvent {
         /// relaunch it directly after enabling the override.
         entry_id: String,
     },
+    /// A 32-bit executable on Apple Silicon imports a Microsoft-native
+    /// `d3dx9_XX.dll` without a Wine builtin override, which triggers slow
+    /// Rosetta 2 x87 floating-point emulation.
+    NativeD3dx9Prompt {
+        container: String,
+        executable: String,
+        program_name: String,
+        entry_id: String,
+        dlls: Vec<String>,
+        existing_overrides: Vec<crate::program_settings::DllOverrideDto>,
+    },
     /// The helper stopped before launching and needs a clipboard decision.
     ClipboardPrompt(ClipboardPrompt),
     /// Something the runtime refused. Shown on the existing error surface; a
@@ -478,6 +495,12 @@ pub(crate) enum BridgeEvent {
     },
     /// The activity record `entry.rating` returned, not an echo of the request.
     EntryRating {
+        container: String,
+        entry_id: String,
+        activity: ActivityDto,
+    },
+    /// The activity record `entry.playStatus` returned.
+    EntryPlayStatus {
         container: String,
         entry_id: String,
         activity: ActivityDto,
@@ -550,6 +573,14 @@ pub(crate) enum BridgeEvent {
     },
     /// An engine registration or removal the helper refused.
     WineEngineOpFailed {
+        reason: String,
+    },
+    /// `native.engines.list`/`register`/`update`/`remove` result.
+    NativeEngines {
+        list: NativeEngineListDto,
+    },
+    /// A native engine management call refused by the helper.
+    NativeEngineOpFailed {
         reason: String,
     },
     /// `wine.engines.selection`/`select`/`setFeatureOverride` reply for one
@@ -796,6 +827,11 @@ enum Command {
         entry_id: String,
         rating: Option<i64>,
     },
+    SetPlayStatus {
+        container: String,
+        entry_id: String,
+        status: Option<String>,
+    },
     SetHidden {
         container: String,
         entry_id: String,
@@ -902,6 +938,26 @@ enum Command {
     },
     /// `wine.engines.remove` — drop a registration (files stay on disk).
     RemoveWineEngine {
+        id: String,
+    },
+    /// `native.engines.list` — user-registered native runtime executables.
+    LoadNativeEngines,
+    /// `native.engines.register` — register a local native executable or bundle.
+    RegisterNativeEngine {
+        path: String,
+        name: Option<String>,
+        arguments_template: Option<String>,
+        working_directory_mode: Option<String>,
+    },
+    /// `native.engines.update` — edit a registered native engine's settings.
+    UpdateNativeEngine {
+        id: String,
+        name: Option<String>,
+        arguments_template: Option<String>,
+        working_directory_mode: Option<String>,
+    },
+    /// `native.engines.remove` — drop a native engine registration (files stay on disk).
+    RemoveNativeEngine {
         id: String,
     },
     /// `wine.engines.selection` — engine binding + effective feature policy.
@@ -1269,6 +1325,15 @@ impl BridgeSupervisor {
         });
     }
 
+    /// `entry.playStatus` with `null` clearing the local play status.
+    pub(crate) fn set_play_status(&self, container: &str, entry_id: &str, status: Option<&str>) {
+        let _ = self.commands.send(Command::SetPlayStatus {
+            container: container.to_owned(),
+            entry_id: entry_id.to_owned(),
+            status: status.map(str::to_owned),
+        });
+    }
+
     /// `entry.hidden`; the reply carries the record the UI stores.
     pub(crate) fn set_hidden(&self, container: &str, entry_id: &str, hidden: bool) {
         let _ = self.commands.send(Command::SetHidden {
@@ -1526,6 +1591,48 @@ impl BridgeSupervisor {
     /// `wine.engines.remove`.
     pub(crate) fn remove_wine_engine(&self, id: &str) {
         let _ = self.commands.send(Command::RemoveWineEngine { id: id.to_owned() });
+    }
+
+    /// `native.engines.list`.
+    pub(crate) fn load_native_engines(&self) {
+        let _ = self.commands.send(Command::LoadNativeEngines);
+    }
+
+    /// `native.engines.register`.
+    pub(crate) fn register_native_engine(
+        &self,
+        path: &str,
+        name: Option<&str>,
+        arguments_template: Option<&str>,
+        working_directory_mode: Option<&str>,
+    ) {
+        let _ = self.commands.send(Command::RegisterNativeEngine {
+            path: path.to_owned(),
+            name: name.map(str::to_owned),
+            arguments_template: arguments_template.map(str::to_owned),
+            working_directory_mode: working_directory_mode.map(str::to_owned),
+        });
+    }
+
+    /// `native.engines.update`.
+    pub(crate) fn update_native_engine(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        arguments_template: Option<&str>,
+        working_directory_mode: Option<&str>,
+    ) {
+        let _ = self.commands.send(Command::UpdateNativeEngine {
+            id: id.to_owned(),
+            name: name.map(str::to_owned),
+            arguments_template: arguments_template.map(str::to_owned),
+            working_directory_mode: working_directory_mode.map(str::to_owned),
+        });
+    }
+
+    /// `native.engines.remove`.
+    pub(crate) fn remove_native_engine(&self, id: &str) {
+        let _ = self.commands.send(Command::RemoveNativeEngine { id: id.to_owned() });
     }
 
     /// `wine.engines.selection`.
@@ -2818,6 +2925,9 @@ fn run_with_spawner_and_backoff<F, B>(
                 Some(Command::TranslationCall { request, method, params }) => {
                     match client.call_with_timeout(&method, params, translation_call_timeout(&method)).map_err(classify) {
                         Ok(result) => {
+                            if method.starts_with("metadata.bangumiSync.") {
+                                cache = None;
+                            }
                             #[cfg(target_os = "linux")]
                             if let Some(session) = live.as_ref()
                                 && let Some(update) = hud_runtime_update(&method, &result, &session.container)
@@ -3016,6 +3126,51 @@ fn run_with_spawner_and_backoff<F, B>(
                             &events,
                             BridgeEvent::EntryFailed {
                                 mutation: EntryMutation::Rating,
+                                container,
+                                entry_id,
+                                reason,
+                            },
+                        ),
+                        Err(CallFailure::Session(reason)) => reconnect = Some(reason),
+                    }
+                }
+                Some(Command::SetPlayStatus {
+                    container,
+                    entry_id,
+                    status,
+                }) => {
+                    let params = json!({
+                        "container": container,
+                        "entryID": entry_id,
+                        "status": status,
+                    });
+                    match client.call("entry.playStatus", params).map_err(classify) {
+                        Ok(value) => match serde_json::from_value::<ActivityDto>(value) {
+                            Ok(activity) => {
+                                cache = None;
+                                emit_event(
+                                    &events,
+                                    BridgeEvent::EntryPlayStatus {
+                                        container,
+                                        entry_id,
+                                        activity,
+                                    },
+                                );
+                            }
+                            Err(error) => emit_event(
+                                &events,
+                                BridgeEvent::EntryFailed {
+                                    mutation: EntryMutation::PlayStatus,
+                                    container,
+                                    entry_id,
+                                    reason: format!("invalid activity payload: {error}"),
+                                },
+                            ),
+                        },
+                        Err(CallFailure::Remote(reason)) => emit_event(
+                            &events,
+                            BridgeEvent::EntryFailed {
+                                mutation: EntryMutation::PlayStatus,
                                 container,
                                 entry_id,
                                 reason,
@@ -3918,6 +4073,110 @@ fn run_with_spawner_and_backoff<F, B>(
                         fetch_setup_status(&mut client, &events);
                     }
                 }
+                Some(Command::LoadNativeEngines) => {
+                    match client.call("native.engines.list", json!({})).map_err(classify) {
+                        Ok(reply) => match serde_json::from_value::<NativeEngineListDto>(reply) {
+                            Ok(list) => emit_event(&events, BridgeEvent::NativeEngines { list }),
+                            Err(error) => emit_event(&events, BridgeEvent::NativeEngineOpFailed {
+                                reason: format!("invalid native engine list: {error}"),
+                            }),
+                        },
+                        Err(CallFailure::Remote(reason)) => {
+                            emit_event(&events, BridgeEvent::NativeEngineOpFailed { reason });
+                        }
+                        Err(CallFailure::Session(reason)) => reconnect = Some(reason),
+                    }
+                }
+                Some(Command::RegisterNativeEngine {
+                    path,
+                    name,
+                    arguments_template,
+                    working_directory_mode,
+                }) => {
+                    let mut params = json!({ "path": path });
+                    if let Some(name) = name.filter(|name| !name.is_empty()) {
+                        params["name"] = serde_json::Value::String(name);
+                    }
+                    if let Some(template) = arguments_template {
+                        params["argumentsTemplate"] = serde_json::Value::String(template);
+                    }
+                    if let Some(mode) = working_directory_mode {
+                        params["workingDirectoryMode"] = serde_json::Value::String(mode);
+                    }
+                    match client.call("native.engines.register", params).map_err(classify) {
+                        Ok(_) => match client.call("native.engines.list", json!({})).map_err(classify) {
+                            Ok(reply) => match serde_json::from_value::<NativeEngineListDto>(reply) {
+                                Ok(list) => emit_event(&events, BridgeEvent::NativeEngines { list }),
+                                Err(error) => emit_event(&events, BridgeEvent::NativeEngineOpFailed {
+                                    reason: format!("invalid native engine list: {error}"),
+                                }),
+                            },
+                            Err(CallFailure::Remote(reason)) => {
+                                emit_event(&events, BridgeEvent::NativeEngineOpFailed { reason });
+                            }
+                            Err(CallFailure::Session(reason)) => reconnect = Some(reason),
+                        },
+                        Err(CallFailure::Remote(reason)) => {
+                            emit_event(&events, BridgeEvent::NativeEngineOpFailed { reason });
+                        }
+                        Err(CallFailure::Session(reason)) => reconnect = Some(reason),
+                    }
+                }
+                Some(Command::UpdateNativeEngine {
+                    id,
+                    name,
+                    arguments_template,
+                    working_directory_mode,
+                }) => {
+                    let mut params = json!({ "id": id });
+                    if let Some(name) = name {
+                        params["name"] = serde_json::Value::String(name);
+                    }
+                    if let Some(template) = arguments_template {
+                        params["argumentsTemplate"] = serde_json::Value::String(template);
+                    }
+                    if let Some(mode) = working_directory_mode {
+                        params["workingDirectoryMode"] = serde_json::Value::String(mode);
+                    }
+                    match client.call("native.engines.update", params).map_err(classify) {
+                        Ok(_) => match client.call("native.engines.list", json!({})).map_err(classify) {
+                            Ok(reply) => match serde_json::from_value::<NativeEngineListDto>(reply) {
+                                Ok(list) => emit_event(&events, BridgeEvent::NativeEngines { list }),
+                                Err(error) => emit_event(&events, BridgeEvent::NativeEngineOpFailed {
+                                    reason: format!("invalid native engine list: {error}"),
+                                }),
+                            },
+                            Err(CallFailure::Remote(reason)) => {
+                                emit_event(&events, BridgeEvent::NativeEngineOpFailed { reason });
+                            }
+                            Err(CallFailure::Session(reason)) => reconnect = Some(reason),
+                        },
+                        Err(CallFailure::Remote(reason)) => {
+                            emit_event(&events, BridgeEvent::NativeEngineOpFailed { reason });
+                        }
+                        Err(CallFailure::Session(reason)) => reconnect = Some(reason),
+                    }
+                }
+                Some(Command::RemoveNativeEngine { id }) => {
+                    match client.call("native.engines.remove", json!({ "id": id })).map_err(classify) {
+                        Ok(_) => match client.call("native.engines.list", json!({})).map_err(classify) {
+                            Ok(reply) => match serde_json::from_value::<NativeEngineListDto>(reply) {
+                                Ok(list) => emit_event(&events, BridgeEvent::NativeEngines { list }),
+                                Err(error) => emit_event(&events, BridgeEvent::NativeEngineOpFailed {
+                                    reason: format!("invalid native engine list: {error}"),
+                                }),
+                            },
+                            Err(CallFailure::Remote(reason)) => {
+                                emit_event(&events, BridgeEvent::NativeEngineOpFailed { reason });
+                            }
+                            Err(CallFailure::Session(reason)) => reconnect = Some(reason),
+                        },
+                        Err(CallFailure::Remote(reason)) => {
+                            emit_event(&events, BridgeEvent::NativeEngineOpFailed { reason });
+                        }
+                        Err(CallFailure::Session(reason)) => reconnect = Some(reason),
+                    }
+                }
                 Some(Command::LoadEngineSelection { container }) => {
                     match client
                         .call("wine.engines.selection", json!({ "container": container }))
@@ -4145,6 +4404,22 @@ fn run_with_spawner_and_backoff<F, B>(
                                         executable,
                                         program_name: settings.program_name,
                                         entry_id,
+                                    },
+                                );
+                            } else if settings.native_d3dx9_suggested() {
+                                let existing_overrides = settings
+                                    .overrides
+                                    .and_then(|o| o.dll_overrides)
+                                    .unwrap_or_default();
+                                emit_event(
+                                    &events,
+                                    BridgeEvent::NativeD3dx9Prompt {
+                                        container,
+                                        executable,
+                                        program_name: settings.program_name,
+                                        entry_id,
+                                        dlls: settings.native_d3dx9_dlls,
+                                        existing_overrides,
                                     },
                                 );
                             }

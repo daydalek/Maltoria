@@ -96,3 +96,5 @@ Localization section of `CONTRIBUTING.md`.
 - Linux-gated files (`linux_hud.rs`, `upscale/linux.rs`, `linux_overlay.rs`)
   do not compile on macOS hosts — keep edits there mechanical and grep-verify
   referenced keys exist in `en.toml`.
+
+### ALWAYS USE RG instead of GREP (IF RIPGREP IS USABLE)

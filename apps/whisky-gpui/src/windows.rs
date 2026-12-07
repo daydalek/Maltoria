@@ -444,7 +444,7 @@ impl Render for SettingsWindow {
             let section_body = if active_section == SettingsSection::Translation {
                 app.translation_settings(window, app_cx)
             } else {
-                app.settings_section_page(active_section, app_cx)
+                app.settings_section_page(active_section, window, app_cx)
             };
 
             let right_pane = col()

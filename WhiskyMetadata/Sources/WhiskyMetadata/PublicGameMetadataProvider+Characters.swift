@@ -27,7 +27,8 @@ extension PublicGameMetadataProvider {
         try await networkAccess()
         guard candidate.source == source, source == .vndb || source == .bangumi else { return [] }
         let sourceID = candidate.sourceID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return try await gatekeeper.characters(sourceID) {
+        let cacheKey = source == .bangumi ? "\(sourceID):\(bangumiAuthMark())" : sourceID
+        return try await gatekeeper.characters(cacheKey) {
             try await fetchCharactersWithRetry {
                 switch source {
                 case .vndb: try await fetchVNDBCharacters(for: sourceID)
@@ -61,6 +62,9 @@ extension PublicGameMetadataProvider {
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.setValue("Maltoria/1.0 (game metadata)", forHTTPHeaderField: "User-Agent")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let bangumiAccessToken, url.host == "api.bgm.tv" {
+            request.setValue("Bearer \(bangumiAccessToken)", forHTTPHeaderField: "Authorization")
+        }
         if let body {
             request.httpMethod = "POST"
             request.httpBody = body
@@ -116,7 +120,7 @@ extension PublicGameMetadataProvider {
         let list = try await request(url, timeout: 45, as: [BangumiCharacterFull].self)
         return list.map { char in
             let voiceActor = char.actors?.compactMap { actor -> String? in
-                let name = actor.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let name = actor.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 return name.isEmpty ? nil : name
             }.joined(separator: ", ")
 

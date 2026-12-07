@@ -32,9 +32,16 @@ public final class MacOSApplicationServices: NativeApplicationServices {
     let jobs: BridgeJobStore
     /// Registry of external Wine engines; injectable for isolated tests.
     let engineStore: WineEngineStore
-    private lazy var driver = WineLibraryRuntimeDriver(
+    /// Registry of user-supplied native engines; injectable for isolated tests.
+    let nativeEngineStore: NativeEngineStore
+    private lazy var wineDriver = WineLibraryRuntimeDriver(
         bottleResolver: { [weak self] in self?.bottle($0) },
         driverFactory: { MonitoredSteamClientDriver(bottle: $0) }
+    )
+    private lazy var driver = CompositeRuntimeDriver(
+        wineDriver: wineDriver,
+        nativeEngines: nativeEngineStore,
+        logsDirectory: Wine.logsFolder
     )
     /// Shared with `ApplicationService` so `runtime.*` requests take the same
     /// controller path as the SwiftUI app instead of a second instance.
@@ -63,6 +70,9 @@ public final class MacOSApplicationServices: NativeApplicationServices {
             return EffectiveBackend
                 .forLaunch(of: entry, executable: executable, bottle: bottle)
                 .map { ($0.backend.displayName, $0.unavailable?.displayName) }
+        },
+        nativeBackendResolver: { [weak self] entry, executable in
+            self?.driver.nativeBackendName(for: entry, executableURL: executable)
         }
     )
 
@@ -70,7 +80,8 @@ public final class MacOSApplicationServices: NativeApplicationServices {
         wineEnabled: Bool,
         preferencesDomain: String = "com.daydalek.Maltoria",
         jobs: BridgeJobStore,
-        engineStore: WineEngineStore = .shared
+        engineStore: WineEngineStore = .shared,
+        nativeEngineStore: NativeEngineStore = NativeEngineStore(registryURL: HostPaths.registry())
     ) {
         WhiskyDataIdentity.configure("com.daydalek.Maltoria")
         self.wineEnabled = wineEnabled
@@ -78,6 +89,7 @@ public final class MacOSApplicationServices: NativeApplicationServices {
         captureHUD = MacOSCaptureHUD(subtitleOverlay: subtitleOverlay)
         self.jobs = jobs
         self.engineStore = engineStore
+        self.nativeEngineStore = nativeEngineStore
         WhiskyPreferences.configureSharedDomain(preferencesDomain)
         if wineEnabled {
             GlobalMouseReleaseHotKey.shared.installIfNeeded()

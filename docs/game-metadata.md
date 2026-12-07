@@ -45,10 +45,11 @@ Paths within the bottle are relative; explicitly chosen external paths are absol
 
 Automatic metadata matching runs only for the first successful enumeration of a
 newly added root, and can be disabled in the directory settings. Subsequent scans
-discover folders but do not implicitly query providers. **Sync game details**
-rescans configured roots and queries only missing, eligible folder metadata;
-successfully matched entries are read locally, never requested again. Initial
-pending work is persisted; upgrading existing roots does not rescrape them.
+discover folders but do not implicitly query providers. **Sync game details** rescans configured roots, queries missing eligible folder
+metadata, and refreshes existing multilingual snapshots (VNDB, Steam, NextMoe)
+only when their recorded display language differs from the active app language;
+entries already matching the current language (and Chinese-only sources) are
+read locally and not requested again. Initial pending work is persisted; upgrading existing roots does not rescrape them.
 Known packaging/version suffixes
 are removed iteratively without deleting arbitrary bracketed subtitles. During
 automatic sync, enabled direct providers are queried sequentially in priority

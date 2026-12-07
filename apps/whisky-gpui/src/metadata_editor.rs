@@ -699,6 +699,47 @@ impl WhiskyApp {
         // A save still updates the library if its editor was dismissed.
         if operation != "get" && result.is_ok() {
             self.bridge.load_entries(&container);
+            if operation == "save"
+                && self.flag("bangumi-auto-sync")
+                && self.flag("bangumi-sync-comment")
+                && self.bangumi_token.can_auto_sync()
+                && !self.offline()
+                && self.service_available("metadata.bangumiSync.pushComment")
+            {
+                let saved_notes = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|reply| reply["record"]["manualNotes"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let should_push = self
+                    .entries
+                    .iter()
+                    .find(|g| g.container == container && g.id == entry_id)
+                    .is_some_and(|g| {
+                        let bound = g.bangumi_subject_id.is_some();
+                        let collected = g.play_status.is_some()
+                            || g.bangumi_sync.as_ref().is_some_and(|s| {
+                                s.remote_status.is_some() || s.synced_status.is_some()
+                            });
+                        let synced_comment = g
+                            .bangumi_sync
+                            .as_ref()
+                            .and_then(|s| s.synced_comment.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        bound && collected && saved_notes.as_deref() != synced_comment
+                    });
+                if should_push {
+                    self.bangumi_token.push_comment(
+                        &self.bridge,
+                        &container,
+                        &entry_id,
+                        saved_notes.as_deref(),
+                    );
+                }
+            }
         }
         let allowed = self.metadata_sources();
         let Some(page) = self.game_info.as_mut().filter(|page|

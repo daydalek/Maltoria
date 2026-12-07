@@ -11,8 +11,8 @@ use serde_json::json;
 
 use crate::bridge::dto::{
     AudioResultDto, CandidateDto, EngineFieldPolicyDto, FoldersDto, GameDbMatchDto,
-    MetadataCandidate, MetadataSearchGroupDto, ProgramDto, SetupStatusDto, SystemInfoDto,
-    TroubleshootingCheckDto, WineEngineDto, WineEngineSelectionDto,
+    MetadataCandidate, MetadataSearchGroupDto, NativeEngineDto, ProgramDto, SetupStatusDto,
+    SystemInfoDto, TroubleshootingCheckDto, WineEngineDto, WineEngineSelectionDto,
 };
 use crate::bridge::{
     BottleCreateUpdate, BottleOperation, BottleOperationUpdate, BridgeEvent, BridgeStatus,
@@ -652,6 +652,10 @@ impl PreviewState {
                 ("blurred-fill", preferences::DEFAULT_BLURRED_COVER_FILL),
                 ("backdrop-fill", preferences::DEFAULT_BACKDROP_FILL),
                 ("scrape-characters", preferences::DEFAULT_SCRAPE_CHARACTERS),
+                ("bangumi-auto-sync", preferences::DEFAULT_BANGUMI_AUTO_SYNC_STATUS),
+                ("bangumi-sync-rating", preferences::DEFAULT_BANGUMI_SYNC_RATING),
+                ("bangumi-sync-comment", preferences::DEFAULT_BANGUMI_SYNC_COMMENT),
+                ("bangumi-auto-playing", preferences::DEFAULT_BANGUMI_AUTO_PLAYING_ON_LAUNCH),
                 ("shader", true),
                 ("appnap", true),
                 ("kill", preferences::DEFAULT_KILL_ON_TERMINATE),
@@ -822,6 +826,7 @@ pub(crate) struct WhiskyApp {
     /// Draft of the program whose run-settings sheet is open.
     pub(crate) program_settings: ProgramSettingsPage,
     pub(crate) translation_page: crate::translation::TranslationPage,
+    pub(crate) bangumi_token: crate::bangumi_token::BangumiTokenState,
     pub(crate) capture: crate::capture::CaptureState,
     /// The pending library-entry move, while its target picker is open.
     pub(crate) move_entry: Option<MoveEntryState>,
@@ -840,6 +845,16 @@ pub(crate) struct WhiskyApp {
     pub(crate) wine_engines: Vec<WineEngineDto>,
     /// Registry corruption or a failed management call, shown in Settings.
     pub(crate) wine_engines_error: Option<String>,
+    /// `native.engines.list` — user-registered native engine runtimes.
+    pub(crate) native_engines: Vec<NativeEngineDto>,
+    /// Registry corruption or a failed management call for native engines.
+    pub(crate) native_engines_error: Option<String>,
+    /// Native engine ID currently open for inline editing in Settings.
+    pub(crate) editing_native_engine: Option<String>,
+    /// Working directory mode (`"gameDir"` or `"engineDir"`) for the active native engine edit form.
+    pub(crate) native_engine_edit_wd: String,
+    /// Input states for the active native engine edit form (`"name"`, `"args"`).
+    pub(crate) native_engine_inputs: BTreeMap<String, Entity<InputState>>,
     /// `wine.engines.selection` per container path, refreshed on config load
     /// and after every selection/override mutation.
     pub(crate) engine_selections: HashMap<String, WineEngineSelectionDto>,
@@ -894,6 +909,7 @@ pub(crate) struct WhiskyApp {
     pub(crate) env_fill: Option<(String, String)>,
     /// Last committed value per entry, for rolling back optimistic edits.
     rating_edits: PendingEdits<Option<u8>>,
+    play_status_edits: PendingEdits<Option<crate::model::PlayStatus>>,
     hidden_edits: PendingEdits<bool>,
     tag_edits: PendingEdits<Vec<String>>,
     launch_options_edits: PendingEdits<(bool, Vec<String>, Option<String>)>,
@@ -1022,6 +1038,8 @@ pub(crate) struct WhiskyApp {
     pub(crate) clipboard_prompt: Option<ClipboardPrompt>,
     /// The post-run legacy fullscreen suggestion awaiting a decision, if any.
     pub(crate) legacy_fullscreen_prompt: Option<LegacyFullscreenPrompt>,
+    /// The post-run native 32-bit D3DX9 Rosetta x87 suggestion awaiting a decision, if any.
+    pub(crate) native_d3dx9_prompt: Option<NativeD3dx9Prompt>,
     pub(crate) bridge: BridgeSupervisor,
     pub(crate) bridge_status: BridgeStatus,
     pub(crate) service_methods: BTreeSet<String>,
@@ -1048,6 +1066,19 @@ pub(crate) struct LegacyFullscreenPrompt {
     pub(crate) program_name: String,
     /// The library entry the finished run belongs to, for the restart button.
     pub(crate) entry_id: String,
+    pub(crate) enable: bool,
+}
+
+/// Suggestion surfaced when a 32-bit executable on Apple Silicon imports a
+/// Microsoft-native `d3dx9_XX.dll` without a Wine builtin override.
+#[derive(Clone, Debug)]
+pub(crate) struct NativeD3dx9Prompt {
+    pub(crate) container: String,
+    pub(crate) executable: String,
+    pub(crate) program_name: String,
+    pub(crate) entry_id: String,
+    pub(crate) dlls: Vec<String>,
+    pub(crate) existing_overrides: Vec<crate::program_settings::DllOverrideDto>,
     pub(crate) enable: bool,
 }
 
@@ -1185,6 +1216,7 @@ impl WhiskyApp {
             winetricks: WinetricksState::default(),
             program_settings: ProgramSettingsPage::default(),
             translation_page: crate::translation::TranslationPage::default(),
+            bangumi_token: crate::bangumi_token::BangumiTokenState::default(),
             capture: crate::capture::CaptureState::default(),
             move_entry: None,
             open_file: None,
@@ -1196,6 +1228,11 @@ impl WhiskyApp {
             bottle_dialog: None,
             wine_engines: Vec::new(),
             wine_engines_error: None,
+            native_engines: Vec::new(),
+            native_engines_error: None,
+            editing_native_engine: None,
+            native_engine_edit_wd: "gameDir".to_owned(),
+            native_engine_inputs: BTreeMap::new(),
             engine_selections: HashMap::new(),
             engine_dialog: None,
             pending_engine_action: None,
@@ -1229,6 +1266,7 @@ impl WhiskyApp {
             env_clear_on_reply: false,
             env_fill: None,
             rating_edits: PendingEdits::default(),
+            play_status_edits: PendingEdits::default(),
             hidden_edits: PendingEdits::default(),
             tag_edits: PendingEdits::default(),
             launch_options_edits: PendingEdits::default(),
@@ -1317,6 +1355,7 @@ impl WhiskyApp {
             active_executables: HashMap::new(),
             clipboard_prompt: None,
             legacy_fullscreen_prompt: None,
+            native_d3dx9_prompt: None,
             bridge,
             bridge_status: BridgeStatus::Locating,
             service_methods: BTreeSet::new(),
@@ -1340,9 +1379,11 @@ impl WhiskyApp {
         self.runtime = RuntimeTable::default();
         self.configured.clear();
         self.rating_edits.clear();
+        self.play_status_edits.clear();
         self.hidden_edits.clear();
         self.clipboard_prompt = None;
         self.legacy_fullscreen_prompt = None;
+        self.native_d3dx9_prompt = None;
         self.active_executables.clear();
         self.bottle_dialog = None;
         self.bottle_operation = None;
@@ -1495,6 +1536,7 @@ impl WhiskyApp {
                     self.pending.clear();
                     self.configured.clear();
                     self.rating_edits.clear();
+                    self.play_status_edits.clear();
                     self.hidden_edits.clear();
                     // An approval request in flight has no session left to
                     // answer it; its queued write must not fire on reconnect.
@@ -1503,6 +1545,7 @@ impl WhiskyApp {
                     // gone; re-launching from the card gets a fresh one.
                     self.clipboard_prompt = None;
                     self.legacy_fullscreen_prompt = None;
+                    self.native_d3dx9_prompt = None;
                     self.active_executables.clear();
                     if self.entries.is_empty() {
                         self.load_error = reason;
@@ -1510,6 +1553,55 @@ impl WhiskyApp {
                 }
             }
             BridgeEvent::TranslationReply { request, method, result } => {
+                if method.starts_with("metadata.bangumiToken.")
+                    || method.starts_with("metadata.bangumiSync.")
+                {
+                    let can_verify = self.service_available("metadata.bangumiToken.verify");
+                    let offline = self.offline();
+                    if let Some(outcome) = self.bangumi_token.reply(
+                        request,
+                        &method,
+                        result.clone(),
+                        &self.bridge,
+                        can_verify,
+                        offline,
+                    ) {
+                        match outcome {
+                            crate::bangumi_token::BangumiSyncOutcome::EntryUpdated {
+                                container,
+                                entry_id,
+                                activity,
+                                notes,
+                                notice,
+                            } => {
+                                self.update_entry(&container, &entry_id, |game| {
+                                    game.rating = activity.rating();
+                                    game.play_status = activity.play_status();
+                                    game.bangumi_sync = activity.bangumi_sync();
+                                    if let Some(updated_notes) = &notes {
+                                        game.notes = updated_notes.clone();
+                                    }
+                                });
+                                self.rebuild_entries();
+                                if let Some(msg) = notice {
+                                    self.show_notice(msg, cx);
+                                }
+                            }
+                            crate::bangumi_token::BangumiSyncOutcome::SyncAllCompleted {
+                                notice,
+                                reload_library,
+                            } => {
+                                if reload_library {
+                                    self.refresh_library(cx);
+                                }
+                                self.show_notice(notice, cx);
+                            }
+                            crate::bangumi_token::BangumiSyncOutcome::Notice(msg) => {
+                                self.show_notice(msg, cx);
+                            }
+                        }
+                    }
+                }
                 let cache_cleared_ok = method == "translation.cache.clear" && result.is_ok();
                 self.translation_page
                     .reply(request, &method, result.clone(), &self.bridge, cx);
@@ -1533,6 +1625,11 @@ impl WhiskyApp {
             }
             BridgeEvent::Services(methods) => {
                 self.service_methods = methods.into_iter().collect();
+                if !self.demo && self.service_available("native.engines.list") {
+                    self.bridge.load_native_engines();
+                }
+                self.refresh_bangumi_token_if_showing();
+                self.refresh_bangumi_token_status_background();
                 self.maybe_check_updates();
                 self.localize_native_capture_popup();
                 if self.service_available("gameConfig.match") {
@@ -1567,6 +1664,7 @@ impl WhiskyApp {
                     self.runtime = RuntimeTable::default();
                     self.configured.clear();
                     self.rating_edits.clear();
+                    self.play_status_edits.clear();
                     self.hidden_edits.clear();
                     self.reset_bottle_surfaces();
                     self.invalidate_view();
@@ -1758,8 +1856,6 @@ impl WhiskyApp {
                         self.capture.hud.launch_requested = Some((container.clone(), entry_id.clone()));
                         self.capture.load_preset_for_game(&self.bridge, &container, &entry_id);
                     }
-                    #[cfg(not(target_os = "linux"))]
-                    let _ = container;
                     // The badge keeps the effective backend alone; the toast
                     // spells out a fallback when one was taken.
                     let strings = crate::i18n::s();
@@ -1780,6 +1876,25 @@ impl WhiskyApp {
                         crate::i18n::s().state.notice_launching_with_backend(&backend_label, title),
                         cx,
                     );
+                    if self.flag("bangumi-auto-playing") {
+                        if let Some(index) = self
+                            .entries
+                            .iter()
+                            .position(|e| e.container == container && e.id == entry_id)
+                        {
+                            let should_mark = matches!(
+                                self.entries[index].play_status,
+                                None | Some(crate::model::PlayStatus::Wish)
+                            );
+                            if should_mark {
+                                self.set_play_status(
+                                    index,
+                                    Some(crate::model::PlayStatus::Playing),
+                                    cx,
+                                );
+                            }
+                        }
+                    }
                 }
             }
             BridgeEvent::ProgramRunStarted {
@@ -1812,6 +1927,26 @@ impl WhiskyApp {
                         executable,
                         program_name,
                         entry_id,
+                        enable: true,
+                    });
+                }
+            }
+            BridgeEvent::NativeD3dx9Prompt {
+                container,
+                executable,
+                program_name,
+                entry_id,
+                dlls,
+                existing_overrides,
+            } => {
+                if !self.demo {
+                    self.native_d3dx9_prompt = Some(NativeD3dx9Prompt {
+                        container,
+                        executable,
+                        program_name,
+                        entry_id,
+                        dlls,
+                        existing_overrides,
                         enable: true,
                     });
                 }
@@ -1957,6 +2092,8 @@ impl WhiskyApp {
                 if !self.demo {
                     let key = entry_key(&container, &entry_id);
                     self.rating_edits.succeed(&key);
+                    let mut has_bangumi_id = false;
+                    let mut can_push_rating = false;
                     // The reply is the activity record itself; never re-derive
                     // the value from what was requested.
                     self.update_entry(&container, &entry_id, |game| {
@@ -1965,8 +2102,78 @@ impl WhiskyApp {
                         game.daily_play_time = activity.daily_play_time.clone();
                         game.last_played = activity.last_played();
                         game.last_session_ended_at = activity.last_session_ended_at();
+                        has_bangumi_id = game.bangumi_subject_id.is_some();
+                        can_push_rating = game.play_status.is_some()
+                            || game.bangumi_sync.as_ref().is_some_and(|s| {
+                                s.remote_status.is_some() || s.synced_status.is_some()
+                            });
                     });
                     self.rebuild_entries();
+                    if has_bangumi_id
+                        && can_push_rating
+                        && self.flag("bangumi-auto-sync")
+                        && self.flag("bangumi-sync-rating")
+                        && self.bangumi_token.can_auto_sync()
+                        && !self.offline()
+                        && self.service_available("metadata.bangumiSync.pushEntry")
+                    {
+                        let sync_comment = self.flag("bangumi-sync-comment");
+                        self.bangumi_token.push_entry(
+                            &self.bridge,
+                            &container,
+                            &entry_id,
+                            true,
+                            sync_comment,
+                        );
+                    }
+                }
+            }
+            BridgeEvent::EntryPlayStatus {
+                container,
+                entry_id,
+                activity,
+            } => {
+                if !self.demo {
+                    let key = entry_key(&container, &entry_id);
+                    self.play_status_edits.succeed(&key);
+                    let next_status = activity.play_status();
+                    let next_sync = activity.bangumi_sync();
+                    let mut had_synced_before = false;
+                    let mut has_bangumi_id = false;
+                    self.update_entry(&container, &entry_id, |game| {
+                        had_synced_before = game
+                            .bangumi_sync
+                            .as_ref()
+                            .and_then(|s| s.synced_status)
+                            .is_some();
+                        has_bangumi_id = game.bangumi_subject_id.is_some();
+                        game.play_status = next_status;
+                        game.bangumi_sync = next_sync.clone();
+                    });
+                    self.rebuild_entries();
+                    if has_bangumi_id
+                        && self.flag("bangumi-auto-sync")
+                        && self.bangumi_token.can_auto_sync()
+                        && !self.offline()
+                        && self.service_available("metadata.bangumiSync.pushEntry")
+                    {
+                        if next_status.is_some() {
+                            let sync_rating = self.flag("bangumi-sync-rating");
+                            let sync_comment = self.flag("bangumi-sync-comment");
+                            self.bangumi_token.push_entry(
+                                &self.bridge,
+                                &container,
+                                &entry_id,
+                                sync_rating,
+                                sync_comment,
+                            );
+                        } else if had_synced_before {
+                            self.show_notice(
+                                crate::i18n::s().library.bangumi_delete_unsupported,
+                                cx,
+                            );
+                        }
+                    }
                 }
             }
             BridgeEvent::EntryHidden {
@@ -2202,6 +2409,22 @@ impl WhiskyApp {
                 cx.notify();
             }
             BridgeEvent::WineEngineOpFailed { reason } => {
+                if !self.demo {
+                    self.show_notice(reason, cx);
+                }
+            }
+            BridgeEvent::NativeEngines { list } => {
+                self.native_engines = list.engines;
+                self.native_engines_error = list.load_error;
+                if let Some(editing_id) = &self.editing_native_engine {
+                    if !self.native_engines.iter().any(|engine| &engine.id == editing_id) {
+                        self.editing_native_engine = None;
+                        self.native_engine_inputs.clear();
+                    }
+                }
+                cx.notify();
+            }
+            BridgeEvent::NativeEngineOpFailed { reason } => {
                 if !self.demo {
                     self.show_notice(reason, cx);
                 }
@@ -2605,6 +2828,7 @@ impl WhiskyApp {
                                 self.runtime = RuntimeTable::default();
                                 self.configured.clear();
                                 self.rating_edits.clear();
+                                self.play_status_edits.clear();
                                 self.hidden_edits.clear();
                                 self.reset_bottle_surfaces();
                                 self.invalidate_view();
@@ -2890,6 +3114,13 @@ impl WhiskyApp {
             }
             BridgeEvent::PathChosen { purpose, path } => {
                 if !self.demo {
+                    if purpose == "register-native-engine" {
+                        if let Some(path) = path {
+                            self.bridge.register_native_engine(&path, None, None, None);
+                        }
+                        cx.notify();
+                        return;
+                    }
                     if purpose == "discover-bottles" {
                         if let Some(root) = path { self.begin_import_scan(Some(root), cx);
                         }
@@ -3373,6 +3604,11 @@ impl WhiskyApp {
                     self.update_entry(container, entry_id, |game| game.rating = previous);
                 }
             }
+            EntryMutation::PlayStatus => {
+                if let Some(previous) = self.play_status_edits.fail(&key) {
+                    self.update_entry(container, entry_id, |game| game.play_status = previous);
+                }
+            }
             EntryMutation::Hidden => {
                 if let Some(previous) = self.hidden_edits.fail(&key) {
                     self.update_entry(container, entry_id, |game| game.hidden = previous);
@@ -3668,6 +3904,29 @@ impl WhiskyApp {
         self.detail_open_generation = self.detail_open_generation.wrapping_add(1);
         self.hovered = None;
         self.notice = None;
+        if !self.demo
+            && self.flag("bangumi-auto-sync")
+            && self.bangumi_token.can_auto_sync()
+            && !self.offline()
+            && self.service_available("metadata.bangumiSync.pullEntry")
+        {
+            if let Some((container, entry_id)) = self
+                .game(index)
+                .filter(|g| g.bangumi_subject_id.is_some() && !g.container.is_empty())
+                .map(|g| (g.container.clone(), g.id.clone()))
+            {
+                let sync_rating = self.flag("bangumi-sync-rating");
+                let sync_comment = self.flag("bangumi-sync-comment");
+                self.bangumi_token.pull_entry(
+                    &self.bridge,
+                    &container,
+                    &entry_id,
+                    false,
+                    sync_rating,
+                    sync_comment,
+                );
+            }
+        }
         cx.notify();
     }
 
@@ -3679,6 +3938,28 @@ impl WhiskyApp {
             self.focus_handle.focus(window, cx);
         }
         cx.notify();
+    }
+
+    /// First Escape in a focused library search clears the query and stays
+    /// there. Returns false when the field is not focused or already empty, so
+    /// the caller can leave the field on the next press.
+    pub(crate) fn clear_focused_library_search(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.search.read(cx).focus_handle(cx).is_focused(window) {
+            return false;
+        }
+        let query = self.search.read(cx).value();
+        if query.trim().is_empty() {
+            if !query.is_empty() {
+                self.search.update(cx, |state, cx| state.clean(window, cx));
+            }
+            return false;
+        }
+        self.search.update(cx, |state, cx| state.clean(window, cx));
+        true
     }
     pub(crate) fn show_notice(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.notice = Some(message.into());
@@ -4207,6 +4488,10 @@ impl WhiskyApp {
         if !self.demo && self.service_available("wine.engines.list") {
             self.bridge.load_wine_engines();
         }
+        if !self.demo && self.service_available("native.engines.list") {
+            self.bridge.load_native_engines();
+        }
+        self.refresh_bangumi_token_if_showing();
         cx.notify();
     }
 
@@ -4230,6 +4515,7 @@ impl WhiskyApp {
         if section == SettingsSection::Translation {
             self.translation_page.open(&self.bridge);
         }
+        self.refresh_bangumi_token_if_showing();
         self.clear_settings_scroll_handles();
         cx.notify();
     }
@@ -4543,6 +4829,94 @@ impl WhiskyApp {
             return;
         }
         self.bridge.remove_wine_engine(id);
+        cx.notify();
+    }
+
+    /// Settings → Add Native Engine: picks a local executable or `.app` bundle.
+    pub(crate) fn choose_native_engine_binary(&mut self, cx: &mut Context<Self>) {
+        if self.demo {
+            self.show_notice(demo_notice(), cx);
+            return;
+        }
+        self.bridge
+            .choose_path("register-native-engine", "open", None, None, &[]);
+    }
+
+    pub(crate) fn native_engine_input(
+        &mut self,
+        key: &str,
+        value: &str,
+        placeholder: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        let key = key.to_owned();
+        if let Some(input) = self.native_engine_inputs.get(&key) {
+            return input.clone();
+        }
+        let value = value.to_owned();
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(placeholder)
+                .default_value(value)
+        });
+        self.native_engine_inputs.insert(key, input.clone());
+        input
+    }
+
+    pub(crate) fn start_edit_native_engine(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(engine) = self.native_engines.iter().find(|e| e.id == id) else {
+            return;
+        };
+        self.native_engine_inputs.clear();
+        self.editing_native_engine = Some(id.to_owned());
+        self.native_engine_edit_wd = if engine.working_directory_mode == "engineDir" {
+            "engineDir".to_owned()
+        } else {
+            "gameDir".to_owned()
+        };
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_edit_native_engine(&mut self, cx: &mut Context<Self>) {
+        self.editing_native_engine = None;
+        self.native_engine_inputs.clear();
+        cx.notify();
+    }
+
+    pub(crate) fn save_edit_native_engine(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.demo {
+            self.show_notice(demo_notice(), cx);
+            return;
+        }
+        let name = self
+            .native_engine_inputs
+            .get(&format!("ne-name:{id}"))
+            .map(|input| input.read(cx).value().to_string())
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        let args = self
+            .native_engine_inputs
+            .get(&format!("ne-args:{id}"))
+            .map(|input| input.read(cx).value().to_string());
+        let wd = Some(self.native_engine_edit_wd.clone());
+        self.bridge
+            .update_native_engine(id, name.as_deref(), args.as_deref(), wd.as_deref());
+        self.editing_native_engine = None;
+        self.native_engine_inputs.clear();
+        cx.notify();
+    }
+
+    pub(crate) fn remove_native_engine(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.demo {
+            self.show_notice(demo_notice(), cx);
+            return;
+        }
+        if self.editing_native_engine.as_deref() == Some(id) {
+            self.editing_native_engine = None;
+            self.native_engine_inputs.clear();
+        }
+        self.bridge.remove_native_engine(id);
         cx.notify();
     }
 
@@ -5161,6 +5535,10 @@ impl WhiskyApp {
             "blurred-fill" => Some(preferences::BLURRED_COVER_FILL),
             "backdrop-fill" => Some(preferences::BACKDROP_FILL),
             "scrape-characters" => Some(preferences::SCRAPE_CHARACTERS),
+            "bangumi-auto-sync" => Some(preferences::BANGUMI_AUTO_SYNC_STATUS),
+            "bangumi-sync-rating" => Some(preferences::BANGUMI_SYNC_RATING),
+            "bangumi-sync-comment" => Some(preferences::BANGUMI_SYNC_COMMENT),
+            "bangumi-auto-playing" => Some(preferences::BANGUMI_AUTO_PLAYING_ON_LAUNCH),
             "kill" => Some(preferences::KILL_ON_TERMINATE),
             "menubar" => Some(preferences::SHOW_MENU_BAR_EXTRA),
             "offline" => Some(preferences::OFFLINE_MODE),
@@ -5889,6 +6267,10 @@ impl WhiskyApp {
             (preferences::BLURRED_COVER_FILL, "blurred-fill"),
             (preferences::BACKDROP_FILL, "backdrop-fill"),
             (preferences::SCRAPE_CHARACTERS, "scrape-characters"),
+            (preferences::BANGUMI_AUTO_SYNC_STATUS, "bangumi-auto-sync"),
+            (preferences::BANGUMI_SYNC_RATING, "bangumi-sync-rating"),
+            (preferences::BANGUMI_SYNC_COMMENT, "bangumi-sync-comment"),
+            (preferences::BANGUMI_AUTO_PLAYING_ON_LAUNCH, "bangumi-auto-playing"),
             (preferences::REFRESH_AFTER_EXIT, "refresh"),
             (preferences::DETAIL_BLURRED_BACKGROUND, "blur"),
             (preferences::KILL_ON_TERMINATE, "kill"),
@@ -7257,6 +7639,9 @@ impl WhiskyApp {
         {
             self.bridge.load_engine_selection(&game.container);
         }
+        if self.service_available("native.engines.list") && self.native_engines.is_empty() {
+            self.bridge.load_native_engines();
+        }
         cx.notify();
     }
 
@@ -7898,6 +8283,19 @@ impl WhiskyApp {
         self.preview
             .program_inputs
             .retain(|key, _| !key.starts_with("ps-env-"));
+        cx.notify();
+    }
+
+    /// Switch the program's execution backend between Wine (`None`) and a registered native engine.
+    pub(crate) fn set_program_native_engine(
+        &mut self,
+        engine_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(settings) = self.program_settings.settings.as_mut() else {
+            return;
+        };
+        settings.native_engine_id = engine_id.filter(|id| !id.trim().is_empty());
         cx.notify();
     }
 
@@ -8818,6 +9216,187 @@ impl WhiskyApp {
         cx.notify();
     }
 
+    /// Optimistically set or clear the local play status for an entry.
+    /// Sync to Bangumi happens asynchronously after local persistence succeeds.
+    pub(crate) fn set_play_status(
+        &mut self,
+        index: usize,
+        next: Option<crate::model::PlayStatus>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(game) = self.game(index) else { return };
+        let previous = game.play_status;
+        if previous == next {
+            return;
+        }
+        let (container, entry_id) = (game.container.clone(), game.id.clone());
+        if self.demo || container.is_empty() {
+            self.show_notice(demo_notice(), cx);
+            return;
+        }
+        self.play_status_edits
+            .begin(&entry_key(&container, &entry_id), previous);
+        self.update_entry(&container, &entry_id, |game| game.play_status = next);
+        self.rebuild_entries();
+        self.bridge
+            .set_play_status(&container, &entry_id, next.map(|s| s.wire()));
+        cx.notify();
+    }
+
+    pub(crate) fn pull_bangumi_status(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.demo {
+            self.show_notice(demo_notice(), cx);
+            return;
+        }
+        if self.offline() {
+            self.show_notice(crate::i18n::s().settings.bangumi_err_offline, cx);
+            return;
+        }
+        let Some(game) = self.game(index) else { return };
+        if game.bangumi_subject_id.is_none() {
+            self.show_notice(crate::i18n::s().settings.bangumi_err_not_bound, cx);
+            return;
+        }
+        if !self.bangumi_token.has_token {
+            self.show_notice(crate::i18n::s().settings.bangumi_err_token_missing, cx);
+            return;
+        }
+        let (container, entry_id) = (game.container.clone(), game.id.clone());
+        let sync_rating = self.flag("bangumi-sync-rating");
+        let sync_comment = self.flag("bangumi-sync-comment");
+        self.bangumi_token.pull_entry(
+            &self.bridge,
+            &container,
+            &entry_id,
+            true,
+            sync_rating,
+            sync_comment,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn push_bangumi_status(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.demo {
+            self.show_notice(demo_notice(), cx);
+            return;
+        }
+        if self.offline() {
+            self.show_notice(crate::i18n::s().settings.bangumi_err_offline, cx);
+            return;
+        }
+        let Some(game) = self.game(index) else { return };
+        if game.bangumi_subject_id.is_none() {
+            self.show_notice(crate::i18n::s().settings.bangumi_err_not_bound, cx);
+            return;
+        }
+        if !self.bangumi_token.has_token {
+            self.show_notice(crate::i18n::s().settings.bangumi_err_token_missing, cx);
+            return;
+        }
+        let (container, entry_id) = (game.container.clone(), game.id.clone());
+        let sync_rating = self.flag("bangumi-sync-rating");
+        let sync_comment = self.flag("bangumi-sync-comment");
+        self.bangumi_token.push_entry(
+            &self.bridge,
+            &container,
+            &entry_id,
+            sync_rating,
+            sync_comment,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn push_bangumi_comment(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.demo {
+            self.show_notice(demo_notice(), cx);
+            return;
+        }
+        if self.offline() {
+            self.show_notice(crate::i18n::s().settings.bangumi_err_offline, cx);
+            return;
+        }
+        let Some(game) = self.game(index) else { return };
+        if game.bangumi_subject_id.is_none() {
+            self.show_notice(crate::i18n::s().settings.bangumi_err_not_bound, cx);
+            return;
+        }
+        if !self.bangumi_token.has_token {
+            self.show_notice(crate::i18n::s().settings.bangumi_err_token_missing, cx);
+            return;
+        }
+        let (container, entry_id, notes) = (
+            game.container.clone(),
+            game.id.clone(),
+            game.notes.clone(),
+        );
+        self.bangumi_token.push_comment(
+            &self.bridge,
+            &container,
+            &entry_id,
+            notes.as_deref(),
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn resolve_bangumi_conflict(
+        &mut self,
+        index: usize,
+        resolution: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.demo {
+            self.show_notice(demo_notice(), cx);
+            return;
+        }
+        if self.offline() {
+            self.show_notice(crate::i18n::s().settings.bangumi_err_offline, cx);
+            return;
+        }
+        let Some(game) = self.game(index) else { return };
+        let (container, entry_id) = (game.container.clone(), game.id.clone());
+        let sync_rating = self.flag("bangumi-sync-rating");
+        let sync_comment = self.flag("bangumi-sync-comment");
+        self.bangumi_token.resolve_conflict(
+            &self.bridge,
+            &container,
+            &entry_id,
+            resolution,
+            sync_rating,
+            sync_comment,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn sync_all_bangumi_status(&mut self, cx: &mut Context<Self>) {
+        if self.demo {
+            self.show_notice(demo_notice(), cx);
+            return;
+        }
+        if self.offline() {
+            self.show_notice(crate::i18n::s().settings.bangumi_err_offline, cx);
+            return;
+        }
+        if !self.bangumi_token.has_token {
+            self.show_notice(crate::i18n::s().settings.bangumi_err_token_missing, cx);
+            return;
+        }
+        let container = self.selected_container();
+        let sync_rating = self.flag("bangumi-sync-rating");
+        let sync_comment = self.flag("bangumi-sync-comment");
+        self.bangumi_token.sync_all(
+            &self.bridge,
+            container.as_deref(),
+            sync_rating,
+            sync_comment,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn open_bangumi_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings_section = SettingsSection::Metadata;
+        self.open_settings(cx);
+    }
+
     /// Flip the visibility of one entry. The grid reacts immediately; the
     /// bridge reply (or an error rollback) settles it.
     pub(crate) fn toggle_hidden(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -8910,6 +9489,61 @@ impl WhiskyApp {
     /// caller (`program_switch`) notifies.
     pub(crate) fn legacy_fullscreen_set_enable(&mut self, enable: bool) {
         if let Some(prompt) = self.legacy_fullscreen_prompt.as_mut() {
+            prompt.enable = enable;
+        }
+    }
+
+    /// Apply the native D3DX9 builtin override for this program and optionally
+    /// relaunch the entry that triggered the prompt.
+    pub(crate) fn native_d3dx9_apply(&mut self, relaunch: bool, cx: &mut Context<Self>) {
+        let Some(prompt) = self.native_d3dx9_prompt.take() else {
+            return;
+        };
+        if prompt.enable {
+            let merged = crate::program_settings::ProgramSettingsDto::merge_builtin_dll_overrides(
+                &prompt.existing_overrides,
+                &prompt.dlls,
+            );
+            self.bridge.save_program_settings(
+                &prompt.container,
+                &prompt.executable,
+                json!({ "overrides": { "dllOverrides": merged } }),
+            );
+        }
+        if relaunch {
+            self.active_executables
+                .insert(prompt.entry_id.clone(), prompt.executable.clone());
+            self.runtime
+                .set_state(&prompt.entry_id, RuntimeState::Preparing);
+            self.bridge.launch(
+                &prompt.container,
+                &prompt.entry_id,
+                Some(&prompt.executable),
+            );
+        }
+        cx.notify();
+    }
+
+    /// Permanently silence the native D3DX9 suggestion for this program.
+    pub(crate) fn native_d3dx9_dismiss_forever(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = self.native_d3dx9_prompt.take() else {
+            return;
+        };
+        self.bridge.save_program_settings(
+            &prompt.container,
+            &prompt.executable,
+            json!({ "nativeD3dx9Dismissed": true }),
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_native_d3dx9(&mut self, cx: &mut Context<Self>) {
+        self.native_d3dx9_prompt = None;
+        cx.notify();
+    }
+
+    pub(crate) fn native_d3dx9_set_enable(&mut self, enable: bool) {
+        if let Some(prompt) = self.native_d3dx9_prompt.as_mut() {
             prompt.enable = enable;
         }
     }
@@ -9356,6 +9990,7 @@ impl WhiskyApp {
             || self.launch_chooser.is_some()
             || self.clipboard_prompt.is_some()
             || self.legacy_fullscreen_prompt.is_some()
+            || self.native_d3dx9_prompt.is_some()
             || self.setup_dialog
             || self.about
             || self.onboarding.is_some()

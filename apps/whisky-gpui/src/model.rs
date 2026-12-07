@@ -8,6 +8,85 @@ use std::sync::OnceLock;
 
 pub(crate) use crate::bridge::dto::CharacterDto as Character;
 
+/// Play status aligned 1-to-1 with Bangumi API v0 `CollectionType`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PlayStatus {
+    Wish,
+    Playing,
+    Played,
+    OnHold,
+    Dropped,
+}
+
+impl PlayStatus {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Wish,
+        Self::Playing,
+        Self::Played,
+        Self::OnHold,
+        Self::Dropped,
+    ];
+
+    pub(crate) fn from_wire(raw: &str) -> Option<Self> {
+        match raw {
+            "wish" => Some(Self::Wish),
+            "playing" => Some(Self::Playing),
+            "played" => Some(Self::Played),
+            "on_hold" => Some(Self::OnHold),
+            "dropped" => Some(Self::Dropped),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn wire(self) -> &'static str {
+        match self {
+            Self::Wish => "wish",
+            Self::Playing => "playing",
+            Self::Played => "played",
+            Self::OnHold => "on_hold",
+            Self::Dropped => "dropped",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        let l = &crate::i18n::s().library;
+        match self {
+            Self::Wish => l.play_status_wish,
+            Self::Playing => l.play_status_playing,
+            Self::Played => l.play_status_played,
+            Self::OnHold => l.play_status_on_hold,
+            Self::Dropped => l.play_status_dropped,
+        }
+    }
+
+    pub(crate) fn icon_name(self) -> &'static str {
+        match self {
+            Self::Wish => "bookmark",
+            Self::Playing => "play",
+            Self::Played => "check",
+            Self::OnHold => "pause",
+            Self::Dropped => "ban",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BangumiSyncInfo {
+    pub(crate) subject_id: Option<String>,
+    pub(crate) synced_status: Option<PlayStatus>,
+    pub(crate) remote_status: Option<PlayStatus>,
+    pub(crate) synced_rating: Option<u8>,
+    pub(crate) remote_rating: Option<u8>,
+    pub(crate) synced_comment: Option<String>,
+    pub(crate) remote_comment: Option<String>,
+    pub(crate) remote_updated_at: Option<String>,
+    pub(crate) last_synced_at: Option<u64>,
+    pub(crate) pending_push: bool,
+    pub(crate) conflict: bool,
+    pub(crate) last_error_code: Option<String>,
+    pub(crate) last_error_message: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Game {
     pub(crate) metadata: Option<crate::bridge::dto::MetadataDto>,
@@ -35,6 +114,12 @@ pub(crate) struct Game {
     /// Hidden by the container's visibility file.
     pub(crate) hidden: bool,
     pub(crate) rating: Option<u8>,
+    /// Local play status (`wish` / `playing` / `played` / `on_hold` / `dropped`).
+    pub(crate) play_status: Option<PlayStatus>,
+    /// Bound Bangumi subject ID from metadata bindings, when available.
+    pub(crate) bangumi_subject_id: Option<String>,
+    /// Bidirectional Bangumi sync state persisted on `GameActivity`.
+    pub(crate) bangumi_sync: Option<BangumiSyncInfo>,
     /// Whole seconds of recorded play time, if any.
     pub(crate) play_time: Option<u64>,
     pub(crate) daily_play_time: std::collections::BTreeMap<String, f64>,
@@ -105,6 +190,9 @@ impl Game {
             bottle: demo.bottle,
             hidden: false,
             rating: None,
+            play_status: None,
+            bangumi_subject_id: None,
+            bangumi_sync: None,
             play_time: (play_time > 0).then_some(play_time),
             daily_play_time,
             last_played: None,

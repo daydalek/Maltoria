@@ -25,8 +25,12 @@ import FoundationNetworking
 /// Direct public APIs, including the documented YMGal public OAuth client.
 extension PublicGameMetadataProvider {
     func bangumi(_ query: String) async throws -> [GameMetadata] {
+        var filter: [String: Any] = ["type": [4]]
+        if bangumiAccessToken != nil {
+            filter["nsfw"] = true
+        }
         let body = try JSONSerialization.data(withJSONObject: [
-            "keyword": query, "filter": ["type": [4]]
+            "keyword": query, "filter": filter
         ])
         guard let bangumiURL = URL(string: "https://api.bgm.tv/v0/search/subjects?limit=10") else {
             throw URLError(.badURL)
@@ -81,7 +85,8 @@ extension PublicGameMetadataProvider {
                 releaseDate: game.released ?? "", coverURL: game.image?.url,
                 pageURL: URL(string: "https://vndb.org/\(game.id)"),
                 alternateTitles: Array(Set(names.filter { !$0.isEmpty })).sorted(),
-                titleLanguage: preferred?.lang ?? "und"
+                titleLanguage: preferred?.lang ?? "und",
+                displayLanguage: displayLanguage.code
             )
         }
     }
@@ -103,7 +108,8 @@ extension PublicGameMetadataProvider {
                 coverURL: URL(string: "https://cdn.akamai.steamstatic.com/steam/apps/\(game.id)/library_600x900.jpg"),
                 thumbnailURL: game.tinyImage,
                 pageURL: URL(string: "https://store.steampowered.com/app/\(game.id)"),
-                alternateTitles: Self.steamAlternateTitles(for: game.name)
+                alternateTitles: Self.steamAlternateTitles(for: game.name),
+                displayLanguage: displayLanguage.code
             )
         }
     }

@@ -49,6 +49,9 @@ public final class RuntimeService {
     /// backend it fell back from.
     private let backendResolver:
         (@MainActor (LibraryEntry, URL?) -> (backend: String, fallbackFrom: String?)?)?
+    /// Returns the display name of the user-configured native engine when an
+    /// entry bypasses Wine, or `nil` for standard Wine launches.
+    private let nativeBackendResolver: (@MainActor (LibraryEntry, URL?) -> String?)?
     private var configured: [String: LibraryEntry] = [:]
     public var containerURLs: Set<URL> {
         Set(configured.values.map(\.bottleURL))
@@ -90,13 +93,15 @@ public final class RuntimeService {
         policyLoader: (@MainActor (URL) throws -> ClipboardPolicySnapshot)? = nil,
         beforeLaunch: (@MainActor (LibraryEntry) -> Void)? = nil,
         backendResolver:
-        (@MainActor (LibraryEntry, URL?) -> (backend: String, fallbackFrom: String?)?)? = nil
+        (@MainActor (LibraryEntry, URL?) -> (backend: String, fallbackFrom: String?)?)? = nil,
+        nativeBackendResolver: (@MainActor (LibraryEntry, URL?) -> String?)? = nil
     ) {
         runtime = LibraryRuntimeController(driver: driver, launchTimeout: launchTimeout)
         self.clipboard = clipboard
         self.policyLoader = policyLoader
         self.beforeLaunch = beforeLaunch
         self.backendResolver = backendResolver
+        self.nativeBackendResolver = nativeBackendResolver
     }
 
     public func stopTracking() {
@@ -256,11 +261,12 @@ public final class RuntimeService {
         if mode == "terminal", !capabilities.contains(.terminal) {
             throw BridgeFailure("capability_unavailable", "Terminal launch is unavailable")
         }
-        if let prompt = try await clipboardPreflight(params, entry: entry) {
+        let executable = params["executable"] == nil ? nil : try params.path("executable")
+        let nativeBackend = nativeBackendResolver?(entry, executable)
+        if nativeBackend == nil, let prompt = try await clipboardPreflight(params, entry: entry) {
             return prompt
         }
         beforeLaunch?(entry)
-        let executable = params["executable"] == nil ? nil : try params.path("executable")
         if let executable {
             try? workspace.recordLastExecutable(executable, entry: entry)
         }
@@ -273,7 +279,9 @@ public final class RuntimeService {
             "accepted": .bool(true),
             "entryID": .string(entry.id)
         ]
-        if let resolved = backendResolver?(entry, executable) {
+        if let nativeBackend {
+            reply["backend"] = .string(nativeBackend)
+        } else if let resolved = backendResolver?(entry, executable) {
             reply["backend"] = .string(resolved.backend)
             if let fallbackFrom = resolved.fallbackFrom {
                 reply["backendFrom"] = .string(fallbackFrom)
