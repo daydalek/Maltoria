@@ -98,6 +98,7 @@ public final class MacOSApplicationServices: NativeApplicationServices {
 
     public var capabilities: [String] {
         ["system.files", "setup", "programs.settings", "programs.shortcut", "library.edit", "translation.overlay"] +
+            (AdvRunPlatform.isSupported ? [AdvRunPlatform.capability] : []) +
             (wineEnabled ? [
                 "bottle.create",
                 "bottle.manage",

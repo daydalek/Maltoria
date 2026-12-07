@@ -25,9 +25,9 @@ import Darwin
 import Glibc
 #endif
 
-/// Composes the platform Wine `LibraryRuntimeDriver` with direct native-engine
-/// execution so games configured with a user-registered native engine bypass
-/// Wine while keeping runtime state, stop controls, run history and playtime.
+/// Composes the platform Wine `LibraryRuntimeDriver` with first-class Hitode
+/// (`adv-run`) and user-registered native-engine execution so non-Wine backends
+/// bypass Wine while keeping runtime state, stop controls, run history and playtime.
 @MainActor
 public final class CompositeRuntimeDriver: LibraryRuntimeDriver {
     private struct RunningNativeProcess {
@@ -88,7 +88,8 @@ public final class CompositeRuntimeDriver: LibraryRuntimeDriver {
     }
 
     public func capabilities(for entry: LibraryEntry) -> LibraryRuntimeCapabilities {
-        if resolveNativeEngineID(for: entry, executableURL: nil) != nil {
+        if let settings = resolveLaunchSettings(for: entry, executableURL: nil),
+           settings.executionBackend != .wine {
             return [.launch, .cancelLaunch, .stop]
         }
         return wineDriver.capabilities(for: entry)
@@ -113,12 +114,93 @@ public final class CompositeRuntimeDriver: LibraryRuntimeDriver {
             executable: executableURL,
             containerURL: request.entry.bottleURL
         )
-        guard let engineID = launchSettings.nativeEngineID else {
+
+        switch launchSettings.executionBackend {
+        case .wine:
             return await wineDriver.launchProgram(request, onStarted: onStarted)
+
+        case .advRun:
+            return launchAdvRunProgram(
+                request: request,
+                executableURL: executableURL,
+                launchSettings: launchSettings,
+                onStarted: onStarted
+            )
+
+        case .native:
+            return launchNativeEngineProgram(
+                request: request,
+                executableURL: executableURL,
+                launchSettings: launchSettings,
+                onStarted: onStarted
+            )
+        }
+    }
+
+    private func launchAdvRunProgram(
+        request: LibraryLaunchRequest,
+        executableURL: URL,
+        launchSettings: ProgramSettingsService.NativeLaunchSettings,
+        onStarted: @escaping @MainActor () -> Void
+    ) -> LaunchResult {
+        let programName = request.entry.name
+        guard AdvRunPlatform.isSupported else {
+            return .launchFailed(
+                programName: programName,
+                errorDescription: "Hitode (adv-run) is only supported on Apple Silicon macOS. Choose another backend in Run Settings."
+            )
+        }
+        guard let installation = AdvRunRuntimeLocator.locate() else {
+            return .launchFailed(
+                programName: programName,
+                errorDescription: "Hitode (adv-run) runtime is not installed yet. Install adv-run or set MALTORIA_ADV_RUN_BIN to launch with this backend."
+            )
         }
 
+        let gameDirectory = request.entry.gameDirectoryURL ?? executableURL.deletingLastPathComponent()
+        let defaultDataDirectory = AdvRunCommandBuilder.defaultDataDirectory(
+            containerURL: request.entry.bottleURL,
+            entryID: request.entry.id
+        )
+        let plan: NativeEngineLaunchPlan
+        do {
+            plan = try AdvRunCommandBuilder.buildLaunchPlan(
+                installation: installation,
+                settings: launchSettings.advRunSettings,
+                programLocale: launchSettings.locale,
+                gameDirectory: gameDirectory,
+                executableURL: executableURL,
+                defaultDataDirectory: defaultDataDirectory,
+                extraArguments: launchSettings.arguments,
+                extraEnvironment: launchSettings.environment
+            )
+        } catch {
+            return .launchFailed(
+                programName: programName,
+                errorDescription: error.localizedDescription
+            )
+        }
+
+        return launchManagedProcess(
+            request: request,
+            executableURL: executableURL,
+            backendTag: "adv-run",
+            backendLabel: "\(AdvRunPlatform.displayName) (\(installation.source))",
+            quarantined: false,
+            plan: plan,
+            onStarted: onStarted
+        )
+    }
+
+    private func launchNativeEngineProgram(
+        request: LibraryLaunchRequest,
+        executableURL: URL,
+        launchSettings: ProgramSettingsService.NativeLaunchSettings,
+        onStarted: @escaping @MainActor () -> Void
+    ) -> LaunchResult {
         let programName = request.entry.name
-        guard let engine = nativeEngines.resolve(id: engineID) else {
+        guard let engineID = launchSettings.nativeEngineID,
+              let engine = nativeEngines.resolve(id: engineID) else {
             return .launchFailed(
                 programName: programName,
                 errorDescription: "The configured native engine is no longer registered. Choose another backend in Run Settings."
@@ -154,6 +236,27 @@ public final class CompositeRuntimeDriver: LibraryRuntimeDriver {
             )
         }
 
+        return launchManagedProcess(
+            request: request,
+            executableURL: executableURL,
+            backendTag: "native-engine",
+            backendLabel: engine.record.name,
+            quarantined: engine.quarantined,
+            plan: plan,
+            onStarted: onStarted
+        )
+    }
+
+    private func launchManagedProcess(
+        request: LibraryLaunchRequest,
+        executableURL: URL,
+        backendTag: String,
+        backendLabel: String,
+        quarantined: Bool,
+        plan: NativeEngineLaunchPlan,
+        onStarted: @escaping @MainActor () -> Void
+    ) -> LaunchResult {
+        let programName = request.entry.name
         let startedAt = Date()
         let runHistory = try? LinuxProgramRunHistory.begin(
             container: request.entry.bottleURL,
@@ -162,10 +265,10 @@ public final class CompositeRuntimeDriver: LibraryRuntimeDriver {
             at: startedAt
         )
         let logHandle: FileHandle? = runHistory.flatMap { run in
-            let header = "[native-engine] \(engine.record.name)\n"
-                + "[native-engine] executable: \(plan.executableURL.path)\n"
-                + "[native-engine] cwd: \(plan.workingDirectoryURL.path)\n"
-                + "[native-engine] args: \(plan.arguments.joined(separator: " "))\n\n"
+            let header = "[\(backendTag)] \(backendLabel)\n"
+                + "[\(backendTag)] executable: \(plan.executableURL.path)\n"
+                + "[\(backendTag)] cwd: \(plan.workingDirectoryURL.path)\n"
+                + "[\(backendTag)] args: \(plan.arguments.joined(separator: " "))\n\n"
             if let data = header.data(using: .utf8) {
                 try? data.write(to: run.log, options: .atomic)
             }
@@ -201,9 +304,9 @@ public final class CompositeRuntimeDriver: LibraryRuntimeDriver {
         } catch {
             try? logHandle?.close()
             try? runHistory?.finish(exitCode: -1, at: Date())
-            let detail = engine.quarantined
-                ? "Failed to launch \(engine.record.name): \(error.localizedDescription) (file has macOS quarantine attribute)"
-                : "Failed to launch \(engine.record.name): \(error.localizedDescription)"
+            let detail = quarantined
+                ? "Failed to launch \(backendLabel): \(error.localizedDescription) (file has macOS quarantine attribute)"
+                : "Failed to launch \(backendLabel): \(error.localizedDescription)"
             return .launchFailed(programName: programName, errorDescription: detail)
         }
 
@@ -264,23 +367,34 @@ public final class CompositeRuntimeDriver: LibraryRuntimeDriver {
         wineDriver.stopTracking()
     }
 
-    /// Returns the display name of the configured native engine for `entry`,
+    /// Returns the display name of the configured non-Wine backend for `entry`,
     /// or `nil` when the entry uses the default Wine backend.
     public func nativeBackendName(for entry: LibraryEntry, executableURL: URL?) -> String? {
-        guard let engineID = resolveNativeEngineID(for: entry, executableURL: executableURL) else {
+        guard let settings = resolveLaunchSettings(for: entry, executableURL: executableURL) else {
             return nil
         }
-        return nativeEngines.resolve(id: engineID)?.record.name ?? engineID
+        switch settings.executionBackend {
+        case .wine:
+            return nil
+        case .advRun:
+            return AdvRunPlatform.displayName
+        case .native:
+            guard let engineID = settings.nativeEngineID else { return nil }
+            return nativeEngines.resolve(id: engineID)?.record.name ?? engineID
+        }
     }
 
-    private func resolveNativeEngineID(for entry: LibraryEntry, executableURL: URL?) -> String? {
+    private func resolveLaunchSettings(
+        for entry: LibraryEntry,
+        executableURL: URL?
+    ) -> ProgramSettingsService.NativeLaunchSettings? {
         guard let target = Self.targetExecutableURL(for: entry, override: executableURL) else {
             return nil
         }
         return ProgramSettingsService.nativeLaunchSettings(
             executable: target,
             containerURL: entry.bottleURL
-        ).nativeEngineID
+        )
     }
 
     private static func targetExecutableURL(for entry: LibraryEntry, override: URL?) -> URL? {

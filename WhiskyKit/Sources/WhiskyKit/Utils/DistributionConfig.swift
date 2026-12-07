@@ -82,6 +82,102 @@ public enum DistributionConfig {
     }
 }
 
+/// Code-only download configuration placeholder for the standalone Hitode `adv-run`
+/// CLI release built by GitHub Actions for Apple Silicon macOS.
+///
+/// Intentionally not exposed in the UI: once `daydalek/hitode` publishes a stable
+/// release channel manifest, populate ``versionManifestURL`` (or ``pinnedReleaseTag``)
+/// and wire `AdvRunInstaller` in `WhiskyApplication` to download and verify it.
+public enum AdvRunDistribution {
+    /// Upstream repository that builds the standalone `adv-run` CLI archive.
+    public static let repository = "daydalek/hitode"
+
+    /// Base URL for GitHub Release asset downloads.
+    public static let releasesBaseURL = "https://github.com/\(repository)/releases/download"
+
+    /// Placeholder manifest URL for automated `adv-run` CLI version discovery.
+    /// Set to the published raw/Pages manifest URL once the release channel is live.
+    public static let versionManifestURL: String? = nil
+
+    /// Optional pinned release tag placeholder (e.g. `"v0.1.0"`) for direct downloads.
+    public static let pinnedReleaseTag: String? = nil
+
+    /// Expected stripped Wine 11 runtime archive companion asset name.
+    public static let wineRuntimeAssetName = "wine11-sse-strip.tar.xz"
+
+    /// Whether a GitHub download endpoint has been configured in code.
+    public static var isDownloadConfigured: Bool {
+        versionManifestURL != nil || pinnedReleaseTag != nil
+    }
+
+    /// Expected standalone CLI archive filename produced by `hitode/.github/workflows/release.yml`.
+    public static func cliArchiveName(version: String) -> String {
+        "Hitode-\(version)-adv-run-macos-arm64.tar.gz"
+    }
+
+    /// Constructs and validates the GitHub Release URL for the `adv-run` CLI tarball.
+    public static func cliDownloadURL(version: String) -> URL? {
+        let normalized = version.hasPrefix("v") ? String(version.dropFirst()) : version
+        guard !normalized.isEmpty else { return nil }
+        let asset = cliArchiveName(version: normalized)
+        let raw = "\(releasesBaseURL)/v\(normalized)/\(asset)"
+        guard let url = URL(string: raw),
+              url.scheme == "https",
+              url.host == "github.com",
+              url.user == nil,
+              url.password == nil,
+              url.query == nil,
+              url.path.hasPrefix("/\(repository)/releases/download/"),
+              url.lastPathComponent == asset
+        else {
+            return nil
+        }
+        return url
+    }
+
+    /// Constructs and validates the GitHub Release URL for the stripped Wine 11 companion archive.
+    public static func wineRuntimeDownloadURL(version: String) -> URL? {
+        let normalized = version.hasPrefix("v") ? String(version.dropFirst()) : version
+        guard !normalized.isEmpty else { return nil }
+        let raw = "\(releasesBaseURL)/v\(normalized)/\(wineRuntimeAssetName)"
+        guard let url = URL(string: raw),
+              url.scheme == "https",
+              url.host == "github.com",
+              url.user == nil,
+              url.password == nil,
+              url.query == nil,
+              url.path.hasPrefix("/\(repository)/releases/download/"),
+              url.lastPathComponent == wineRuntimeAssetName
+        else {
+            return nil
+        }
+        return url
+    }
+
+    /// Metadata schema reserved for the future GitHub release manifest.
+    public struct ReleaseManifest: Codable, Equatable, Sendable {
+        public let version: String
+        public let cliDownloadURL: String?
+        public let cliSHA256: String?
+        public let wineRuntimeDownloadURL: String?
+        public let wineRuntimeSHA256: String?
+
+        public init(
+            version: String,
+            cliDownloadURL: String? = nil,
+            cliSHA256: String? = nil,
+            wineRuntimeDownloadURL: String? = nil,
+            wineRuntimeSHA256: String? = nil
+        ) {
+            self.version = version
+            self.cliDownloadURL = cliDownloadURL
+            self.cliSHA256 = cliSHA256
+            self.wineRuntimeDownloadURL = wineRuntimeDownloadURL
+            self.wineRuntimeSHA256 = wineRuntimeSHA256
+        }
+    }
+}
+
 private actor WineManifestCache {
     private var data: Data?
     private var checkedAt: Date?

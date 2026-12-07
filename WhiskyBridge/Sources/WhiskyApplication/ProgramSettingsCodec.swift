@@ -124,6 +124,19 @@ enum ProgramSettingsCodec {
         return .object(payload)
     }
 
+    static func resolvedExecutionBackend(from raw: [String: Any]) -> ExecutionBackend {
+        if let stored = raw["executionBackend"] as? String,
+           let parsed = ExecutionBackend(rawValue: stored) {
+            return parsed
+        }
+        if let engineID = (raw["nativeEngineID"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !engineID.isEmpty {
+            return .native
+        }
+        return .wine
+    }
+
     static func patch(_ patch: [String: JSONValue], into raw: inout [String: Any]) throws {
         guard patch.keys.allSatisfy({
             [
@@ -131,6 +144,8 @@ enum ProgramSettingsCodec {
                 "arguments",
                 "environment",
                 "overrides",
+                "executionBackend",
+                "advRunSettings",
                 "nativeEngineID",
                 "legacyFullscreenDismissed",
                 "nativeD3dx9Dismissed"
@@ -139,9 +154,50 @@ enum ProgramSettingsCodec {
         else {
             throw BridgeFailure("invalid_params", "Unknown program setting")
         }
+        let previousBackend = resolvedExecutionBackend(from: raw)
+        if let value = patch["executionBackend"] {
+            if case .null = value {
+                raw.removeValue(forKey: "executionBackend")
+            } else {
+                guard let rawBackend = value.string,
+                      let backend = ExecutionBackend(rawValue: rawBackend)
+                else {
+                    throw BridgeFailure("invalid_params", "Expected executionBackend: wine, adv-run, or native")
+                }
+                if backend == .advRun, !AdvRunPlatform.isSupported, previousBackend != .advRun {
+                    throw BridgeFailure(
+                        "capability_unavailable",
+                        "Hitode (adv-run) is only available on Apple Silicon macOS"
+                    )
+                }
+                if backend == .wine {
+                    raw.removeValue(forKey: "executionBackend")
+                    raw.removeValue(forKey: "nativeEngineID")
+                } else {
+                    raw["executionBackend"] = backend.rawValue
+                    if backend == .advRun {
+                        raw.removeValue(forKey: "nativeEngineID")
+                    }
+                }
+            }
+        }
+        if let value = patch["advRunSettings"] {
+            if case .null = value {
+                raw.removeValue(forKey: "advRunSettings")
+            } else {
+                guard let object = value.object else {
+                    throw BridgeFailure("invalid_params", "Expected advRunSettings object or null")
+                }
+                let parsed = try AdvRunSettings.parse(json: object)
+                raw["advRunSettings"] = parsed.plistDictionary()
+            }
+        }
         if let value = patch["nativeEngineID"] {
             if case .null = value {
                 raw.removeValue(forKey: "nativeEngineID")
+                if raw["executionBackend"] as? String == ExecutionBackend.native.rawValue {
+                    raw.removeValue(forKey: "executionBackend")
+                }
             } else {
                 guard let id = value.string, !id.contains("\0"), id.utf8.count <= 128 else {
                     throw BridgeFailure("invalid_params", "Expected nativeEngineID string or null")
@@ -149,8 +205,12 @@ enum ProgramSettingsCodec {
                 let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty {
                     raw.removeValue(forKey: "nativeEngineID")
+                    if raw["executionBackend"] as? String == ExecutionBackend.native.rawValue {
+                        raw.removeValue(forKey: "executionBackend")
+                    }
                 } else {
                     raw["nativeEngineID"] = trimmed
+                    raw["executionBackend"] = ExecutionBackend.native.rawValue
                 }
             }
         }

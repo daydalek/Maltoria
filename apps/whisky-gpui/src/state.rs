@@ -7842,6 +7842,57 @@ impl WhiskyApp {
                 overrides.custom_resolution_height = Some(height);
             }
         }
+        if settings.is_adv_run() {
+            let adv = settings.adv_run_settings.get_or_insert_with(Default::default);
+            if let Some(input) = self.preview.program_inputs.get("ps-adv-width") {
+                let raw = input.read(cx).value().to_string();
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    adv.window_width = None;
+                } else {
+                    let Ok(width) = trimmed.parse::<i64>() else {
+                        return Err(crate::i18n::s().state.custom_res_integer.to_owned());
+                    };
+                    if !(200..=16_384).contains(&width) {
+                        return Err(crate::i18n::s().state.custom_res_range.to_owned());
+                    }
+                    adv.window_width = Some(width);
+                }
+            }
+            if let Some(input) = self.preview.program_inputs.get("ps-adv-height") {
+                let raw = input.read(cx).value().to_string();
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    adv.window_height = None;
+                } else {
+                    let Ok(height) = trimmed.parse::<i64>() else {
+                        return Err(crate::i18n::s().state.custom_res_integer.to_owned());
+                    };
+                    if !(200..=16_384).contains(&height) {
+                        return Err(crate::i18n::s().state.custom_res_range.to_owned());
+                    }
+                    adv.window_height = Some(height);
+                }
+            }
+            if let Some(input) = self.preview.program_inputs.get("ps-adv-data-dir") {
+                let raw = input.read(cx).value().to_string();
+                let trimmed = raw.trim();
+                adv.data_directory = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                };
+            }
+            if let Some(input) = self.preview.program_inputs.get("ps-adv-cdrom") {
+                let raw = input.read(cx).value().to_string();
+                let trimmed = raw.trim();
+                adv.cdrom_image = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                };
+            }
+        }
         let arguments = self
             .preview
             .program_inputs
@@ -8286,16 +8337,57 @@ impl WhiskyApp {
         cx.notify();
     }
 
-    /// Switch the program's execution backend between Wine (`None`) and a registered native engine.
-    pub(crate) fn set_program_native_engine(
+    /// Whether the first-class Hitode (`adv-run`) backend is available on this host.
+    /// Strictly enabled on Apple Silicon macOS (or when advertised by the macOS arm64 bridge).
+    pub(crate) fn adv_run_backend_supported(&self) -> bool {
+        cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            || self.service_available("adv_run.backend")
+    }
+
+    /// Switch the program's execution backend between Wine, Hitode (`adv-run`),
+    /// and a user-registered native engine.
+    pub(crate) fn set_program_execution_backend(
         &mut self,
+        backend: &str,
         engine_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
         let Some(settings) = self.program_settings.settings.as_mut() else {
             return;
         };
-        settings.native_engine_id = engine_id.filter(|id| !id.trim().is_empty());
+        match backend {
+            "adv-run" => {
+                settings.execution_backend = Some("adv-run".to_owned());
+                settings.native_engine_id = None;
+                settings.adv_run_settings.get_or_insert_with(Default::default);
+            }
+            "native" => {
+                let id = engine_id.filter(|id| !id.trim().is_empty());
+                settings.native_engine_id = id.clone();
+                settings.execution_backend = Some(if id.is_some() { "native" } else { "wine" }.to_owned());
+            }
+            _ => {
+                settings.execution_backend = Some("wine".to_owned());
+                settings.native_engine_id = None;
+            }
+        }
+        self.preview
+            .program_inputs
+            .retain(|key, _| !key.starts_with("ps-adv-"));
+        cx.notify();
+    }
+
+    /// Mutate per-program Hitode (`adv-run`) settings in the Run Settings draft.
+    pub(crate) fn update_program_adv_run(
+        &mut self,
+        update: impl FnOnce(&mut crate::program_settings::AdvRunSettingsDto),
+        cx: &mut Context<Self>,
+    ) {
+        let Some(settings) = self.program_settings.settings.as_mut() else {
+            return;
+        };
+        let adv = settings.adv_run_settings.get_or_insert_with(Default::default);
+        update(adv);
         cx.notify();
     }
 

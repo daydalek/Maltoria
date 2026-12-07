@@ -11,6 +11,96 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+fn default_adv_codepage() -> String {
+    "auto".to_owned()
+}
+fn default_adv_cpu_backend() -> String {
+    "jit".to_owned()
+}
+fn default_adv_compile_strategy() -> String {
+    "speed".to_owned()
+}
+fn default_adv_codec_kernels() -> String {
+    "native".to_owned()
+}
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AdvRunSettingsDto {
+    #[serde(default = "default_adv_codepage")]
+    pub(crate) codepage: String,
+    #[serde(default = "default_adv_cpu_backend")]
+    pub(crate) cpu_backend: String,
+    #[serde(default = "default_adv_compile_strategy")]
+    pub(crate) compile_strategy: String,
+    #[serde(default = "default_true")]
+    pub(crate) audio_enabled: bool,
+    #[serde(default = "default_true")]
+    pub(crate) time_skip_enabled: bool,
+    #[serde(default = "default_adv_codec_kernels")]
+    pub(crate) codec_kernels: String,
+    #[serde(default)]
+    pub(crate) gpu_software: bool,
+    #[serde(default)]
+    pub(crate) d3d9_sm3: bool,
+    #[serde(default)]
+    pub(crate) window_width: Option<i64>,
+    #[serde(default)]
+    pub(crate) window_height: Option<i64>,
+    #[serde(default)]
+    pub(crate) data_directory: Option<String>,
+    #[serde(default)]
+    pub(crate) cdrom_image: Option<String>,
+}
+
+impl Default for AdvRunSettingsDto {
+    fn default() -> Self {
+        Self {
+            codepage: default_adv_codepage(),
+            cpu_backend: default_adv_cpu_backend(),
+            compile_strategy: default_adv_compile_strategy(),
+            audio_enabled: true,
+            time_skip_enabled: true,
+            codec_kernels: default_adv_codec_kernels(),
+            gpu_software: false,
+            d3d9_sm3: false,
+            window_width: None,
+            window_height: None,
+            data_directory: None,
+            cdrom_image: None,
+        }
+    }
+}
+
+impl AdvRunSettingsDto {
+    pub(crate) fn to_patch_value(&self) -> Value {
+        let trim_opt = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        json!({
+            "codepage": self.codepage,
+            "cpuBackend": self.cpu_backend,
+            "compileStrategy": self.compile_strategy,
+            "audioEnabled": self.audio_enabled,
+            "timeSkipEnabled": self.time_skip_enabled,
+            "codecKernels": self.codec_kernels,
+            "gpuSoftware": self.gpu_software,
+            "d3d9Sm3": self.d3d9_sm3,
+            "windowWidth": self.window_width,
+            "windowHeight": self.window_height,
+            "dataDirectory": trim_opt(&self.data_directory),
+            "cdromImage": trim_opt(&self.cdrom_image),
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ProgramSettingsDto {
@@ -21,6 +111,12 @@ pub(crate) struct ProgramSettingsDto {
     pub(crate) arguments: String,
     #[serde(default)]
     pub(crate) environment: BTreeMap<String, String>,
+    /// First-class execution backend (`"wine"`, `"adv-run"`, or `"native"`).
+    #[serde(default, rename = "executionBackend")]
+    pub(crate) execution_backend: Option<String>,
+    /// Hitode (`adv-run`) per-program settings when `execution_backend == "adv-run"`.
+    #[serde(default, rename = "advRunSettings")]
+    pub(crate) adv_run_settings: Option<AdvRunSettingsDto>,
     /// Selected user-registered native engine ID; `None` runs via Wine.
     #[serde(default, rename = "nativeEngineID")]
     pub(crate) native_engine_id: Option<String>,
@@ -47,6 +143,34 @@ pub(crate) struct ProgramSettingsDto {
 }
 
 impl ProgramSettingsDto {
+    pub(crate) fn effective_backend(&self) -> &'static str {
+        match self.execution_backend.as_deref().map(str::trim) {
+            Some("adv-run") => "adv-run",
+            Some("native") => "native",
+            Some("wine") => "wine",
+            _ if self
+                .native_engine_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty()) =>
+            {
+                "native"
+            }
+            _ => "wine",
+        }
+    }
+
+    pub(crate) fn is_adv_run(&self) -> bool {
+        self.effective_backend() == "adv-run"
+    }
+
+    pub(crate) fn is_native_engine(&self) -> bool {
+        self.effective_backend() == "native"
+    }
+
+    pub(crate) fn is_wine(&self) -> bool {
+        self.effective_backend() == "wine"
+    }
+
     pub(crate) fn graphics_enabled(&self) -> bool {
         let Some(overrides) = &self.overrides else {
             return false;
@@ -92,6 +216,9 @@ impl ProgramSettingsDto {
     /// latest run failed a display-mode change, the fix is not already forced
     /// on, and the user has not permanently dismissed the suggestion.
     pub(crate) fn legacy_fullscreen_suggested(&self) -> bool {
+        if !self.is_wine() {
+            return false;
+        }
         let effective = self
             .overrides
             .as_ref()
@@ -104,7 +231,7 @@ impl ProgramSettingsDto {
     /// Whether the native 32-bit D3DX9 Rosetta x87 performance prompt should
     /// pop for this program.
     pub(crate) fn native_d3dx9_suggested(&self) -> bool {
-        !self.native_d3dx9_dlls.is_empty() && !self.native_d3dx9_dismissed
+        self.is_wine() && !self.native_d3dx9_dlls.is_empty() && !self.native_d3dx9_dismissed
     }
 
     /// Returns the program's existing DLL overrides merged with `mode = "b"`
@@ -556,11 +683,32 @@ pub(crate) fn settings_patch(
     arguments: &str,
     environment: &BTreeMap<String, String>,
 ) -> Value {
+    let effective_backend = settings.effective_backend();
+    let adv_run_value = if effective_backend == "adv-run" {
+        settings
+            .adv_run_settings
+            .as_ref()
+            .cloned()
+            .unwrap_or_default()
+            .to_patch_value()
+    } else {
+        settings
+            .adv_run_settings
+            .as_ref()
+            .map(AdvRunSettingsDto::to_patch_value)
+            .unwrap_or(Value::Null)
+    };
     let mut patch = json!({
         "locale": settings.locale,
         "arguments": arguments,
         "environment": environment,
-        "nativeEngineID": settings.native_engine_id,
+        "executionBackend": effective_backend,
+        "advRunSettings": adv_run_value,
+        "nativeEngineID": if effective_backend == "native" {
+            settings.native_engine_id.clone()
+        } else {
+            None
+        },
     });
     patch["overrides"] = match &settings.overrides {
         None => Value::Null,
@@ -595,6 +743,11 @@ pub(crate) fn settings_patch(
         }),
     };
     #[cfg(target_os = "linux")]
+    if patch["executionBackend"].as_str() == Some("wine")
+        && patch["advRunSettings"] == AdvRunSettingsDto::default().to_patch_value()
+    {
+        patch["advRunSettings"] = Value::Null;
+    }
     if let Some(overrides) = patch["overrides"].as_object_mut() {
         for key in ["metal4Enabled", "gdiUpscaler", "gdiUpscalerCache"] {
             overrides.remove(key);
@@ -625,6 +778,42 @@ pub(crate) fn normalized_patch_for_dirty_check(
         }
     }
     patch
+}
+
+
+pub(crate) fn adv_codepage_label(raw: &str) -> &str {
+    let p = &crate::i18n::s().program_settings;
+    match raw {
+        "932" => "932 (Shift-JIS)",
+        "936" => "936 (GBK)",
+        "950" => "950 (Big5)",
+        _ => p.adv_run_codepage_auto,
+    }
+}
+
+pub(crate) fn adv_cpu_backend_label(raw: &str) -> &str {
+    let p = &crate::i18n::s().program_settings;
+    match raw {
+        "interpreter" => p.adv_run_cpu_interpreter,
+        _ => p.adv_run_cpu_jit,
+    }
+}
+
+pub(crate) fn adv_compile_strategy_label(raw: &str) -> &str {
+    let p = &crate::i18n::s().program_settings;
+    match raw {
+        "fast" => p.adv_run_compile_fast,
+        _ => p.adv_run_compile_speed,
+    }
+}
+
+pub(crate) fn adv_codec_kernels_label(raw: &str) -> &str {
+    let p = &crate::i18n::s().program_settings;
+    match raw {
+        "guest" => p.adv_run_codec_guest,
+        "verify" => p.adv_run_codec_verify,
+        _ => p.adv_run_codec_native,
+    }
 }
 
 pub(crate) fn locale_label(raw: &str) -> &str {
@@ -1007,5 +1196,93 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(deserialized.native_engine_id.as_deref(), Some("engine-abc"));
+    }
+
+    #[test]
+    fn adv_run_backend_patch_and_dirty_check() {
+        let base = settings();
+        assert!(base.is_wine());
+        let base_patch = settings_patch(&base, &base.arguments, &base.environment);
+        assert_eq!(base_patch["executionBackend"], json!("wine"));
+        assert_eq!(base_patch["advRunSettings"], serde_json::Value::Null);
+
+        let mut draft = base.clone();
+        draft.execution_backend = Some("adv-run".into());
+        draft.adv_run_settings = Some(AdvRunSettingsDto {
+            codepage: "932".into(),
+            cpu_backend: "interpreter".into(),
+            compile_strategy: "fast".into(),
+            audio_enabled: false,
+            time_skip_enabled: false,
+            codec_kernels: "guest".into(),
+            gpu_software: true,
+            d3d9_sm3: true,
+            window_width: Some(1280),
+            window_height: Some(720),
+            data_directory: Some(" /tmp/adv-data ".into()),
+            cdrom_image: Some("".into()),
+        });
+        assert!(draft.is_adv_run());
+        let draft_patch = settings_patch(&draft, &draft.arguments, &draft.environment);
+        assert_eq!(draft_patch["executionBackend"], json!("adv-run"));
+        assert_eq!(draft_patch["nativeEngineID"], serde_json::Value::Null);
+        assert_eq!(draft_patch["advRunSettings"]["codepage"], json!("932"));
+        assert_eq!(draft_patch["advRunSettings"]["cpuBackend"], json!("interpreter"));
+        assert_eq!(draft_patch["advRunSettings"]["compileStrategy"], json!("fast"));
+        assert_eq!(draft_patch["advRunSettings"]["audioEnabled"], json!(false));
+        assert_eq!(draft_patch["advRunSettings"]["timeSkipEnabled"], json!(false));
+        assert_eq!(draft_patch["advRunSettings"]["codecKernels"], json!("guest"));
+        assert_eq!(draft_patch["advRunSettings"]["gpuSoftware"], json!(true));
+        assert_eq!(draft_patch["advRunSettings"]["d3d9Sm3"], json!(true));
+        assert_eq!(draft_patch["advRunSettings"]["windowWidth"], json!(1280));
+        assert_eq!(draft_patch["advRunSettings"]["windowHeight"], json!(720));
+        assert_eq!(draft_patch["advRunSettings"]["dataDirectory"], json!("/tmp/adv-data"));
+        assert_eq!(draft_patch["advRunSettings"]["cdromImage"], serde_json::Value::Null);
+        assert_ne!(
+            normalized_patch_for_dirty_check(&base, &base.arguments, &base.environment),
+            normalized_patch_for_dirty_check(&draft, &draft.arguments, &draft.environment),
+        );
+    }
+
+    #[test]
+    fn adv_run_suppresses_wine_only_suggestions() {
+        let mut s = settings();
+        s.display_mode_change_failed = true;
+        s.native_d3dx9_dlls = vec!["d3dx9_43".into()];
+        assert!(s.legacy_fullscreen_suggested());
+        assert!(s.native_d3dx9_suggested());
+
+        s.execution_backend = Some("adv-run".into());
+        assert!(!s.legacy_fullscreen_suggested());
+        assert!(!s.native_d3dx9_suggested());
+    }
+
+    #[test]
+    fn adv_run_deserialization_and_defaults() {
+        let deserialized: ProgramSettingsDto = serde_json::from_value(json!({
+            "container": "/tmp/bottle",
+            "executable": "/tmp/bottle/drive_c/game/game.exe",
+            "programName": "game.exe",
+            "available": true,
+            "locale": "ja_JP.UTF-8",
+            "arguments": "",
+            "environment": {},
+            "executionBackend": "adv-run",
+            "advRunSettings": {
+                "codepage": "932",
+                "d3d9Sm3": true
+            }
+        }))
+        .unwrap();
+        assert!(deserialized.is_adv_run());
+        let adv = deserialized.adv_run_settings.unwrap();
+        assert_eq!(adv.codepage, "932");
+        assert_eq!(adv.cpu_backend, "jit");
+        assert_eq!(adv.compile_strategy, "speed");
+        assert!(adv.audio_enabled);
+        assert!(adv.time_skip_enabled);
+        assert_eq!(adv.codec_kernels, "native");
+        assert!(!adv.gpu_software);
+        assert!(adv.d3d9_sm3);
     }
 }

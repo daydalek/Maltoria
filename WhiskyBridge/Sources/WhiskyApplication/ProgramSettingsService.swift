@@ -60,6 +60,8 @@ public enum ProgramSettingsService {
             }
             return raw
         }
+        let backend = ProgramSettingsCodec.resolvedExecutionBackend(from: raw)
+        let advRunSettings = (raw["advRunSettings"] as? [String: Any]).map(AdvRunSettings.from(plist:))
         var payload: [String: JSONValue] = try [
             "container": .string(container.path), "executable": .string(executable.path),
             "programName": .string(executable.lastPathComponent),
@@ -67,7 +69,9 @@ public enum ProgramSettingsService {
             "arguments": .string(raw["arguments"] as? String ?? ""),
             "environment": .object((raw["environment"] as? [String: String] ?? [:]).mapValues(JSONValue.string)),
             "defaults": defaultValues, "available": .bool(FileManager.default.fileExists(atPath: executable.path)),
-            "overrides": (raw["overrides"] as? [String: Any]).map(ProgramSettingsCodec.overrides) ?? .null
+            "overrides": (raw["overrides"] as? [String: Any]).map(ProgramSettingsCodec.overrides) ?? .null,
+            "executionBackend": .string(backend.rawValue),
+            "advRunSettings": advRunSettings?.wireValue() ?? .null
         ]
         if let storedURL = raw["lastLogFileURL"] {
             let data = try PropertyListSerialization.data(fromPropertyList: storedURL, format: .binary, options: 0)
@@ -79,15 +83,22 @@ public enum ProgramSettingsService {
         }
         payload["legacyFullscreenDismissed"] = .bool(raw["legacyFullscreenDismissed"] as? Bool ?? false)
         payload["displayModeChangeFailed"] = .bool(
-            (try? displayModeChangeFailed(executable: executable, containerURL: container)) ?? false
+            backend == .wine
+                ? ((try? displayModeChangeFailed(executable: executable, containerURL: container)) ?? false)
+                : false
         )
-        let metadata = (try? load(container.appendingPathComponent("Metadata.plist"))) ?? [:]
-        let nativeD3dx9Dlls = NativeD3DX9Detector.detect(
-            executable: executable,
-            containerURL: container,
-            programRaw: raw,
-            containerMetadata: metadata
-        )
+        let nativeD3dx9Dlls: [String]
+        if backend == .wine {
+            let metadata = (try? load(container.appendingPathComponent("Metadata.plist"))) ?? [:]
+            nativeD3dx9Dlls = NativeD3DX9Detector.detect(
+                executable: executable,
+                containerURL: container,
+                programRaw: raw,
+                containerMetadata: metadata
+            )
+        } else {
+            nativeD3dx9Dlls = []
+        }
         payload["nativeEngineID"] = (raw["nativeEngineID"] as? String)
             .flatMap { $0.isEmpty ? nil : .string($0) } ?? .null
         payload["nativeD3dx9Dismissed"] = .bool(raw["nativeD3dx9Dismissed"] as? Bool ?? false)
@@ -96,9 +107,28 @@ public enum ProgramSettingsService {
     }
 
     public struct NativeLaunchSettings: Sendable {
+        public let executionBackend: ExecutionBackend
         public let nativeEngineID: String?
+        public let locale: String
         public let arguments: String
         public let environment: [String: String]
+        public let advRunSettings: AdvRunSettings
+
+        public init(
+            executionBackend: ExecutionBackend = .wine,
+            nativeEngineID: String?,
+            locale: String = "",
+            arguments: String,
+            environment: [String: String],
+            advRunSettings: AdvRunSettings = AdvRunSettings()
+        ) {
+            self.executionBackend = executionBackend
+            self.nativeEngineID = nativeEngineID
+            self.locale = locale
+            self.arguments = arguments
+            self.environment = environment
+            self.advRunSettings = advRunSettings
+        }
     }
 
     public nonisolated static func nativeLaunchSettings(
@@ -113,10 +143,15 @@ public enum ProgramSettingsService {
         }
         let engineID = (raw["nativeEngineID"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let backend = ProgramSettingsCodec.resolvedExecutionBackend(from: raw)
+        let advRun = (raw["advRunSettings"] as? [String: Any]).map(AdvRunSettings.from(plist:)) ?? AdvRunSettings()
         return NativeLaunchSettings(
+            executionBackend: backend,
             nativeEngineID: (engineID?.isEmpty == false) ? engineID : nil,
+            locale: raw["locale"] as? String ?? "",
             arguments: raw["arguments"] as? String ?? "",
-            environment: raw["environment"] as? [String: String] ?? [:]
+            environment: raw["environment"] as? [String: String] ?? [:],
+            advRunSettings: advRun
         )
     }
 
@@ -144,11 +179,14 @@ public enum ProgramSettingsService {
     }
 
     private static func validateStored(_ raw: [String: Any]) throws {
-        for key in ["arguments", "locale"] where raw[key] != nil {
+        for key in ["arguments", "locale", "executionBackend"] where raw[key] != nil {
             guard raw[key] is String else { throw BridgeFailure("invalid_settings", "Invalid stored \(key)") }
         }
         if let environment = raw["environment"], !(environment is [String: String]) {
             throw BridgeFailure("invalid_settings", "Invalid stored environment")
+        }
+        if let advRun = raw["advRunSettings"], !(advRun is [String: Any]) {
+            throw BridgeFailure("invalid_settings", "Invalid stored advRunSettings")
         }
         if let overrides = raw["overrides"] {
             guard let object = overrides as? [String: Any] else { throw BridgeFailure(

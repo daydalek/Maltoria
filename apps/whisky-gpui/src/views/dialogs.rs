@@ -422,15 +422,13 @@ impl WhiskyApp {
                 cx,
             ));
         }
-        let is_native_backend = settings
-            .native_engine_id
-            .as_deref()
-            .is_some_and(|id| !id.trim().is_empty());
+        let is_wine_backend = settings.is_wine();
+        let is_adv_run_backend = settings.is_adv_run();
         sections.push(self.program_config_section(index, &settings, window, cx));
         if let Some(translation_section) = self.program_translation_section(index, cx) {
             sections.push(translation_section);
         }
-        if cfg!(target_os = "macos") && !is_native_backend {
+        if cfg!(target_os = "macos") && is_wine_backend {
             let p = &crate::i18n::s().program_settings;
             let mode = self.program_settings.region_picker_mode();
             let status = if mode == "off" { p.upscale_region_off }
@@ -456,9 +454,11 @@ impl WhiskyApp {
                         }))).into_any_element(),
             ], cx));
         }
-        sections.push(self.program_env_section(is_native_backend, window, cx));
-        if !is_native_backend {
+        sections.push(self.program_env_section(!is_wine_backend, window, cx));
+        if is_wine_backend {
             sections.extend(self.program_override_sections(&settings, window, cx));
+        } else if is_adv_run_backend {
+            sections.extend(self.program_adv_run_sections(&settings, window, cx));
         }
         sections.push(self.program_history_section(cx));
         sections.push(self.program_shortcut_section(window, cx));
@@ -812,13 +812,15 @@ impl WhiskyApp {
         );
         let strings = crate::i18n::s();
         let p = &strings.program_settings;
+        let is_adv_run_backend = settings.is_adv_run();
+        let is_native_backend = settings.is_native_engine();
+        let adv_run_supported = self.adv_run_backend_supported();
         let selected_native_id = settings
             .native_engine_id
             .as_deref()
             .map(str::trim)
             .filter(|id| !id.is_empty())
             .map(str::to_owned);
-        let is_native_backend = selected_native_id.is_some();
         let selected_native_engine = selected_native_id
             .as_deref()
             .and_then(|id| self.native_engines.iter().find(|e| e.id == id))
@@ -845,14 +847,23 @@ impl WhiskyApp {
             },
         ));
 
-        if self.service_available("native.engines.list") || is_native_backend {
-            let backend_label = match (&selected_native_id, &selected_native_engine) {
-                (None, _) => p.backend_wine_default.to_owned(),
-                (Some(_), Some(engine)) => engine.name.clone(),
-                (Some(_), None) => p.backend_native_missing.to_owned(),
+        if self.service_available("native.engines.list")
+            || adv_run_supported
+            || !settings.is_wine()
+        {
+            let backend_label = if is_adv_run_backend {
+                "Hitode (adv-run)".to_owned()
+            } else if is_native_backend {
+                match &selected_native_engine {
+                    Some(engine) => engine.name.clone(),
+                    None => p.backend_native_missing.to_owned(),
+                }
+            } else {
+                p.backend_wine_default.to_owned()
             };
             let native_engines = self.native_engines.clone();
             let wine_label = p.backend_wine_default;
+            let adv_run_label = "Hitode (adv-run)";
             let unavailable_label = strings.common.unavailable;
             let view = cx.entity().downgrade();
             let backend_control = Button::new("ps-backend")
@@ -862,9 +873,19 @@ impl WhiskyApp {
                     let wine_view = view.clone();
                     menu = menu.item(PopupMenuItem::new(wine_label).on_click(move |_, _, cx| {
                         let _ = wine_view.update(cx, |this, cx| {
-                            this.set_program_native_engine(None, cx);
+                            this.set_program_execution_backend("wine", None, cx);
                         });
                     }));
+                    if adv_run_supported {
+                        let adv_view = view.clone();
+                        menu = menu.item(PopupMenuItem::new(adv_run_label).on_click(
+                            move |_, _, cx| {
+                                let _ = adv_view.update(cx, |this, cx| {
+                                    this.set_program_execution_backend("adv-run", None, cx);
+                                });
+                            },
+                        ));
+                    }
                     for engine in &native_engines {
                         let engine_view = view.clone();
                         let engine_id = engine.id.clone();
@@ -875,7 +896,11 @@ impl WhiskyApp {
                         };
                         menu = menu.item(PopupMenuItem::new(title).on_click(move |_, _, cx| {
                             let _ = engine_view.update(cx, |this, cx| {
-                                this.set_program_native_engine(Some(engine_id.clone()), cx);
+                                this.set_program_execution_backend(
+                                    "native",
+                                    Some(engine_id.clone()),
+                                    cx,
+                                );
                             });
                         }));
                     }
@@ -885,7 +910,27 @@ impl WhiskyApp {
             rows.push(self.program_choice_row(p.backend_label, backend_control));
         }
 
-        if is_native_backend {
+        if is_adv_run_backend {
+            rows.push(
+                muted(if adv_run_supported {
+                    p.backend_adv_run_info
+                } else {
+                    p.backend_adv_run_unsupported
+                })
+                .typ_leading(theme::TypeRole::LabelLarge)
+                .py(px(theme::SPACE_XS))
+                .into_any_element(),
+            );
+            let locale = self.program_choice(
+                "ps-locale".into(),
+                program_settings::locale_label(&settings.locale).to_owned(),
+                &settings.locale,
+                &program_locales(),
+                "locale",
+                cx,
+            );
+            rows.push(self.program_choice_row(p.locale_label, locale));
+        } else if is_native_backend {
             rows.push(
                 muted(p.backend_native_info)
                     .typ_leading(theme::TypeRole::LabelLarge)
@@ -1112,6 +1157,186 @@ impl WhiskyApp {
             self.program_display_section(settings, window, cx),
             self.program_dll_section(settings, window, cx),
         ]
+    }
+
+    fn program_adv_run_choice(
+        &self,
+        id: SharedString,
+        label: String,
+        options: Vec<(&'static str, &'static str)>,
+        apply: impl Fn(&mut crate::program_settings::AdvRunSettingsDto, String) + Copy + 'static,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let view = cx.entity().downgrade();
+        Button::new(id)
+            .label(format!("{label}  ⌄"))
+            .dropdown_menu(move |mut menu, _, _| {
+                menu = menu.scrollable(true);
+                for (value, title) in &options {
+                    let view = view.clone();
+                    let next = (*value).to_owned();
+                    menu = menu.item(PopupMenuItem::new(*title).on_click(move |_, _, cx| {
+                        let next = next.clone();
+                        let _ = view.update(cx, |this, cx| {
+                            this.update_program_adv_run(move |adv| apply(adv, next), cx);
+                        });
+                    }));
+                }
+                menu
+            })
+            .into_any_element()
+    }
+
+    fn program_adv_run_sections(
+        &mut self,
+        settings: &ProgramSettingsDto,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let p = &crate::i18n::s().program_settings;
+        let adv = settings.adv_run_settings.clone().unwrap_or_default();
+
+        // 1. Execution & Compatibility
+        let codepage_control = self.program_adv_run_choice(
+            "ps-adv-codepage".into(),
+            program_settings::adv_codepage_label(&adv.codepage).to_owned(),
+            vec![
+                ("auto", p.adv_run_codepage_auto),
+                ("932", "932 (Shift-JIS)"),
+                ("936", "936 (GBK)"),
+                ("950", "950 (Big5)"),
+            ],
+            |adv, v| adv.codepage = v,
+            cx,
+        );
+        let cpu_control = self.program_adv_run_choice(
+            "ps-adv-cpu".into(),
+            program_settings::adv_cpu_backend_label(&adv.cpu_backend).to_owned(),
+            vec![
+                ("jit", p.adv_run_cpu_jit),
+                ("interpreter", p.adv_run_cpu_interpreter),
+            ],
+            |adv, v| adv.cpu_backend = v,
+            cx,
+        );
+        let compile_control = self.program_adv_run_choice(
+            "ps-adv-compile".into(),
+            program_settings::adv_compile_strategy_label(&adv.compile_strategy).to_owned(),
+            vec![
+                ("speed", p.adv_run_compile_speed),
+                ("fast", p.adv_run_compile_fast),
+            ],
+            |adv, v| adv.compile_strategy = v,
+            cx,
+        );
+        let codec_control = self.program_adv_run_choice(
+            "ps-adv-codec".into(),
+            program_settings::adv_codec_kernels_label(&adv.codec_kernels).to_owned(),
+            vec![
+                ("native", p.adv_run_codec_native),
+                ("guest", p.adv_run_codec_guest),
+                ("verify", p.adv_run_codec_verify),
+            ],
+            |adv, v| adv.codec_kernels = v,
+            cx,
+        );
+        let exec_rows = vec![
+            self.program_choice_row(p.adv_run_codepage, codepage_control),
+            self.program_choice_row(p.adv_run_cpu_backend, cpu_control),
+            self.program_choice_row(p.adv_run_compile_mode, compile_control),
+            self.program_choice_row(p.adv_run_codec_kernels, codec_control),
+            self.program_switch(
+                "ps-adv-audio".into(),
+                p.adv_run_audio,
+                adv.audio_enabled,
+                false,
+                |this, on, cx| this.update_program_adv_run(|adv| adv.audio_enabled = on, cx),
+                cx,
+            ),
+            self.program_switch(
+                "ps-adv-timeskip".into(),
+                p.adv_run_time_skip,
+                adv.time_skip_enabled,
+                false,
+                |this, on, cx| this.update_program_adv_run(|adv| adv.time_skip_enabled = on, cx),
+                cx,
+            ),
+        ];
+        let exec_section = self.section("adv-run-exec", p.adv_run_exec_section, exec_rows, cx);
+
+        // 2. Graphics & Window
+        let width_str = adv.window_width.map(|v| v.to_string()).unwrap_or_default();
+        let height_str = adv.window_height.map(|v| v.to_string()).unwrap_or_default();
+        let width_input = self.program_input("ps-adv-width", &width_str, "1280", window, cx);
+        let height_input = self.program_input("ps-adv-height", &height_str, "720", window, cx);
+        let gfx_rows = vec![
+            self.program_switch(
+                "ps-adv-gpu-sw".into(),
+                p.adv_run_gpu_software,
+                adv.gpu_software,
+                false,
+                |this, on, cx| this.update_program_adv_run(|adv| adv.gpu_software = on, cx),
+                cx,
+            ),
+            self.program_switch(
+                "ps-adv-d3d9-sm3".into(),
+                p.adv_run_d3d9_sm3,
+                adv.d3d9_sm3,
+                false,
+                |this, on, cx| this.update_program_adv_run(|adv| adv.d3d9_sm3 = on, cx),
+                cx,
+            ),
+            col()
+                .gap(px(theme::SPACE_SM))
+                .py(px(theme::SPACE_SM))
+                .child(p.adv_run_window_size)
+                .child(
+                    row()
+                        .gap(px(theme::SPACE_LG))
+                        .child(div().w(px(110.)).child(Input::new(&width_input)))
+                        .child(muted("×"))
+                        .child(div().w(px(110.)).child(Input::new(&height_input))),
+                )
+                .child(muted(p.adv_run_window_size_hint).typ_leading(theme::TypeRole::LabelLarge))
+                .into_any_element(),
+        ];
+        let gfx_section = self.section("adv-run-gfx", p.adv_run_gfx_section, gfx_rows, cx);
+
+        // 3. Storage & Media
+        let data_dir_str = adv.data_directory.clone().unwrap_or_default();
+        let cdrom_str = adv.cdrom_image.clone().unwrap_or_default();
+        let data_dir_input = self.program_input(
+            "ps-adv-data-dir",
+            &data_dir_str,
+            p.adv_run_data_dir_ph,
+            window,
+            cx,
+        );
+        let cdrom_input = self.program_input(
+            "ps-adv-cdrom",
+            &cdrom_str,
+            p.adv_run_cdrom_ph,
+            window,
+            cx,
+        );
+        let storage_rows = vec![
+            col()
+                .gap(px(theme::SPACE_SM))
+                .py(px(theme::SPACE_SM))
+                .child(p.adv_run_data_dir)
+                .child(Input::new(&data_dir_input))
+                .into_any_element(),
+            col()
+                .gap(px(theme::SPACE_SM))
+                .py(px(theme::SPACE_SM))
+                .child(p.adv_run_cdrom)
+                .child(Input::new(&cdrom_input))
+                .into_any_element(),
+        ];
+        let storage_section =
+            self.section("adv-run-storage", p.adv_run_storage_section, storage_rows, cx);
+
+        vec![exec_section, gfx_section, storage_section]
     }
 
     fn program_graphics_section(
