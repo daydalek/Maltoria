@@ -1058,146 +1058,428 @@ mod tests {
 }
 
 // ---------------------------------------------------------------------------
-// Perf ablation suite (branch test/perf-ablation-suite).
-// `pack` is the allocation-heavy reference retained under #[cfg(test)];
-// `pack_for_each` is the zero-allocation production path. The regular test
-// proves row-for-row equivalence on deterministic pseudo-random spans, the
-// ignored cases time both paths and every layout entry point at library
-// sizes up to 50k cards. See docs/perf-ablation.md.
+// Perf ablation suite (`layout`).
+//
+// Restores the exact pre-5901e778 BTreeMap/BTreeSet/Vec knapsack DP
+// (`pack_btree_reference`) under `#[cfg(test)]` so `perf_layout_pack_dp`
+// measures the true baseline algorithm against the zero-allocation stack
+// bitmask DP (`pack_for_each`).
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod perf_ablation {
     use super::*;
-    use std::time::{Duration, Instant};
+    use crate::perf_harness::{measure_us, reps, PerfRecord, SummaryStats, Xorshift64};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::hint::black_box;
 
-    fn report(case: &str, micros: u128, detail: String) {
-        println!("PERF|{case}|{micros}|{detail}");
+    #[derive(Clone, Debug)]
+    struct BTreeChoice {
+        positions: Vec<usize>,
+        cost: i64,
     }
 
-    fn median(samples: &mut [Duration]) -> Duration {
-        samples.sort_unstable();
-        samples[samples.len() / 2]
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    struct BTreeCapacity {
+        used: usize,
+        count: usize,
     }
 
-    fn time_median(reps: usize, mut f: impl FnMut() -> usize) -> Duration {
-        f();
-        let mut samples = Vec::with_capacity(reps);
-        for _ in 0..reps {
-            let t0 = Instant::now();
-            std::hint::black_box(f());
-            samples.push(t0.elapsed());
+    fn precedes_btree(lhs: &BTreeChoice, rhs: &BTreeChoice) -> bool {
+        lhs.cost < rhs.cost || (lhs.cost == rhs.cost && lhs.positions < rhs.positions)
+    }
+
+    fn landscape_offsets_btree(row: &[usize], spans: &[u32]) -> BTreeSet<usize> {
+        let mut offsets = BTreeSet::new();
+        let mut column = 0;
+        for &index in row {
+            let span = spans[index] as usize;
+            if span > 1 {
+                offsets.insert(column);
+            }
+            column += span;
         }
-        median(&mut samples)
+        offsets
     }
 
-    fn lcg_spans(len: usize, seed: u32) -> Vec<u32> {
-        let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(97);
+    fn select_row_btree(
+        candidates: &[usize],
+        spans: &[u32],
+        columns: usize,
+        previous_landscape_offsets: &BTreeSet<usize>,
+    ) -> Vec<usize> {
+        let first_span = spans[candidates[0]] as usize;
+        let first_penalty =
+            i64::from(first_span > 1 && previous_landscape_offsets.contains(&0)) * 2;
+        let first = BTreeCapacity {
+            used: first_span,
+            count: 1,
+        };
+        let mut choices = BTreeMap::from([(
+            first,
+            BTreeChoice {
+                positions: vec![0],
+                cost: first_penalty,
+            },
+        )]);
+        for position in 1..candidates.len() {
+            let mut updated = choices.clone();
+            let span = spans[candidates[position]] as usize;
+            for (&capacity, choice) in &choices {
+                let start_column = capacity.used;
+                let used = start_column + span;
+                if used > columns {
+                    continue;
+                }
+                let key = BTreeCapacity {
+                    used,
+                    count: capacity.count + 1,
+                };
+                let overlap_penalty =
+                    i64::from(span > 1 && previous_landscape_offsets.contains(&start_column)) * 2;
+                let mut positions = choice.positions.clone();
+                positions.push(position);
+                let proposal = BTreeChoice {
+                    positions,
+                    cost: choice.cost
+                        + (position as i64 - capacity.count as i64)
+                        + overlap_penalty,
+                };
+                match updated.get(&key) {
+                    Some(existing) => {
+                        if precedes_btree(&proposal, existing) {
+                            updated.insert(key, proposal);
+                        }
+                    }
+                    None => {
+                        updated.insert(key, proposal);
+                    }
+                }
+            }
+            choices = updated;
+        }
+        let mut best_capacity = first;
+        let mut best = choices.get(&first).cloned().unwrap_or(BTreeChoice {
+            positions: vec![0],
+            cost: first_penalty,
+        });
+        for (&capacity, choice) in &choices {
+            if capacity.used > best_capacity.used
+                || (capacity.used == best_capacity.used && precedes_btree(choice, &best))
+            {
+                best_capacity = capacity;
+                best = choice.clone();
+            }
+        }
+        best.positions
+            .iter()
+            .map(|&position| candidates[position])
+            .collect()
+    }
+
+    fn stagger_row_btree(
+        row: Vec<usize>,
+        spans: &[u32],
+        previous_landscape_offsets: &BTreeSet<usize>,
+    ) -> Vec<usize> {
+        if row.len() <= 2 || previous_landscape_offsets.is_empty() {
+            return row;
+        }
+        let current_offsets = landscape_offsets_btree(&row, spans);
+        if current_offsets.is_disjoint(previous_landscape_offsets) {
+            return row;
+        }
+        let Some(wide_position) = (1..row.len()).find(|&position| spans[row[position]] > 1) else {
+            return row;
+        };
+        let mut best_order = row.clone();
+        let mut best_clearance = -1i64;
+        for target in 1..row.len() {
+            if target == wide_position {
+                continue;
+            }
+            let mut candidate = row.clone();
+            let item = candidate.remove(wide_position);
+            candidate.insert(target, item);
+            let offsets = landscape_offsets_btree(&candidate, spans);
+            if !offsets.is_disjoint(previous_landscape_offsets) {
+                continue;
+            }
+            let clearance = offsets
+                .iter()
+                .map(|&offset| {
+                    previous_landscape_offsets
+                        .iter()
+                        .map(|previous| (offset as i64 - *previous as i64).abs())
+                        .min()
+                        .unwrap_or(0)
+                })
+                .min()
+                .unwrap_or(0);
+            if clearance > best_clearance {
+                best_clearance = clearance;
+                best_order = candidate;
+            }
+        }
+        best_order
+    }
+
+    /// Exact pre-5901e778 BTreeMap/BTreeSet/Vec sliding-window knapsack packer.
+    fn pack_btree_reference(spans: &[u32], columns: usize) -> Vec<Vec<usize>> {
+        let mut consumed = vec![false; spans.len()];
+        let mut head = 0;
+        let mut rows = Vec::new();
+        let mut previous_landscape_offsets = BTreeSet::new();
+        let window = 12.min((columns + 2).max(4));
+        while head < spans.len() {
+            let mut candidates = Vec::with_capacity(window);
+            let mut cursor = head;
+            while cursor < spans.len() && candidates.len() < window {
+                if !consumed[cursor] {
+                    candidates.push(cursor);
+                }
+                cursor += 1;
+            }
+            let selected = select_row_btree(&candidates, spans, columns, &previous_landscape_offsets);
+            let row = stagger_row_btree(selected, spans, &previous_landscape_offsets);
+            previous_landscape_offsets = landscape_offsets_btree(&row, spans);
+            for &index in &row {
+                consumed[index] = true;
+            }
+            while head < spans.len() && consumed[head] {
+                head += 1;
+            }
+            rows.push(row);
+        }
+        rows
+    }
+
+    fn seeded_spans(len: usize, seed: u64, columns: usize) -> Vec<u32> {
+        let mut rng = Xorshift64::new(seed ^ 0x517C_C1B7_2722_0A95);
+        let wide_span = columns.min(2) as u32;
         (0..len)
             .map(|_| {
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                1 + ((state >> 24) % 2) as u32
+                // ~33% wide landscape covers, matching realistic library mix.
+                if rng.next_usize(3) == 0 {
+                    wide_span
+                } else {
+                    1
+                }
             })
             .collect()
     }
 
     #[test]
-    fn pack_fast_matches_reference_pack() {
-        for &seed in &[1u32, 7, 42, 1337, 90210] {
+    fn pack_fast_matches_btree_reference() {
+        for &seed in &[1u64, 7, 42, 1337, 90210] {
             for &len in &[0usize, 1, 5, 12, 13, 40, 64, 200] {
-                let spans = lcg_spans(len, seed.wrapping_add(len as u32));
                 for columns in [1usize, 2, 3, 4, 6, 8] {
-                    let expected = pack(&spans, columns);
-                    let mut got: Vec<Vec<usize>> = Vec::new();
-                    pack_for_each(&spans, columns, |row| got.push(row.to_vec()));
-                    assert_eq!(got, expected, "seed={seed} len={len} columns={columns}");
-                    // Every card placed exactly once.
-                    let flat: Vec<usize> = got.iter().flatten().copied().collect();
-                    let mut sorted = flat.clone();
-                    sorted.sort_unstable();
-                    assert_eq!(sorted, (0..len).collect::<Vec<_>>());
+                    let spans = seeded_spans(len, seed.wrapping_add(len as u64), columns);
+                    let expected = pack_btree_reference(&spans, columns);
+                    let via_wrapper = pack(&spans, columns);
+                    let mut via_fast: Vec<Vec<usize>> = Vec::new();
+                    pack_for_each(&spans, columns, |row| via_fast.push(row.to_vec()));
+                    assert_eq!(
+                        via_fast, expected,
+                        "pack_for_each diverged from BTreeMap reference: seed={seed} len={len} columns={columns}"
+                    );
+                    assert_eq!(via_wrapper, expected);
+                    let mut flat: Vec<usize> = via_fast.iter().flatten().copied().collect();
+                    flat.sort_unstable();
+                    assert_eq!(flat, (0..len).collect::<Vec<_>>());
                 }
             }
         }
     }
 
     #[test]
-    #[ignore = "perf ablation: pack reference vs fast path"]
-    fn perf_pack_fast_vs_reference() {
+    fn pack_fast_matches_reference_pack() {
+        pack_fast_matches_btree_reference();
+    }
+
+    #[test]
+    #[ignore = "perf ablation: pre-5901e778 BTreeMap DP vs stack bitmask pack_for_each"]
+    fn perf_layout_pack_dp() {
         for &n in &[500usize, 2000, 10000] {
-            let spans = lcg_spans(n, 4242);
             for &columns in &[3usize, 6] {
-                let reps = if n >= 10000 { 5 } else { 21 };
-                let d_ref = time_median(reps, || pack(&spans, columns).len());
-                let d_fast = time_median(reps, || {
+                let spans = seeded_spans(n, 4242 + n as u64, columns);
+                let n_reps = if n >= 10000 {
+                    reps(7, 3)
+                } else {
+                    reps(21, 5)
+                };
+                let group = format!("layout_pack_dp_n{n}_c{columns}");
+                let params = serde_json::json!({"n": n, "columns": columns});
+
+                let btree_samples = measure_us(1, n_reps, || {
+                    pack_btree_reference(black_box(&spans), black_box(columns)).len()
+                });
+                let btree_med = SummaryStats::compute(&btree_samples).median;
+                PerfRecord::from_samples(
+                    "layout",
+                    format!("pack_dp_n{n}_c{columns}__btree_ref"),
+                    &group,
+                    "btree_ref",
+                    true,
+                    params.clone(),
+                    "us",
+                    btree_samples,
+                    serde_json::json!({"ns_per_item": (btree_med * 1000.0) / n as f64}),
+                )
+                .emit(&format!("n={n} cols={columns} variant=btree_ref"));
+
+                let vec_samples = measure_us(1, n_reps, || {
+                    pack(black_box(&spans), black_box(columns)).len()
+                });
+                let vec_med = SummaryStats::compute(&vec_samples).median;
+                PerfRecord::from_samples(
+                    "layout",
+                    format!("pack_dp_n{n}_c{columns}__pack_vec_wrapper"),
+                    &group,
+                    "pack_vec_wrapper",
+                    false,
+                    params.clone(),
+                    "us",
+                    vec_samples,
+                    serde_json::json!({"ns_per_item": (vec_med * 1000.0) / n as f64}),
+                )
+                .emit(&format!("n={n} cols={columns} variant=pack_vec_wrapper"));
+
+                let fast_samples = measure_us(1, n_reps, || {
                     let mut rows = 0usize;
                     let mut checksum = 0usize;
-                    pack_for_each(&spans, columns, |row| {
+                    pack_for_each(black_box(&spans), black_box(columns), |row| {
                         rows += 1;
-                        checksum += row.iter().sum::<usize>();
+                        checksum = checksum.wrapping_add(row.iter().sum::<usize>());
                     });
-                    rows + checksum % 7
+                    rows ^ checksum
                 });
-                report(
-                    &format!("pack_n{n}_cols{columns}"),
-                    d_fast.as_micros(),
-                    format!(
-                        "reference_micros={} speedup={:.2}",
-                        d_ref.as_micros(),
-                        d_ref.as_secs_f64() / d_fast.as_secs_f64().max(1e-9)
-                    ),
-                );
+                let fast_med = SummaryStats::compute(&fast_samples).median;
+                PerfRecord::from_samples(
+                    "layout",
+                    format!("pack_dp_n{n}_c{columns}__pack_for_each"),
+                    &group,
+                    "pack_for_each",
+                    false,
+                    params,
+                    "us",
+                    fast_samples,
+                    serde_json::json!({
+                        "ns_per_item": (fast_med * 1000.0) / n as f64,
+                        "speedup_vs_btree": btree_med / fast_med.max(1e-9),
+                    }),
+                )
+                .emit(&format!(
+                    "n={n} cols={columns} speedup={:.2}",
+                    btree_med / fast_med.max(1e-9)
+                ));
             }
         }
     }
 
     #[test]
-    #[ignore = "perf ablation: layout entry-point scaling"]
+    #[ignore = "perf ablation: layout entry-point scaling from 24 to 50k cards"]
     fn perf_layout_scaling() {
         for &n in &[24usize, 100, 500, 2000, 10000, 50000] {
             let indices: Vec<usize> = (0..n).collect();
-            let reps = if n <= 500 {
-                21
+            let n_reps = if n <= 500 {
+                reps(21, 5)
             } else if n <= 2000 {
-                11
+                reps(11, 3)
             } else {
-                5
+                reps(5, 3)
             };
-            let d = time_median(reps, || {
-                LibraryLayout::shelf_with_width(&indices, 1440., AUTOMATIC_COVER_WIDTH, |i| {
-                    i % 3 == 0
-                })
+
+            let shelf_samples = measure_us(1, n_reps, || {
+                LibraryLayout::shelf_with_width(
+                    black_box(&indices),
+                    1440.0,
+                    AUTOMATIC_COVER_WIDTH,
+                    |i| i % 3 == 0,
+                )
                 .cards
                 .len()
             });
-            report(
-                &format!("layout_shelf_n{n}"),
-                d.as_micros(),
-                format!("ns_per_item={:.0}", d.as_nanos() as f64 / n as f64),
-            );
-            let d = time_median(reps, || LibraryLayout::classic(&indices, 1440.).cards.len());
-            report(
-                &format!("layout_classic_n{n}"),
-                d.as_micros(),
-                format!("ns_per_item={:.0}", d.as_nanos() as f64 / n as f64),
-            );
-            let d = time_median(reps, || LibraryLayout::timeline(&indices, 1440.).cards.len());
-            report(
-                &format!("layout_timeline_n{n}"),
-                d.as_micros(),
-                format!("ns_per_item={:.0}", d.as_nanos() as f64 / n as f64),
-            );
-            let d = time_median(reps, || {
-                LibraryLayout::staggered(&indices, 1440., |index, _| {
+            let shelf_med = SummaryStats::compute(&shelf_samples).median;
+            PerfRecord::from_samples(
+                "layout",
+                format!("layout_shelf__n{n}"),
+                "scaling_layout_shelf",
+                format!("n{n}"),
+                false,
+                serde_json::json!({"n": n, "layout": "shelf", "width": 1440}),
+                "us",
+                shelf_samples,
+                serde_json::json!({"ns_per_item": (shelf_med * 1000.0) / n as f64}),
+            )
+            .emit(&format!("ns_per_item={:.1}", (shelf_med * 1000.0) / n as f64));
+
+            let classic_samples = measure_us(1, n_reps, || {
+                LibraryLayout::classic(black_box(&indices), 1440.0)
+                    .cards
+                    .len()
+            });
+            let classic_med = SummaryStats::compute(&classic_samples).median;
+            PerfRecord::from_samples(
+                "layout",
+                format!("layout_classic__n{n}"),
+                "scaling_layout_classic",
+                format!("n{n}"),
+                false,
+                serde_json::json!({"n": n, "layout": "classic", "width": 1440}),
+                "us",
+                classic_samples,
+                serde_json::json!({"ns_per_item": (classic_med * 1000.0) / n as f64}),
+            )
+            .emit(&format!(
+                "ns_per_item={:.1}",
+                (classic_med * 1000.0) / n as f64
+            ));
+
+            let timeline_samples = measure_us(1, n_reps, || {
+                LibraryLayout::timeline(black_box(&indices), 1440.0)
+                    .cards
+                    .len()
+            });
+            let timeline_med = SummaryStats::compute(&timeline_samples).median;
+            PerfRecord::from_samples(
+                "layout",
+                format!("layout_timeline__n{n}"),
+                "scaling_layout_timeline",
+                format!("n{n}"),
+                false,
+                serde_json::json!({"n": n, "layout": "timeline", "width": 1440}),
+                "us",
+                timeline_samples,
+                serde_json::json!({"ns_per_item": (timeline_med * 1000.0) / n as f64}),
+            )
+            .emit(&format!(
+                "ns_per_item={:.1}",
+                (timeline_med * 1000.0) / n as f64
+            ));
+
+            let staggered_samples = measure_us(1, n_reps, || {
+                LibraryLayout::staggered(black_box(&indices), 1440.0, |index, _| {
                     (index % 250 == 0).then(|| "2024".to_string())
                 })
                 .cards
                 .len()
             });
-            report(
-                &format!("layout_staggered_n{n}"),
-                d.as_micros(),
-                format!("ns_per_item={:.0}", d.as_nanos() as f64 / n as f64),
-            );
+            let staggered_med = SummaryStats::compute(&staggered_samples).median;
+            PerfRecord::from_samples(
+                "layout",
+                format!("layout_staggered__n{n}"),
+                "scaling_layout_staggered",
+                format!("n{n}"),
+                false,
+                serde_json::json!({"n": n, "layout": "staggered", "width": 1440}),
+                "us",
+                staggered_samples,
+                serde_json::json!({"ns_per_item": (staggered_med * 1000.0) / n as f64}),
+            )
+            .emit(&format!(
+                "ns_per_item={:.1}",
+                (staggered_med * 1000.0) / n as f64
+            ));
         }
     }
 }

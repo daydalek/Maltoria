@@ -1505,156 +1505,776 @@ mod tests {
 }
 
 // ---------------------------------------------------------------------------
-// Perf ablation suite (branch test/perf-ablation-suite).
-// Times the uncached compute paths that state.rs memoises behind
-// `cached_*` (tag/studio counts, studio clusters, sort, statistics
-// journal/ranking): the delta between these numbers at library scale and
-// an Arc-clone cache hit is the memoisation win, and the scaling exponent
-// tells whether any path still needs its own cache. See
-// docs/perf-ablation.md.
+// Perf ablation suite (`library_view`).
+//
+// Compares true pre-5901e778 reference implementations (BTreeSet merge_bottles,
+// per-field `.to_lowercase()` search, Vec<char> natural_cmp, chrono
+// parse_from_str, 2-pass tag/studio aggregations) against the optimized
+// production paths, plus library scaling curves from 100 to 10k entries.
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod perf_ablation {
     use super::*;
-    use std::collections::BTreeMap;
-    use std::time::{Duration, Instant};
+    use crate::perf_harness::{
+        measure_us, measure_us_with_setup, realistic_bottles, realistic_games, reps, PerfRecord,
+        SummaryStats,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::hint::black_box;
 
-    fn report(case: &str, micros: u128, detail: String) {
-        println!("PERF|{case}|{micros}|{detail}");
-    }
+    // --- True pre-5901e778 baseline reference implementations ---
 
-    fn median(samples: &mut [Duration]) -> Duration {
-        samples.sort_unstable();
-        samples[samples.len() / 2]
-    }
-
-    fn time_median(reps: usize, mut f: impl FnMut() -> usize) -> Duration {
-        f();
-        let mut samples = Vec::with_capacity(reps);
-        for _ in 0..reps {
-            let t0 = Instant::now();
-            std::hint::black_box(f());
-            samples.push(t0.elapsed());
+    fn artwork_key_legacy(game: &Game) -> Option<String> {
+        let art = game.art.as_ref()?;
+        let path = art.to_string_lossy();
+        let container = game.container.trim_end_matches('/');
+        if !container.is_empty()
+            && let Some(relative) = path.strip_prefix(container)
+        {
+            return Some(relative.trim_start_matches('/').to_owned());
         }
-        median(&mut samples)
+        art.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
     }
 
-    fn perf_game(i: usize) -> Game {
-        let bottle = 1 + (i % 2);
-        let mut daily_play_time: BTreeMap<String, f64> = BTreeMap::new();
-        let base = chrono::NaiveDate::from_ymd_opt(2023, 1, 1).unwrap();
-        for j in 0..24usize {
-            let day = base + chrono::Duration::days(((i * 7 + j * 13) % 900) as i64);
-            daily_play_time.insert(day.to_string(), (10 + (i + j) % 180) as f64 * 60.);
+    fn merge_bottles_legacy(bottles: &[BottleVm], caches: &BTreeMap<String, Vec<Game>>) -> Vec<Game> {
+        let mut seen: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+        let mut merged = Vec::new();
+        for bottle in bottles {
+            for game in caches.get(&bottle.path).into_iter().flatten() {
+                if seen.insert((game.title.clone(), artwork_key_legacy(game))) {
+                    merged.push(game.clone());
+                }
+            }
         }
-        Game {
-            metadata: None,
-            character_images: BTreeMap::new(),
-            id: format!("perf:{i}"),
-            identity: format!("perf:{i}"),
-            art: Some(std::path::PathBuf::from(format!("/covers/c{i}.jpg"))),
-            title: format!("Game {i:05}"),
-            original_title: None,
-            studio: Some(format!("Studio {}", i % 40)),
-            description: None,
-            alternate_titles: Vec::new(),
-            series: None,
-            sort_title: None,
-            notes: None,
-            characters: Vec::new(),
-            metadata_sources: BTreeMap::new(),
-            release: Some(format!("{}-01-15", 2000 + (i % 25))),
-            landscape: i % 3 == 0,
-            bottle,
-            hidden: i % 17 == 0,
-            rating: Some(((i % 5) + 1) as u8),
-            play_status: None,
-            bangumi_subject_id: None,
-            bangumi_sync: None,
-            play_time: Some(3600 * (i % 50 + 1) as u64),
-            daily_play_time,
-            last_played: Some(1_700_000_000 + (i as u64 % 100_000)),
-            executable: None,
-            folder_path: None,
-            game_directory: None,
-            is_folder: false,
-            needs_executable: false,
-            container: format!("/bottles/bottle-{bottle}"),
-            last_session_ended_at: None,
-            is_launcher: false,
-            tags: (0..(i % 5)).map(|k| format!("tag{}", (i + k) % 60)).collect(),
-            multi_executable: false,
-            launch_executables: Vec::new(),
-            last_executable: None,
-        }
+        merged
     }
 
-    fn perf_games(n: usize) -> Vec<Game> {
-        (0..n).map(perf_game).collect()
+    fn matches_query_legacy(game: &Game, query: &str) -> bool {
+        let query = query.trim().to_lowercase();
+        if query.is_empty() {
+            return true;
+        }
+        game.title.to_lowercase().contains(&query)
+            || game
+                .original_title
+                .as_deref()
+                .is_some_and(|t| t.to_lowercase().contains(&query))
+            || game
+                .alternate_titles
+                .iter()
+                .any(|t| t.to_lowercase().contains(&query))
+            || game.studio().to_lowercase().contains(&query)
+            || game
+                .series
+                .as_deref()
+                .is_some_and(|s| s.to_lowercase().contains(&query))
+            || game
+                .notes
+                .as_deref()
+                .is_some_and(|n| n.to_lowercase().contains(&query))
+            || game
+                .year()
+                .is_some_and(|year| year.to_lowercase().contains(&query))
+            || game
+                .tags
+                .iter()
+                .any(|tag| tag.to_lowercase().contains(&query))
+    }
+
+    fn filter_indices_legacy(
+        games: &[Game],
+        query: &str,
+        tag_filter: &TagFilter,
+        studio_filter: &StudioFilter,
+        slot: usize,
+        show_hidden: bool,
+    ) -> Vec<usize> {
+        (0..games.len())
+            .filter(|&index| {
+                let game = &games[index];
+                (slot == 0 || game.bottle == slot)
+                    && !game.is_launcher
+                    && (show_hidden || !game.hidden)
+                    && matches_query_legacy(game, query)
+                    && matches_tag_filter(game, tag_filter)
+                    && studio_filter.matches(game)
+            })
+            .collect()
+    }
+
+    fn natural_cmp_legacy(first: &str, second: &str) -> Ordering {
+        let first: Vec<char> = first.to_lowercase().chars().collect();
+        let second: Vec<char> = second.to_lowercase().chars().collect();
+        let (mut left, mut right) = (0, 0);
+        while left < first.len() && right < second.len() {
+            if first[left].is_ascii_digit() && second[right].is_ascii_digit() {
+                let first_start = left;
+                while left < first.len() && first[left].is_ascii_digit() {
+                    left += 1;
+                }
+                let second_start = right;
+                while right < second.len() && second[right].is_ascii_digit() {
+                    right += 1;
+                }
+                let first_number: String = first[first_start..left].iter().collect();
+                let second_number: String = second[second_start..right].iter().collect();
+                let first_trimmed = first_number.trim_start_matches('0');
+                let second_trimmed = second_number.trim_start_matches('0');
+                let ordering = first_trimmed
+                    .len()
+                    .cmp(&second_trimmed.len())
+                    .then_with(|| first_trimmed.cmp(second_trimmed))
+                    .then_with(|| first_number.len().cmp(&second_number.len()));
+                if ordering != Ordering::Equal {
+                    return ordering;
+                }
+                continue;
+            }
+            match first[left].cmp(&second[right]) {
+                Ordering::Equal => {
+                    left += 1;
+                    right += 1;
+                }
+                ordering => return ordering,
+            }
+        }
+        first.len().cmp(&second.len())
+    }
+
+    fn sort_indices_legacy(
+        games: &[Game],
+        indices: &mut [usize],
+        sort: Sort,
+        bottles: &[BottleVm],
+        groups_launchers: bool,
+    ) {
+        indices.sort_by(|&first, &second| {
+            let fg = &games[first];
+            let sg = &games[second];
+            if groups_launchers && fg.is_launcher != sg.is_launcher {
+                return fg.is_launcher.cmp(&sg.is_launcher);
+            }
+            let primary = match sort {
+                Sort::Recent => match (fg.last_session_ended_at, sg.last_session_ended_at) {
+                    (Some(lhs), Some(rhs)) if lhs != rhs => rhs.cmp(&lhs),
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                    _ => Ordering::Equal,
+                },
+                Sort::Bottle => {
+                    match natural_cmp_legacy(bottle_name(fg, bottles), bottle_name(sg, bottles)) {
+                        Ordering::Equal => fg.container.cmp(&sg.container),
+                        ord => ord,
+                    }
+                }
+                Sort::Name => Ordering::Equal,
+            };
+            if primary != Ordering::Equal {
+                return primary;
+            }
+            natural_cmp_legacy(fg.sort_key(), sg.sort_key())
+                .then_with(|| natural_cmp_legacy(&fg.title, &sg.title))
+                .then_with(|| fg.container.cmp(&sg.container))
+                .then_with(|| fg.id.cmp(&sg.id))
+                .then_with(|| first.cmp(&second))
+        });
+    }
+
+    fn collect_tag_counts_legacy_two_pass(
+        games: &[Game],
+        show_hidden: bool,
+    ) -> (Vec<(String, usize)>, usize) {
+        let mut counts: HashMap<String, (String, usize)> = HashMap::new();
+        for game in games {
+            if game.is_launcher || (!show_hidden && game.hidden) {
+                continue;
+            }
+            let mut seen_in_game = HashSet::new();
+            for tag in &game.tags {
+                let key = tag.to_lowercase();
+                if !seen_in_game.insert(key.clone()) {
+                    continue;
+                }
+                counts
+                    .entry(key)
+                    .and_modify(|(_, count)| *count += 1)
+                    .or_insert_with(|| (tag.clone(), 1));
+            }
+        }
+        let mut list: Vec<(String, usize)> = counts.into_values().collect();
+        list.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+        });
+        let untagged = untagged_count(games, show_hidden);
+        (list, untagged)
+    }
+
+    fn collect_studio_counts_legacy_two_pass(
+        games: &[Game],
+        slot: usize,
+        show_hidden: bool,
+    ) -> (Vec<(String, usize)>, usize) {
+        let mut counts: HashMap<String, (String, usize)> = HashMap::new();
+        for game in games {
+            if (slot != 0 && game.bottle != slot)
+                || game.is_launcher
+                || (!show_hidden && game.hidden)
+            {
+                continue;
+            }
+            let Some(studio) = game.studio_name() else {
+                continue;
+            };
+            let key = studio.to_lowercase();
+            counts
+                .entry(key)
+                .and_modify(|(_, count)| *count += 1)
+                .or_insert((studio, 1));
+        }
+        let mut list: Vec<(String, usize)> = counts.into_values().collect();
+        list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| natural_cmp(&a.0, &b.0)));
+        let unknown = unknown_studio_count(games, slot, show_hidden);
+        (list, unknown)
+    }
+
+    /// Builds a 4-bottle cache with ~15% cross-bottle duplicates (same title +
+    /// bottle-relative artwork path) for `merge_bottles` benchmarking.
+    fn build_bottle_caches(total_n: usize, seed: u64) -> (Vec<BottleVm>, BTreeMap<String, Vec<Game>>) {
+        let bottles = realistic_bottles();
+        let base_games = realistic_games(total_n, seed);
+        let mut caches: BTreeMap<String, Vec<Game>> = BTreeMap::new();
+        for b in &bottles {
+            caches.insert(b.path.clone(), Vec::new());
+        }
+        let dup_target = (total_n * 15) / 100;
+        for (i, g) in base_games.into_iter().enumerate() {
+            let b_idx = g.bottle - 1;
+            let container = bottles[b_idx].path.clone();
+            if i < dup_target {
+                let other_idx = (b_idx + 1) % bottles.len();
+                let other_container = &bottles[other_idx].path;
+                let mut dup = g.clone();
+                dup.bottle = other_idx + 1;
+                dup.container = other_container.clone();
+                dup.id = format!("perf:{other_container}:dup:{i}");
+                if let Some(art) = &g.art {
+                    let s = art.to_string_lossy();
+                    if let Some(rel) = s.strip_prefix(&container) {
+                        dup.art = Some(std::path::PathBuf::from(format!("{other_container}{rel}")));
+                    }
+                }
+                caches.get_mut(other_container).unwrap().push(dup);
+            }
+            caches.get_mut(&container).unwrap().push(g);
+        }
+        (bottles, caches)
+    }
+
+    // --- Fast non-ignored correctness/equivalence tests ---
+
+    #[test]
+    fn merge_bottles_matches_btree_ref() {
+        let (bottles, caches) = build_bottle_caches(160, 777);
+        let expected = merge_bottles_legacy(&bottles, &caches);
+        let got = merge_bottles(&bottles, &caches);
+        assert_eq!(got.len(), expected.len());
+        for (a, b) in got.iter().zip(expected.iter()) {
+            assert_eq!((&a.id, &a.title, &a.container), (&b.id, &b.title, &b.container));
+        }
     }
 
     #[test]
-    #[ignore = "perf ablation: library aggregation and statistics scaling"]
-    fn perf_library_aggregations() {
-        let bottles = [
-            BottleVm {
-                path: "/bottles/bottle-1".into(),
-                name: "bottle-1".into(),
-                available: true,
-            },
-            BottleVm {
-                path: "/bottles/bottle-2".into(),
-                name: "bottle-2".into(),
-                available: true,
-            },
+    fn contains_lower_matches_legacy() {
+        let games = realistic_games(120, 42);
+        let queries = [
+            "",
+            "   ",
+            "chronicle",
+            "CHRONICLE",
+            "Studio 12",
+            "春之",
+            "原題",
+            "visual novel",
+            "2014",
+            "route note 18",
+            "zzzz_no_match",
         ];
-        let today = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
-        for &n in &[100usize, 500, 2000, 10000] {
-            let games = perf_games(n);
-            let reps = if n <= 500 { 11 } else { 5 };
-            let d = time_median(reps, || collect_tag_counts_and_untagged(&games, false).0.len());
-            report(
-                &format!("agg_tag_counts_n{n}"),
-                d.as_micros(),
-                format!("ns_per_item={:.0}", d.as_nanos() as f64 / n as f64),
+        for q in queries {
+            let expected = filter_indices_legacy(
+                &games,
+                q,
+                &TagFilter::All,
+                &StudioFilter::All,
+                0,
+                false,
             );
-            let d = time_median(reps, || {
-                collect_studio_counts_and_unknown(&games, 1, false).0.len()
-            });
-            report(
-                &format!("agg_studio_counts_n{n}"),
-                d.as_micros(),
-                format!("ns_per_item={:.0}", d.as_nanos() as f64 / n as f64),
+            let got = filter_indices_with_filters(
+                &games,
+                q,
+                &TagFilter::All,
+                &StudioFilter::All,
+                0,
+                false,
             );
-            let indices: Vec<usize> = (0..n).collect();
-            let d = time_median(reps, || group_indices_by_studio(&games, &indices).len());
-            report(
-                &format!("agg_studio_clusters_n{n}"),
-                d.as_micros(),
-                format!("ns_per_item={:.0}", d.as_nanos() as f64 / n as f64),
+            assert_eq!(got, expected, "filter mismatch for query={q:?}");
+        }
+        // Edge-case Unicode case-folding ('İ' -> 'i', 'K' -> 'k', 'Ä' -> 'ä').
+        for (hay, needle) in [
+            ("İstanbul", "istanbul"),
+            ("Kelvin", "kelvin"),
+            ("Übermensch", "über"),
+            ("春之回声 ABC", "abc"),
+        ] {
+            assert_eq!(
+                contains_lower(hay, needle),
+                hay.to_lowercase().contains(needle),
+                "contains_lower mismatch for ({hay:?}, {needle:?})"
             );
-            for (label, sort) in [("name", Sort::Name), ("recent", Sort::Recent)] {
-                let d = time_median(reps, || {
-                    let mut idx = indices.clone();
-                    sort_indices(&games, &mut idx, sort, &bottles, true);
-                    idx.first().copied().unwrap_or(0)
-                });
-                report(
-                    &format!("agg_sort_{label}_n{n}"),
-                    d.as_micros(),
-                    format!("ns_per_item={:.0}", d.as_nanos() as f64 / n as f64),
+        }
+    }
+
+    #[test]
+    fn natural_cmp_matches_legacy() {
+        let samples = [
+            "Game 1",
+            "game 2",
+            "Game 10",
+            "Game 01",
+            "Game 001",
+            "Chronicle 3 #12",
+            "chronicle 12 #3",
+            "春之回声 2",
+            "春之回声 10",
+            "白昼夢の青写真 01",
+            "白昼夢の青写真 1",
+            "Äpfel 2",
+            "äpfel 10",
+            "",
+            "000",
+            "0",
+        ];
+        for a in &samples {
+            for b in &samples {
+                assert_eq!(
+                    natural_cmp(a, b),
+                    natural_cmp_legacy(a, b),
+                    "natural_cmp mismatch for ({a:?}, {b:?})"
                 );
             }
-            let d = time_median(reps, || {
-                crate::views::statistics::CachedStatistics::build(&games, today)
+        }
+    }
+
+    #[test]
+    fn parse_ymd_matches_chrono() {
+        let cases = [
+            "2023-01-01",
+            "2024-02-29",
+            "2023-02-29",
+            "1999-12-31",
+            "2026-07-04",
+            "2024-13-01",
+            "2024-00-10",
+            "2024-1-1",
+            "not-a-date",
+            "",
+            "2024/01/01",
+        ];
+        for s in cases {
+            let expected = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok();
+            let got = crate::views::statistics::parse_ymd(s);
+            assert_eq!(got, expected, "parse_ymd mismatch for {s:?}");
+        }
+    }
+
+    // --- Heavy #[ignore] benchmark & ablation cases ---
+
+    #[test]
+    #[ignore = "perf ablation: merge_bottles BTreeSet legacy vs HashSet+Cow"]
+    fn perf_library_merge_bottles() {
+        for &n in &[500usize, 2000, 10000] {
+            let (bottles, caches) = build_bottle_caches(n, 1001 + n as u64);
+            let n_reps = if n >= 10000 { reps(5, 3) } else { reps(15, 3) };
+            let group = format!("library_merge_bottles_n{n}");
+            let params = serde_json::json!({"n": n, "bottles": bottles.len(), "dup_pct": 15});
+
+            let leg_samples = measure_us(1, n_reps, || {
+                merge_bottles_legacy(black_box(&bottles), black_box(&caches)).len()
+            });
+            let leg_med = SummaryStats::compute(&leg_samples).median;
+            PerfRecord::from_samples(
+                "library_view",
+                format!("merge_bottles_n{n}__btree_set_legacy"),
+                &group,
+                "btree_set_legacy",
+                true,
+                params.clone(),
+                "us",
+                leg_samples,
+                serde_json::json!({"ns_per_item": (leg_med * 1000.0) / n as f64}),
+            )
+            .emit(&format!("n={n} variant=btree_set_legacy"));
+
+            let opt_samples = measure_us(1, n_reps, || {
+                merge_bottles(black_box(&bottles), black_box(&caches)).len()
+            });
+            let opt_med = SummaryStats::compute(&opt_samples).median;
+            PerfRecord::from_samples(
+                "library_view",
+                format!("merge_bottles_n{n}__hash_cow"),
+                &group,
+                "hash_cow",
+                false,
+                params,
+                "us",
+                opt_samples,
+                serde_json::json!({"ns_per_item": (opt_med * 1000.0) / n as f64}),
+            )
+            .emit(&format!("n={n} variant=hash_cow"));
+        }
+    }
+
+    #[test]
+    #[ignore = "perf ablation: zero-alloc contains_lower filter vs per-field to_lowercase"]
+    fn perf_library_search_filter() {
+        let queries = [
+            ("ascii", "chronicle"),
+            ("mixed", "Studio 12"),
+            ("cjk", "春之"),
+        ];
+        for &n in &[500usize, 2000, 10000] {
+            let games = realistic_games(n, 2002 + n as u64);
+            let n_reps = if n >= 10000 { reps(7, 3) } else { reps(21, 5) };
+            for &(qkind, query) in &queries {
+                let group = format!("library_search_filter_{qkind}_n{n}");
+                let params = serde_json::json!({"n": n, "query_kind": qkind});
+
+                let leg_samples = measure_us(1, n_reps, || {
+                    filter_indices_legacy(
+                        black_box(&games),
+                        black_box(query),
+                        &TagFilter::All,
+                        &StudioFilter::All,
+                        0,
+                        false,
+                    )
+                    .len()
+                });
+                let leg_med = SummaryStats::compute(&leg_samples).median;
+                PerfRecord::from_samples(
+                    "library_view",
+                    format!("search_filter_{qkind}_n{n}__to_lowercase_legacy"),
+                    &group,
+                    "to_lowercase_legacy",
+                    true,
+                    params.clone(),
+                    "us",
+                    leg_samples,
+                    serde_json::json!({"ns_per_item": (leg_med * 1000.0) / n as f64}),
+                )
+                .emit(&format!("qkind={qkind} n={n} variant=to_lowercase_legacy"));
+
+                let opt_samples = measure_us(1, n_reps, || {
+                    filter_indices_with_filters(
+                        black_box(&games),
+                        black_box(query),
+                        &TagFilter::All,
+                        &StudioFilter::All,
+                        0,
+                        false,
+                    )
+                    .len()
+                });
+                let opt_med = SummaryStats::compute(&opt_samples).median;
+                PerfRecord::from_samples(
+                    "library_view",
+                    format!("search_filter_{qkind}_n{n}__zero_alloc_contains"),
+                    &group,
+                    "zero_alloc_contains",
+                    false,
+                    params,
+                    "us",
+                    opt_samples,
+                    serde_json::json!({"ns_per_item": (opt_med * 1000.0) / n as f64}),
+                )
+                .emit(&format!("qkind={qkind} n={n} variant=zero_alloc_contains"));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "perf ablation: natural_cmp ASCII fast-path vs legacy Vec<char>"]
+    fn perf_library_natural_sort() {
+        let bottles = realistic_bottles();
+        for &n in &[500usize, 2000, 10000] {
+            let games = realistic_games(n, 3003 + n as u64);
+            let base_indices: Vec<usize> = (0..n).collect();
+            let n_reps = if n >= 10000 { reps(5, 3) } else { reps(15, 3) };
+
+            for &(sort_label, sort) in &[("name", Sort::Name), ("recent", Sort::Recent)] {
+                let group = format!("library_natural_sort_{sort_label}_n{n}");
+                let params = serde_json::json!({"n": n, "sort": sort_label});
+
+                let leg_samples = measure_us_with_setup(
+                    1,
+                    n_reps,
+                    || base_indices.clone(),
+                    |mut idx| {
+                        sort_indices_legacy(black_box(&games), &mut idx, sort, &bottles, true);
+                        idx.first().copied().unwrap_or(0)
+                    },
+                );
+                let leg_med = SummaryStats::compute(&leg_samples).median;
+                PerfRecord::from_samples(
+                    "library_view",
+                    format!("natural_sort_{sort_label}_n{n}__vec_char_legacy"),
+                    &group,
+                    "vec_char_legacy",
+                    true,
+                    params.clone(),
+                    "us",
+                    leg_samples,
+                    serde_json::json!({"ns_per_item": (leg_med * 1000.0) / n as f64}),
+                )
+                .emit(&format!("sort={sort_label} n={n} variant=vec_char_legacy"));
+
+                let opt_samples = measure_us_with_setup(
+                    1,
+                    n_reps,
+                    || base_indices.clone(),
+                    |mut idx| {
+                        sort_indices(black_box(&games), &mut idx, sort, &bottles, true);
+                        idx.first().copied().unwrap_or(0)
+                    },
+                );
+                let opt_med = SummaryStats::compute(&opt_samples).median;
+                PerfRecord::from_samples(
+                    "library_view",
+                    format!("natural_sort_{sort_label}_n{n}__ascii_streaming"),
+                    &group,
+                    "ascii_streaming",
+                    false,
+                    params,
+                    "us",
+                    opt_samples,
+                    serde_json::json!({"ns_per_item": (opt_med * 1000.0) / n as f64}),
+                )
+                .emit(&format!("sort={sort_label} n={n} variant=ascii_streaming"));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "perf ablation: byte-level parse_ymd vs chrono NaiveDate::parse_from_str"]
+    fn perf_library_parse_ymd() {
+        let base = chrono::NaiveDate::from_ymd_opt(2022, 1, 1).unwrap();
+        for &n in &[500usize, 2000, 10000] {
+            let count = 24 * n;
+            let dates: Vec<String> = (0..count)
+                .map(|i| (base + chrono::Duration::days((i % 1460) as i64)).to_string())
+                .collect();
+            let n_reps = if n >= 10000 { reps(7, 3) } else { reps(21, 5) };
+            let group = format!("library_parse_ymd_n{n}");
+            let params = serde_json::json!({"n": n, "dates": count});
+
+            let leg_samples = measure_us(1, n_reps, || {
+                let mut ok = 0usize;
+                for s in black_box(&dates) {
+                    if chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok() {
+                        ok += 1;
+                    }
+                }
+                ok
+            });
+            let leg_med = SummaryStats::compute(&leg_samples).median;
+            PerfRecord::from_samples(
+                "library_view",
+                format!("parse_ymd_n{n}__chrono_parse_from_str"),
+                &group,
+                "chrono_parse_from_str",
+                true,
+                params.clone(),
+                "us",
+                leg_samples,
+                serde_json::json!({"ns_per_item": (leg_med * 1000.0) / count as f64}),
+            )
+            .emit(&format!("dates={count} variant=chrono_parse_from_str"));
+
+            let opt_samples = measure_us(1, n_reps, || {
+                let mut ok = 0usize;
+                for s in black_box(&dates) {
+                    if crate::views::statistics::parse_ymd(s).is_some() {
+                        ok += 1;
+                    }
+                }
+                ok
+            });
+            let opt_med = SummaryStats::compute(&opt_samples).median;
+            PerfRecord::from_samples(
+                "library_view",
+                format!("parse_ymd_n{n}__byte_fast_path"),
+                &group,
+                "byte_fast_path",
+                false,
+                params,
+                "us",
+                opt_samples,
+                serde_json::json!({"ns_per_item": (opt_med * 1000.0) / count as f64}),
+            )
+            .emit(&format!("dates={count} variant=byte_fast_path"));
+        }
+    }
+
+    #[test]
+    #[ignore = "perf ablation: library aggregations scaling + 2-pass vs fused count ablations"]
+    fn perf_library_aggregations() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        for &n in &[100usize, 500, 2000, 10000] {
+            let games = realistic_games(n, 4004 + n as u64);
+            let indices: Vec<usize> = (0..n).collect();
+            let n_reps = if n <= 500 { reps(15, 3) } else { reps(7, 3) };
+
+            // 1. Tag counts: 2-pass HashSet legacy vs fused single-pass.
+            let tag_group = format!("agg_tag_counts_fusion_n{n}");
+            let tag_leg = measure_us(1, n_reps, || {
+                let (l, u) = collect_tag_counts_legacy_two_pass(black_box(&games), false);
+                l.len() + u
+            });
+            let tag_leg_med = SummaryStats::compute(&tag_leg).median;
+            PerfRecord::from_samples(
+                "library_view",
+                format!("agg_tag_counts_n{n}__two_pass_hashset"),
+                &tag_group,
+                "two_pass_hashset",
+                true,
+                serde_json::json!({"n": n}),
+                "us",
+                tag_leg,
+                serde_json::json!({"ns_per_item": (tag_leg_med * 1000.0) / n as f64}),
+            )
+            .emit(&format!("n={n} variant=two_pass_hashset"));
+
+            let tag_opt = measure_us(1, n_reps, || {
+                let (l, u) = collect_tag_counts_and_untagged(black_box(&games), false);
+                l.len() + u
+            });
+            let tag_opt_med = SummaryStats::compute(&tag_opt).median;
+            PerfRecord::from_samples(
+                "library_view",
+                format!("agg_tag_counts_n{n}__fused_single_pass"),
+                &tag_group,
+                "fused_single_pass",
+                false,
+                serde_json::json!({"n": n}),
+                "us",
+                tag_opt.clone(),
+                serde_json::json!({"ns_per_item": (tag_opt_med * 1000.0) / n as f64}),
+            )
+            .emit(&format!("n={n} variant=fused_single_pass"));
+
+            // Scaling record for tag counts.
+            PerfRecord::from_samples(
+                "library_view",
+                format!("scaling_agg_tag_counts__n{n}"),
+                "scaling_agg_tag_counts",
+                format!("n{n}"),
+                false,
+                serde_json::json!({"n": n}),
+                "us",
+                tag_opt,
+                serde_json::json!({"ns_per_item": (tag_opt_med * 1000.0) / n as f64}),
+            )
+            .emit(&format!("ns_per_item={:.1}", (tag_opt_med * 1000.0) / n as f64));
+
+            // 2. Studio counts: 2-pass legacy vs fused single-pass.
+            let studio_group = format!("agg_studio_counts_fusion_n{n}");
+            let st_leg = measure_us(1, n_reps, || {
+                let (l, u) = collect_studio_counts_legacy_two_pass(black_box(&games), 1, false);
+                l.len() + u
+            });
+            let st_leg_med = SummaryStats::compute(&st_leg).median;
+            PerfRecord::from_samples(
+                "library_view",
+                format!("agg_studio_counts_n{n}__two_pass_legacy"),
+                &studio_group,
+                "two_pass_legacy",
+                true,
+                serde_json::json!({"n": n}),
+                "us",
+                st_leg,
+                serde_json::json!({"ns_per_item": (st_leg_med * 1000.0) / n as f64}),
+            )
+            .emit(&format!("n={n} variant=two_pass_legacy"));
+
+            let st_opt = measure_us(1, n_reps, || {
+                let (l, u) = collect_studio_counts_and_unknown(black_box(&games), 1, false);
+                l.len() + u
+            });
+            let st_opt_med = SummaryStats::compute(&st_opt).median;
+            PerfRecord::from_samples(
+                "library_view",
+                format!("agg_studio_counts_n{n}__fused_single_pass"),
+                &studio_group,
+                "fused_single_pass",
+                false,
+                serde_json::json!({"n": n}),
+                "us",
+                st_opt.clone(),
+                serde_json::json!({"ns_per_item": (st_opt_med * 1000.0) / n as f64}),
+            )
+            .emit(&format!("n={n} variant=fused_single_pass"));
+
+            PerfRecord::from_samples(
+                "library_view",
+                format!("scaling_agg_studio_counts__n{n}"),
+                "scaling_agg_studio_counts",
+                format!("n{n}"),
+                false,
+                serde_json::json!({"n": n}),
+                "us",
+                st_opt,
+                serde_json::json!({"ns_per_item": (st_opt_med * 1000.0) / n as f64}),
+            )
+            .emit(&format!("ns_per_item={:.1}", (st_opt_med * 1000.0) / n as f64));
+
+            // 3. Studio clusters scaling.
+            let cluster_samples = measure_us(1, n_reps, || {
+                group_indices_by_studio(black_box(&games), black_box(&indices)).len()
+            });
+            let cl_med = SummaryStats::compute(&cluster_samples).median;
+            PerfRecord::from_samples(
+                "library_view",
+                format!("scaling_agg_studio_clusters__n{n}"),
+                "scaling_agg_studio_clusters",
+                format!("n{n}"),
+                false,
+                serde_json::json!({"n": n}),
+                "us",
+                cluster_samples,
+                serde_json::json!({"ns_per_item": (cl_med * 1000.0) / n as f64}),
+            )
+            .emit(&format!("ns_per_item={:.1}", (cl_med * 1000.0) / n as f64));
+
+            // 4. CachedStatistics::build scaling.
+            let stats_samples = measure_us(1, n_reps, || {
+                crate::views::statistics::CachedStatistics::build(black_box(&games), today)
                     .top_games
                     .len()
             });
-            report(
-                &format!("agg_cached_statistics_build_n{n}"),
-                d.as_micros(),
-                format!("ns_per_item={:.0}", d.as_nanos() as f64 / n as f64),
-            );
+            let stats_med = SummaryStats::compute(&stats_samples).median;
+            PerfRecord::from_samples(
+                "library_view",
+                format!("scaling_agg_statistics_build__n{n}"),
+                "scaling_agg_statistics_build",
+                format!("n{n}"),
+                false,
+                serde_json::json!({"n": n}),
+                "us",
+                stats_samples,
+                serde_json::json!({"ns_per_item": (stats_med * 1000.0) / n as f64}),
+            )
+            .emit(&format!("ns_per_item={:.1}", (stats_med * 1000.0) / n as f64));
         }
     }
 }

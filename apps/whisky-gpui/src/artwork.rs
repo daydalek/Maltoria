@@ -2186,86 +2186,33 @@ mod tests {
 }
 
 // ---------------------------------------------------------------------------
-// Perf ablation suite (branch test/perf-ablation-suite).
+// Perf ablation suite (`artwork`).
 //
-// Every case prints `PERF|<case>|<median_micros>|<detail>` so
-// apps/whisky-gpui/tools/perf-ablation.sh can tabulate runs. Cases are
-// `#[ignore]`d: normal `cargo test` stays fast and deterministic, while
-// `--ignored` runs full parameter matrices for budgets, edge buckets,
-// decode concurrency and the ImageIO path. See docs/perf-ablation.md.
+// Emits structured `PERF_JSON|{...}` (`schema_version = 1`) and legacy
+// `PERF|<case>|<median_int>|<detail>` lines. Heavy cases are `#[ignore]`d so
+// normal `cargo test --locked` stays fast and deterministic.
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod perf_ablation {
     // Explicit imports only: `use super::*` would re-export gpui_kit's
     // globbed `test` macro and make every #[test] below self-recursive.
     use super::{
-        decode, decode_software, eviction_keys_with_budget, production_decode_concurrency,
-        render_image_bytes, ArtworkCache, Entry, Key, BLUR_EDGE, CACHE_BYTES, CACHE_ENTRIES,
-        EDGES, MAX_DECODES, MAX_PREFETCH_QUEUED,
+        decode, decode_software, eviction_keys_with_budget, fingerprint,
+        production_decode_concurrency, render_image_bytes, ArtworkCache, Entry, Key,
+        ACTIVE_FRAME_GRACE, BLUR_EDGE, CACHE_BYTES, CACHE_ENTRIES, EDGES, MAX_DECODES,
+        MAX_PREFETCH_QUEUED, MAX_PROTECTED_VISIBLE,
     };
-    use gpui_kit::EntityId;
+    use crate::perf_harness::{
+        measure_us, measure_us_with_setup, reps, write_jpeg, write_png, write_webp, PerfRecord,
+        TempDir,
+    };
+    use gpui_kit::{EntityId, RenderImage};
     use std::collections::{HashMap, HashSet, VecDeque};
+    use std::hint::black_box;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
-
-    fn report(case: &str, micros: u128, detail: String) {
-        println!("PERF|{case}|{micros}|{detail}");
-    }
-
-    fn median(samples: &mut [Duration]) -> Duration {
-        samples.sort_unstable();
-        samples[samples.len() / 2]
-    }
-
-    fn time_median(reps: usize, mut f: impl FnMut()) -> Duration {
-        let mut samples = Vec::with_capacity(reps);
-        for _ in 0..reps {
-            let t0 = Instant::now();
-            f();
-            samples.push(t0.elapsed());
-        }
-        median(&mut samples)
-    }
-
-    fn temp_dir(name: &str) -> PathBuf {
-        static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "whisky-perf-{}-{}-{name}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::SeqCst),
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    /// Gradient + LCG noise: cheap to describe, but not a solid fill, so PNG
-    /// decode cost is closer to a real cover than a flat colour.
-    fn synth_image(width: u32, height: u32, seed: u32) -> image::RgbaImage {
-        let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
-        let mut next = move || {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (state >> 24) as u8
-        };
-        image::RgbaImage::from_fn(width, height, |x, y| {
-            let n = next();
-            image::Rgba([
-                ((x * 255) / width.max(1) + u32::from(n) / 3).min(255) as u8,
-                ((y * 255) / height.max(1) + u32::from(n) / 5).min(255) as u8,
-                (n.wrapping_add((x ^ y) as u8)) as u8,
-                255,
-            ])
-        })
-    }
-
-    fn write_png(path: &Path, width: u32, height: u32, seed: u32) {
-        let mut bytes = std::io::Cursor::new(Vec::new());
-        synth_image(width, height, seed)
-            .write_to(&mut bytes, image::ImageFormat::Png)
-            .unwrap();
-        std::fs::write(path, bytes.into_inner()).unwrap();
-    }
+    use std::time::Instant;
 
     fn perf_key(original: &str, edge: u32) -> Key {
         Key {
@@ -2291,6 +2238,12 @@ mod perf_ablation {
         }
     }
 
+    fn stub_image() -> Arc<RenderImage> {
+        Arc::new(RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 255])),
+        )]))
+    }
+
     fn empty_cache() -> ArtworkCache {
         ArtworkCache {
             entries: HashMap::new(),
@@ -2308,6 +2261,102 @@ mod perf_ablation {
             clock: 0,
             frame: 0,
             prepainted_since_begin: false,
+        }
+    }
+
+    /// Test-only parameterised mirror of `eviction_keys_with_budget` so we can
+    /// ablate both byte budget AND entry cap (`96MiB/192` vs `40MiB/128`)
+    /// without altering production code.
+    fn eviction_keys_with_limits(
+        entries: &HashMap<Key, Entry>,
+        mut bytes: usize,
+        budget: usize,
+        entries_cap: usize,
+        current_frame: u64,
+    ) -> Vec<Key> {
+        let mut keys = Vec::new();
+        if entries.len() <= entries_cap && bytes <= budget {
+            return keys;
+        }
+        let visible_floor = current_frame.saturating_sub(ACTIVE_FRAME_GRACE);
+        let recent_floor = current_frame.saturating_sub(1);
+        let mut visible_ranks: Vec<(bool, u64)> = entries
+            .values()
+            .filter(|entry| entry.visible_frame > 0 && entry.visible_frame >= visible_floor)
+            .map(|entry| (entry.visible_frame == current_frame, entry.touched))
+            .collect();
+        let protected_rank_floor = if visible_ranks.len() > MAX_PROTECTED_VISIBLE {
+            visible_ranks.sort_unstable_by(|a, b| b.cmp(a));
+            Some(visible_ranks[MAX_PROTECTED_VISIBLE - 1])
+        } else {
+            None
+        };
+        let mut sorted: Vec<_> = entries
+            .iter()
+            .filter(|(_, entry)| {
+                let is_recent_visible =
+                    entry.visible_frame > 0 && entry.visible_frame >= visible_floor;
+                if !is_recent_visible {
+                    return true;
+                }
+                match protected_rank_floor {
+                    None => false,
+                    Some(floor) => (entry.visible_frame == current_frame, entry.touched) < floor,
+                }
+            })
+            .collect();
+        sorted.sort_by_key(|(_, entry)| {
+            (
+                entry.visible_frame > 0 && entry.visible_frame >= visible_floor,
+                entry.seen_frame >= recent_floor,
+                entry.touched,
+            )
+        });
+        let mut remaining = entries.len();
+        for (key, entry) in sorted {
+            if remaining <= entries_cap && bytes <= budget {
+                break;
+            }
+            keys.push(key.clone());
+            remaining -= 1;
+            bytes = bytes.saturating_sub(entry.bytes);
+        }
+        keys
+    }
+
+    fn pick_ladder(ladder: &[u32], needed: f32) -> u32 {
+        let needed = needed.ceil();
+        if !needed.is_finite() || needed <= 0.0 {
+            return ladder[0];
+        }
+        ladder
+            .iter()
+            .copied()
+            .find(|&edge| edge as f32 >= needed)
+            .unwrap_or(2048)
+    }
+
+    /// Regular (non-ignored) equivalence check: `eviction_keys_with_limits`
+    /// matches production `eviction_keys_with_budget` at `CACHE_ENTRIES`.
+    #[test]
+    fn eviction_limits_matches_production_budget() {
+        let frame = 20u64;
+        let mut entries: HashMap<Key, Entry> = HashMap::new();
+        let mut total = 0usize;
+        for i in 0..200usize {
+            let key = perf_key(&format!("/covers/eq{i}.png"), 512);
+            let seen_frame = if i % 5 == 0 { frame } else { frame - 5 };
+            let visible_frame = if i % 5 == 0 { frame } else { 0 };
+            entries.insert(
+                key,
+                perf_entry(512 * 1024, i as u64, seen_frame, visible_frame),
+            );
+            total += 512 * 1024;
+        }
+        for budget in [96 * 1024 * 1024, 40 * 1024 * 1024, 24 * 1024 * 1024] {
+            let expected = eviction_keys_with_budget(&entries, total, budget, frame);
+            let got = eviction_keys_with_limits(&entries, total, budget, CACHE_ENTRIES, frame);
+            assert_eq!(got, expected);
         }
     }
 
@@ -2331,14 +2380,10 @@ mod perf_ablation {
             assert!(fine >= u64::from(needed));
             assert!(fine <= u64::from(pick(&pow2, needed)));
             fine_bytes += fine * fine;
-            pow2_bytes += {
-                let e = pick(&pow2, needed) as u64;
-                e * e
-            };
-            old_bytes += {
-                let e = pick(&old, needed) as u64;
-                e * e
-            };
+            let p2 = pick(&pow2, needed) as u64;
+            pow2_bytes += p2 * p2;
+            let o7 = pick(&old, needed) as u64;
+            old_bytes += o7 * o7;
         }
         println!(
             "PERF|edge_buckets_analytic|0|fine_vs_pow2_bytes={:.3} fine_vs_old7_bytes={:.3} buckets={}",
@@ -2351,95 +2396,329 @@ mod perf_ablation {
     }
 
     #[test]
-    #[ignore = "perf ablation: run via apps/whisky-gpui/tools/perf-ablation.sh"]
-    fn perf_decode_matrix() {
-        let dir = temp_dir("decode-matrix");
-        let edges = [128u32, 256, 384, 512, 768, 1024, 1536, 2048];
-        for (idx, &(w, h)) in [(512u32, 512u32), (1024, 768), (2048, 1536), (3000, 2000)]
-            .iter()
-            .enumerate()
-        {
-            let path = dir.join(format!("src{idx}.png"));
-            write_png(&path, w, h, idx as u32 + 1);
-            let reps = if w * h > 2_000_000 { 3 } else { 9 };
-            for &edge in &edges {
-                if edge > w.max(h) {
-                    continue;
-                }
-                let mut bytes_seen = 0usize;
-                let dur = time_median(reps, || {
-                    let img = decode(&path, edge, 0).expect("synthetic decode");
-                    bytes_seen = render_image_bytes(&img);
-                    std::hint::black_box(img);
-                });
-                report(
-                    &format!("decode_png_{w}x{h}_edge{edge}"),
-                    dur.as_micros(),
-                    format!("bytes={bytes_seen} reps={reps}"),
-                );
-            }
-        }
-        // Blur cost at the fixed blur edge (levels 1..=4 sigma ladder).
-        let path = dir.join("blur.png");
-        write_png(&path, 1024, 768, 77);
-        for blur in [0u8, 1, 2, 3, 4] {
-            let dur = time_median(7, || {
-                std::hint::black_box(decode(&path, BLUR_EDGE, blur));
-            });
-            report(
-                &format!("decode_blur{blur}_edge{BLUR_EDGE}"),
-                dur.as_micros(),
-                "reps=7".into(),
-            );
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+    #[ignore = "perf ablation: ImageIO vs software decode across JPEG/PNG/WebP and blur levels"]
+    fn perf_artwork_decode_backend() {
+        let dir = TempDir::new("decode-backend");
+        let sizes = [(1024u32, 768u32), (2048, 1536), (3000, 2000)];
+        let edges = [256u32, 512, 1024];
 
-    #[test]
-    #[ignore = "perf ablation: macOS ImageIO vs software decode"]
-    fn perf_imageio_vs_software() {
-        #[cfg(target_os = "macos")]
-        {
-            let dir = temp_dir("imageio-vs-software");
-            for (idx, &(w, h)) in [(1024u32, 768u32), (2048, 1536), (3000, 2000)]
-                .iter()
-                .enumerate()
-            {
-                let path = dir.join(format!("src{idx}.png"));
-                write_png(&path, w, h, 100 + idx as u32);
-                for &edge in &[256u32, 512, 1024] {
+        for (idx, &(w, h)) in sizes.iter().enumerate() {
+            let seed = 100 + idx as u64;
+            let jpg_path = dir.join(format!("cover_{w}x{h}.jpg"));
+            let png_path = dir.join(format!("cover_{w}x{h}.png"));
+            let webp_path = dir.join(format!("cover_{w}x{h}.webp"));
+            let jpg_len = write_jpeg(&jpg_path, w, h, seed, 88);
+            let png_len = write_png(&png_path, w, h, seed + 10, true);
+            let webp_len = write_webp(&webp_path, w, h, seed + 20);
+
+            let n_reps = if w * h > 2_000_000 {
+                reps(5, 3)
+            } else {
+                reps(9, 3)
+            };
+
+            for (fmt, path, file_bytes) in [
+                ("jpeg", jpg_path.as_path(), jpg_len),
+                ("png", png_path.as_path(), png_len),
+                ("webp", webp_path.as_path(), webp_len),
+            ] {
+                for &edge in &edges {
                     if edge > w.max(h) {
                         continue;
                     }
-                    let d_img = time_median(5, || {
-                        std::hint::black_box(super::macos_decode::decode_imageio(&path, edge, 0));
+                    let group = format!("decode_backend_{fmt}_{w}x{h}_e{edge}");
+                    let params = serde_json::json!({
+                        "format": fmt,
+                        "width": w,
+                        "height": h,
+                        "edge": edge,
+                        "blur": 0,
                     });
-                    let d_sw = time_median(5, || {
-                        std::hint::black_box(decode_software(&path, edge, 0));
+
+                    // Baseline: software decode
+                    let mut sw_bytes = 0usize;
+                    let sw_samples = measure_us(1, n_reps, || {
+                        let img = decode_software(black_box(path), black_box(edge), 0)
+                            .expect("software decode");
+                        sw_bytes = render_image_bytes(&img);
+                        img
                     });
-                    report(
-                        &format!("decode_imageio_vs_software_{w}x{h}_edge{edge}"),
-                        d_img.as_micros(),
-                        format!(
-                            "software_micros={} ratio={:.2}",
-                            d_sw.as_micros(),
-                            d_sw.as_secs_f64() / d_img.as_secs_f64().max(1e-9)
-                        ),
-                    );
+                    PerfRecord::from_samples(
+                        "artwork",
+                        format!("decode_{fmt}_{w}x{h}_e{edge}__software"),
+                        &group,
+                        "software",
+                        true,
+                        params.clone(),
+                        "us",
+                        sw_samples,
+                        serde_json::json!({
+                            "decoded_bytes": sw_bytes,
+                            "file_bytes": file_bytes,
+                        }),
+                    )
+                    .emit(&format!(
+                        "group={group} variant=software bytes={sw_bytes} file_bytes={file_bytes}"
+                    ));
+
+                    // Optimized: macOS ImageIO direct-thumbnail decode
+                    #[cfg(target_os = "macos")]
+                    {
+                        if super::macos_decode::decode_imageio(path, edge, 0).is_some() {
+                            let mut io_bytes = 0usize;
+                            let io_samples = measure_us(1, n_reps, || {
+                                let img = super::macos_decode::decode_imageio(
+                                    black_box(path),
+                                    black_box(edge),
+                                    0,
+                                )
+                                .expect("imageio decode");
+                                io_bytes = render_image_bytes(&img);
+                                img
+                            });
+                            PerfRecord::from_samples(
+                                "artwork",
+                                format!("decode_{fmt}_{w}x{h}_e{edge}__imageio"),
+                                &group,
+                                "imageio",
+                                false,
+                                params,
+                                "us",
+                                io_samples,
+                                serde_json::json!({
+                                    "decoded_bytes": io_bytes,
+                                    "file_bytes": file_bytes,
+                                }),
+                            )
+                            .emit(&format!(
+                                "group={group} variant=imageio bytes={io_bytes} file_bytes={file_bytes}"
+                            ));
+                        } else {
+                            PerfRecord::skipped(
+                                "artwork",
+                                format!("decode_{fmt}_{w}x{h}_e{edge}__imageio"),
+                                &group,
+                                "imageio",
+                                false,
+                                params,
+                                "us",
+                                "imageio_unsupported_format",
+                            )
+                            .emit(&format!("group={group} variant=imageio skipped=true"));
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        PerfRecord::skipped(
+                            "artwork",
+                            format!("decode_{fmt}_{w}x{h}_e{edge}__imageio"),
+                            &group,
+                            "imageio",
+                            false,
+                            params,
+                            "us",
+                            "non_macos",
+                        )
+                        .emit(&format!("group={group} variant=imageio skipped=non_macos"));
+                    }
                 }
             }
-            let _ = std::fs::remove_dir_all(&dir);
         }
-        #[cfg(not(target_os = "macos"))]
-        report("decode_imageio_vs_software", 0, "skip_non_macos".into());
+
+        // JPEG 1024x768 blur levels 0..=4 at BLUR_EDGE (384).
+        let blur_jpg = dir.join("blur_1024x768.jpg");
+        let blur_len = write_jpeg(&blur_jpg, 1024, 768, 777, 88);
+        let blur_reps = reps(9, 3);
+        for blur in 0u8..=4 {
+            let group = format!("decode_backend_blur{blur}_jpeg_1024x768_e{BLUR_EDGE}");
+            let params = serde_json::json!({
+                "format": "jpeg",
+                "width": 1024,
+                "height": 768,
+                "edge": BLUR_EDGE,
+                "blur": blur,
+            });
+            let mut sw_bytes = 0usize;
+            let sw_samples = measure_us(1, blur_reps, || {
+                let img = decode_software(black_box(blur_jpg.as_path()), BLUR_EDGE, blur)
+                    .expect("software blur decode");
+                sw_bytes = render_image_bytes(&img);
+                img
+            });
+            PerfRecord::from_samples(
+                "artwork",
+                format!("decode_blur{blur}_jpeg_1024x768_e{BLUR_EDGE}__software"),
+                &group,
+                "software",
+                true,
+                params.clone(),
+                "us",
+                sw_samples,
+                serde_json::json!({
+                    "decoded_bytes": sw_bytes,
+                    "file_bytes": blur_len,
+                }),
+            )
+            .emit(&format!("group={group} variant=software blur={blur}"));
+
+            #[cfg(target_os = "macos")]
+            {
+                let mut io_bytes = 0usize;
+                let io_samples = measure_us(1, blur_reps, || {
+                    let img = super::macos_decode::decode_imageio(
+                        black_box(blur_jpg.as_path()),
+                        BLUR_EDGE,
+                        blur,
+                    )
+                    .expect("imageio blur decode");
+                    io_bytes = render_image_bytes(&img);
+                    img
+                });
+                PerfRecord::from_samples(
+                    "artwork",
+                    format!("decode_blur{blur}_jpeg_1024x768_e{BLUR_EDGE}__imageio"),
+                    &group,
+                    "imageio",
+                    false,
+                    params,
+                    "us",
+                    io_samples,
+                    serde_json::json!({
+                        "decoded_bytes": io_bytes,
+                        "file_bytes": blur_len,
+                    }),
+                )
+                .emit(&format!("group={group} variant=imageio blur={blur}"));
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                PerfRecord::skipped(
+                    "artwork",
+                    format!("decode_blur{blur}_jpeg_1024x768_e{BLUR_EDGE}__imageio"),
+                    &group,
+                    "imageio",
+                    false,
+                    params,
+                    "us",
+                    "non_macos",
+                )
+                .emit(&format!("group={group} variant=imageio skipped=non_macos"));
+            }
+        }
     }
 
     #[test]
-    #[ignore = "perf ablation: eviction budget matrix"]
-    fn perf_eviction_budget_matrix() {
-        // 256 cached 1 MiB covers: a mixed recency/visibility population.
-        // Ablates CACHE_BYTES candidates (96/56/40/24 MiB) against retained
-        // bytes and per-call sort cost. CACHE_ENTRIES caps the count leg.
+    #[ignore = "perf ablation: fine 13-bucket EDGES ladder vs pow2 and old7"]
+    fn perf_artwork_edge_ladder() {
+        let pow2: &[u32] = &[128, 256, 512, 1024, 2048];
+        let old7: &[u32] = &[128, 256, 512, 768, 1024, 1536, 2048];
+        let fine13: &[u32] = &EDGES;
+
+        // 1. Analytic byte ratio over needed edges 1..=2048 step 7.
+        let sum_sq = |ladder: &[u32]| -> f64 {
+            (1..=2048u32)
+                .step_by(7)
+                .map(|needed| {
+                    let e = f64::from(pick_ladder(ladder, needed as f32));
+                    e * e
+                })
+                .sum()
+        };
+        let pow2_sq = sum_sq(pow2);
+        for (variant, ladder, is_base) in [
+            ("pow2", pow2, true),
+            ("old7", old7, false),
+            ("fine13", fine13, false),
+        ] {
+            let ratio = sum_sq(ladder) / pow2_sq;
+            PerfRecord::from_samples(
+                "artwork",
+                format!("edge_ladder_analytic__{variant}"),
+                "edge_ladder_analytic_bytes",
+                variant,
+                is_base,
+                serde_json::json!({"buckets": ladder.len()}),
+                "ratio",
+                vec![ratio],
+                serde_json::json!({"buckets": ladder.len()}),
+            )
+            .emit(&format!("ratio={ratio:.4} buckets={}", ladder.len()));
+        }
+
+        // 2. Real Retina cover sizes (110..320pt @2x + 600pt hero @2x) on a 2048x1536 JPEG.
+        let dir = TempDir::new("edge-ladder");
+        let jpg_path = dir.join("cover_2048x1536.jpg");
+        let file_bytes = write_jpeg(&jpg_path, 2048, 1536, 303, 88);
+        let slots: [(f32, f32, f32); 6] = [
+            (110.0, 165.0, 2.0),
+            (140.0, 210.0, 2.0),
+            (180.0, 270.0, 2.0),
+            (240.0, 360.0, 2.0),
+            (320.0, 480.0, 2.0),
+            (600.0, 338.0, 2.0),
+        ];
+        let n_reps = reps(7, 3);
+        for (variant, ladder, is_base) in [
+            ("pow2", pow2, true),
+            ("old7", old7, false),
+            ("fine13", fine13, false),
+        ] {
+            let chosen_edges: Vec<u32> = slots
+                .iter()
+                .map(|&(w, h, scale)| pick_ladder(ladder, w.max(h) * scale))
+                .collect();
+            let mut total_bytes = 0usize;
+            let samples = measure_us(1, n_reps, || {
+                let mut sum = 0usize;
+                for &edge in &chosen_edges {
+                    let img = decode(black_box(jpg_path.as_path()), black_box(edge), 0)
+                        .expect("ladder decode");
+                    sum += render_image_bytes(&img);
+                    black_box(img);
+                }
+                total_bytes = sum;
+                sum
+            });
+            PerfRecord::from_samples(
+                "artwork",
+                format!("edge_ladder_retina_bytes__{variant}"),
+                "edge_ladder_retina_bytes",
+                variant,
+                is_base,
+                serde_json::json!({"slots": slots.len(), "edges": chosen_edges}),
+                "bytes",
+                vec![total_bytes as f64],
+                serde_json::json!({
+                    "decoded_bytes": total_bytes,
+                    "decoded_mib": total_bytes as f64 / 1_048_576.0,
+                    "buckets": ladder.len(),
+                }),
+            )
+            .emit(&format!("bytes={total_bytes} edges={chosen_edges:?}"));
+
+            PerfRecord::from_samples(
+                "artwork",
+                format!("edge_ladder_retina_decode__{variant}"),
+                "edge_ladder_retina_decode",
+                variant,
+                is_base,
+                serde_json::json!({"slots": slots.len(), "edges": chosen_edges}),
+                "us",
+                samples,
+                serde_json::json!({
+                    "decoded_bytes": total_bytes,
+                    "file_bytes": file_bytes,
+                    "buckets": ladder.len(),
+                }),
+            )
+            .emit(&format!("bytes={total_bytes} edges={chosen_edges:?}"));
+        }
+    }
+
+    #[test]
+    #[ignore = "perf ablation: eviction sort cost + 200-cover scroll-back budget tradeoff"]
+    fn perf_artwork_eviction_scrollback() {
+        // (a) Static 256 x 1 MiB eviction sort across budgets.
         let frame = 20u64;
         let mut entries: HashMap<Key, Entry> = HashMap::new();
         let mut total = 0usize;
@@ -2453,156 +2732,824 @@ mod perf_ablation {
             );
             total += 1024 * 1024;
         }
-        for &(label, budget) in &[
-            ("96MiB", 96 * 1024 * 1024usize),
-            ("56MiB", 56 * 1024 * 1024),
-            ("40MiB", 40 * 1024 * 1024),
-            ("24MiB", 24 * 1024 * 1024),
+        let sort_reps = reps(21, 5);
+        for &(label, budget, is_base) in &[
+            ("96MiB", 96 * 1024 * 1024usize, true),
+            ("56MiB", 56 * 1024 * 1024, false),
+            ("40MiB", 40 * 1024 * 1024, false),
+            ("24MiB", 24 * 1024 * 1024, false),
         ] {
             let mut evicted = 0usize;
             let mut retained = 0usize;
-            let dur = time_median(21, || {
-                let keys = eviction_keys_with_budget(&entries, total, budget, frame);
+            let samples = measure_us(2, sort_reps, || {
+                let keys = eviction_keys_with_budget(
+                    black_box(&entries),
+                    black_box(total),
+                    black_box(budget),
+                    frame,
+                );
                 evicted = keys.len();
                 retained = total
                     - keys
                         .iter()
                         .map(|k| entries.get(k).map_or(0, |e| e.bytes))
                         .sum::<usize>();
-                std::hint::black_box(&keys);
+                keys
             });
-            report(
-                &format!("eviction_budget_{label}"),
-                dur.as_micros(),
-                format!(
-                    "evicted={evicted} retained_mib={:.1} entries_cap={CACHE_ENTRIES} prod_concurrency={}",
-                    retained as f64 / 1048576.0,
-                    production_decode_concurrency()
-                ),
+            let retained_mib = retained as f64 / 1_048_576.0;
+            PerfRecord::from_samples(
+                "artwork",
+                format!("eviction_sort_256x1mib__{label}"),
+                "eviction_sort_256x1mib",
+                label,
+                is_base,
+                serde_json::json!({"budget_mib": budget / 1_048_576, "population": 256}),
+                "us",
+                samples,
+                serde_json::json!({
+                    "evicted": evicted,
+                    "retained_mib": retained_mib,
+                    "entries_cap": CACHE_ENTRIES,
+                    "prod_concurrency": production_decode_concurrency(),
+                }),
+            )
+            .emit(&format!(
+                "evicted={evicted} retained_mib={retained_mib:.1} entries_cap={CACHE_ENTRIES}"
+            ));
+        }
+
+        // (b) Deterministic 200-cover scroll-down (0->200) + scroll-back (200->0) + bounce trace.
+        // Price re-decodes using actual measured JPEG 512px decode time on this machine.
+        let dir = TempDir::new("scrollback-price");
+        let sample_jpg = dir.join("price_2048x1536.jpg");
+        write_jpeg(&sample_jpg, 2048, 1536, 909, 88);
+        let decode_samples = measure_us(1, reps(9, 3), || {
+            decode(black_box(sample_jpg.as_path()), 512, 0).expect("jpeg 512 decode")
+        });
+        let jpeg_512_us = crate::perf_harness::SummaryStats::compute(&decode_samples).median;
+        let jpeg_512_ms = jpeg_512_us / 1000.0;
+
+        const TOTAL_COVERS: usize = 200;
+        const VISIBLE_COUNT: usize = 20;
+        const PREFETCH_AHEAD: usize = 8;
+        const PREFETCH_BEHIND: usize = 8;
+        const COVER_BYTES: usize = 768 * 1024; // ~0.75 MiB per decoded Retina cover
+
+        let mut trace_starts: Vec<usize> = Vec::new();
+        let max_start = TOTAL_COVERS - VISIBLE_COUNT;
+        // Down 0 -> 180
+        for s in (0..=max_start).step_by(4) {
+            trace_starts.push(s);
+        }
+        // Back 180 -> 0
+        for s in (0..=max_start).rev().step_by(4) {
+            trace_starts.push(s);
+        }
+        // Bounce 0 -> 80 -> 0
+        for s in (0..=80usize).step_by(4) {
+            trace_starts.push(s);
+        }
+        for s in (0..=80usize).rev().step_by(4) {
+            trace_starts.push(s);
+        }
+        let keys: Vec<Key> = (0..TOTAL_COVERS)
+            .map(|i| perf_key(&format!("/library/cover_{i:03}.jpg"), 512))
+            .collect();
+
+        for &(label, budget_mib, entries_cap, is_base) in &[
+            ("96MiB_192", 96usize, 192usize, true),
+            ("56MiB_192", 56, 192, false),
+            ("40MiB_128", 40, 128, false),
+            ("24MiB_128", 24, 128, false),
+        ] {
+            let budget = budget_mib * 1024 * 1024;
+            let mut cache_entries: HashMap<Key, Entry> = HashMap::new();
+            let mut cache_bytes = 0usize;
+            let mut clock = 0u64;
+            let mut seen_ever = vec![false; TOTAL_COVERS];
+            let mut visible_requests = 0u64;
+            let mut visible_hits = 0u64;
+            let mut redecode_count = 0u64;
+            let mut total_evictions = 0u64;
+            let mut peak_retained_bytes = 0usize;
+            let mut visible_flicker_evictions = 0u64;
+
+            for (step_idx, &start) in trace_starts.iter().enumerate() {
+                let cur_frame = (step_idx as u64) + 1;
+                let vis_end = (start + VISIBLE_COUNT).min(TOTAL_COVERS);
+
+                // 1. Visible covers
+                for i in start..vis_end {
+                    visible_requests += 1;
+                    clock += 1;
+                    let k = &keys[i];
+                    if let Some(entry) = cache_entries.get_mut(k) {
+                        visible_hits += 1;
+                        entry.touched = clock;
+                        entry.seen_frame = cur_frame;
+                        entry.visible_frame = cur_frame;
+                    } else {
+                        if seen_ever[i] {
+                            redecode_count += 1;
+                        }
+                        seen_ever[i] = true;
+                        cache_entries.insert(
+                            k.clone(),
+                            perf_entry(COVER_BYTES, clock, cur_frame, cur_frame),
+                        );
+                        cache_bytes += COVER_BYTES;
+                        let evicted = eviction_keys_with_limits(
+                            &cache_entries,
+                            cache_bytes,
+                            budget,
+                            entries_cap,
+                            cur_frame,
+                        );
+                        for ek in evicted {
+                            if let Some(removed) = cache_entries.remove(&ek) {
+                                if removed.visible_frame == cur_frame {
+                                    visible_flicker_evictions += 1;
+                                }
+                                cache_bytes = cache_bytes.saturating_sub(removed.bytes);
+                                total_evictions += 1;
+                            }
+                        }
+                    }
+                    peak_retained_bytes = peak_retained_bytes.max(cache_bytes);
+                }
+
+                // 2. Prefetch margin (behind + ahead)
+                let pre_lo = start.saturating_sub(PREFETCH_BEHIND);
+                let pre_hi = (vis_end + PREFETCH_AHEAD).min(TOTAL_COVERS);
+                for i in (pre_lo..start).chain(vis_end..pre_hi) {
+                    clock += 1;
+                    let k = &keys[i];
+                    if let Some(entry) = cache_entries.get_mut(k) {
+                        entry.touched = clock;
+                        entry.seen_frame = cur_frame;
+                    } else {
+                        let working_set: usize = cache_entries
+                            .values()
+                            .filter(|e| e.seen_frame == cur_frame)
+                            .map(|e| e.bytes)
+                            .sum();
+                        if cache_bytes >= budget && working_set >= budget {
+                            continue;
+                        }
+                        if seen_ever[i] {
+                            redecode_count += 1;
+                        }
+                        seen_ever[i] = true;
+                        cache_entries
+                            .insert(k.clone(), perf_entry(COVER_BYTES, clock, cur_frame, 0));
+                        cache_bytes += COVER_BYTES;
+                        let evicted = eviction_keys_with_limits(
+                            &cache_entries,
+                            cache_bytes,
+                            budget,
+                            entries_cap,
+                            cur_frame,
+                        );
+                        for ek in evicted {
+                            if let Some(removed) = cache_entries.remove(&ek) {
+                                if removed.visible_frame == cur_frame {
+                                    visible_flicker_evictions += 1;
+                                }
+                                cache_bytes = cache_bytes.saturating_sub(removed.bytes);
+                                total_evictions += 1;
+                            }
+                        }
+                    }
+                    peak_retained_bytes = peak_retained_bytes.max(cache_bytes);
+                }
+            }
+
+            assert_eq!(
+                visible_flicker_evictions, 0,
+                "active visible covers must never be evicted under {label}"
             );
+            let hit_rate = visible_hits as f64 / visible_requests.max(1) as f64;
+            let peak_retained_mib = peak_retained_bytes as f64 / 1_048_576.0;
+            let redecode_ms = redecode_count as f64 * jpeg_512_ms;
+            let params = serde_json::json!({
+                "budget_mib": budget_mib,
+                "entries_cap": entries_cap,
+                "covers": TOTAL_COVERS,
+                "frames": trace_starts.len(),
+            });
+            let extra = serde_json::json!({
+                "hit_rate": hit_rate,
+                "evictions": total_evictions,
+                "peak_retained_mib": peak_retained_mib,
+                "visible_flicker_evictions": visible_flicker_evictions,
+                "redecode_count": redecode_count,
+                "redecode_ms": redecode_ms,
+                "jpeg_512_us": jpeg_512_us,
+            });
+
+            PerfRecord::from_samples(
+                "artwork",
+                format!("eviction_scrollback_redecodes__{label}"),
+                "eviction_scrollback_redecodes",
+                label,
+                is_base,
+                params.clone(),
+                "count",
+                vec![redecode_count as f64],
+                extra.clone(),
+            )
+            .emit(&format!(
+                "redecodes={redecode_count} hit_rate={hit_rate:.3} peak_mib={peak_retained_mib:.1}"
+            ));
+
+            PerfRecord::from_samples(
+                "artwork",
+                format!("eviction_scrollback_redecode_ms__{label}"),
+                "eviction_scrollback_redecode_ms",
+                label,
+                is_base,
+                params.clone(),
+                "ms",
+                vec![redecode_ms],
+                extra.clone(),
+            )
+            .emit(&format!(
+                "redecode_ms={redecode_ms:.1} redecodes={redecode_count}"
+            ));
+
+            PerfRecord::from_samples(
+                "artwork",
+                format!("eviction_scrollback_peak_ram__{label}"),
+                "eviction_scrollback_peak_ram",
+                label,
+                is_base,
+                params,
+                "mib",
+                vec![peak_retained_mib],
+                extra,
+            )
+            .emit(&format!("peak_mib={peak_retained_mib:.1}"));
         }
     }
 
     #[test]
-    #[ignore = "perf ablation: slot index lookup vs linear scan (simulated fallback)"]
-    fn perf_slot_index_vs_scan() {
-        // Simulates fallback_image(): slot_index bucket hit vs scanning all
-        // entries for the same original. 1000 originals x 2 variants.
-        let mut entries: HashMap<Key, Entry> = HashMap::new();
-        let mut slot_index: HashMap<PathBuf, Vec<Key>> = HashMap::new();
-        let mut originals: Vec<PathBuf> = Vec::new();
-        for i in 0..1000usize {
-            let original = PathBuf::from(format!("/covers/game{i}.png"));
-            originals.push(original.clone());
-            for variant in 0..2u32 {
-                let mut key = perf_key(original.to_str().unwrap(), 512);
-                key.edge = 512 + variant * 256;
-                slot_index.entry(original.clone()).or_default().push(key.clone());
-                entries.insert(key, perf_entry(1, 0, 0, 0));
-            }
-        }
-        let dur_index = time_median(21, || {
-            for q in &originals {
-                std::hint::black_box(slot_index.get(q));
-            }
-        });
-        let dur_scan = time_median(3, || {
-            for q in &originals {
-                let mut found = 0usize;
-                for k in entries.keys() {
-                    if &k.original == q {
-                        found += 1;
+    #[ignore = "perf ablation: real ArtworkCache::fallback_image and supersede slot_index vs linear scan"]
+    fn perf_artwork_slot_index() {
+        let img = stub_image();
+        for &n_originals in &[128usize, 1000] {
+            let build_cache = |indexed: bool| -> (ArtworkCache, Vec<PathBuf>) {
+                let mut cache = empty_cache();
+                cache.frame = 10;
+                let mut originals = Vec::with_capacity(n_originals);
+                for i in 0..n_originals {
+                    let original = PathBuf::from(format!("/covers/game_{i:04}.jpg"));
+                    originals.push(original.clone());
+                    for &(edge, resolved_suffix) in &[(512u32, "orig"), (768, "x2")] {
+                        let key = Key {
+                            original: original.clone(),
+                            upscale_variant: true,
+                            resolved: PathBuf::from(format!(
+                                "/covers/game_{i:04}_{resolved_suffix}.jpg"
+                            )),
+                            edge,
+                            blur: 0,
+                            length: 100 + u64::from(edge),
+                            modified_ns: 1,
+                        };
+                        cache.index_insert(&key);
+                        cache.entries.insert(
+                            key,
+                            Entry {
+                                image: Some(Arc::clone(&img)),
+                                finished: true,
+                                bytes: 64,
+                                touched: i as u64,
+                                seen_frame: 10,
+                                visible_frame: 0,
+                                waiters: HashSet::new(),
+                            },
+                        );
                     }
                 }
-                std::hint::black_box(found);
-            }
-        });
-        report(
-            "slot_index_lookup_1000q",
-            dur_index.as_micros(),
-            format!("entries={} simulated_scan_micros={}", entries.len(), dur_scan.as_micros()),
-        );
-    }
+                if !indexed {
+                    // Force production linear-scan fallback branch inside fallback_image / supersede.
+                    cache.slot_indexed_count = 0;
+                } else {
+                    assert_eq!(cache.slot_indexed_count, cache.entries.len());
+                }
+                (cache, originals)
+            };
 
-    #[test]
-    #[ignore = "perf ablation: prefetch queue ordering and drain cost"]
-    fn perf_prefetch_ordering() {
-        fn build() -> ArtworkCache {
-            let mut cache = empty_cache();
-            cache.frame = 5;
-            let view = EntityId::from(99);
-            for i in 0..MAX_PREFETCH_QUEUED {
-                let key = perf_key(&format!("/prefetch/p{i}.png"), 512);
-                assert!(cache.enqueue_with_priority(key, None, false));
+            let queries_count = 1000usize;
+            let fb_group = format!("slot_index_fallback_n{n_originals}");
+            let fb_reps = if n_originals >= 1000 {
+                reps(9, 3)
+            } else {
+                reps(21, 5)
+            };
+            for &(variant, indexed, is_base) in
+                &[("linear_scan", false, true), ("slot_index", true, false)]
+            {
+                let (mut cache, originals) = build_cache(indexed);
+                let samples = measure_us(1, fb_reps, || {
+                    let mut hits = 0usize;
+                    for q in 0..queries_count {
+                        let p = &originals[q % originals.len()];
+                        if cache.fallback_image(black_box(p.as_path()), true, 640, 0).is_some() {
+                            hits += 1;
+                        }
+                    }
+                    hits
+                });
+                PerfRecord::from_samples(
+                    "artwork",
+                    format!("slot_index_fallback_n{n_originals}__{variant}"),
+                    &fb_group,
+                    variant,
+                    is_base,
+                    serde_json::json!({
+                        "originals": n_originals,
+                        "entries": cache.entries.len(),
+                        "queries": queries_count,
+                    }),
+                    "us",
+                    samples,
+                    serde_json::json!({"entries": cache.entries.len()}),
+                )
+                .emit(&format!(
+                    "originals={n_originals} entries={} variant={variant}",
+                    cache.entries.len()
+                ));
             }
-            for i in 0..8 {
-                let key = perf_key(&format!("/visible/v{i}.png"), 512);
-                assert!(cache.enqueue_with_priority(key, Some(view), true));
+
+            // Exercise real ArtworkCache::supersede() with setup excluded from timed region.
+            let sup_group = format!("slot_index_supersede_n{n_originals}");
+            let sup_queries = 100usize;
+            let sup_reps = if n_originals >= 1000 {
+                reps(9, 3)
+            } else {
+                reps(21, 5)
+            };
+            for &(variant, indexed, is_base) in
+                &[("linear_scan", false, true), ("slot_index", true, false)]
+            {
+                let samples = measure_us_with_setup(
+                    1,
+                    sup_reps,
+                    || {
+                        let (cache, originals) = build_cache(indexed);
+                        let replacements: Vec<Key> = (0..sup_queries)
+                            .map(|q| {
+                                let p = &originals[q % originals.len()];
+                                Key {
+                                    original: p.clone(),
+                                    upscale_variant: true,
+                                    resolved: PathBuf::from(format!("/covers/upgraded_{q}.png")),
+                                    edge: 512,
+                                    blur: 0,
+                                    length: 9999,
+                                    modified_ns: 9999,
+                                }
+                            })
+                            .collect();
+                        (cache, replacements)
+                    },
+                    |(mut cache, replacements)| {
+                        let mut released = 0usize;
+                        for k in &replacements {
+                            released += cache.supersede(black_box(k)).len();
+                        }
+                        released
+                    },
+                );
+                PerfRecord::from_samples(
+                    "artwork",
+                    format!("slot_index_supersede_n{n_originals}__{variant}"),
+                    &sup_group,
+                    variant,
+                    is_base,
+                    serde_json::json!({
+                        "originals": n_originals,
+                        "entries": n_originals * 2,
+                        "queries": sup_queries,
+                    }),
+                    "us",
+                    samples,
+                    serde_json::json!({"entries": n_originals * 2}),
+                )
+                .emit(&format!(
+                    "originals={n_originals} queries={sup_queries} variant={variant}"
+                ));
             }
-            cache
         }
-        let mut first_visible = true;
-        let dur = time_median(21, || {
-            let mut cache = build();
-            let mut drained = Vec::new();
-            while let Some(key) = cache.next_job() {
-                drained.push(key);
-            }
-            first_visible = drained
-                .first()
-                .is_some_and(|k| k.original.starts_with(Path::new("/visible")));
-            assert_eq!(drained.len(), MAX_PREFETCH_QUEUED + 8);
-            std::hint::black_box(drained);
-        });
-        assert!(first_visible, "visible jobs must drain before prefetches");
-        report(
-            "prefetch_drain_order",
-            dur.as_micros(),
-            format!(
-                "visible_first={first_visible} queued={} prefetch_cap={MAX_PREFETCH_QUEUED}",
-                MAX_PREFETCH_QUEUED + 8
-            ),
-        );
     }
 
     #[test]
-    #[ignore = "perf ablation: parallel decode throughput vs worker count"]
-    fn perf_decode_parallelism() {
-        let dir = temp_dir("decode-parallel");
-        let files: Vec<PathBuf> = (0..36u32)
+    #[ignore = "perf ablation: cached_fingerprint 2s TTL cache vs uncached fs::metadata"]
+    fn perf_artwork_fingerprint_cache() {
+        let dir = TempDir::new("fingerprint-cache");
+        let files: Vec<PathBuf> = (0..100usize)
             .map(|i| {
-                let p = dir.join(format!("cov{i}.png"));
-                write_png(&p, 1024, 768, 500 + i);
+                let p = dir.join(format!("f{i:03}.jpg"));
+                std::fs::write(&p, vec![(i & 0xff) as u8; 1024 + i * 17]).unwrap();
                 p
             })
             .collect();
-        for &workers in &[1usize, 2, 3, 4, 6, 8] {
-            let next = Arc::new(AtomicUsize::new(0));
-            let mut elapsed = Duration::ZERO;
-            for _rep in 0..3 {
-                next.store(0, Ordering::SeqCst);
-                let t0 = Instant::now();
-                std::thread::scope(|scope| {
-                    for _ in 0..workers {
-                        let next = Arc::clone(&next);
-                        let files = &files;
-                        scope.spawn(move || loop {
-                            let i = next.fetch_add(1, Ordering::SeqCst);
-                            if i >= files.len() {
-                                break;
-                            }
-                            std::hint::black_box(decode(&files[i], 512, 0));
-                        });
-                    }
-                });
-                elapsed = elapsed.max(t0.elapsed());
+        let n_reps = reps(21, 5);
+        let group = "artwork_fingerprint_100_lookups";
+        let params = serde_json::json!({"files": files.len()});
+
+        let uncached_samples = measure_us(2, n_reps, || {
+            let mut acc = 0u64;
+            for p in &files {
+                let (len, mtime) = fingerprint(black_box(p.as_path()));
+                acc = acc.wrapping_add(len).wrapping_add(mtime as u64);
             }
-            report(
-                &format!("decode_parallel_workers{workers}"),
-                elapsed.as_micros(),
-                format!("covers_per_sec={:.0}", files.len() as f64 / elapsed.as_secs_f64()),
-            );
+            acc
+        });
+        PerfRecord::from_samples(
+            "artwork",
+            "fingerprint_100__uncached_stat",
+            group,
+            "uncached_stat",
+            true,
+            params.clone(),
+            "us",
+            uncached_samples,
+            serde_json::json!({"files": files.len()}),
+        )
+        .emit("variant=uncached_stat files=100");
+
+        let mut cache = empty_cache();
+        for p in &files {
+            black_box(cache.cached_fingerprint(p));
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        let cached_samples = measure_us(2, n_reps, || {
+            let mut acc = 0u64;
+            for p in &files {
+                let (len, mtime) = cache.cached_fingerprint(black_box(p.as_path()));
+                acc = acc.wrapping_add(len).wrapping_add(mtime as u64);
+            }
+            acc
+        });
+        PerfRecord::from_samples(
+            "artwork",
+            "fingerprint_100__ttl_cache",
+            group,
+            "ttl_cache",
+            false,
+            params,
+            "us",
+            cached_samples,
+            serde_json::json!({"files": files.len(), "ttl_secs": 2}),
+        )
+        .emit("variant=ttl_cache files=100");
+    }
+
+    #[test]
+    #[ignore = "perf ablation: two-tier visible-first prefetch queue vs single FIFO queue"]
+    fn perf_artwork_prefetch_queue() {
+        let n_reps = reps(21, 5);
+        let view = EntityId::from(99);
+        let stale_count = 16usize;
+        let visible_count = 8usize;
+        let up_prefetch_count = 4usize;
+
+        // Baseline: single FIFO queue (no visible preemption, no stale-frame pruning).
+        let mut fifo_wait_jobs = 0usize;
+        let fifo_samples = measure_us_with_setup(
+            2,
+            n_reps,
+            || {
+                let mut q: VecDeque<Key> = VecDeque::new();
+                for i in 0..stale_count {
+                    q.push_back(perf_key(&format!("/stale/s{i}.jpg"), 512));
+                }
+                for i in 0..MAX_PREFETCH_QUEUED {
+                    q.push_back(perf_key(&format!("/prefetch/p{i}.jpg"), 512));
+                }
+                for i in 0..visible_count {
+                    q.push_back(perf_key(&format!("/visible/v{i}.jpg"), 512));
+                }
+                for i in 0..up_prefetch_count {
+                    q.push_back(perf_key(&format!("/up_prefetch/u{i}.jpg"), 512));
+                }
+                q
+            },
+            |mut q| {
+                let mut drained = Vec::with_capacity(q.len());
+                while let Some(k) = q.pop_front() {
+                    drained.push(k);
+                }
+                fifo_wait_jobs = drained
+                    .iter()
+                    .position(|k| k.original.starts_with(Path::new("/visible")))
+                    .unwrap_or(drained.len());
+                drained.len()
+            },
+        );
+
+        // Optimized: production two-tier ArtworkCache (visible preemption + front upward push + stale pruning).
+        let mut prod_wait_jobs = 0usize;
+        let mut prod_stale_pruned = 0usize;
+        let mut prod_up_before_down = false;
+        let prod_samples = measure_us_with_setup(
+            2,
+            n_reps,
+            || {
+                let mut cache = empty_cache();
+                // Frame 2: enqueue stale jobs that scroll out of view by frame 5.
+                cache.frame = 2;
+                for i in 0..stale_count {
+                    let key = perf_key(&format!("/stale/s{i}.jpg"), 512);
+                    assert!(cache.enqueue_with_priority(key, Some(view), true));
+                }
+                // Frame 5: current viewport + downward prefetch + upward front prefetch.
+                cache.frame = 5;
+                for i in 0..(MAX_PREFETCH_QUEUED - up_prefetch_count) {
+                    let key = perf_key(&format!("/prefetch/p{i}.jpg"), 512);
+                    assert!(cache.enqueue_prefetch(key, false));
+                }
+                for i in 0..up_prefetch_count {
+                    let key = perf_key(&format!("/up_prefetch/u{i}.jpg"), 512);
+                    assert!(cache.enqueue_prefetch(key, true));
+                }
+                for i in 0..visible_count {
+                    let key = perf_key(&format!("/visible/v{i}.jpg"), 512);
+                    assert!(cache.enqueue_with_priority(key, Some(view), true));
+                }
+                cache
+            },
+            |mut cache| {
+                let mut drained = Vec::new();
+                while let Some(key) = cache.next_job() {
+                    drained.push(key);
+                }
+                prod_wait_jobs = drained
+                    .iter()
+                    .position(|k| k.original.starts_with(Path::new("/visible")))
+                    .unwrap_or(drained.len());
+                let first_up = drained
+                    .iter()
+                    .position(|k| k.original.starts_with(Path::new("/up_prefetch")));
+                let first_down = drained
+                    .iter()
+                    .position(|k| k.original.starts_with(Path::new("/prefetch")));
+                prod_up_before_down =
+                    matches!((first_up, first_down), (Some(u), Some(d)) if u < d);
+                prod_stale_pruned = stale_count
+                    - drained
+                        .iter()
+                        .filter(|k| k.original.starts_with(Path::new("/stale")))
+                        .count();
+                drained.len()
+            },
+        );
+        assert_eq!(prod_wait_jobs, 0, "visible jobs must drain immediately first");
+        assert_eq!(prod_stale_pruned, stale_count, "all stale jobs must be pruned");
+        assert!(prod_up_before_down, "upward front-pushed prefetches must precede older ones");
+
+        let params = serde_json::json!({
+            "stale": stale_count,
+            "prefetch": MAX_PREFETCH_QUEUED,
+            "visible": visible_count,
+        });
+        PerfRecord::from_samples(
+            "artwork",
+            "prefetch_queue_drain__single_fifo",
+            "artwork_prefetch_queue_drain",
+            "single_fifo",
+            true,
+            params.clone(),
+            "us",
+            fifo_samples,
+            serde_json::json!({
+                "visible_wait_jobs": fifo_wait_jobs,
+                "stale_pruned": 0,
+            }),
+        )
+        .emit(&format!("visible_wait_jobs={fifo_wait_jobs} stale_pruned=0"));
+
+        PerfRecord::from_samples(
+            "artwork",
+            "prefetch_queue_drain__two_tier_priority",
+            "artwork_prefetch_queue_drain",
+            "two_tier_priority",
+            false,
+            params.clone(),
+            "us",
+            prod_samples,
+            serde_json::json!({
+                "visible_wait_jobs": prod_wait_jobs,
+                "stale_pruned": prod_stale_pruned,
+                "up_before_down": prod_up_before_down,
+            }),
+        )
+        .emit(&format!(
+            "visible_wait_jobs={prod_wait_jobs} stale_pruned={prod_stale_pruned}"
+        ));
+
+        // Direct head-of-line blocking metric (jobs ahead of first visible cover).
+        PerfRecord::from_samples(
+            "artwork",
+            "prefetch_visible_wait__single_fifo",
+            "artwork_prefetch_visible_wait",
+            "single_fifo",
+            true,
+            params.clone(),
+            "count",
+            vec![fifo_wait_jobs as f64],
+            serde_json::json!({"stale_pruned": 0}),
+        )
+        .emit(&format!("visible_wait_jobs={fifo_wait_jobs}"));
+
+        PerfRecord::from_samples(
+            "artwork",
+            "prefetch_visible_wait__two_tier_priority",
+            "artwork_prefetch_visible_wait",
+            "two_tier_priority",
+            false,
+            params,
+            "count",
+            vec![prod_wait_jobs as f64],
+            serde_json::json!({"stale_pruned": prod_stale_pruned}),
+        )
+        .emit(&format!("visible_wait_jobs={prod_wait_jobs}"));
+    }
+
+    #[test]
+    #[ignore = "perf ablation: parallel decode throughput across 1..8 workers for JPEG and PNG"]
+    fn perf_artwork_decode_parallelism() {
+        let dir = TempDir::new("decode-parallel");
+        const COVERS: usize = 36;
+        let jpeg_files: Vec<PathBuf> = (0..COVERS)
+            .map(|i| {
+                let p = dir.join(format!("cov_{i:02}.jpg"));
+                write_jpeg(&p, 1024, 768, 500 + i as u64, 88);
+                p
+            })
+            .collect();
+        let png_files: Vec<PathBuf> = (0..COVERS)
+            .map(|i| {
+                let p = dir.join(format!("cov_{i:02}.png"));
+                write_png(&p, 1024, 768, 700 + i as u64, true);
+                p
+            })
+            .collect();
+
+        let trials = reps(5, 3);
+        let prod_conc = production_decode_concurrency();
+
+        for (fmt, files) in [("jpeg", &jpeg_files), ("png", &png_files)] {
+            let group = format!("decode_parallel_{fmt}_36x1024x768");
+            for &workers in &[1usize, 2, 3, 4, 6, 8] {
+                let run_once = || {
+                    let next = Arc::new(AtomicUsize::new(0));
+                    let t0 = Instant::now();
+                    std::thread::scope(|scope| {
+                        for _ in 0..workers {
+                            let next = Arc::clone(&next);
+                            let files = files.as_slice();
+                            scope.spawn(move || loop {
+                                let i = next.fetch_add(1, Ordering::SeqCst);
+                                if i >= files.len() {
+                                    break;
+                                }
+                                black_box(decode(black_box(&files[i]), 512, 0));
+                            });
+                        }
+                    });
+                    t0.elapsed().as_secs_f64() * 1_000_000.0
+                };
+                // Warmup 1 pass before recording every trial sample (no `.max()` distortion).
+                black_box(run_once());
+                let mut samples = Vec::with_capacity(trials);
+                for _ in 0..trials {
+                    samples.push(run_once());
+                }
+                let med_us = crate::perf_harness::SummaryStats::compute(&samples).median;
+                let covers_per_sec = COVERS as f64 / (med_us / 1_000_000.0).max(1e-9);
+                PerfRecord::from_samples(
+                    "artwork",
+                    format!("decode_parallel_{fmt}__workers_{workers}"),
+                    &group,
+                    format!("workers_{workers}"),
+                    workers == 2,
+                    serde_json::json!({
+                        "format": fmt,
+                        "workers": workers,
+                        "covers": COVERS,
+                        "edge": 512,
+                    }),
+                    "us",
+                    samples,
+                    serde_json::json!({
+                        "covers_per_sec": covers_per_sec,
+                        "prod_concurrency": prod_conc,
+                    }),
+                )
+                .emit(&format!(
+                    "fmt={fmt} workers={workers} covers_per_sec={covers_per_sec:.1} prod_concurrency={prod_conc}"
+                ));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "perf ablation: coalesced pending_notify batching vs per-completion notify"]
+    fn perf_artwork_notify_coalesce() {
+        let n_reps = reps(21, 5);
+        let view_a = EntityId::from(101);
+        let view_b = EntityId::from(102);
+
+        for &burst in &[16usize, 64] {
+            let completions: Vec<EntityId> = (0..burst)
+                .map(|i| if i % 8 == 0 { view_b } else { view_a })
+                .collect();
+            let params = serde_json::json!({"burst": burst, "views": 2});
+
+            // Count ablation: per-completion notifies vs coalesced batch notifies.
+            let mut per_count = 0usize;
+            let per_samples = measure_us(2, n_reps, || {
+                let mut notified = Vec::with_capacity(burst);
+                for &v in black_box(&completions) {
+                    // Immediate per-completion notify dispatch.
+                    notified.push(v);
+                }
+                per_count = notified.len();
+                notified
+            });
+
+            let mut coalesced_count = 0usize;
+            let coalesced_samples = measure_us(2, n_reps, || {
+                let mut cache = empty_cache();
+                for &v in black_box(&completions) {
+                    cache.pending_notify.insert(v);
+                    if !cache.notify_scheduled {
+                        cache.notify_scheduled = true;
+                    }
+                }
+                cache.notify_scheduled = false;
+                let notified: Vec<EntityId> = cache.pending_notify.drain().collect();
+                coalesced_count = notified.len();
+                notified
+            });
+            assert_eq!(per_count, burst);
+            assert_eq!(coalesced_count, 2);
+
+            let count_group = format!("notify_coalesce_count_burst{burst}");
+            PerfRecord::from_samples(
+                "artwork",
+                format!("notify_coalesce_count_burst{burst}__per_completion"),
+                &count_group,
+                "per_completion",
+                true,
+                params.clone(),
+                "count",
+                vec![per_count as f64],
+                serde_json::json!({"burst": burst, "unique_views": 2}),
+            )
+            .emit(&format!("notifies={per_count} burst={burst}"));
+
+            PerfRecord::from_samples(
+                "artwork",
+                format!("notify_coalesce_count_burst{burst}__coalesced"),
+                &count_group,
+                "coalesced",
+                false,
+                params.clone(),
+                "count",
+                vec![coalesced_count as f64],
+                serde_json::json!({"burst": burst, "unique_views": 2}),
+            )
+            .emit(&format!("notifies={coalesced_count} burst={burst}"));
+
+            let cost_group = format!("notify_coalesce_cost_burst{burst}");
+            PerfRecord::from_samples(
+                "artwork",
+                format!("notify_coalesce_cost_burst{burst}__per_completion"),
+                &cost_group,
+                "per_completion",
+                true,
+                params.clone(),
+                "us",
+                per_samples,
+                serde_json::json!({"notifies": per_count}),
+            )
+            .emit(&format!("notifies={per_count}"));
+
+            PerfRecord::from_samples(
+                "artwork",
+                format!("notify_coalesce_cost_burst{burst}__coalesced"),
+                &cost_group,
+                "coalesced",
+                false,
+                params,
+                "us",
+                coalesced_samples,
+                serde_json::json!({"notifies": coalesced_count}),
+            )
+            .emit(&format!("notifies={coalesced_count}"));
+        }
     }
 }
