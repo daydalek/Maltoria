@@ -33,6 +33,32 @@ const CHARACTER_PORTRAIT_HEIGHT: f32 = 144.;
 const COVER_SLIDER_WIDTH: f32 = 118.;
 const COVER_SLIDER_THUMB: f32 = 12.;
 
+/// Overscan multiplier relative to viewport height for virtualized library scrolling.
+pub(crate) const VIRTUAL_OVERSCAN_MULTIPLIER: f32 = 1.4;
+/// Minimum overscan margin (in pixels) above and below the viewport.
+pub(crate) const VIRTUAL_OVERSCAN_MIN_PX: f32 = 1200.0;
+/// Fraction of `overscan` scrolled before the sentinel requests a repaint.
+/// At 0.42, >50% overscan margin (>700 px at 900 px viewport) remains before blank
+/// edges, nearly halving scroll-driven sentinel repaints vs 0.20 with 0 blank frames.
+pub(crate) const VIRTUAL_SENTINEL_TRIGGER_RATIO: f32 = 0.42;
+/// Minimum scroll distance (in pixels) before the sentinel requests a repaint.
+pub(crate) const VIRTUAL_SENTINEL_MIN_PX: f32 = 120.0;
+
+#[inline]
+pub(crate) fn virtual_overscan_px(viewport_h: f32) -> f32 {
+    (viewport_h * VIRTUAL_OVERSCAN_MULTIPLIER).max(VIRTUAL_OVERSCAN_MIN_PX)
+}
+
+#[inline]
+fn virtual_sentinel_trigger_for_ratio(overscan: f32, trigger_ratio: f32) -> f32 {
+    (overscan * trigger_ratio).max(VIRTUAL_SENTINEL_MIN_PX)
+}
+
+#[inline]
+pub(crate) fn virtual_sentinel_trigger_px(overscan: f32) -> f32 {
+    virtual_sentinel_trigger_for_ratio(overscan, VIRTUAL_SENTINEL_TRIGGER_RATIO)
+}
+
 /// Pointer x on the cover size track, snapped to the nearest level the shelf
 /// can draw flush. `bounds` is `[origin x, width]`; `levels` is narrowest
 /// first, matching the track's left-to-right growth.
@@ -2155,13 +2181,13 @@ impl WhiskyApp {
         }
         let scroll_y = (-f32::from(handle.offset().y)).max(0.0);
         self.rendered_scroll_y[mode].set(scroll_y);
-        let overscan = (viewport_h * 1.4).max(1200.0);
+        let overscan = virtual_overscan_px(viewport_h);
         Some(((scroll_y - overscan).max(0.0), scroll_y + viewport_h + overscan, overscan))
     }
 
     /// Lightweight zero-size canvas that watches `library_scroll[mode]` during paint and requests a
-    /// refresh early (at 20% of overscan) so upcoming rows enter the prefetch pipeline before
-    /// fast scrolling reaches them.
+    /// refresh early (at 42% of overscan, leaving >50% margin) so upcoming rows enter the prefetch
+    /// pipeline before fast scrolling reaches them without excessive sentinel repaints.
     pub(crate) fn virtual_scroll_sentinel(
         &self,
         mode: usize,
@@ -2170,7 +2196,7 @@ impl WhiskyApp {
     ) -> AnyElement {
         let handle = self.library_scroll[mode].clone();
         let rendered_y = self.rendered_scroll_y[mode].get();
-        let trigger = (overscan * 0.20).max(120.0);
+        let trigger = virtual_sentinel_trigger_px(overscan);
         let view = cx.entity().downgrade();
         canvas(
             move |_, _, cx| {
@@ -4971,6 +4997,187 @@ mod detail_text_tests {
     }
 }
 
+#[cfg(test)]
+mod virtual_scroll_tests {
+    use super::{
+        perf_virtualization::{build_scroll_trace, run_virtual_scroll_trace},
+        virtual_overscan_px, virtual_sentinel_trigger_px, VIRTUAL_OVERSCAN_MIN_PX,
+        VIRTUAL_SENTINEL_MIN_PX, VIRTUAL_SENTINEL_TRIGGER_RATIO,
+    };
+    use crate::library_layout::{LibraryLayout, AUTOMATIC_COVER_WIDTH};
+
+    #[test]
+    fn virtual_sentinel_trigger_matches_formula_and_preserves_floor() {
+        // Below floor threshold: (overscan * 0.42) <= 120.0 => clamped to 120.0.
+        for overscan in [0.0f32, 100.0, 200.0, 285.0] {
+            assert_eq!(
+                virtual_sentinel_trigger_px(overscan),
+                VIRTUAL_SENTINEL_MIN_PX,
+                "overscan={overscan} should clamp to VIRTUAL_SENTINEL_MIN_PX"
+            );
+        }
+
+        // Above floor threshold: exact (overscan * 0.42).max(120.0).
+        for overscan in [300.0f32, 1200.0, 1260.0, 2000.0, 3024.0] {
+            let expected = (overscan * VIRTUAL_SENTINEL_TRIGGER_RATIO).max(VIRTUAL_SENTINEL_MIN_PX);
+            let actual = virtual_sentinel_trigger_px(overscan);
+            assert!(
+                (actual - expected).abs() < 1e-4,
+                "overscan={overscan}: expected {expected}, got {actual}"
+            );
+        }
+    }
+
+    #[test]
+    fn virtual_sentinel_trigger_leaves_over_half_overscan_margin_for_all_viewports() {
+        for viewport_h in [
+            1.0f32, 200.0, 480.0, 600.0, 720.0, 857.0, 900.0, 1080.0, 1440.0, 2160.0, 4320.0,
+        ] {
+            let overscan = virtual_overscan_px(viewport_h);
+            let trigger = virtual_sentinel_trigger_px(overscan);
+            let remaining = overscan - trigger;
+
+            assert!(
+                overscan >= VIRTUAL_OVERSCAN_MIN_PX,
+                "viewport_h={viewport_h}: overscan {overscan} below min {VIRTUAL_OVERSCAN_MIN_PX}"
+            );
+            assert!(
+                trigger < overscan,
+                "viewport_h={viewport_h}: trigger {trigger} must be strictly less than overscan {overscan}"
+            );
+            assert!(
+                remaining > overscan * 0.5,
+                "viewport_h={viewport_h}: remaining margin {remaining} must exceed 50% of overscan {overscan}"
+            );
+        }
+
+        // Default 900px viewport has >700px safety headroom before blank edges.
+        let default_overscan = virtual_overscan_px(900.0);
+        let default_trigger = virtual_sentinel_trigger_px(default_overscan);
+        assert!(
+            default_overscan - default_trigger > 700.0,
+            "900px viewport headroom {} should exceed 700px",
+            default_overscan - default_trigger
+        );
+    }
+
+    fn make_bounce_trace(layout_height: f32, viewport_h: f32, step_px: f32, frames: usize) -> Vec<f32> {
+        let max_scroll = (layout_height - viewport_h).max(0.0);
+        let mut trace = Vec::with_capacity(frames + 1);
+        let mut y = 0.0f32;
+        let mut dir = 1.0f32;
+        trace.push(y);
+        for _ in 0..frames {
+            let next = y + dir * step_px;
+            if next >= max_scroll {
+                y = max_scroll;
+                dir = -1.0;
+            } else if next <= 0.0 {
+                y = 0.0;
+                dir = 1.0;
+            } else {
+                y = next;
+            }
+            trace.push(y);
+        }
+        trace
+    }
+
+    fn make_inertial_fling_trace(layout_height: f32, viewport_h: f32) -> Vec<f32> {
+        let max_scroll = (layout_height - viewport_h).max(0.0);
+        let mut trace = Vec::with_capacity(73);
+        let mut y = 0.0f32;
+        let mut dir = 1.0f32;
+        trace.push(y);
+        // Six back-to-back fast inertial flings (peak 600 px/frame decaying smoothly).
+        const SPEEDS: [f32; 12] = [
+            600.0, 560.0, 510.0, 460.0, 410.0, 360.0, 310.0, 260.0, 210.0, 160.0, 110.0, 60.0,
+        ];
+        for _ in 0..6 {
+            for &step in &SPEEDS {
+                let next = y + dir * step;
+                if next >= max_scroll {
+                    y = max_scroll;
+                    dir = -1.0;
+                } else if next <= 0.0 {
+                    y = 0.0;
+                    dir = 1.0;
+                } else {
+                    y = next;
+                }
+                trace.push(y);
+            }
+        }
+        trace
+    }
+
+    #[test]
+    fn virtual_scroll_trajectories_have_zero_blanks_and_fewer_repaints_than_legacy() {
+        const VIEWPORT_W: f32 = 1440.0;
+        let indices: Vec<usize> = (0..2000).collect();
+        let layout = LibraryLayout::shelf_with_width(
+            &indices,
+            VIEWPORT_W,
+            AUTOMATIC_COVER_WIDTH,
+            |i| i % 3 == 0,
+        );
+
+        for viewport_h in [720.0f32, 900.0, 1080.0] {
+            let overscan = Some(virtual_overscan_px(viewport_h));
+            let strictly_fewer_trajectories: [(&str, Vec<f32>); 4] = [
+                ("slow_40px", make_bounce_trace(layout.height, viewport_h, 40.0, 120)),
+                ("medium_160px", make_bounce_trace(layout.height, viewport_h, 160.0, 80)),
+                ("fast_inertial_fling", make_inertial_fling_trace(layout.height, viewport_h)),
+                ("steady_plus_fling", build_scroll_trace(layout.height, viewport_h)),
+            ];
+
+            for (name, trace) in strictly_fewer_trajectories {
+                let prod = run_virtual_scroll_trace(
+                    &layout,
+                    viewport_h,
+                    &trace,
+                    overscan,
+                    VIRTUAL_SENTINEL_TRIGGER_RATIO,
+                );
+                let legacy = run_virtual_scroll_trace(&layout, viewport_h, &trace, overscan, 0.20);
+
+                assert_eq!(
+                    prod.blank_frames, 0,
+                    "viewport_h={viewport_h} trajectory={name}: prod (0.42) incurred blank frames"
+                );
+                assert!(
+                    prod.sentinel_repaints < legacy.sentinel_repaints,
+                    "viewport_h={viewport_h} trajectory={name}: expected prod repaints ({}) < legacy 0.20 repaints ({})",
+                    prod.sentinel_repaints,
+                    legacy.sentinel_repaints
+                );
+            }
+
+            // Sustained worst-case 600 px/frame ballistic fling: still 0 blank frames and never more repaints.
+            let ballistic = make_bounce_trace(layout.height, viewport_h, 600.0, 60);
+            let prod_ballistic = run_virtual_scroll_trace(
+                &layout,
+                viewport_h,
+                &ballistic,
+                overscan,
+                VIRTUAL_SENTINEL_TRIGGER_RATIO,
+            );
+            let legacy_ballistic =
+                run_virtual_scroll_trace(&layout, viewport_h, &ballistic, overscan, 0.20);
+            assert_eq!(
+                prod_ballistic.blank_frames, 0,
+                "viewport_h={viewport_h} ballistic 600px/frame fling incurred blank frames"
+            );
+            assert!(
+                prod_ballistic.sentinel_repaints <= legacy_ballistic.sentinel_repaints,
+                "viewport_h={viewport_h} ballistic repaints ({}) exceeded legacy ({})",
+                prod_ballistic.sentinel_repaints,
+                legacy_ballistic.sentinel_repaints
+            );
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Perf ablation suite (`virtualization`).
 //
@@ -4981,6 +5188,10 @@ mod detail_text_tests {
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod perf_virtualization {
+    use super::{
+        virtual_overscan_px, virtual_sentinel_trigger_for_ratio, VIRTUAL_SENTINEL_MIN_PX,
+        VIRTUAL_SENTINEL_TRIGGER_RATIO,
+    };
     use crate::library_layout::{CardRect, LibraryLayout, AUTOMATIC_COVER_WIDTH};
     use crate::perf_harness::{measure_us, reps, PerfRecord, SummaryStats};
     use std::hint::black_box;
@@ -5016,16 +5227,16 @@ mod perf_virtualization {
     }
 
     #[derive(Clone, Copy, Debug)]
-    struct VirtualStats {
-        avg_rendered_cards: f64,
-        max_rendered_cards: usize,
-        cull_ratio: f64,
-        sentinel_repaints: usize,
-        blank_frames: usize,
-        checksum: u64,
+    pub(super) struct VirtualStats {
+        pub(super) avg_rendered_cards: f64,
+        pub(super) max_rendered_cards: usize,
+        pub(super) cull_ratio: f64,
+        pub(super) sentinel_repaints: usize,
+        pub(super) blank_frames: usize,
+        pub(super) checksum: u64,
     }
 
-    fn run_virtual_scroll_trace(
+    pub(super) fn run_virtual_scroll_trace(
         layout: &LibraryLayout,
         viewport_h: f32,
         scroll_trace: &[f32],
@@ -5065,7 +5276,7 @@ mod perf_virtualization {
         max_rendered_cards = max_rendered_cards.max(count0);
         checksum = checksum.wrapping_add(acc0);
 
-        let trigger = overscan_px.map(|os| (os * trigger_frac).max(120.0));
+        let trigger = overscan_px.map(|os| virtual_sentinel_trigger_for_ratio(os, trigger_frac));
         let max_y = (layout.height - viewport_h).max(0.0);
 
         for &current_y in scroll_trace.iter().skip(1) {
@@ -5081,7 +5292,7 @@ mod perf_virtualization {
             // Check sentinel trigger (unculled path rebuilds all N cards on scroll repaint too).
             let should_repaint = match trigger {
                 Some(trig) => (current_y - rendered_y).abs() > trig,
-                None => (current_y - rendered_y).abs() > 120.0,
+                None => (current_y - rendered_y).abs() > VIRTUAL_SENTINEL_MIN_PX,
             };
             if should_repaint {
                 rendered_y = current_y;
@@ -5111,7 +5322,7 @@ mod perf_virtualization {
         }
     }
 
-    fn build_scroll_trace(layout_height: f32, viewport_h: f32) -> Vec<f32> {
+    pub(super) fn build_scroll_trace(layout_height: f32, viewport_h: f32) -> Vec<f32> {
         let max_scroll = (layout_height - viewport_h).max(0.0);
         let mut trace = Vec::with_capacity(61);
         let mut y = 0.0f32;
@@ -5145,29 +5356,21 @@ mod perf_virtualization {
         const VIEWPORT_W: f32 = 1440.0;
         const VIEWPORT_H: f32 = 900.0;
 
-        let configs: [(&str, Option<f32>, f32, bool); 7] = [
+        let prod_overscan = Some(virtual_overscan_px(VIEWPORT_H));
+        let configs: [(&str, Option<f32>, f32, bool); 8] = [
             ("unculled", None, 0.20, true),
             ("overscan_0.5x_trig_0.20", Some(VIEWPORT_H * 0.5), 0.20, false),
             ("overscan_1.0x_trig_0.20", Some(VIEWPORT_H * 1.0), 0.20, false),
-            (
-                "overscan_1.4x_trig_0.20",
-                Some((VIEWPORT_H * 1.4).max(1200.0)),
-                0.20,
-                false,
-            ),
+            ("overscan_1.4x_trig_0.20", prod_overscan, 0.20, false),
             ("overscan_2.0x_trig_0.20", Some(VIEWPORT_H * 2.0), 0.20, false),
+            ("overscan_1.4x_trig_0.10", prod_overscan, 0.10, false),
             (
-                "overscan_1.4x_trig_0.10",
-                Some((VIEWPORT_H * 1.4).max(1200.0)),
-                0.10,
+                "overscan_1.4x_trig_0.42_prod",
+                prod_overscan,
+                VIRTUAL_SENTINEL_TRIGGER_RATIO,
                 false,
             ),
-            (
-                "overscan_1.4x_trig_0.50",
-                Some((VIEWPORT_H * 1.4).max(1200.0)),
-                0.50,
-                false,
-            ),
+            ("overscan_1.4x_trig_0.50", prod_overscan, 0.50, false),
         ];
 
         for &n in &[100usize, 500, 2000, 10000] {
