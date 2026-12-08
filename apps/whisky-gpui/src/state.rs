@@ -747,18 +747,139 @@ struct StaggeredLayoutKey {
     locale: crate::i18n::Locale,
 }
 
+/// Number of distinct keys retained per `ViewCache` slot so alternating
+/// widths, sorts, filters, or views stay warm instead of thrashing.
+const VIEW_CACHE_LRU_CAP: usize = 4;
+
+/// Tiny fixed-capacity LRU cache backed by a `Vec` in MRU-first order.
+///
+/// With `CAP = 4`, lookup is an O(CAP) linear scan with zero hashing overhead:
+/// steady-state MRU hits match at index `0` without moving memory, and
+/// alternating up to `CAP` keys promote to the front and stay 100% resident.
+struct SmallLru<K, V, const CAP: usize> {
+    entries: Vec<(K, V)>,
+}
+
+impl<K, V, const CAP: usize> Default for SmallLru<K, V, CAP> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl<K, V, const CAP: usize> SmallLru<K, V, CAP> {
+    #[inline]
+    fn get(&mut self, key: &K) -> Option<&V>
+    where
+        K: PartialEq,
+    {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        if pos > 0 {
+            self.entries[..=pos].rotate_right(1);
+        }
+        Some(&self.entries[0].1)
+    }
+
+    #[inline]
+    fn insert(&mut self, key: K, val: V)
+    where
+        K: PartialEq,
+    {
+        if CAP == 0 {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            self.entries[pos].1 = val;
+            if pos > 0 {
+                self.entries[..=pos].rotate_right(1);
+            }
+            return;
+        }
+        if self.entries.len() >= CAP {
+            self.entries.truncate(CAP - 1);
+        } else if self.entries.capacity() < CAP {
+            self.entries.reserve_exact(CAP - self.entries.len());
+        }
+        self.entries.insert(0, (key, val));
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 #[derive(Default)]
 struct ViewCache {
-    view: Option<(ViewKey, std::sync::Arc<Vec<usize>>)>,
-    ordered: Option<(OrderKey, std::sync::Arc<Vec<usize>>)>,
-    tag_counts: Option<(bool, std::sync::Arc<(Vec<(String, usize)>, usize)>)>,
-    studio_counts: Option<((usize, bool), std::sync::Arc<(Vec<(String, usize)>, usize)>)>,
-    studio_clusters: Option<(OrderKey, std::sync::Arc<Vec<library_view::StudioCluster>>)>,
-    shelf_layout: Option<(ShelfLayoutKey, std::sync::Arc<crate::library_layout::LibraryLayout>)>,
-    classic_layout: Option<(ClassicLayoutKey, std::sync::Arc<crate::library_layout::LibraryLayout>)>,
-    timeline_layout: Option<(TimelineLayoutKey, std::sync::Arc<crate::library_layout::LibraryLayout>)>,
-    staggered_layout: Option<(StaggeredLayoutKey, std::sync::Arc<crate::library_layout::StaggeredLayout>)>,
-    statistics: Option<(chrono::NaiveDate, std::sync::Arc<crate::views::statistics::CachedStatistics>)>,
+    view: SmallLru<ViewKey, std::sync::Arc<Vec<usize>>, VIEW_CACHE_LRU_CAP>,
+    ordered: SmallLru<OrderKey, std::sync::Arc<Vec<usize>>, VIEW_CACHE_LRU_CAP>,
+    tag_counts: SmallLru<bool, std::sync::Arc<(Vec<(String, usize)>, usize)>, VIEW_CACHE_LRU_CAP>,
+    studio_counts:
+        SmallLru<(usize, bool), std::sync::Arc<(Vec<(String, usize)>, usize)>, VIEW_CACHE_LRU_CAP>,
+    studio_clusters:
+        SmallLru<OrderKey, std::sync::Arc<Vec<library_view::StudioCluster>>, VIEW_CACHE_LRU_CAP>,
+    shelf_layout: SmallLru<
+        ShelfLayoutKey,
+        std::sync::Arc<crate::library_layout::LibraryLayout>,
+        VIEW_CACHE_LRU_CAP,
+    >,
+    classic_layout: SmallLru<
+        ClassicLayoutKey,
+        std::sync::Arc<crate::library_layout::LibraryLayout>,
+        VIEW_CACHE_LRU_CAP,
+    >,
+    timeline_layout: SmallLru<
+        TimelineLayoutKey,
+        std::sync::Arc<crate::library_layout::LibraryLayout>,
+        VIEW_CACHE_LRU_CAP,
+    >,
+    staggered_layout: SmallLru<
+        StaggeredLayoutKey,
+        std::sync::Arc<crate::library_layout::StaggeredLayout>,
+        VIEW_CACHE_LRU_CAP,
+    >,
+    statistics: SmallLru<
+        chrono::NaiveDate,
+        std::sync::Arc<crate::views::statistics::CachedStatistics>,
+        VIEW_CACHE_LRU_CAP,
+    >,
+}
+
+impl ViewCache {
+    fn clear(&mut self) {
+        let Self {
+            view,
+            ordered,
+            tag_counts,
+            studio_counts,
+            studio_clusters,
+            shelf_layout,
+            classic_layout,
+            timeline_layout,
+            staggered_layout,
+            statistics,
+        } = self;
+        view.clear();
+        ordered.clear();
+        tag_counts.clear();
+        studio_counts.clear();
+        studio_clusters.clear();
+        shelf_layout.clear();
+        classic_layout.clear();
+        timeline_layout.clear();
+        staggered_layout.clear();
+        statistics.clear();
+    }
 }
 
 pub(crate) struct WhiskyApp {
@@ -3851,7 +3972,7 @@ impl WhiskyApp {
     /// Invalidate the memoised filter/order lists.
     fn invalidate_view(&mut self) {
         self.library_revision = self.library_revision.wrapping_add(1);
-        *self.view_cache.get_mut() = ViewCache::default();
+        self.view_cache.get_mut().clear();
         self.ambient_active.get_mut().clear();
     }
 
@@ -4054,10 +4175,7 @@ impl WhiskyApp {
     pub(crate) fn filtered_arc(&self, cx: &App) -> std::sync::Arc<Vec<usize>> {
         let key = self.view_key(cx);
         {
-            let cache = self.view_cache.borrow();
-            if let Some((cached, indices)) = &cache.view
-                && *cached == key
-            {
+            if let Some(indices) = self.view_cache.borrow_mut().view.get(&key) {
                 return std::sync::Arc::clone(indices);
             }
         }
@@ -4069,7 +4187,10 @@ impl WhiskyApp {
             key.slot,
             key.show_hidden,
         ));
-        self.view_cache.borrow_mut().view = Some((key, std::sync::Arc::clone(&indices)));
+        self.view_cache
+            .borrow_mut()
+            .view
+            .insert(key, std::sync::Arc::clone(&indices));
         indices
     }
 
@@ -4093,10 +4214,7 @@ impl WhiskyApp {
     pub(crate) fn ordered_arc(&self, cx: &App) -> std::sync::Arc<Vec<usize>> {
         let key = self.order_key(cx);
         {
-            let cache = self.view_cache.borrow();
-            if let Some((cached, indices)) = &cache.ordered
-                && *cached == key
-            {
+            if let Some(indices) = self.view_cache.borrow_mut().ordered.get(&key) {
                 return std::sync::Arc::clone(indices);
             }
         }
@@ -4114,7 +4232,10 @@ impl WhiskyApp {
             indices.reverse();
         }
         let indices = std::sync::Arc::new(indices);
-        self.view_cache.borrow_mut().ordered = Some((key, std::sync::Arc::clone(&indices)));
+        self.view_cache
+            .borrow_mut()
+            .ordered
+            .insert(key, std::sync::Arc::clone(&indices));
         indices
     }
 
@@ -4130,10 +4251,7 @@ impl WhiskyApp {
         show_hidden: bool,
     ) -> std::sync::Arc<(Vec<(String, usize)>, usize)> {
         {
-            let cache = self.view_cache.borrow();
-            if let Some((cached_hidden, data)) = &cache.tag_counts
-                && *cached_hidden == show_hidden
-            {
+            if let Some(data) = self.view_cache.borrow_mut().tag_counts.get(&show_hidden) {
                 return std::sync::Arc::clone(data);
             }
         }
@@ -4141,8 +4259,10 @@ impl WhiskyApp {
             self.games(),
             show_hidden,
         ));
-        self.view_cache.borrow_mut().tag_counts =
-            Some((show_hidden, std::sync::Arc::clone(&data)));
+        self.view_cache
+            .borrow_mut()
+            .tag_counts
+            .insert(show_hidden, std::sync::Arc::clone(&data));
         data
     }
 
@@ -4154,10 +4274,7 @@ impl WhiskyApp {
     ) -> std::sync::Arc<(Vec<(String, usize)>, usize)> {
         let key = (slot, show_hidden);
         {
-            let cache = self.view_cache.borrow();
-            if let Some((cached_key, data)) = &cache.studio_counts
-                && *cached_key == key
-            {
+            if let Some(data) = self.view_cache.borrow_mut().studio_counts.get(&key) {
                 return std::sync::Arc::clone(data);
             }
         }
@@ -4166,7 +4283,10 @@ impl WhiskyApp {
             slot,
             show_hidden,
         ));
-        self.view_cache.borrow_mut().studio_counts = Some((key, std::sync::Arc::clone(&data)));
+        self.view_cache
+            .borrow_mut()
+            .studio_counts
+            .insert(key, std::sync::Arc::clone(&data));
         data
     }
 
@@ -4177,10 +4297,7 @@ impl WhiskyApp {
     ) -> std::sync::Arc<Vec<library_view::StudioCluster>> {
         let key = self.order_key(cx);
         {
-            let cache = self.view_cache.borrow();
-            if let Some((cached_key, clusters)) = &cache.studio_clusters
-                && *cached_key == key
-            {
+            if let Some(clusters) = self.view_cache.borrow_mut().studio_clusters.get(&key) {
                 return std::sync::Arc::clone(clusters);
             }
         }
@@ -4189,8 +4306,10 @@ impl WhiskyApp {
             self.games(),
             &indices,
         ));
-        self.view_cache.borrow_mut().studio_clusters =
-            Some((key, std::sync::Arc::clone(&clusters)));
+        self.view_cache
+            .borrow_mut()
+            .studio_clusters
+            .insert(key, std::sync::Arc::clone(&clusters));
         clusters
     }
 
@@ -4207,10 +4326,7 @@ impl WhiskyApp {
             mixed: self.mixed,
         };
         {
-            let cache = self.view_cache.borrow();
-            if let Some((cached_key, layout)) = &cache.shelf_layout
-                && *cached_key == key
-            {
+            if let Some(layout) = self.view_cache.borrow_mut().shelf_layout.get(&key) {
                 return std::sync::Arc::clone(layout);
             }
         }
@@ -4221,7 +4337,10 @@ impl WhiskyApp {
             self.cover_width,
             |i| self.mixed && self.game(i).is_some_and(|game| game.landscape),
         ));
-        self.view_cache.borrow_mut().shelf_layout = Some((key, std::sync::Arc::clone(&layout)));
+        self.view_cache
+            .borrow_mut()
+            .shelf_layout
+            .insert(key, std::sync::Arc::clone(&layout));
         layout
     }
 
@@ -4236,10 +4355,7 @@ impl WhiskyApp {
             width_bits: width.to_bits(),
         };
         {
-            let cache = self.view_cache.borrow();
-            if let Some((cached_key, layout)) = &cache.classic_layout
-                && *cached_key == key
-            {
+            if let Some(layout) = self.view_cache.borrow_mut().classic_layout.get(&key) {
                 return std::sync::Arc::clone(layout);
             }
         }
@@ -4247,7 +4363,10 @@ impl WhiskyApp {
         let layout = std::sync::Arc::new(crate::library_layout::LibraryLayout::classic(
             &indices, width,
         ));
-        self.view_cache.borrow_mut().classic_layout = Some((key, std::sync::Arc::clone(&layout)));
+        self.view_cache
+            .borrow_mut()
+            .classic_layout
+            .insert(key, std::sync::Arc::clone(&layout));
         layout
     }
 
@@ -4264,10 +4383,7 @@ impl WhiskyApp {
             width_bits: width.to_bits(),
         };
         {
-            let cache = self.view_cache.borrow();
-            if let Some((cached_key, layout)) = &cache.timeline_layout
-                && *cached_key == key
-            {
+            if let Some(layout) = self.view_cache.borrow_mut().timeline_layout.get(&key) {
                 return std::sync::Arc::clone(layout);
             }
         }
@@ -4275,7 +4391,10 @@ impl WhiskyApp {
         let layout = std::sync::Arc::new(crate::library_layout::LibraryLayout::timeline(
             &indices, width,
         ));
-        self.view_cache.borrow_mut().timeline_layout = Some((key, std::sync::Arc::clone(&layout)));
+        self.view_cache
+            .borrow_mut()
+            .timeline_layout
+            .insert(key, std::sync::Arc::clone(&layout));
         layout
     }
 
@@ -4293,10 +4412,7 @@ impl WhiskyApp {
             locale: crate::i18n::locale(),
         };
         {
-            let cache = self.view_cache.borrow();
-            if let Some((cached_key, layout)) = &cache.staggered_layout
-                && *cached_key == key
-            {
+            if let Some(layout) = self.view_cache.borrow_mut().staggered_layout.get(&key) {
                 return std::sync::Arc::clone(layout);
             }
         }
@@ -4306,8 +4422,10 @@ impl WhiskyApp {
             width,
             |index, position| self.staggered_group_label(index, position),
         ));
-        self.view_cache.borrow_mut().staggered_layout =
-            Some((key, std::sync::Arc::clone(&layout)));
+        self.view_cache
+            .borrow_mut()
+            .staggered_layout
+            .insert(key, std::sync::Arc::clone(&layout));
         layout
     }
 
@@ -4317,10 +4435,7 @@ impl WhiskyApp {
         today: chrono::NaiveDate,
     ) -> std::sync::Arc<crate::views::statistics::CachedStatistics> {
         {
-            let cache = self.view_cache.borrow();
-            if let Some((cached_day, stats)) = &cache.statistics
-                && *cached_day == today
-            {
+            if let Some(stats) = self.view_cache.borrow_mut().statistics.get(&today) {
                 return std::sync::Arc::clone(stats);
             }
         }
@@ -4328,7 +4443,10 @@ impl WhiskyApp {
             self.games(),
             today,
         ));
-        self.view_cache.borrow_mut().statistics = Some((today, std::sync::Arc::clone(&stats)));
+        self.view_cache
+            .borrow_mut()
+            .statistics
+            .insert(today, std::sync::Arc::clone(&stats));
         stats
     }
 
@@ -11441,12 +11559,289 @@ mod about_tab_tests {
     }
 }
 
+#[cfg(test)]
+mod view_cache_tests {
+    use super::{
+        ClassicLayoutKey, OrderKey, ShelfLayoutKey, SmallLru, StaggeredLayoutKey,
+        TimelineLayoutKey, ViewCache, ViewKey, VIEW_CACHE_LRU_CAP,
+    };
+    use crate::library_layout::{LibraryLayout, AUTOMATIC_COVER_WIDTH};
+    use crate::library_view::{self, StudioFilter, TagFilter};
+    use crate::perf_harness::realistic_games;
+    use crate::views::statistics::CachedStatistics;
+    use std::cell::RefCell;
+    use std::sync::Arc;
+
+    fn sample_view_key(slot: usize, show_hidden: bool, revision: u64) -> ViewKey {
+        ViewKey {
+            query: String::new(),
+            tag_filter: TagFilter::All,
+            studio_filter: StudioFilter::All,
+            slot,
+            show_hidden,
+            revision,
+        }
+    }
+
+    fn sample_order_key(sort: usize, revision: u64) -> OrderKey {
+        OrderKey {
+            view: sample_view_key(0, false, revision),
+            sort,
+            reversed: false,
+            groups_launchers: true,
+        }
+    }
+
+    #[test]
+    fn small_lru_hits_for_alternating_2_3_and_4_keys() {
+        for distinct in [2usize, 3, 4] {
+            let mut lru: SmallLru<usize, Arc<Vec<usize>>, VIEW_CACHE_LRU_CAP> = SmallLru::default();
+            let mut initial_arcs = Vec::with_capacity(distinct);
+
+            // Warmup: populate `distinct` keys.
+            for k in 0..distinct {
+                assert!(lru.get(&k).is_none());
+                let val = Arc::new(vec![k; 4]);
+                lru.insert(k, Arc::clone(&val));
+                initial_arcs.push(val);
+            }
+            assert_eq!(lru.len(), distinct);
+
+            // Alternating across all `distinct` keys must hit 100% with identical Arc pointers.
+            for step in 0..40 {
+                let k = step % distinct;
+                let hit = lru
+                    .get(&k)
+                    .expect("key within LRU capacity must stay resident");
+                assert!(
+                    Arc::ptr_eq(hit, &initial_arcs[k]),
+                    "expected identical Arc for key {k} (distinct={distinct}, step={step})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn small_lru_evicts_least_recently_used_on_5th_key() {
+        let mut lru: SmallLru<u32, Arc<u32>, VIEW_CACHE_LRU_CAP> = SmallLru::default();
+        let v1 = Arc::new(10);
+        let v2 = Arc::new(20);
+        let v3 = Arc::new(30);
+        let v4 = Arc::new(40);
+        let v5 = Arc::new(50);
+
+        lru.insert(1, Arc::clone(&v1));
+        lru.insert(2, Arc::clone(&v2));
+        lru.insert(3, Arc::clone(&v3));
+        lru.insert(4, Arc::clone(&v4));
+        assert_eq!(lru.len(), 4);
+
+        // Touch key 1 so order becomes MRU [1, 4, 3, 2] LRU -> key 2 is now LRU.
+        let hit1 = lru.get(&1).expect("key 1 should hit");
+        assert!(Arc::ptr_eq(hit1, &v1));
+
+        // Inserting 5th distinct key must evict key 2 (LRU), keeping 1, 3, 4, 5.
+        lru.insert(5, Arc::clone(&v5));
+        assert_eq!(lru.len(), 4);
+        assert!(lru.get(&2).is_none(), "LRU key 2 must be evicted");
+        assert!(Arc::ptr_eq(lru.get(&5).unwrap(), &v5));
+        assert!(Arc::ptr_eq(lru.get(&1).unwrap(), &v1));
+        assert!(Arc::ptr_eq(lru.get(&3).unwrap(), &v3));
+        assert!(Arc::ptr_eq(lru.get(&4).unwrap(), &v4));
+
+        // Updating an existing key replaces its value and promotes it without growing len.
+        // Current order after gets above: MRU [4, 3, 1, 5] LRU.
+        let v5_new = Arc::new(55);
+        lru.insert(5, Arc::clone(&v5_new));
+        assert_eq!(lru.len(), 4);
+        assert!(Arc::ptr_eq(lru.get(&5).unwrap(), &v5_new));
+
+        // Now order is MRU [5, 4, 3, 1] LRU -> inserting key 6 must evict key 1 (not 5!).
+        let v6 = Arc::new(60);
+        lru.insert(6, Arc::clone(&v6));
+        assert!(lru.get(&1).is_none(), "key 1 must be evicted as LRU");
+        assert!(Arc::ptr_eq(lru.get(&5).unwrap(), &v5_new));
+        assert!(Arc::ptr_eq(lru.get(&6).unwrap(), &v6));
+
+        lru.clear();
+        assert!(lru.is_empty());
+        assert!(lru.get(&5).is_none());
+        assert!(lru.get(&6).is_none());
+    }
+
+    #[test]
+    fn view_cache_alternating_keys_and_invalidation() {
+        let mut games = realistic_games(32, 9001);
+        let cache = RefCell::new(ViewCache::default());
+        let indices: Vec<usize> = (0..games.len()).collect();
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+
+        // Shelf layout alternating 4 widths stays 100% resident with Arc::ptr_eq.
+        let widths = [960.0f32, 1120.0, 1280.0, 1440.0];
+        let mut shelf_arcs = Vec::new();
+        let mut recomputes = 0usize;
+        let get_shelf = |w: f32, rev: u64, recomputes: &mut usize| -> Arc<LibraryLayout> {
+            let key = ShelfLayoutKey {
+                order: sample_order_key(0, rev),
+                width_bits: w.to_bits(),
+                cover_width_bits: AUTOMATIC_COVER_WIDTH.to_bits(),
+                mixed: true,
+            };
+            if let Some(hit) = cache.borrow_mut().shelf_layout.get(&key) {
+                return Arc::clone(hit);
+            }
+            *recomputes += 1;
+            let layout = Arc::new(LibraryLayout::shelf_with_width(
+                &indices,
+                w,
+                AUTOMATIC_COVER_WIDTH,
+                |i| games[i].landscape,
+            ));
+            cache
+                .borrow_mut()
+                .shelf_layout
+                .insert(key, Arc::clone(&layout));
+            layout
+        };
+
+        for &w in &widths {
+            shelf_arcs.push(get_shelf(w, 1, &mut recomputes));
+        }
+        assert_eq!(recomputes, 4);
+
+        for step in 0..24 {
+            let idx = step % widths.len();
+            let got = get_shelf(widths[idx], 1, &mut recomputes);
+            assert!(Arc::ptr_eq(&got, &shelf_arcs[idx]));
+        }
+        assert_eq!(recomputes, 4, "all 4 alternating widths must hit after warmup");
+
+        // Touch widths[0] so widths[1] becomes LRU, then insert 5th width.
+        let _ = get_shelf(widths[0], 1, &mut recomputes);
+        let _w5 = get_shelf(1600.0, 1, &mut recomputes);
+        assert_eq!(recomputes, 5);
+        // widths[0] is still cached; widths[1] was evicted.
+        assert!(Arc::ptr_eq(
+            &get_shelf(widths[0], 1, &mut recomputes),
+            &shelf_arcs[0]
+        ));
+        assert_eq!(recomputes, 5);
+        let rebuilt_w1 = get_shelf(widths[1], 1, &mut recomputes);
+        assert_eq!(recomputes, 6);
+        assert!(!Arc::ptr_eq(&rebuilt_w1, &shelf_arcs[1]));
+
+        // Populate all 10 ViewCache slots, then simulate library mutation + invalidation.
+        {
+            let mut c = cache.borrow_mut();
+            let vk = sample_view_key(0, false, 1);
+            let ok = sample_order_key(0, 1);
+            c.view.insert(vk, Arc::new(indices.clone()));
+            c.ordered.insert(ok.clone(), Arc::new(indices.clone()));
+            c.tag_counts.insert(
+                false,
+                Arc::new(library_view::collect_tag_counts_and_untagged(&games, false)),
+            );
+            c.studio_counts.insert(
+                (0, false),
+                Arc::new(library_view::collect_studio_counts_and_unknown(
+                    &games, 0, false,
+                )),
+            );
+            c.studio_clusters.insert(
+                ok.clone(),
+                Arc::new(library_view::group_indices_by_studio(&games, &indices)),
+            );
+            c.classic_layout.insert(
+                ClassicLayoutKey {
+                    order: ok.clone(),
+                    width_bits: 1280.0f32.to_bits(),
+                },
+                Arc::new(LibraryLayout::classic(&indices, 1280.0)),
+            );
+            c.timeline_layout.insert(
+                TimelineLayoutKey {
+                    order: ok.clone(),
+                    demo: false,
+                    group_by_studio: false,
+                    width_bits: 1280.0f32.to_bits(),
+                },
+                Arc::new(LibraryLayout::timeline(&indices, 1280.0)),
+            );
+            c.staggered_layout.insert(
+                StaggeredLayoutKey {
+                    order: ok,
+                    demo: false,
+                    group_by_studio: false,
+                    width_bits: 1280.0f32.to_bits(),
+                    locale: crate::i18n::locale(),
+                },
+                Arc::new(LibraryLayout::staggered(&indices, 1280.0, |_, _| {
+                    Some(String::from("2026"))
+                })),
+            );
+            c.statistics
+                .insert(day, Arc::new(CachedStatistics::build(&games, day)));
+        }
+
+        let old_tags = Arc::clone(cache.borrow_mut().tag_counts.get(&false).unwrap());
+        let old_stats = Arc::clone(cache.borrow_mut().statistics.get(&day).unwrap());
+
+        // Mutate underlying library data and invalidate cache (mirrors `invalidate_view`).
+        let target_idx = games
+            .iter()
+            .position(|g| !g.is_launcher && !g.hidden)
+            .expect("realistic_games must contain a visible non-launcher game");
+        games[target_idx].tags.push(String::from("brand-new-unique-tag"));
+        games[target_idx].play_time = Some(10_000_000);
+        cache.borrow_mut().clear();
+
+        {
+            let c = cache.borrow();
+            assert!(c.view.is_empty());
+            assert!(c.ordered.is_empty());
+            assert!(c.tag_counts.is_empty());
+            assert!(c.studio_counts.is_empty());
+            assert!(c.studio_clusters.is_empty());
+            assert!(c.shelf_layout.is_empty());
+            assert!(c.classic_layout.is_empty());
+            assert!(c.timeline_layout.is_empty());
+            assert!(c.staggered_layout.is_empty());
+            assert!(c.statistics.is_empty());
+        }
+
+        // Recomputing after invalidation returns fresh Arcs reflecting the mutation.
+        let new_tags = Arc::new(library_view::collect_tag_counts_and_untagged(&games, false));
+        cache
+            .borrow_mut()
+            .tag_counts
+            .insert(false, Arc::clone(&new_tags));
+        let fetched_tags = Arc::clone(cache.borrow_mut().tag_counts.get(&false).unwrap());
+        assert!(!Arc::ptr_eq(&fetched_tags, &old_tags));
+        assert!(fetched_tags
+            .0
+            .iter()
+            .any(|(tag, count)| tag == "brand-new-unique-tag" && *count == 1));
+
+        let new_stats = Arc::new(CachedStatistics::build(&games, day));
+        cache
+            .borrow_mut()
+            .statistics
+            .insert(day, Arc::clone(&new_stats));
+        let fetched_stats = Arc::clone(cache.borrow_mut().statistics.get(&day).unwrap());
+        assert!(!Arc::ptr_eq(&fetched_stats, &old_stats));
+        assert_eq!(
+            fetched_stats.top_games.first().copied(),
+            Some((target_idx, 10_000_000))
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Perf ablation suite (`state_cache`).
 //
 // Directly exercises production `ViewCache` and its key structs (`ViewKey`,
 // `OrderKey`, `ShelfLayoutKey`, etc.) across steady-state `Arc::clone` hits,
-// uncached recomputes, and 20-step alternating single-entry memo thrash.
+// uncached recomputes, and 20-step alternating 2-key workload (`single_entry_thrash`).
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod perf_ablation {
@@ -11457,7 +11852,7 @@ mod perf_ablation {
         measure_us, realistic_bottles, realistic_games, reps, PerfRecord, SummaryStats,
     };
     use crate::views::statistics::CachedStatistics;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::hint::black_box;
     use std::sync::Arc;
 
@@ -11497,12 +11892,14 @@ mod perf_ablation {
             let emit_op = |op: &str,
                            uncached: Vec<f64>,
                            hit: Vec<f64>,
-                           thrash: Vec<f64>| {
+                           thrash: Vec<f64>,
+                           thrash_misses: usize| {
                 let group = format!("state_view_cache_{op}_n{n}");
                 let params = serde_json::json!({"n": n, "op": op, "frames": FRAMES});
                 let u_med = SummaryStats::compute(&uncached).median;
                 let h_med = SummaryStats::compute(&hit).median;
                 let t_med = SummaryStats::compute(&thrash).median;
+                let thrash_hit_rate = (FRAMES.saturating_sub(thrash_misses)) as f64 / FRAMES as f64;
 
                 PerfRecord::from_samples(
                     "state_cache",
@@ -11540,8 +11937,8 @@ mod perf_ablation {
                     "us",
                     thrash,
                     serde_json::json!({
-                        "hit_rate": 0.0,
-                        "misses": FRAMES,
+                        "hit_rate": thrash_hit_rate,
+                        "misses": thrash_misses,
                         "us_per_frame": t_med / FRAMES as f64,
                     }),
                 )
@@ -11550,15 +11947,14 @@ mod perf_ablation {
 
             // 1. filtered_arc
             {
+                let misses = Cell::new(0usize);
                 let get_filtered = |cache: &RefCell<ViewCache>, key: ViewKey| -> Arc<Vec<usize>> {
                     {
-                        let c = cache.borrow();
-                        if let Some((cached, idx)) = &c.view
-                            && *cached == key
-                        {
+                        if let Some(idx) = cache.borrow_mut().view.get(&key) {
                             return Arc::clone(idx);
                         }
                     }
+                    misses.set(misses.get() + 1);
                     let idx = Arc::new(library_view::filter_indices_with_filters(
                         &games,
                         &key.query,
@@ -11567,7 +11963,7 @@ mod perf_ablation {
                         key.slot,
                         key.show_hidden,
                     ));
-                    cache.borrow_mut().view = Some((key, Arc::clone(&idx)));
+                    cache.borrow_mut().view.insert(key, Arc::clone(&idx));
                     idx
                 };
                 let uncached = measure_us(1, n_reps, || {
@@ -11596,13 +11992,14 @@ mod perf_ablation {
                 });
                 let thrash_cache = RefCell::new(ViewCache::default());
                 let thrash = measure_us(1, n_reps, || {
+                    misses.set(0);
                     let mut sum = 0usize;
                     for f in 0..FRAMES {
                         sum += get_filtered(&thrash_cache, black_box(view_key(f % 2 == 1))).len();
                     }
                     sum
                 });
-                emit_op("filtered_arc", uncached, hit, thrash);
+                emit_op("filtered_arc", uncached, hit, thrash, misses.get());
             }
 
             // 2. ordered_arc
@@ -11615,15 +12012,14 @@ mod perf_ablation {
                     0,
                     false,
                 ));
+                let misses = Cell::new(0usize);
                 let get_ordered = |cache: &RefCell<ViewCache>, key: OrderKey| -> Arc<Vec<usize>> {
                     {
-                        let c = cache.borrow();
-                        if let Some((cached, idx)) = &c.ordered
-                            && *cached == key
-                        {
+                        if let Some(idx) = cache.borrow_mut().ordered.get(&key) {
                             return Arc::clone(idx);
                         }
                     }
+                    misses.set(misses.get() + 1);
                     let mut idx = (*base_filtered).clone();
                     library_view::sort_indices(
                         &games,
@@ -11633,7 +12029,7 @@ mod perf_ablation {
                         key.groups_launchers,
                     );
                     let idx = Arc::new(idx);
-                    cache.borrow_mut().ordered = Some((key, Arc::clone(&idx)));
+                    cache.borrow_mut().ordered.insert(key, Arc::clone(&idx));
                     idx
                 };
                 let uncached = measure_us(1, n_reps, || {
@@ -11662,33 +12058,36 @@ mod perf_ablation {
                 });
                 let thrash_cache = RefCell::new(ViewCache::default());
                 let thrash = measure_us(1, n_reps, || {
+                    misses.set(0);
                     let mut sum = 0usize;
                     for f in 0..FRAMES {
                         sum += get_ordered(&thrash_cache, black_box(order_key(f % 2, false))).len();
                     }
                     sum
                 });
-                emit_op("ordered_arc", uncached, hit, thrash);
+                emit_op("ordered_arc", uncached, hit, thrash, misses.get());
             }
 
             // 3. tag_counts
             {
+                let misses = Cell::new(0usize);
                 let get_tags = |cache: &RefCell<ViewCache>,
                                 show_hidden: bool|
                  -> Arc<(Vec<(String, usize)>, usize)> {
                     {
-                        let c = cache.borrow();
-                        if let Some((cached_hidden, data)) = &c.tag_counts
-                            && *cached_hidden == show_hidden
-                        {
+                        if let Some(data) = cache.borrow_mut().tag_counts.get(&show_hidden) {
                             return Arc::clone(data);
                         }
                     }
+                    misses.set(misses.get() + 1);
                     let data = Arc::new(library_view::collect_tag_counts_and_untagged(
                         &games,
                         show_hidden,
                     ));
-                    cache.borrow_mut().tag_counts = Some((show_hidden, Arc::clone(&data)));
+                    cache
+                        .borrow_mut()
+                        .tag_counts
+                        .insert(show_hidden, Arc::clone(&data));
                     data
                 };
                 let uncached = measure_us(1, n_reps, || {
@@ -11714,31 +12113,34 @@ mod perf_ablation {
                 });
                 let thrash_cache = RefCell::new(ViewCache::default());
                 let thrash = measure_us(1, n_reps, || {
+                    misses.set(0);
                     let mut sum = 0usize;
                     for f in 0..FRAMES {
                         sum += get_tags(&thrash_cache, black_box(f % 2 == 1)).0.len();
                     }
                     sum
                 });
-                emit_op("tag_counts", uncached, hit, thrash);
+                emit_op("tag_counts", uncached, hit, thrash, misses.get());
             }
 
             // 4. studio_clusters
             {
                 let indices: Vec<usize> = (0..n).collect();
+                let misses = Cell::new(0usize);
                 let get_clusters = |cache: &RefCell<ViewCache>,
                                     key: OrderKey|
                  -> Arc<Vec<library_view::StudioCluster>> {
                     {
-                        let c = cache.borrow();
-                        if let Some((cached, clusters)) = &c.studio_clusters
-                            && *cached == key
-                        {
+                        if let Some(clusters) = cache.borrow_mut().studio_clusters.get(&key) {
                             return Arc::clone(clusters);
                         }
                     }
+                    misses.set(misses.get() + 1);
                     let clusters = Arc::new(library_view::group_indices_by_studio(&games, &indices));
-                    cache.borrow_mut().studio_clusters = Some((key, Arc::clone(&clusters)));
+                    cache
+                        .borrow_mut()
+                        .studio_clusters
+                        .insert(key, Arc::clone(&clusters));
                     clusters
                 };
                 let uncached = measure_us(1, n_reps, || {
@@ -11763,6 +12165,7 @@ mod perf_ablation {
                 });
                 let thrash_cache = RefCell::new(ViewCache::default());
                 let thrash = measure_us(1, n_reps, || {
+                    misses.set(0);
                     let mut sum = 0usize;
                     for f in 0..FRAMES {
                         sum +=
@@ -11770,7 +12173,7 @@ mod perf_ablation {
                     }
                     sum
                 });
-                emit_op("studio_clusters", uncached, hit, thrash);
+                emit_op("studio_clusters", uncached, hit, thrash, misses.get());
             }
 
             // 5. shelf_layout (width oscillation simulates live resize / split-pane toggle)
@@ -11782,23 +12185,25 @@ mod perf_ablation {
                     cover_width_bits: AUTOMATIC_COVER_WIDTH.to_bits(),
                     mixed: true,
                 };
+                let misses = Cell::new(0usize);
                 let get_shelf = |cache: &RefCell<ViewCache>, w: f32| -> Arc<LibraryLayout> {
                     let key = make_key(w);
                     {
-                        let c = cache.borrow();
-                        if let Some((cached, layout)) = &c.shelf_layout
-                            && *cached == key
-                        {
+                        if let Some(layout) = cache.borrow_mut().shelf_layout.get(&key) {
                             return Arc::clone(layout);
                         }
                     }
+                    misses.set(misses.get() + 1);
                     let layout = Arc::new(LibraryLayout::shelf_with_width(
                         &indices,
                         w,
                         AUTOMATIC_COVER_WIDTH,
                         |i| games[i].landscape,
                     ));
-                    cache.borrow_mut().shelf_layout = Some((key, Arc::clone(&layout)));
+                    cache
+                        .borrow_mut()
+                        .shelf_layout
+                        .insert(key, Arc::clone(&layout));
                     layout
                 };
                 let uncached = measure_us(1, n_reps, || {
@@ -11826,6 +12231,7 @@ mod perf_ablation {
                 });
                 let thrash_cache = RefCell::new(ViewCache::default());
                 let thrash = measure_us(1, n_reps, || {
+                    misses.set(0);
                     let mut sum = 0usize;
                     for f in 0..FRAMES {
                         let w = if f % 2 == 0 { 1440.0 } else { 1280.0 };
@@ -11833,24 +12239,23 @@ mod perf_ablation {
                     }
                     sum
                 });
-                emit_op("shelf_layout", uncached, hit, thrash);
+                emit_op("shelf_layout", uncached, hit, thrash, misses.get());
             }
 
             // 6. statistics
             {
+                let misses = Cell::new(0usize);
                 let get_stats = |cache: &RefCell<ViewCache>,
                                  day: chrono::NaiveDate|
                  -> Arc<CachedStatistics> {
                     {
-                        let c = cache.borrow();
-                        if let Some((cached_day, stats)) = &c.statistics
-                            && *cached_day == day
-                        {
+                        if let Some(stats) = cache.borrow_mut().statistics.get(&day) {
                             return Arc::clone(stats);
                         }
                     }
+                    misses.set(misses.get() + 1);
                     let stats = Arc::new(CachedStatistics::build(&games, day));
-                    cache.borrow_mut().statistics = Some((day, Arc::clone(&stats)));
+                    cache.borrow_mut().statistics.insert(day, Arc::clone(&stats));
                     stats
                 };
                 let uncached = measure_us(1, n_reps, || {
@@ -11873,6 +12278,7 @@ mod perf_ablation {
                 });
                 let thrash_cache = RefCell::new(ViewCache::default());
                 let thrash = measure_us(1, n_reps, || {
+                    misses.set(0);
                     let mut sum = 0usize;
                     for f in 0..FRAMES {
                         let d = if f % 2 == 0 { today } else { yesterday };
@@ -11880,7 +12286,7 @@ mod perf_ablation {
                     }
                     sum
                 });
-                emit_op("statistics", uncached, hit, thrash);
+                emit_op("statistics", uncached, hit, thrash, misses.get());
             }
         }
     }
