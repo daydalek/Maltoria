@@ -138,30 +138,44 @@ public extension ShortcutCreator {
         return .program(bottleName: bottle.settings.name, windowsPath: windowsPath)
     }
 
-    /// A launch script that goes through Whisky's live pipeline (WhiskyCmd)
-    /// instead of baking the environment at creation time: current settings,
-    /// GameDB profiles, backend deployment, and run logs all apply at launch,
-    /// and nothing breaks when the bottle moves or settings change.
+    /// A launch script that goes through Maltoria's live pipeline (`whisky-bridge`,
+    /// falling back to legacy `WhiskyCmd`) instead of baking the environment at
+    /// creation time: current settings, GameDB profiles, backend deployment, and
+    /// run logs all apply at launch, and nothing breaks when the bottle moves or
+    /// settings change.
     static func liveLaunchScript(for target: LiveTarget) -> String {
-        let invocation = switch target {
+        let bridgeInvocation: String
+        let legacyInvocation: String
+        switch target {
         case let .steamGame(appId):
-            "launch \(appId)"
+            bridgeInvocation = "--shortcut-launch \(appId)"
+            legacyInvocation = "launch \(appId)"
         case let .program(bottleName, windowsPath):
-            "run \(shellQuoted(bottleName)) \(shellQuoted(windowsPath))"
+            let quotedArgs = "\(shellQuoted(bottleName)) \(shellQuoted(windowsPath))"
+            bridgeInvocation = "--shortcut-run \(quotedArgs)"
+            legacyInvocation = "run \(quotedArgs)"
         }
 
         return """
-        WHISKY_CMD="/Applications/Maltoria.app/Contents/Resources/WhiskyCmd"
-        if [ ! -x "$WHISKY_CMD" ]; then
-            WHISKY_APP="$(mdfind "kMDItemCFBundleIdentifier == '\(Bundle
+        MALTORIA_APP=""
+        for candidate in "/Applications/Maltoria.app" "$HOME/Applications/Maltoria.app"; do
+            if [ -x "$candidate/Contents/Resources/whisky-bridge" ] || [ -x "$candidate/Contents/Resources/WhiskyCmd" ]; then
+                MALTORIA_APP="$candidate"
+                break
+            fi
+        done
+        if [ -z "$MALTORIA_APP" ]; then
+            MALTORIA_APP="$(mdfind "kMDItemCFBundleIdentifier == '\(Bundle
             .whiskyBundleIdentifier)'" 2>/dev/null | head -n 1)"
-            WHISKY_CMD="$WHISKY_APP/Contents/Resources/WhiskyCmd"
         fi
-        if [ ! -x "$WHISKY_CMD" ]; then
-            osascript -e 'display alert "Whisky not found" message "Install Whisky to use this shortcut."'
-            exit 1
+        if [ -n "$MALTORIA_APP" ] && [ -x "$MALTORIA_APP/Contents/Resources/whisky-bridge" ]; then
+            exec "$MALTORIA_APP/Contents/Resources/whisky-bridge" \(bridgeInvocation)
         fi
-        exec "$WHISKY_CMD" \(invocation)
+        if [ -n "$MALTORIA_APP" ] && [ -x "$MALTORIA_APP/Contents/Resources/WhiskyCmd" ]; then
+            exec "$MALTORIA_APP/Contents/Resources/WhiskyCmd" \(legacyInvocation)
+        fi
+        osascript -e 'display alert "Maltoria not found" message "Install Maltoria to use this shortcut."'
+        exit 1
         """
     }
 

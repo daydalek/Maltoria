@@ -35,6 +35,20 @@ struct BridgeHost {
     /// be activated and confirmed without AppKit ending the process); the bridge
     /// request loop runs as a MainActor task inside that loop.
     static func main() {
+        #if os(macOS)
+        if let shortcutCommand = ShortcutRunner.parse(arguments: CommandLine.arguments) {
+            Task { @MainActor in
+                let code = await ShortcutRunner.execute(shortcutCommand)
+                exit(code)
+            }
+            MainActor.assumeIsolated {
+                let app = NSApplication.shared
+                app.setActivationPolicy(.accessory)
+                app.run()
+            }
+            return
+        }
+        #endif
         Task { @MainActor in
             await runBridge()
             exit(0)
