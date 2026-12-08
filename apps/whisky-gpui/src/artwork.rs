@@ -461,11 +461,182 @@ mod macos_decode {
     }
 }
 
-fn decode_software(path: &Path, edge: u32, blur: u8) -> Option<Arc<RenderImage>> {
-    let file = std::fs::File::open(path).ok()?;
-    let mut reader = image::ImageReader::new(std::io::BufReader::with_capacity(64 * 1024, file))
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ImageFormatHint {
+    Jpeg,
+    Heic,
+    Other,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum JpegDimProbe {
+    Dimensions(u32, u32),
+    NeedMore,
+    Invalid,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_heic_brand(brand: &[u8]) -> bool {
+    matches!(
+        brand,
+        b"heic"
+            | b"heix"
+            | b"hevc"
+            | b"hevx"
+            | b"heim"
+            | b"heis"
+            | b"hevm"
+            | b"hevs"
+            | b"mif1"
+            | b"msf1"
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_heic_header(header: &[u8]) -> bool {
+    if header.len() < 12 || &header[4..8] != b"ftyp" {
+        return false;
+    }
+    let box_size = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+    let box_end = if box_size == 0 {
+        header.len()
+    } else if box_size >= 12 {
+        (box_size as usize).min(header.len())
+    } else {
+        return false;
+    };
+    if is_heic_brand(&header[8..12]) {
+        return true;
+    }
+    if box_end >= 20 {
+        for brand in header[16..box_end].chunks_exact(4) {
+            if is_heic_brand(brand) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn sniff_image_format(header: &[u8]) -> ImageFormatHint {
+    if header.len() >= 3 && header[0] == 0xFF && header[1] == 0xD8 && header[2] == 0xFF {
+        return ImageFormatHint::Jpeg;
+    }
+    if is_heic_header(header) {
+        return ImageFormatHint::Heic;
+    }
+    ImageFormatHint::Other
+}
+
+/// Parses width and height from a JPEG header prefix without reading or decoding pixel data.
+#[cfg(any(target_os = "macos", test))]
+fn probe_jpeg_dimensions_prefix(buf: &[u8]) -> JpegDimProbe {
+    if buf.len() < 2 || buf[0] != 0xFF || buf[1] != 0xD8 {
+        return JpegDimProbe::Invalid;
+    }
+    let mut pos = 2usize;
+    loop {
+        if pos >= buf.len() {
+            return JpegDimProbe::NeedMore;
+        }
+        if buf[pos] != 0xFF {
+            return JpegDimProbe::Invalid;
+        }
+        while pos < buf.len() && buf[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= buf.len() {
+            return JpegDimProbe::NeedMore;
+        }
+        let marker = buf[pos];
+        pos += 1;
+        match marker {
+            0x00 => return JpegDimProbe::Invalid,
+            0x01 | 0xD0..=0xD8 => continue,
+            0xD9 | 0xDA => return JpegDimProbe::Invalid,
+            // SOF0..SOF15 excluding DHT (0xC4), JPG (0xC8), and DAC (0xCC).
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
+                if pos + 7 > buf.len() {
+                    return JpegDimProbe::NeedMore;
+                }
+                let seg_len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
+                if seg_len < 7 {
+                    return JpegDimProbe::Invalid;
+                }
+                let height = u16::from_be_bytes([buf[pos + 3], buf[pos + 4]]) as u32;
+                let width = u16::from_be_bytes([buf[pos + 5], buf[pos + 6]]) as u32;
+                if width == 0 || height == 0 {
+                    return JpegDimProbe::Invalid;
+                }
+                return JpegDimProbe::Dimensions(width, height);
+            }
+            _ => {
+                if pos + 2 > buf.len() {
+                    return JpegDimProbe::NeedMore;
+                }
+                let seg_len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
+                if seg_len < 2 {
+                    return JpegDimProbe::Invalid;
+                }
+                let Some(next) = pos.checked_add(seg_len) else {
+                    return JpegDimProbe::Invalid;
+                };
+                if next > buf.len() {
+                    return JpegDimProbe::NeedMore;
+                }
+                pos = next;
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn probe_jpeg_dimensions_fallback(path: &Path) -> Option<(u32, u32)> {
+    image::ImageReader::open(path)
+        .ok()?
         .with_guessed_format()
-        .ok()?;
+        .ok()?
+        .into_dimensions()
+        .ok()
+}
+
+fn effective_decode_edge(edge: u32, blur: u8) -> u32 {
+    if blur_sigma(blur).is_some() {
+        edge.min(BLUR_EDGE)
+    } else {
+        edge
+    }
+}
+
+/// Format- and scale-gated dispatch policy for macOS ImageIO:
+/// - JPEG: ImageIO DCT downsampling is 2.7x-4.0x faster when downscaling (`src_max_edge > effective_edge`),
+///   while 1:1/upscaled JPEGs are faster in Rust `decode_software` (which also applies EXIF orientation).
+/// - HEIC/HEIF: Rust `image` crate has no HEIC decoder, so macOS ImageIO handles all scales.
+/// - PNG, WebP, GIF, BMP, etc.: Rust `decode_software` consistently outperforms ImageIO.
+#[cfg(any(target_os = "macos", test))]
+fn should_use_imageio(
+    format: ImageFormatHint,
+    src_dimensions: Option<(u32, u32)>,
+    edge: u32,
+    blur: u8,
+) -> bool {
+    let target = effective_decode_edge(edge, blur);
+    match format {
+        ImageFormatHint::Jpeg => src_dimensions.is_some_and(|(w, h)| w.max(h) > target),
+        ImageFormatHint::Heic => true,
+        ImageFormatHint::Other => false,
+    }
+}
+
+fn decode_software_reader(
+    reader: std::io::BufReader<std::fs::File>,
+    edge: u32,
+    blur: u8,
+) -> Option<Arc<RenderImage>> {
+    let mut reader = image::ImageReader::new(reader).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(16_384);
     limits.max_image_height = Some(16_384);
@@ -494,12 +665,40 @@ fn decode_software(path: &Path, edge: u32, blur: u8) -> Option<Arc<RenderImage>>
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
 }
 
+fn decode_software(path: &Path, edge: u32, blur: u8) -> Option<Arc<RenderImage>> {
+    let file = std::fs::File::open(path).ok()?;
+    let reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    decode_software_reader(reader, edge, blur)
+}
+
 fn decode(path: &Path, edge: u32, blur: u8) -> Option<Arc<RenderImage>> {
+    let effective_edge = effective_decode_edge(edge, blur);
     #[cfg(target_os = "macos")]
-    if let Some(image) = macos_decode::decode_imageio(path, edge, blur) {
-        return Some(image);
+    {
+        use std::io::BufRead;
+        let file = std::fs::File::open(path).ok()?;
+        let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+        let header = reader.fill_buf().ok()?;
+        let format = sniff_image_format(header);
+        let dims = match format {
+            ImageFormatHint::Jpeg => match probe_jpeg_dimensions_prefix(header) {
+                JpegDimProbe::Dimensions(w, h) => Some((w, h)),
+                JpegDimProbe::NeedMore => probe_jpeg_dimensions_fallback(path),
+                JpegDimProbe::Invalid => None,
+            },
+            ImageFormatHint::Heic | ImageFormatHint::Other => None,
+        };
+        if should_use_imageio(format, dims, edge, blur) {
+            drop(reader);
+            if let Some(image) = macos_decode::decode_imageio(path, effective_edge, blur) {
+                return Some(image);
+            }
+            return decode_software(path, effective_edge, blur);
+        }
+        return decode_software_reader(reader, effective_edge, blur);
     }
-    decode_software(path, edge, blur)
+    #[cfg(not(target_os = "macos"))]
+    decode_software(path, effective_edge, blur)
 }
 
 fn render_image_bytes(image: &RenderImage) -> usize {
@@ -1485,9 +1684,11 @@ impl IntoElement for Artwork {
 #[cfg(test)]
 mod tests {
     use super::{
-        ArtworkCache, BLUR_LEVELS, CACHE_BYTES, CACHE_ENTRIES, Entry, Key, MAX_QUEUED,
-        MAX_SOURCE_BYTES, blur_level, decode, eviction_keys, render_image_bytes, size_allowed,
-        target_edge, visible,
+        ArtworkCache, BLUR_EDGE, BLUR_LEVELS, CACHE_BYTES, CACHE_ENTRIES, Entry, ImageFormatHint,
+        JpegDimProbe, Key, MAX_QUEUED, MAX_SOURCE_BYTES, blur_level, decode, effective_decode_edge,
+        eviction_keys, probe_jpeg_dimensions_fallback, probe_jpeg_dimensions_prefix,
+        render_image_bytes, should_use_imageio, size_allowed, sniff_image_format, target_edge,
+        visible,
     };
     use gpui_kit::{Bounds, EntityId, RenderImage, Task, point, px, size};
     use std::collections::{HashMap, HashSet, VecDeque};
@@ -2183,6 +2384,282 @@ mod tests {
             &upscaled_img
         ));
     }
+
+    fn write_jpeg(path: &Path, width: u32, height: u32, pixel: image::Rgb<u8>) {
+        let buffer = image::RgbImage::from_pixel(width, height, pixel);
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        buffer
+            .write_to(&mut bytes, image::ImageFormat::Jpeg)
+            .unwrap();
+        std::fs::write(path, bytes.into_inner()).unwrap();
+    }
+
+    fn write_webp(path: &Path, width: u32, height: u32, pixel: image::Rgba<u8>) {
+        let buffer = image::RgbaImage::from_pixel(width, height, pixel);
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        buffer
+            .write_to(&mut bytes, image::ImageFormat::WebP)
+            .unwrap();
+        std::fs::write(path, bytes.into_inner()).unwrap();
+    }
+
+    #[test]
+    fn sniff_image_format_identifies_jpeg_heic_and_other_formats() {
+        assert_eq!(
+            sniff_image_format(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            ImageFormatHint::Jpeg
+        );
+        for brand in [
+            b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1",
+        ] {
+            let mut ftyp = Vec::new();
+            ftyp.extend_from_slice(&20u32.to_be_bytes());
+            ftyp.extend_from_slice(b"ftyp");
+            ftyp.extend_from_slice(brand);
+            ftyp.extend_from_slice(&0u32.to_be_bytes());
+            ftyp.extend_from_slice(b"isom");
+            assert_eq!(sniff_image_format(&ftyp), ImageFormatHint::Heic);
+        }
+        // Compatible brand in ftyp box (major=isom, compatible=heic).
+        let mut compat_heic = Vec::new();
+        compat_heic.extend_from_slice(&24u32.to_be_bytes());
+        compat_heic.extend_from_slice(b"ftyp");
+        compat_heic.extend_from_slice(b"isom");
+        compat_heic.extend_from_slice(&0u32.to_be_bytes());
+        compat_heic.extend_from_slice(b"mp41");
+        compat_heic.extend_from_slice(b"heic");
+        assert_eq!(sniff_image_format(&compat_heic), ImageFormatHint::Heic);
+
+        // PNG, WebP, GIF, BMP, MP4, and truncated headers map to Other.
+        assert_eq!(
+            sniff_image_format(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+            ImageFormatHint::Other
+        );
+        assert_eq!(
+            sniff_image_format(b"RIFF\x24\x00\x00\x00WEBPVP8 "),
+            ImageFormatHint::Other
+        );
+        assert_eq!(sniff_image_format(b"GIF89a"), ImageFormatHint::Other);
+        assert_eq!(sniff_image_format(b"BM\x00\x00"), ImageFormatHint::Other);
+        assert_eq!(
+            sniff_image_format(b"\x00\x00\x00\x14ftypisom\x00\x00\x00\x00mp42"),
+            ImageFormatHint::Other
+        );
+        assert_eq!(sniff_image_format(&[]), ImageFormatHint::Other);
+    }
+
+    #[test]
+    fn probe_jpeg_dimensions_prefix_parses_sof_and_large_header_fallback() {
+        let dir = temp_dir("jpeg-probe");
+        let path = dir.join("sample.jpg");
+        write_jpeg(&path, 640, 480, image::Rgb([40, 80, 120]));
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            probe_jpeg_dimensions_prefix(&bytes),
+            JpegDimProbe::Dimensions(640, 480)
+        );
+        // Truncated right after SOI needs more bytes.
+        assert_eq!(
+            probe_jpeg_dimensions_prefix(&bytes[..4]),
+            JpegDimProbe::NeedMore
+        );
+        // Synthetic JPEG with APP1 + padding 0xFF bytes + SOF2 (progressive).
+        let mut synthetic = vec![0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x06, 1, 2, 3, 4];
+        synthetic.extend_from_slice(&[0xFF, 0xFF, 0xC2, 0x00, 0x0B, 8]);
+        synthetic.extend_from_slice(&768u16.to_be_bytes());
+        synthetic.extend_from_slice(&1024u16.to_be_bytes());
+        synthetic.extend_from_slice(&[1, 1, 0x11, 0]);
+        assert_eq!(
+            probe_jpeg_dimensions_prefix(&synthetic),
+            JpegDimProbe::Dimensions(1024, 768)
+        );
+        // SOS before SOF is invalid.
+        assert_eq!(
+            probe_jpeg_dimensions_prefix(&[0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02]),
+            JpegDimProbe::Invalid
+        );
+        // Large APP1 segment (> prefix slice) returns NeedMore, and fallback resolves it.
+        let mut with_big_app1 = vec![0xFF, 0xD8];
+        // Insert two 40 KiB APP1 segments (> 64 KiB total) before the rest of the valid JPEG.
+        for _ in 0..2 {
+            with_big_app1.extend_from_slice(&[0xFF, 0xE1]);
+            with_big_app1.extend_from_slice(&(40_002u16).to_be_bytes());
+            with_big_app1.resize(with_big_app1.len() + 40_000, 0);
+        }
+        with_big_app1.extend_from_slice(&bytes[2..]);
+        assert_eq!(
+            probe_jpeg_dimensions_prefix(&with_big_app1[..64 * 1024]),
+            JpegDimProbe::NeedMore
+        );
+        let big_hdr_path = dir.join("big_header.jpg");
+        std::fs::write(&big_hdr_path, &with_big_app1).unwrap();
+        assert_eq!(
+            probe_jpeg_dimensions_fallback(&big_hdr_path),
+            Some((640, 480))
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn should_use_imageio_gates_by_format_and_scale() {
+        assert_eq!(effective_decode_edge(1024, 0), 1024);
+        assert_eq!(effective_decode_edge(1024, 2), BLUR_EDGE);
+        assert_eq!(effective_decode_edge(256, 2), 256);
+
+        // JPEG downscale -> ImageIO
+        assert!(should_use_imageio(
+            ImageFormatHint::Jpeg,
+            Some((2048, 1536)),
+            512,
+            0
+        ));
+        assert!(should_use_imageio(
+            ImageFormatHint::Jpeg,
+            Some((768, 1024)),
+            512,
+            0
+        ));
+        // JPEG 1:1 -> software
+        assert!(!should_use_imageio(
+            ImageFormatHint::Jpeg,
+            Some((1024, 768)),
+            1024,
+            0
+        ));
+        // JPEG upscaled (smaller than target edge) -> software
+        assert!(!should_use_imageio(
+            ImageFormatHint::Jpeg,
+            Some((640, 480)),
+            1024,
+            0
+        ));
+        // JPEG blurred with src > BLUR_EDGE -> ImageIO even if caller passes edge >= src
+        assert!(should_use_imageio(
+            ImageFormatHint::Jpeg,
+            Some((1024, 768)),
+            1024,
+            2
+        ));
+        assert!(should_use_imageio(
+            ImageFormatHint::Jpeg,
+            Some((1024, 768)),
+            BLUR_EDGE,
+            1
+        ));
+        // JPEG blurred with src <= BLUR_EDGE -> software
+        assert!(!should_use_imageio(
+            ImageFormatHint::Jpeg,
+            Some((BLUR_EDGE, 256)),
+            1024,
+            2
+        ));
+        // JPEG with unknown dimensions -> software
+        assert!(!should_use_imageio(ImageFormatHint::Jpeg, None, 512, 0));
+
+        // HEIC -> ImageIO (software crate has no HEIC decoder)
+        assert!(should_use_imageio(
+            ImageFormatHint::Heic,
+            Some((2048, 1536)),
+            512,
+            0
+        ));
+        assert!(should_use_imageio(ImageFormatHint::Heic, None, 1024, 0));
+
+        // PNG and WebP (mapped to Other by magic sniff) -> software for both downscale and 1:1
+        assert!(!should_use_imageio(
+            ImageFormatHint::Other,
+            Some((2048, 1536)),
+            512,
+            0
+        ));
+        assert!(!should_use_imageio(
+            ImageFormatHint::Other,
+            Some((1024, 768)),
+            1024,
+            0
+        ));
+        assert!(!should_use_imageio(
+            ImageFormatHint::Other,
+            Some((1024, 768)),
+            BLUR_EDGE,
+            2
+        ));
+    }
+
+    #[test]
+    fn decode_output_parity_for_jpeg_png_and_webp() {
+        let dir = temp_dir("dispatch-parity");
+        let jpg_path = dir.join("cover.jpg");
+        let png_path = dir.join("cover.png");
+        let webp_path = dir.join("cover.webp");
+        // Distinct R, G, B values to verify BGRA8 channel order.
+        write_jpeg(&jpg_path, 640, 480, image::Rgb([220, 40, 20]));
+        write_png(&png_path, 640, 480, image::Rgba([220, 40, 20, 255]));
+        write_webp(&webp_path, 640, 480, image::Rgba([220, 40, 20, 255]));
+
+        let assert_valid_bgra = |img: &Arc<RenderImage>, exp_w: i32, exp_h: i32| {
+            let size = img.size(0);
+            assert_eq!((size.width.0, size.height.0), (exp_w, exp_h));
+            let bytes = img.as_bytes(0).expect("bgra bytes");
+            assert_eq!(bytes.len(), (exp_w as usize) * (exp_h as usize) * 4);
+            let mid = ((exp_h as usize / 2) * (exp_w as usize) + (exp_w as usize / 2)) * 4;
+            let [b, g, r, a] = [bytes[mid], bytes[mid + 1], bytes[mid + 2], bytes[mid + 3]];
+            assert!(r > 180 && g < 80 && b < 80 && a == 255, "unexpected BGRA [{b}, {g}, {r}, {a}]");
+        };
+
+        // JPEG downscale (ImageIO on macOS) and JPEG 1:1 / upscaled (software)
+        assert_valid_bgra(&decode(&jpg_path, 256, 0).unwrap(), 256, 192);
+        assert_valid_bgra(&decode(&jpg_path, 640, 0).unwrap(), 640, 480);
+        assert_valid_bgra(&decode(&jpg_path, 1024, 0).unwrap(), 640, 480);
+        // JPEG blurred downscales to BLUR_EDGE (384) even when caller passes edge=640.
+        assert_valid_bgra(&decode(&jpg_path, 640, 2).unwrap(), 384, 288);
+
+        // PNG downscale and 1:1 (both software)
+        assert_valid_bgra(&decode(&png_path, 256, 0).unwrap(), 256, 192);
+        assert_valid_bgra(&decode(&png_path, 640, 0).unwrap(), 640, 480);
+
+        // WebP downscale and 1:1 (both software)
+        assert_valid_bgra(&decode(&webp_path, 256, 0).unwrap(), 256, 192);
+        assert_valid_bgra(&decode(&webp_path, 640, 0).unwrap(), 640, 480);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn decode_preserves_exif_orientation_on_jpeg_software_and_imageio_paths() {
+        use image::ImageEncoder;
+        let dir = temp_dir("jpeg-exif");
+        let path = dir.join("rotated.jpg");
+        let raw = image::RgbImage::from_pixel(320, 160, image::Rgb([30, 180, 60]));
+        // Minimal little-endian TIFF EXIF payload with IFD0 Orientation = 6 (90° CW).
+        let exif: Vec<u8> = vec![
+            b'I', b'I', 0x2A, 0x00, // TIFF header LE
+            0x08, 0x00, 0x00, 0x00, // IFD0 offset = 8
+            0x01, 0x00, // 1 IFD entry
+            0x12, 0x01, // tag 0x0112 (Orientation)
+            0x03, 0x00, // type SHORT
+            0x01, 0x00, 0x00, 0x00, // count = 1
+            0x06, 0x00, 0x00, 0x00, // value = 6 (Rotate 90 CW)
+            0x00, 0x00, 0x00, 0x00, // next IFD = 0
+        ];
+        let mut encoded = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 90);
+        encoder.set_exif_metadata(exif).unwrap();
+        encoder
+            .write_image(&raw, 320, 160, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        std::fs::write(&path, &encoded).unwrap();
+
+        // 1:1 (edge=320 -> software path): 320x160 rotated 90° CW becomes 160x320.
+        let full = decode(&path, 320, 0).unwrap();
+        assert_eq!((full.size(0).width.0, full.size(0).height.0), (160, 320));
+
+        // Downscaled (edge=160 -> ImageIO path on macOS): 320x160 rotated & scaled becomes 80x160.
+        let down = decode(&path, 160, 0).unwrap();
+        assert_eq!((down.size(0).width.0, down.size(0).height.0), (80, 160));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2482,7 +2959,7 @@ mod perf_ablation {
                                 &group,
                                 "imageio",
                                 false,
-                                params,
+                                params.clone(),
                                 "us",
                                 io_samples,
                                 serde_json::json!({
@@ -2500,7 +2977,7 @@ mod perf_ablation {
                                 &group,
                                 "imageio",
                                 false,
-                                params,
+                                params.clone(),
                                 "us",
                                 "imageio_unsupported_format",
                             )
@@ -2515,12 +2992,38 @@ mod perf_ablation {
                             &group,
                             "imageio",
                             false,
-                            params,
+                            params.clone(),
                             "us",
                             "non_macos",
                         )
                         .emit(&format!("group={group} variant=imageio skipped=non_macos"));
                     }
+
+                    // Production dispatched decode (format + scale gated ImageIO vs software)
+                    let mut disp_bytes = 0usize;
+                    let disp_samples = measure_us(1, n_reps, || {
+                        let img = decode(black_box(path), black_box(edge), 0)
+                            .expect("dispatched decode");
+                        disp_bytes = render_image_bytes(&img);
+                        img
+                    });
+                    PerfRecord::from_samples(
+                        "artwork",
+                        format!("decode_{fmt}_{w}x{h}_e{edge}__dispatched"),
+                        &group,
+                        "dispatched",
+                        false,
+                        params,
+                        "us",
+                        disp_samples,
+                        serde_json::json!({
+                            "decoded_bytes": disp_bytes,
+                            "file_bytes": file_bytes,
+                        }),
+                    )
+                    .emit(&format!(
+                        "group={group} variant=dispatched bytes={disp_bytes} file_bytes={file_bytes}"
+                    ));
                 }
             }
         }
@@ -2580,7 +3083,7 @@ mod perf_ablation {
                     &group,
                     "imageio",
                     false,
-                    params,
+                    params.clone(),
                     "us",
                     io_samples,
                     serde_json::json!({
@@ -2598,12 +3101,35 @@ mod perf_ablation {
                     &group,
                     "imageio",
                     false,
-                    params,
+                    params.clone(),
                     "us",
                     "non_macos",
                 )
                 .emit(&format!("group={group} variant=imageio skipped=non_macos"));
             }
+
+            let mut disp_bytes = 0usize;
+            let disp_samples = measure_us(1, blur_reps, || {
+                let img = decode(black_box(blur_jpg.as_path()), BLUR_EDGE, blur)
+                    .expect("dispatched blur decode");
+                disp_bytes = render_image_bytes(&img);
+                img
+            });
+            PerfRecord::from_samples(
+                "artwork",
+                format!("decode_blur{blur}_jpeg_1024x768_e{BLUR_EDGE}__dispatched"),
+                &group,
+                "dispatched",
+                false,
+                params,
+                "us",
+                disp_samples,
+                serde_json::json!({
+                    "decoded_bytes": disp_bytes,
+                    "file_bytes": blur_len,
+                }),
+            )
+            .emit(&format!("group={group} variant=dispatched blur={blur}"));
         }
     }
 
