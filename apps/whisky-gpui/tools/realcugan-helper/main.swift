@@ -305,7 +305,11 @@ let passes = max(1, Int(argument("--passes", in: arguments) ?? "1") ?? 1)
 
 do {
     let configuration = MLModelConfiguration()
+    #if arch(arm64)
     configuration.computeUnits = .cpuAndNeuralEngine
+    #else
+    configuration.computeUnits = .all
+    #endif
     let model = try MLModel(contentsOf: URL(fileURLWithPath: modelPath), configuration: configuration)
     var cover = try load(URL(fileURLWithPath: inputPath))
     for _ in 0 ..< passes {

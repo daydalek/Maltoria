@@ -2111,6 +2111,7 @@ loading_entries = "Caricamento voci…"
 "truncated_frame" = "Frame troncato"
 "unknown_engine" = "Motore Wine sconosciuto"
 "unknown_entry" = "Voce sconosciuta"
+"unsupported_architecture" = "Architettura CPU non supportata"
 "unverified" = "È richiesta una conferma esplicita dell’utente"
 "wineserver_unknown" = "Impossibile confermare lo stato di wineserver"
 

@@ -748,6 +748,7 @@ pub(crate) fn settings_patch(
     {
         patch["advRunSettings"] = Value::Null;
     }
+    #[cfg(target_os = "linux")]
     if let Some(overrides) = patch["overrides"].as_object_mut() {
         for key in ["metal4Enabled", "gdiUpscaler", "gdiUpscalerCache"] {
             overrides.remove(key);
@@ -1017,6 +1018,20 @@ mod tests {
             "dxgi"
         );
         assert_eq!(settings.defaults.graphics_backend.as_deref(), Some("recommended"));
+    }
+
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn macos_patch_preserves_metal4_and_gdi_upscaler_overrides() {
+        let mut source = settings();
+        source.overrides_mut().metal4_enabled = Some(true);
+        source.overrides_mut().gdi_upscaler = Some("anime4k".into());
+        source.overrides_mut().gdi_upscaler_cache = Some("persistent".into());
+        let patch = settings_patch(&source, "", &BTreeMap::new());
+        assert_eq!(patch["overrides"]["metal4Enabled"], json!(true));
+        assert_eq!(patch["overrides"]["gdiUpscaler"], json!("anime4k"));
+        assert_eq!(patch["overrides"]["gdiUpscalerCache"], json!("persistent"));
     }
 
     #[test]

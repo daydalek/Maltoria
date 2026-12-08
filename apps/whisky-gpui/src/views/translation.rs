@@ -69,11 +69,21 @@ fn debounce_presets() -> [(u64, &'static str); 5] {
 
 impl WhiskyApp {
     fn spec_available(&self, spec: &ProviderSpec) -> bool {
+        if spec.kind == "localBuiltIn"
+            && self.setup_status.as_ref().is_some_and(|s| !s.apple_silicon)
+        {
+            return false;
+        }
         spec.required_service
             .is_none_or(|svc| self.service_available(svc))
     }
 
     fn preset_available(&self, preset: &ProviderPreset) -> bool {
+        if preset.kind == "localBuiltIn"
+            && self.setup_status.as_ref().is_some_and(|s| !s.apple_silicon)
+        {
+            return false;
+        }
         preset
             .required_service
             .is_none_or(|svc| self.service_available(svc))

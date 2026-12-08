@@ -1118,6 +1118,9 @@ impl WhiskyApp {
 
     #[cfg(not(target_os = "linux"))]
     fn gptk_section(&self, cx: &Context<Self>) -> AnyElement {
+        if self.setup_status.as_ref().is_some_and(|s| !s.apple_silicon) {
+            return div().into_any_element();
+        }
         let strings = crate::i18n::s();
         let s = &strings.settings;
         let status = self.gptk_status.as_ref();

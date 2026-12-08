@@ -128,7 +128,7 @@ impl WhiskyApp {
         let indices: Vec<usize> = layout.cards.iter().map(|c| c.index).collect();
         let selected = self.staggered_selected_index(&indices);
         let focus = self.timing(FOCUS_MS, cx);
-        let virt = self.virtual_window(5, layout.cards.len());
+        let virt = self.virtual_window(5, layout.cards.len(), window);
         // A click that lands between cards (not on one) clears the selection.
         let mut content = div()
             .id("staggered-content")
@@ -137,9 +137,6 @@ impl WhiskyApp {
             .h(px(layout.height.max(100.)))
             .flex_shrink_0()
             .on_click(cx.listener(|this, _, _, cx| this.clear_staggered(cx)));
-        if let Some((_, _, overscan)) = virt {
-            content = content.child(self.virtual_scroll_sentinel(5, overscan, cx));
-        }
         let mut nodes = Vec::with_capacity(layout.cards.len().min(64));
         let mut connectors = Vec::with_capacity(2);
         for card in &layout.cards {
@@ -273,6 +270,9 @@ impl WhiskyApp {
                     .text_color(rgb(text()))
                     .child(label.clone()),
             );
+        }
+        if let Some((_, _, overscan)) = virt {
+            content = content.child(self.virtual_scroll_sentinel(5, overscan, cx));
         }
         self.library_viewport(crate::preferences::STAGGERED_MODE, content, cx)
     }

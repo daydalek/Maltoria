@@ -2111,6 +2111,7 @@ loading_entries = "Chargement des entrées…"
 "truncated_frame" = "Trame tronquée"
 "unknown_engine" = "Moteur Wine inconnu"
 "unknown_entry" = "Entrée inconnue"
+"unsupported_architecture" = "Architecture CPU non prise en charge"
 "unverified" = "Une confirmation explicite de l’utilisateur est requise"
 "wineserver_unknown" = "Impossible de confirmer l'état de wineserver"
 

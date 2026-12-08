@@ -2111,6 +2111,7 @@ loading_entries = "Загрузка записей…"
 "truncated_frame" = "Кадр обрезан"
 "unknown_engine" = "Неизвестный движок Wine"
 "unknown_entry" = "Неизвестная запись"
+"unsupported_architecture" = "Архитектура процессора не поддерживается"
 "unverified" = "Требуется явное подтверждение пользователя"
 "wineserver_unknown" = "Не удалось подтвердить состояние wineserver"
 

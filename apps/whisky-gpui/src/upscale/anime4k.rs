@@ -11,6 +11,29 @@
 
 use metal::*;
 use std::cell::RefCell;
+use std::ffi::c_void;
+
+#[link(name = "objc", kind = "dylib")]
+unsafe extern "C" {
+    fn objc_autoreleasePoolPush() -> *mut c_void;
+    fn objc_autoreleasePoolPop(pool: *mut c_void);
+}
+
+struct AutoreleasePool(*mut c_void);
+impl AutoreleasePool {
+    #[inline]
+    fn new() -> Self {
+        Self(unsafe { objc_autoreleasePoolPush() })
+    }
+}
+impl Drop for AutoreleasePool {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { objc_autoreleasePoolPop(self.0) };
+        }
+    }
+}
 
 const KERNELS: [&str; 5] = [
     "convolution0",
@@ -55,6 +78,7 @@ pub(super) fn upscale_x2(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>
 
 impl Pipelines {
     fn new() -> Option<Self> {
+        let _pool = AutoreleasePool::new();
         let device = Device::system_default()?;
         let queue = device.new_command_queue();
         let library = device.new_library_with_source(SHADER, &CompileOptions::new()).ok()?;
@@ -71,6 +95,9 @@ impl Pipelines {
     }
 
     fn run(&self, rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+        // Drain autoreleased MTLCommandBuffer / MTLComputeCommandEncoder on background smol
+        // threads so temporary RGBA32Float Metal textures are freed immediately after each cover.
+        let _pool = AutoreleasePool::new();
         let (w, h) = (u64::from(width), u64::from(height));
         let source = self.upload(rgba, w, h)?;
         // Ping-pong between two feature textures: each convolution reads the
@@ -95,6 +122,11 @@ impl Pipelines {
                 MTLSize::new(GROUP, GROUP, 1),
             );
             encoder.end_encoding();
+        }
+        if !self.device.has_unified_memory() {
+            let blit = command.new_blit_command_encoder();
+            blit.synchronize_resource(&output);
+            blit.end_encoding();
         }
         command.commit();
         command.wait_until_completed();
@@ -157,8 +189,14 @@ impl Pipelines {
         descriptor.set_width(width);
         descriptor.set_height(height);
         descriptor.set_usage(MTLTextureUsage::ShaderRead.union(MTLTextureUsage::ShaderWrite));
-        // Shared storage is what `get_bytes` can read back on Apple silicon.
-        descriptor.set_storage_mode(MTLStorageMode::Shared);
+        // Unified-memory GPUs (Apple Silicon / Intel iGPU) use Shared;
+        // discrete Intel GPUs require Managed + blit synchronize before `get_bytes`.
+        let storage_mode = if self.device.has_unified_memory() {
+            MTLStorageMode::Shared
+        } else {
+            MTLStorageMode::Managed
+        };
+        descriptor.set_storage_mode(storage_mode);
         Some(self.device.new_texture(&descriptor))
     }
 }

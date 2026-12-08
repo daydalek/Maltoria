@@ -369,6 +369,25 @@ extension MacOSApplicationServices {
                 policy[fieldID] = managedOnly
             }
         }
+        if !HostArchitecture.isAppleSilicon {
+            let appleSiliconOnly = JSONValue.object([
+                "disabled": .bool(true),
+                "reason": .string("This option requires Apple Silicon"),
+                "state": .string("unavailable"),
+                "canOverride": .bool(false),
+                "feature": .null
+            ])
+            policy["metal4Enabled"] = appleSiliconOnly
+            policy["dxrEnabled"] = appleSiliconOnly
+            if case var .object(gdi) = policy["gdiUpscaler"],
+               case var .object(choices) = gdi["choices"] {
+                for choiceID in ["metalfx", "adaptive", "adaptive-realesrgan"] {
+                    choices[choiceID] = appleSiliconOnly
+                }
+                gdi["choices"] = .object(choices)
+                policy["gdiUpscaler"] = .object(gdi)
+            }
+        }
         return policy
     }
 

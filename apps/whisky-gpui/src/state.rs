@@ -1036,8 +1036,12 @@ pub(crate) struct WhiskyApp {
     cover_derivatives: RefCell<
         HashMap<(std::path::PathBuf, u8, crate::upscale::Engine), Option<std::path::PathBuf>>,
     >,
-    /// Jobs in flight, so a redraw does not queue the same work twice.
+    /// Jobs in flight or queued, so a redraw does not queue the same work twice.
     cover_jobs: RefCell<std::collections::HashSet<(std::path::PathBuf, u8, crate::upscale::Engine)>>,
+    /// Single serialized FIFO queue for on-demand cover derivation (prevents spawning
+    /// dozens of blocked smol threads when scrolling fast through the library).
+    cover_queue: RefCell<std::collections::VecDeque<(std::path::PathBuf, u8, crate::upscale::Engine)>>,
+    cover_worker_active: std::cell::Cell<bool>,
     /// Whole-library cover derivation while one is running.
     pub(crate) cover_batch: Option<CoverBatch>,
     cover_batch_generation: u64,
@@ -1374,6 +1378,8 @@ impl WhiskyApp {
             backdrop_blur: preferences::DEFAULT_BACKDROP_BLUR,
             cover_derivatives: RefCell::new(HashMap::new()),
             cover_jobs: RefCell::new(std::collections::HashSet::new()),
+            cover_queue: RefCell::new(std::collections::VecDeque::new()),
+            cover_worker_active: std::cell::Cell::new(false),
             cover_batch: None,
             cover_batch_generation: 0,
             cover_batch_cancel: None,
@@ -6253,10 +6259,13 @@ impl WhiskyApp {
         self.cover_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         self.cover_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.cover_jobs.borrow_mut().clear();
+        self.cover_queue.borrow_mut().clear();
+        self.cover_worker_active.set(false);
         self.cover_batch = None;
     }
 
-    /// Derives one cover on a worker thread; platform-specific fallbacks live in the backend.
+    /// Enqueues one cover for the single serialized derivation worker so fast scrolling
+    /// never spawns dozens of blocked background threads or parallel float-buffer spikes.
     fn prepare_cover(
         &self,
         source: std::path::PathBuf,
@@ -6267,23 +6276,44 @@ impl WhiskyApp {
         if self.quitting || !crate::upscale::supported() || !crate::upscale::ready() {
             return;
         }
-        let key = (source.clone(), passes, engine);
+        let key = (source, passes, engine);
         if !self.cover_jobs.borrow_mut().insert(key.clone()) {
             return;
         }
+        const MAX_COVER_QUEUE: usize = 32;
+        {
+            let mut queue = self.cover_queue.borrow_mut();
+            if queue.len() >= MAX_COVER_QUEUE {
+                if let Some(dropped) = queue.pop_front() {
+                    self.cover_jobs.borrow_mut().remove(&dropped);
+                }
+            }
+            queue.push_back(key);
+        }
+        self.pump_cover_queue(cx);
+    }
+
+    fn pump_cover_queue(&self, cx: &mut Context<Self>) {
+        if self.quitting || self.cover_worker_active.get() {
+            return;
+        }
+        let Some(key) = self.cover_queue.borrow_mut().pop_front() else {
+            return;
+        };
+        self.cover_worker_active.set(true);
         let cancel = self.cover_cancel.clone();
+        let (source, passes, engine) = key.clone();
         let worker = cx.spawn(async move |this, cx| {
-            let job = source.clone();
             let job_cancel = cancel.clone();
             let derived = cx
                 .background_spawn(async move {
-                    crate::upscale::upscaled_cover_with_cancel(&job, passes, engine, &job_cancel).or_else(|| {
+                    crate::upscale::upscaled_cover_with_cancel(&source, passes, engine, &job_cancel).or_else(|| {
                         (engine == crate::upscale::Engine::RealCugan
                             && crate::upscale::engines()
                                 .contains(&crate::upscale::Engine::Anime4K))
                         .then(|| {
                             crate::upscale::upscaled_cover_with_cancel(
-                                &job,
+                                &source,
                                 passes,
                                 crate::upscale::Engine::Anime4K,
                                 &job_cancel,
@@ -6293,12 +6323,14 @@ impl WhiskyApp {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                this.cover_worker_active.set(false);
                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
                 }
                 this.cover_jobs.borrow_mut().remove(&key);
                 this.cover_derivatives.borrow_mut().insert(key, derived);
                 cx.notify();
+                this.pump_cover_queue(cx);
             })
             .ok();
         });

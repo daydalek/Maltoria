@@ -1,4 +1,5 @@
 //! Application entry, root view composition, and visual-test capture hook.
+#![recursion_limit = "256"]
 
 use std::cell::RefCell;
 use std::path::PathBuf;

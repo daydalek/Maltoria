@@ -251,6 +251,14 @@ public struct WineEngine: Sendable, Equatable {
                 : ["x86_64"])
     }
 
+    /// Whether the host runs Apple Silicon. Tests override ``isAppleSiliconOverride``.
+    static var hostIsAppleSilicon: Bool {
+        isAppleSiliconOverride ?? HostArchitecture.isAppleSilicon
+    }
+
+    /// Test seam: pins ``hostIsAppleSilicon``. `nil` restores the real host probe.
+    nonisolated(unsafe) static var isAppleSiliconOverride: Bool?
+
     /// Test seam: pins the executable slice set ``hostExecutableArchitectures``
     /// reports. `nil` restores the real host probe. Tests write it before any
     /// detection runs; it is never mutated concurrently in production.
@@ -998,13 +1006,39 @@ public extension WineEngine {
             WineEngineFeatureStatus(feature: feature, state: .supported)
         }
         var statuses = WineEngineFeature.allCases.map(supported)
-        if !Wine.isDXMTRuntimeNative() {
+        if !Self.hostIsAppleSilicon {
+            statuses[WineEngineFeature.d3dMetal.index] = WineEngineFeatureStatus(
+                feature: .d3dMetal, state: .unavailable,
+                reason: "D3DMetal (Game Porting Toolkit) requires Apple Silicon"
+            )
+            statuses[WineEngineFeature.dxmt.index] = WineEngineFeatureStatus(
+                feature: .dxmt, state: .unavailable,
+                reason: "DXMT requires Apple Silicon"
+            )
+            statuses[WineEngineFeature.avx.index] = WineEngineFeatureStatus(
+                feature: .avx, state: .unavailable,
+                reason: "Intel Macs support AVX natively without Rosetta 2"
+            )
+            statuses[WineEngineFeature.metalFX.index] = WineEngineFeatureStatus(
+                feature: .metalFX, state: .unavailable,
+                reason: "MetalFX upscaling requires Apple Silicon"
+            )
+            statuses[WineEngineFeature.frameGeneration.index] = WineEngineFeatureStatus(
+                feature: .frameGeneration, state: .unavailable,
+                reason: "DLSS frame generation requires Apple Silicon"
+            )
+        } else if !Wine.isDXMTRuntimeNative() {
             statuses[WineEngineFeature.dxmt.index] = WineEngineFeatureStatus(
                 feature: .dxmt, state: .unavailable,
                 reason: "The managed runtime has no usable DXMT payload"
             )
         }
-        if !WhiskyWineInstaller.isGDICoreMLInstalled() {
+        if !Self.hostIsAppleSilicon {
+            statuses[WineEngineFeature.gdiCoreML.index] = WineEngineFeatureStatus(
+                feature: .gdiCoreML, state: .unavailable,
+                reason: "Core ML GDI upscaler helper requires Apple Silicon"
+            )
+        } else if !WhiskyWineInstaller.isGDICoreMLInstalled() {
             statuses[WineEngineFeature.gdiCoreML.index] = WineEngineFeatureStatus(
                 feature: .gdiCoreML, state: .unavailable,
                 reason: "The managed runtime has no Core ML upscaler payload"
@@ -1069,23 +1103,36 @@ public extension WineEngine {
 
     private func externalFeatureStatuses() -> [WineEngineFeatureStatus] {
         let dxvkStatus = payloadBound(.dxvk, .dxvk, "DXVK")
+        let appleSilicon = Self.hostIsAppleSilicon
         return [
             dxvkStatus,
-            payloadBound(.dxmt, .dxmt, "DXMT"),
-            payloadBound(.d3dMetal, .d3dMetal, "D3DMetal"),
+            appleSilicon
+                ? payloadBound(.dxmt, .dxmt, "DXMT")
+                : externalUnavailable(.dxmt, "DXMT requires Apple Silicon"),
+            appleSilicon
+                ? payloadBound(.d3dMetal, .d3dMetal, "D3DMetal")
+                : externalUnavailable(.d3dMetal, "D3DMetal (Game Porting Toolkit) requires Apple Silicon"),
             externalUnverified(.esync),
             externalUnverified(.msync),
-            externalUnverified(.avx),
+            appleSilicon
+                ? externalUnverified(.avx)
+                : externalUnavailable(.avx, "Intel Macs support AVX natively without Rosetta 2"),
             externalUnverified(.gdiUpscaling),
-            payloadBound(.gdiCoreML, .gdiCoreML, "Core ML upscaler"),
+            appleSilicon
+                ? payloadBound(.gdiCoreML, .gdiCoreML, "Core ML upscaler")
+                : externalUnavailable(.gdiCoreML, "Core ML GDI upscaler helper requires Apple Silicon"),
             // Metal HUD/trace/validation are generic Metal runtime toggles —
             // DXMT drives Metal too — so `.metal` is not bound to the
             // D3DMetal payload. The D3DMetal-specific fields that share the
             // gate (`D3DM_MTL4`, `D3DM_SUPPORT_DXR`) still require D3DMetal
             // approval at the environment layer.
             externalUnverified(.metal),
-            dependent(.metalFX, on: .d3dMetal, "D3DMetal"),
-            dependent(.frameGeneration, on: .d3dMetal, "D3DMetal"),
+            appleSilicon
+                ? dependent(.metalFX, on: .d3dMetal, "D3DMetal")
+                : externalUnavailable(.metalFX, "MetalFX upscaling requires Apple Silicon"),
+            appleSilicon
+                ? dependent(.frameGeneration, on: .d3dMetal, "D3DMetal")
+                : externalUnavailable(.frameGeneration, "DLSS frame generation requires Apple Silicon"),
             dependent(.shadowImportedHostMemory, on: .dxvk, "DXVK"),
             dxvkStatus.state == .unverified
                 ? externalUnverified(.dxvkAsync)

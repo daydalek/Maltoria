@@ -51,7 +51,8 @@ public enum GraphicsBackendResolver {
         macOSVersion: MacOSVersion = .current,
         runtimeInfo: WhiskyWineVersion? = WhiskyWineInstaller.whiskyWineInfo(),
         d3dMetalInstalled: Bool = WhiskyWineInstaller.isD3DMetalInstalled(),
-        dxmtRuntimeNative: Bool = Wine.isDXMTRuntimeNative()
+        dxmtRuntimeNative: Bool = Wine.isDXMTRuntimeNative(),
+        isAppleSilicon: Bool = HostArchitecture.isAppleSilicon
     ) -> GraphicsBackend {
         // Launcher clients are Chromium and cannot render on D3DMetal or DXMT:
         // the CEF gpu process fails to create its window swapchain and the
@@ -59,6 +60,10 @@ public enum GraphicsBackendResolver {
         // their UIs render on, so a launcher gets it regardless of what else
         // is installed. Games a launcher starts still resolve below.
         if launcher != nil {
+            return .dxvk
+        }
+        // D3DMetal and DXMT require Apple Silicon; Intel Macs resolve to DXVK.
+        if !isAppleSilicon {
             return .dxvk
         }
         if d3dMetalInstalled {

@@ -6,8 +6,8 @@ use crate::model::Game;
 
 /// Featured carousel size.
 pub(crate) const FEATURED_LIMIT: usize = 6;
-/// The "继续游玩" row caps at twenty entries, like the shelf's own rows.
-const RESUME_LIMIT: usize = 20;
+/// The "继续游玩" row stays a concise spotlight of recent/active games.
+const RESUME_LIMIT: usize = 8;
 
 /// The bridge's recency key: `GameActivity.lastSessionEndedAt` first, the
 /// older `lastPlayed` as fallback — the same key the `recent` sort uses.
@@ -162,6 +162,7 @@ pub(crate) fn rows_with_options(
         .collect();
     resume.sort_by(|a, b| last_activity(&games[*b]).cmp(&last_activity(&games[*a])));
     resume.truncate(RESUME_LIMIT);
+    let resume_set: std::collections::HashSet<usize> = resume.iter().copied().collect();
     if !resume.is_empty() {
         out.push(Row {
             key: RowKey::Resume,
@@ -202,10 +203,14 @@ pub(crate) fn rows_with_options(
             }
         }
     } else {
+        // Exclude entries already spotlighted in "继续游玩" so the two top strips
+        // never show identical covers in the exact same order.
         let indices: Vec<usize> = ordered
             .iter()
             .copied()
-            .filter(|&i| games.get(i).is_some_and(|game| !game.is_launcher))
+            .filter(|&i| {
+                !resume_set.contains(&i) && games.get(i).is_some_and(|game| !game.is_launcher)
+            })
             .collect();
         if !indices.is_empty() {
             out.push(Row {
@@ -367,7 +372,8 @@ mod tests {
         // Most recent first.
         assert_eq!(sections[0].indices, vec![2, 0]);
         assert_eq!(sections[1].key, RowKey::All);
-        assert_eq!(sections[1].indices, vec![0, 1, 2, 3]);
+        // Entries already in Resume are deduplicated from the All strip below.
+        assert_eq!(sections[1].indices, vec![1, 3]);
         assert_eq!(sections[2].key, RowKey::Launchers);
         assert_eq!(sections[2].indices, vec![4]);
     }
@@ -384,16 +390,18 @@ mod tests {
     }
 
     #[test]
-    fn resume_row_caps_at_twenty_entries() {
+    fn resume_row_caps_at_eight_entries() {
         let mut games: Vec<Game> = (0..25).map(game).collect();
         for (index, game) in games.iter_mut().enumerate() {
             game.last_played = Some(index as u64);
         }
         let ordered: Vec<usize> = (0..games.len()).collect();
         let sections = rows(&games, &ordered, None, 1, |_| "only".to_owned());
-        assert_eq!(sections[0].indices.len(), 20);
-        // Most recent (index 24) leads.
+        assert_eq!(sections[0].indices.len(), 8);
+        // Most recent (index 24) leads, and the remaining 17 populate All.
         assert_eq!(sections[0].indices[0], 24);
+        assert_eq!(sections[1].key, RowKey::All);
+        assert_eq!(sections[1].indices.len(), 17);
     }
 
     #[test]

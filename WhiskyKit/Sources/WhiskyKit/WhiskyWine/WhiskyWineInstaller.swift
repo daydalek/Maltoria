@@ -162,7 +162,8 @@ public class WhiskyWineInstaller {
     ///
     /// - Returns: `true` only if both the model manifest and the helper exist.
     public static func isGDICoreMLInstalled() -> Bool {
-        isGDICoreMLPresent(inLibraryFolder: libraryFolder)
+        guard HostArchitecture.isAppleSilicon else { return false }
+        return isGDICoreMLPresent(inLibraryFolder: libraryFolder)
     }
 
     /// Whether the Core ML payload exists under `folder`. Factored out of
@@ -416,7 +417,8 @@ public class WhiskyWineInstaller {
             backend,
             runtimeInfo: whiskyWineInfo(),
             d3dMetalInstalled: isD3DMetalInstalled(),
-            dxmtRuntimeNative: Wine.isDXMTRuntimeNative()
+            dxmtRuntimeNative: Wine.isDXMTRuntimeNative(),
+            isAppleSilicon: HostArchitecture.isAppleSilicon
         )
     }
 
@@ -427,14 +429,15 @@ public class WhiskyWineInstaller {
         _ backend: GraphicsBackend,
         runtimeInfo: WhiskyWineVersion?,
         d3dMetalInstalled: Bool,
-        dxmtRuntimeNative: Bool
+        dxmtRuntimeNative: Bool,
+        isAppleSilicon: Bool = HostArchitecture.isAppleSilicon
     ) -> Bool {
         let versionAvailable = backend.isAvailable(runtimeInfo: runtimeInfo)
         switch backend {
         case .dxmt:
-            return versionAvailable && dxmtRuntimeNative
+            return isAppleSilicon && versionAvailable && dxmtRuntimeNative
         case .d3dMetal:
-            return versionAvailable && d3dMetalInstalled
+            return isAppleSilicon && versionAvailable && d3dMetalInstalled
         case .recommended, .dxvk, .wined3d:
             return versionAvailable
         }

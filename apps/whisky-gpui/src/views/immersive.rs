@@ -177,66 +177,61 @@ impl WhiskyApp {
             }
             hero = hero.child(dots);
             if nav_opacity > 0.001 {
-                hero = hero
-                    .child(self.immersive_hero_nav(
-                        "immersive-prev",
-                        "chevron-left",
-                        (current + count - 1) % count,
-                        true,
-                        hero_h,
-                        nav_opacity,
-                        cx,
-                    ))
-                    .child(self.immersive_hero_nav(
-                        "immersive-next",
-                        "chevron-right",
-                        (current + 1) % count,
-                        false,
-                        hero_h,
-                        nav_opacity,
-                        cx,
-                    ));
+                // Place prev/next controls at bottom-right aligned with the dots
+                // so they never overlap the hero title/metadata block on the left.
+                hero = hero.child(
+                    row()
+                        .absolute()
+                        .bottom(px(16.))
+                        .right(px(56.))
+                        .gap(px(theme::SPACE_SM))
+                        .opacity(nav_opacity)
+                        .child(self.immersive_hero_nav(
+                            "immersive-prev",
+                            "chevron-left",
+                            (current + count - 1) % count,
+                            true,
+                            cx,
+                        ))
+                        .child(self.immersive_hero_nav(
+                            "immersive-next",
+                            "chevron-right",
+                            (current + 1) % count,
+                            false,
+                            cx,
+                        )),
+                );
             }
         }
         hero.into_any_element()
     }
 
-    /// One edge chevron: a translucent circle shown while the hero is hovered.
+    /// One compact carousel chevron shown while the hero is hovered.
     fn immersive_hero_nav(
         &self,
         id: &'static str,
         symbol: &'static str,
         slide: usize,
         left: bool,
-        hero_h: f32,
-        opacity: f32,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let lib = &crate::i18n::s().library;
         let tip: &'static str = if left { lib.prev_featured } else { lib.next_featured };
-        let button = row()
+        row()
             .id(id)
-            .absolute()
-            .top(px(hero_h / 2. - 17.))
             .justify_center()
-            .size(px(34.))
+            .size(px(30.))
             .rounded_full()
             .bg(rgba(hero_nav_bg()))
             .border_1()
             .border_color(rgba(art_control_border()))
             .text_color(rgb(art_control_fg()))
             .cursor_pointer()
-            .opacity(opacity)
             .tooltip(move |_, cx| cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(tip)).into())
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.set_immersive_slide(slide, cx);
             }))
-            .child(icon(symbol, theme::ICON_LG));
-        if left {
-            button.left(px(18.))
-        } else {
-            button.right(px(18.))
-        }
+            .child(icon(symbol, theme::ICON_MD))
     }
 
     /// The artwork layer of one slide. Landscape art fills the hero; portrait
@@ -293,11 +288,11 @@ impl WhiskyApp {
         let mut block = col()
             .absolute()
             .left(px(48.))
-            .top(px(110.))
-            .bottom(px(64.))
-            .w(px((520_f32).min(width * 0.45)))
+            .top(px(36.))
+            .bottom(px(56.))
+            .w(px((540_f32).min(width * 0.48)))
             .justify_center()
-            .gap(px(theme::SPACE_LG))
+            .gap(px(theme::SPACE_MD))
             .opacity(alpha);
         if let Some(state) = self.runtime_state(index) {
             if state == RuntimeState::Running {
@@ -393,16 +388,18 @@ impl WhiskyApp {
         if !game.landscape
             && let Some(path) = self.artwork(index)
         {
-            let poster_h = hero_h - 72.;
+            let poster_h = (hero_h - 88.).max(180.);
             layer = layer.child(
                 div()
                     .absolute()
                     .right(px(56.))
-                    .top(px(36.))
+                    .top(px(32.))
                     .w(px(poster_h * 2. / 3.))
                     .h(px(poster_h))
-                    .rounded(px(RADIUS_MD))
+                    .rounded(px(RADIUS_LG))
                     .overflow_hidden()
+                    .border_1()
+                    .border_color(rgba(0xffffff28))
                     .shadow_xl()
                     .opacity(alpha)
                     .child(

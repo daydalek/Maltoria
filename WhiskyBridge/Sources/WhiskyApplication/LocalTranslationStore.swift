@@ -245,6 +245,12 @@ public actor LocalTranslationStore {
         token: UUID? = nil,
         onProgress: @escaping @Sendable (LocalDownloadProgress) async -> Void
     ) async throws -> URL {
+        #if os(macOS) && !arch(arm64)
+        throw BridgeFailure(
+            "unsupported_architecture",
+            "Local LLM translation runtime is currently only supported on Apple Silicon macOS"
+        )
+        #else
         if let existing = installedRuntime(),
            existing.manifest.version == catalog.runtimeAsset.version,
            existing.manifest.sha256 == catalog.runtimeAsset.sha256 {
@@ -305,6 +311,7 @@ public actor LocalTranslationStore {
         let binaryURL = try await extractRuntimeArchive(archivePart, asset: asset)
         try? fileManager.removeItem(at: archivePart)
         return binaryURL
+        #endif
     }
 
     public func downloadModel(

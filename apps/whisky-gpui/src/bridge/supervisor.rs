@@ -68,6 +68,7 @@ fn translation_call_timeout(method: &str) -> Duration {
         "metadata.bangumiToken.verify"
         | "metadata.bangumiSync.pullEntry"
         | "metadata.bangumiSync.pushEntry"
+        | "metadata.bangumiSync.pushComment"
         | "metadata.bangumiSync.resolveConflict" => Duration::from_secs(20),
         "metadata.bangumiSync.syncAll" => Duration::from_secs(120),
         _ => CALL_TIMEOUT,

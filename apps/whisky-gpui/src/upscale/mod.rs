@@ -274,10 +274,11 @@ pub(crate) fn upscaled_cover_in(
         width.checked_shl(u32::from(passes))?,
         height.checked_shl(u32::from(passes))?,
     );
+    if cached(&derived, expected) {
+        return Some(derived);
+    }
     // One cover at a time: a four-times derivation holds hundreds of megabytes
-    // of float buffers, and the worker pool would otherwise run several. The
-    // hit check shares the gate too: full-PNG validation decodes the file, so
-    // parallel cache hits outside the gate could still multiply decode memory.
+    // of float buffers, and the worker pool would otherwise run several.
     with_worker(cancel, || {
         if cached(&derived, expected) {
             return Some(derived.clone());
@@ -299,10 +300,10 @@ pub(crate) fn upscaled_cover_in(
     })
 }
 
-/// Cache hits share publish's validation for every engine: a real file that
-/// fully decodes to exactly `expected`, never a symlink or a truncated PNG.
+/// Cache hits verify regular file + exact PNG dimensions + intact IEND trailer
+/// without allocating a 40-64 MB full-resolution decoded bitmap on every scroll.
 fn cached(derived: &Path, expected: (u32, u32)) -> bool {
-    cache::valid_output(derived, expected)
+    cache::valid_cached_png(derived, expected)
 }
 
 #[cfg(any(target_os = "linux", test))]

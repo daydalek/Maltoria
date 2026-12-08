@@ -226,26 +226,20 @@ fn sidebar_icon(id: impl Into<ElementId>, symbol: &str, selected: bool) -> State
         .w(px(44.))
         .h(px(32.))
         .justify_center()
-        .rounded_full()
+        .rounded(px(theme::RADIUS_MD))
         .bg(if selected {
-            rgba(accent_subtle_bg())
+            rgba(hover())
         } else {
             rgba(0x00000000)
         })
         .border_1()
         .border_color(if selected {
-            rgba(accent_subtle_border())
+            rgba(card_border())
         } else {
             rgba(0x00000000)
         })
         .cursor_pointer()
-        .hover(|s| {
-            s.bg(rgba(if selected {
-                accent_subtle_hover()
-            } else {
-                hover()
-            }))
-        })
+        .hover(|s| s.bg(rgba(hover())))
         .child(icon(symbol, theme::ICON_LG).text_color(rgb(icon_color)))
 }
 
@@ -1467,25 +1461,11 @@ impl WhiskyApp {
             0.
         };
         let thumb = fraction * COVER_SLIDER_WIDTH - COVER_SLIDER_THUMB / 2.;
-        let label: SharedString = if automatic {
+        let tip: SharedString = if automatic {
             crate::i18n::s().library.cover_auto.into()
         } else {
-            format!("{:.0}", levels[position]).into()
+            format!("{:.0}px", levels[position]).into()
         };
-        let ticks: Vec<AnyElement> = (1..levels.len().saturating_sub(1))
-            .map(|index| {
-                let offset =
-                    COVER_SLIDER_WIDTH * index as f32 / (levels.len() - 1) as f32;
-                div()
-                    .absolute()
-                    .left(px(offset - 1.))
-                    .top(px(COVER_SLIDER_THUMB / 2. + 0.5 + 1.))
-                    .size(px(3.))
-                    .rounded_full()
-                    .bg(rgba(round_btn_border()))
-                    .into_any_element()
-            })
-            .collect();
         // Hit testing needs the track's window position; prepaint is the only
         // place GPUI hands it out.
         let bounds = std::rc::Rc::new(std::cell::Cell::new([0f32; 2]));
@@ -1495,7 +1475,7 @@ impl WhiskyApp {
         let down_levels = levels.clone();
         let moved_levels = levels.clone();
         row()
-            .gap(px(theme::SPACE_MD))
+            .gap(px(theme::SPACE_SM))
             .flex_shrink_0()
             .child(
                 div()
@@ -1504,6 +1484,10 @@ impl WhiskyApp {
                     .w(px(COVER_SLIDER_WIDTH))
                     .h(px(COVER_SLIDER_THUMB + 6.))
                     .cursor_pointer()
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(tip.clone()))
+                            .into()
+                    })
                     .child(
                         canvas(
                             move |bounds, _, _| {
@@ -1521,8 +1505,8 @@ impl WhiskyApp {
                         div()
                             .absolute()
                             .left(px(0.))
-                            .top(px(COVER_SLIDER_THUMB / 2. + 0.5))
-                            .h(px(5.))
+                            .top(px(COVER_SLIDER_THUMB / 2. + 1.))
+                            .h(px(4.))
                             .w_full()
                             .rounded_full()
                             .bg(rgba(slider_track_bg())),
@@ -1531,14 +1515,12 @@ impl WhiskyApp {
                         div()
                             .absolute()
                             .left(px(0.))
-                            .top(px(COVER_SLIDER_THUMB / 2. + 0.5))
-                            .h(px(5.))
+                            .top(px(COVER_SLIDER_THUMB / 2. + 1.))
+                            .h(px(4.))
                             .w(px(COVER_SLIDER_WIDTH * fraction))
                             .rounded_full()
-                            .overflow_hidden()
-                            .child(energy_gradient_fill(90., &energy_malt_gradient()))
+                            .bg(rgba(round_btn_hover())),
                     )
-                    .children(ticks)
                     .child(
                         div()
                             .absolute()
@@ -1546,12 +1528,12 @@ impl WhiskyApp {
                                 0.,
                                 COVER_SLIDER_WIDTH - COVER_SLIDER_THUMB,
                             )))
-                            .top(px(2.5))
-                            .size(px(COVER_SLIDER_THUMB + 1.))
+                            .top(px(3.))
+                            .size(px(COVER_SLIDER_THUMB))
                             .rounded_full()
-                            .bg(rgb(0xffffff))
+                            .bg(rgb(if is_dark() { 0xe5e5ea } else { 0xffffff }))
                             .border_1()
-                            .border_color(rgb(ACCENT))
+                            .border_color(rgba(card_border()))
                             .shadow_sm(),
                     )
                     .on_mouse_down(
@@ -1586,7 +1568,6 @@ impl WhiskyApp {
                         );
                     })),
             )
-            .child(muted(label).w(px(34.)).typ(theme::TypeRole::LabelLarge))
             .into_any_element()
     }
     pub(crate) fn backdrop(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1741,18 +1722,18 @@ impl WhiskyApp {
                         .absolute()
                         .bottom_0()
                         .w_full()
-                        .h(px(85.))
-                        .bg(gradient(0x00000000, 0x000000b5)),
+                        .h(px(96.))
+                        .bg(gradient(0x00000000, 0x000000dc)),
                 )
                 .child(
                     div()
                         .absolute()
-                        .bottom(px(9.))
-                        .left(px(10.))
-                        .right(px(9.))
+                        .bottom(px(10.))
+                        .left(px(12.))
+                        .right(px(12.))
                         .typ(theme::TypeRole::BodyMedium)
-                        .text_color(rgb(0xf4f4f6))
-                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(0xf5f5f7))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .when(self.preview_single_line(), |d| d.truncate())
                         .when(!self.preview_single_line(), |d| d.line_clamp(2))
                         // `libraryCenterWideCoverText`: wide covers get a
@@ -1787,6 +1768,154 @@ impl WhiskyApp {
                 _ if amount > 0.001 => self.cover_play_circle(index, amount, cx),
                 _ => div().into_any_element(),
             })
+            .context_menu(self.game_menu(index, cx))
+            .into_any_element()
+    }
+    /// Equal-height shelf card: clean rounded cover with subtle edge framing
+    /// and a crisp external single-line title below the artwork.
+    fn shelf_card(
+        &self,
+        index: usize,
+        width: f32,
+        height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let hovering = self.hovered == Some(index) && !self.detail_open;
+        let amount = transition(
+            ElementId::from(("cover-hover", index)),
+            if hovering { 1_f32 } else { 0. },
+            self.timing(HOVER_MS, cx),
+            window,
+            cx,
+        );
+        let caption_h = crate::library_layout::SHELF_CAPTION_HEIGHT;
+        let art_h = (height - caption_h).max(40.);
+        let lift = amount * 4.0;
+        let artwork = self.artwork(index);
+        let title = self
+            .game(index)
+            .map(|game| game.title.clone())
+            .unwrap_or_default();
+        let center_wide = self.flag("center-cover-text")
+            && self.game(index).is_some_and(|game| game.landscape);
+        let (ph_start, ph_end) = placeholder_gradient();
+        let stage = div()
+            .relative()
+            .w(px(width))
+            .h(px(art_h))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(-lift))
+                    .w(px(width))
+                    .h(px(art_h))
+                    .rounded(px(RADIUS_MD))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(rgba(if hovering {
+                        energy_surface_border()
+                    } else {
+                        surface_border()
+                    }))
+                    .when(hovering, |d| d.shadow_md())
+                    .child(match artwork {
+                        Some(path) => self
+                            .cover_image(path, cx)
+                            .size_full()
+                            .object_fit(ObjectFit::Cover)
+                            .into_any_element(),
+                        None => div()
+                            .size_full()
+                            .bg(gradient(ph_start, ph_end))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon("package", theme::ICON_2XL).text_color(rgb(muted_color())))
+                            .into_any_element(),
+                    }),
+            )
+            .child(match self.runtime_state(index) {
+                Some(RuntimeState::Running) => {
+                    live_badge(self.runtime_badge_label(index, crate::i18n::s().runtime.running))
+                        .absolute()
+                        .top(px(7.))
+                        .right(px(7.))
+                        .into_any_element()
+                }
+                Some(state) if state.is_active() => {
+                    phase_badge(self.runtime_badge_label(index, state.phase_label()))
+                        .absolute()
+                        .top(px(7.))
+                        .right(px(7.))
+                        .into_any_element()
+                }
+                _ if amount > 0.001 => self.cover_play_circle(index, amount, cx),
+                _ => div().into_any_element(),
+            });
+        track_key_focus(
+            col()
+                .id(("cover", index))
+                .relative()
+                .w(px(width))
+                .h(px(height))
+                .flex_shrink_0()
+                .cursor_pointer()
+                .on_hover(cx.listener(move |this, active, _, cx| {
+                    let changed = if *active {
+                        let prev = (this.hovered, this.ambient_index);
+                        this.ambient_index = index;
+                        this.hovered = Some(index);
+                        prev != (this.hovered, this.ambient_index)
+                    } else if this.hovered == Some(index) {
+                        this.hovered = None;
+                        true
+                    } else {
+                        false
+                    };
+                    if changed {
+                        cx.notify();
+                    }
+                }))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_detail_from(index, window, cx)
+                })),
+            ("cover", index),
+            0,
+            ACCENT,
+            window,
+            cx,
+        )
+            .child(stage)
+            .child(
+                div()
+                    .w_full()
+                    .h(px(1.))
+                    .mt(px(6.))
+                    .bg(rgba(if hovering {
+                        accent_subtle_border()
+                    } else {
+                        divider()
+                    })),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .pt(px(6.))
+                    .px(px(2.))
+                    .typ(theme::TypeRole::BodyMedium)
+                    .font_weight(if hovering {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(rgb(if hovering { text() } else { subtext() }))
+                    .truncate()
+                    .when(center_wide, |d| d.text_center())
+                    .child(title),
+            )
             .context_menu(self.game_menu(index, cx))
             .into_any_element()
     }
@@ -2002,27 +2131,37 @@ impl WhiskyApp {
             .into_any_element()
     }
 
-    /// Returns `(vis_top, vis_bottom, overscan)` when viewport culling should run for large libraries.
-    /// Small libraries (`<= 60` cards), unmeasured first frames (`viewport_h <= 0`), and `visual-test`
-    /// builds return `None` so every card renders unconditionally.
-    pub(crate) fn virtual_window(&self, mode: usize, total_cards: usize) -> Option<(f32, f32, f32)> {
-        if cfg!(feature = "visual-test") || total_cards <= 60 {
+    /// Returns `(vis_top, vis_bottom, overscan)` when viewport culling should run.
+    /// Uses `window.viewport_size().height` as fallback on cold-start frame 1 before scroll
+    /// bounds are measured, avoiding building all N cards on startup.
+    pub(crate) fn virtual_window(
+        &self,
+        mode: usize,
+        total_cards: usize,
+        window: &Window,
+    ) -> Option<(f32, f32, f32)> {
+        if cfg!(feature = "visual-test") || total_cards <= 24 {
             return None;
         }
         let handle = &self.library_scroll[mode];
-        let viewport_h = f32::from(handle.bounds().size.height);
+        let measured_h = f32::from(handle.bounds().size.height);
+        let viewport_h = if measured_h > 0.0 {
+            measured_h
+        } else {
+            f32::from(window.viewport_size().height)
+        };
         if viewport_h <= 0.0 {
             return None;
         }
         let scroll_y = (-f32::from(handle.offset().y)).max(0.0);
         self.rendered_scroll_y[mode].set(scroll_y);
-        let overscan = (viewport_h * 1.25).max(900.0);
+        let overscan = (viewport_h * 1.4).max(1200.0);
         Some(((scroll_y - overscan).max(0.0), scroll_y + viewport_h + overscan, overscan))
     }
 
     /// Lightweight zero-size canvas that watches `library_scroll[mode]` during paint and requests a
-    /// refresh once scrolling moves 40% into the pre-rendered overscan margin (covering wheel,
-    /// trackpad, keyboard, and scrollbar thumb drags alike with zero blank frames).
+    /// refresh early (at 20% of overscan) so upcoming rows enter the prefetch pipeline before
+    /// fast scrolling reaches them.
     pub(crate) fn virtual_scroll_sentinel(
         &self,
         mode: usize,
@@ -2031,7 +2170,7 @@ impl WhiskyApp {
     ) -> AnyElement {
         let handle = self.library_scroll[mode].clone();
         let rendered_y = self.rendered_scroll_y[mode].get();
-        let trigger = (overscan * 0.35).max(200.0);
+        let trigger = (overscan * 0.20).max(120.0);
         let view = cx.entity().downgrade();
         canvas(
             move |_, _, cx| {
@@ -2053,7 +2192,7 @@ impl WhiskyApp {
         if indices.is_empty() {
             return self.library_viewport(0, self.library_empty_surface(cx), cx);
         }
-        let virt = self.virtual_window(0, indices.len());
+        let virt = self.virtual_window(0, indices.len(), window);
         if self.group_by_studio {
             let clusters = self.cached_studio_clusters(cx);
             let mut y_cursor = 14_f32;
@@ -2077,7 +2216,7 @@ impl WhiskyApp {
                         self.cover_span.set(crate::library_layout::shelf_available(width));
                         updated_cover_metrics = true;
                     }
-                    let y_shift = y_cursor + 10. - 18.;
+                    let y_shift = y_cursor + 10. - crate::library_layout::SHELF_MARGIN;
                     for (index, mut target) in layout.cards {
                         target.y += y_shift;
                         if let Some((vt, vb, _)) = virt
@@ -2091,12 +2230,14 @@ impl WhiskyApp {
                             self.card_slot(
                                 index,
                                 rect,
-                                self.cover(index, rect.width, rect.height, true, window, cx),
+                                self.shelf_card(index, rect.width, rect.height, window, cx),
                             )
                             .into_any_element(),
                         );
                     }
-                    y_cursor += 10. + (layout.height - 36.).max(0.) + 18.;
+                    y_cursor += 10.
+                        + (layout.height - crate::library_layout::SHELF_MARGIN * 2.).max(0.)
+                        + 18.;
                 } else {
                     y_cursor += 10.;
                 }
@@ -2127,9 +2268,6 @@ impl WhiskyApp {
             .w_full()
             .h(px(layout.height.max(100.)))
             .flex_shrink_0();
-        if let Some((_, _, overscan)) = virt {
-            content = content.child(self.virtual_scroll_sentinel(0, overscan, cx));
-        }
         for &(index, target) in &layout.cards {
             if let Some((vt, vb, _)) = virt
                 && self.hovered != Some(index)
@@ -2141,8 +2279,11 @@ impl WhiskyApp {
             content = content.child(self.card_slot(
                 index,
                 rect,
-                self.cover(index, rect.width, rect.height, true, window, cx),
+                self.shelf_card(index, rect.width, rect.height, window, cx),
             ));
+        }
+        if let Some((_, _, overscan)) = virt {
+            content = content.child(self.virtual_scroll_sentinel(0, overscan, cx));
         }
         self.library_viewport(0, content, cx)
     }
@@ -2283,15 +2424,12 @@ impl WhiskyApp {
         let cw = if width > 1000. { 145. } else { 125. };
         let ch = cw * 1.5 + 26.;
         let layout = self.cached_timeline_layout(width, cx);
-        let virt = self.virtual_window(1, layout.cards.len());
+        let virt = self.virtual_window(1, layout.cards.len(), window);
         let mut content = div()
             .relative()
             .w_full()
             .h(px(layout.height.max(100.)))
             .flex_shrink_0();
-        if let Some((_, _, overscan)) = virt {
-            content = content.child(self.virtual_scroll_sentinel(1, overscan, cx));
-        }
         // Node → card links, collected while the rows build and painted by one
         // overlay canvas afterwards (the canvas has no hitboxes).
         let mut links = Vec::new();
@@ -2604,6 +2742,9 @@ impl WhiskyApp {
             .absolute()
             .inset_0(),
         );
+        if let Some((_, _, overscan)) = virt {
+            content = content.child(self.virtual_scroll_sentinel(1, overscan, cx));
+        }
         self.library_viewport(1, content, cx)
     }
     pub(crate) fn classic(&self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -2611,14 +2752,11 @@ impl WhiskyApp {
         if indices.is_empty() {
             return self.library_viewport(2, self.library_empty_surface(cx), cx);
         }
-        let virt = self.virtual_window(2, indices.len());
+        let virt = self.virtual_window(2, indices.len(), window);
         if self.group_by_studio {
             let clusters = self.cached_studio_clusters(cx);
             let mut y_cursor = 14_f32;
             let mut items: Vec<AnyElement> = Vec::new();
-            if let Some((_, _, overscan)) = virt {
-                items.push(self.virtual_scroll_sentinel(2, overscan, cx));
-            }
             for (ci, cluster) in clusters.iter().enumerate() {
                 if virt.is_none_or(|(vt, vb, _)| y_cursor + 34. >= vt && y_cursor <= vb) {
                     items.push(self.studio_cluster_header(ci, cluster, y_cursor, cx));
@@ -2677,6 +2815,9 @@ impl WhiskyApp {
                     y_cursor += 10.;
                 }
             }
+            if let Some((_, _, overscan)) = virt {
+                items.push(self.virtual_scroll_sentinel(2, overscan, cx));
+            }
             let content = div()
                 .relative()
                 .w_full()
@@ -2691,9 +2832,6 @@ impl WhiskyApp {
             .w_full()
             .h(px(layout.height.max(100.)))
             .flex_shrink_0();
-        if let Some((_, _, overscan)) = virt {
-            content = content.child(self.virtual_scroll_sentinel(2, overscan, cx));
-        }
         for &(i, target) in &layout.cards {
             if let Some((vt, vb, _)) = virt
                 && self.hovered != Some(i)
@@ -2738,6 +2876,9 @@ impl WhiskyApp {
                         .child(self.play_button_toned(("classic-play", i), i, crate::i18n::s().library.play, hover, cx)),
                 );
             content = content.child(self.card_slot(i, rect, card));
+        }
+        if let Some((_, _, overscan)) = virt {
+            content = content.child(self.virtual_scroll_sentinel(2, overscan, cx));
         }
         self.library_viewport(2, content, cx)
     }

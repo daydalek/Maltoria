@@ -33,6 +33,8 @@ jobs:
         with:
           xcode-version: latest-stable
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - name: Cache Cargo Dependencies
         uses: actions/cache@v5
         with:
@@ -104,10 +106,10 @@ jobs:
             gh release upload "$RELEASE_TAG" --clobber \
               ./*.zip ./*-sources.tar.gz SHA256SUMS build-info.json RELEASE-NOTES.md
             gh release edit "$RELEASE_TAG" --prerelease \
-              --title "Maltoria $RELEASE_TAG — Apple Silicon" --notes-file RELEASE-NOTES.md
+              --title "Maltoria $RELEASE_TAG — macOS Universal2" --notes-file RELEASE-NOTES.md
             exit 0
           fi
           gh release create "$RELEASE_TAG" --verify-tag --draft --prerelease \
-            --title "Maltoria $RELEASE_TAG — Apple Silicon" \
+            --title "Maltoria $RELEASE_TAG — macOS Universal2" \
             --notes-file RELEASE-NOTES.md ./*.zip ./*-sources.tar.gz SHA256SUMS build-info.json RELEASE-NOTES.md
           gh release edit "$RELEASE_TAG" --draft=false --prerelease

@@ -23,7 +23,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 TARGETS = {
-    'whisky-macos-gpui-arm64': ('Darwin', 'arm64', 'GPUI · ad-hoc ZIP · 预发布', ('swift', 'cargo', 'iconutil', 'codesign', 'ditto')),
+    'whisky-macos-gpui-arm64': ('Darwin', 'arm64', 'GPUI · Universal2 (arm64+x86_64) · ad-hoc ZIP · 预发布', ('swift', 'cargo', 'iconutil', 'codesign', 'ditto', 'lipo')),
     'whisky-linux-amd64': ('Linux', 'x86_64', 'GPUI · glibc 2.34 · tar.gz', ('swift', 'cargo', 'clang', 'patchelf', 'pkg-config')),
     'whisky-linux-arm64': ('Linux', 'arm64', 'GPUI · glibc 2.34 · tar.gz', ('swift', 'cargo', 'clang', 'patchelf', 'pkg-config')),
     'wine-macos-arm64': ('Darwin', 'arm64', 'Apple Silicon 主机 · x86_64 Wine/Rosetta · Libraries', ('cmake', 'pkg-config', 'xcrun')),

@@ -2111,6 +2111,7 @@ loading_entries = "正在载入条目…"
 "truncated_frame" = "数据帧不完整"
 "unknown_engine" = "未知的 Wine 引擎"
 "unknown_entry" = "未知的条目"
+"unsupported_architecture" = "当前 CPU 架构不支持此功能"
 "unverified" = "启用前需要用户明确确认"
 "wineserver_unknown" = "无法确认此容器的 wineserver 状态"
 

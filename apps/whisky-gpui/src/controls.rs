@@ -753,21 +753,20 @@ pub(crate) fn nav_row(
         .h(px(36.))
         .px(px(theme::SPACE_2XL))
         .gap(px(theme::SPACE_LG))
-        .rounded_full()
+        .rounded(px(theme::RADIUS_MD))
         .bg(if selected {
-            rgba(theme::accent_subtle_bg())
+            rgba(theme::hover())
         } else {
             rgba(0x00000000)
         })
         .border_1()
         .border_color(if selected {
-            rgba(theme::accent_subtle_border())
+            rgba(theme::card_border())
         } else {
             rgba(0x00000000)
         })
         .cursor_pointer()
-        .when(selected, |d| d.interactive_accent())
-        .when(!selected, |d| d.interactive())
+        .interactive()
         .child(icon(symbol, theme::ICON_LG).text_color(rgb(icon_color)))
         .child(
             div()

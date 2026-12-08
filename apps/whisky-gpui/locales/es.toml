@@ -2111,6 +2111,7 @@ loading_entries = "Cargando entradas…"
 "truncated_frame" = "Trama truncada"
 "unknown_engine" = "Motor de Wine desconocido"
 "unknown_entry" = "Entrada desconocida"
+"unsupported_architecture" = "Arquitectura de CPU no compatible"
 "unverified" = "Se requiere confirmación explícita del usuario"
 "wineserver_unknown" = "No se pudo confirmar el estado de wineserver"
 

@@ -1503,3 +1503,158 @@ mod tests {
         assert_eq!(collect_series_counts(&games), vec![("Chronicles".into(), 2)]);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Perf ablation suite (branch test/perf-ablation-suite).
+// Times the uncached compute paths that state.rs memoises behind
+// `cached_*` (tag/studio counts, studio clusters, sort, statistics
+// journal/ranking): the delta between these numbers at library scale and
+// an Arc-clone cache hit is the memoisation win, and the scaling exponent
+// tells whether any path still needs its own cache. See
+// docs/perf-ablation.md.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod perf_ablation {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
+
+    fn report(case: &str, micros: u128, detail: String) {
+        println!("PERF|{case}|{micros}|{detail}");
+    }
+
+    fn median(samples: &mut [Duration]) -> Duration {
+        samples.sort_unstable();
+        samples[samples.len() / 2]
+    }
+
+    fn time_median(reps: usize, mut f: impl FnMut() -> usize) -> Duration {
+        f();
+        let mut samples = Vec::with_capacity(reps);
+        for _ in 0..reps {
+            let t0 = Instant::now();
+            std::hint::black_box(f());
+            samples.push(t0.elapsed());
+        }
+        median(&mut samples)
+    }
+
+    fn perf_game(i: usize) -> Game {
+        let bottle = 1 + (i % 2);
+        let mut daily_play_time: BTreeMap<String, f64> = BTreeMap::new();
+        let base = chrono::NaiveDate::from_ymd_opt(2023, 1, 1).unwrap();
+        for j in 0..24usize {
+            let day = base + chrono::Duration::days(((i * 7 + j * 13) % 900) as i64);
+            daily_play_time.insert(day.to_string(), (10 + (i + j) % 180) as f64 * 60.);
+        }
+        Game {
+            metadata: None,
+            character_images: BTreeMap::new(),
+            id: format!("perf:{i}"),
+            identity: format!("perf:{i}"),
+            art: Some(std::path::PathBuf::from(format!("/covers/c{i}.jpg"))),
+            title: format!("Game {i:05}"),
+            original_title: None,
+            studio: Some(format!("Studio {}", i % 40)),
+            description: None,
+            alternate_titles: Vec::new(),
+            series: None,
+            sort_title: None,
+            notes: None,
+            characters: Vec::new(),
+            metadata_sources: BTreeMap::new(),
+            release: Some(format!("{}-01-15", 2000 + (i % 25))),
+            landscape: i % 3 == 0,
+            bottle,
+            hidden: i % 17 == 0,
+            rating: Some(((i % 5) + 1) as u8),
+            play_status: None,
+            bangumi_subject_id: None,
+            bangumi_sync: None,
+            play_time: Some(3600 * (i % 50 + 1) as u64),
+            daily_play_time,
+            last_played: Some(1_700_000_000 + (i as u64 % 100_000)),
+            executable: None,
+            folder_path: None,
+            game_directory: None,
+            is_folder: false,
+            needs_executable: false,
+            container: format!("/bottles/bottle-{bottle}"),
+            last_session_ended_at: None,
+            is_launcher: false,
+            tags: (0..(i % 5)).map(|k| format!("tag{}", (i + k) % 60)).collect(),
+            multi_executable: false,
+            launch_executables: Vec::new(),
+            last_executable: None,
+        }
+    }
+
+    fn perf_games(n: usize) -> Vec<Game> {
+        (0..n).map(perf_game).collect()
+    }
+
+    #[test]
+    #[ignore = "perf ablation: library aggregation and statistics scaling"]
+    fn perf_library_aggregations() {
+        let bottles = [
+            BottleVm {
+                path: "/bottles/bottle-1".into(),
+                name: "bottle-1".into(),
+                available: true,
+            },
+            BottleVm {
+                path: "/bottles/bottle-2".into(),
+                name: "bottle-2".into(),
+                available: true,
+            },
+        ];
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        for &n in &[100usize, 500, 2000, 10000] {
+            let games = perf_games(n);
+            let reps = if n <= 500 { 11 } else { 5 };
+            let d = time_median(reps, || collect_tag_counts_and_untagged(&games, false).0.len());
+            report(
+                &format!("agg_tag_counts_n{n}"),
+                d.as_micros(),
+                format!("ns_per_item={:.0}", d.as_nanos() as f64 / n as f64),
+            );
+            let d = time_median(reps, || {
+                collect_studio_counts_and_unknown(&games, 1, false).0.len()
+            });
+            report(
+                &format!("agg_studio_counts_n{n}"),
+                d.as_micros(),
+                format!("ns_per_item={:.0}", d.as_nanos() as f64 / n as f64),
+            );
+            let indices: Vec<usize> = (0..n).collect();
+            let d = time_median(reps, || group_indices_by_studio(&games, &indices).len());
+            report(
+                &format!("agg_studio_clusters_n{n}"),
+                d.as_micros(),
+                format!("ns_per_item={:.0}", d.as_nanos() as f64 / n as f64),
+            );
+            for (label, sort) in [("name", Sort::Name), ("recent", Sort::Recent)] {
+                let d = time_median(reps, || {
+                    let mut idx = indices.clone();
+                    sort_indices(&games, &mut idx, sort, &bottles, true);
+                    idx.first().copied().unwrap_or(0)
+                });
+                report(
+                    &format!("agg_sort_{label}_n{n}"),
+                    d.as_micros(),
+                    format!("ns_per_item={:.0}", d.as_nanos() as f64 / n as f64),
+                );
+            }
+            let d = time_median(reps, || {
+                crate::views::statistics::CachedStatistics::build(&games, today)
+                    .top_games
+                    .len()
+            });
+            report(
+                &format!("agg_cached_statistics_build_n{n}"),
+                d.as_micros(),
+                format!("ns_per_item={:.0}", d.as_nanos() as f64 / n as f64),
+            );
+        }
+    }
+}

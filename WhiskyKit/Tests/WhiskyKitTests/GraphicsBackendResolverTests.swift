@@ -80,4 +80,18 @@ final class GraphicsBackendResolverTests: XCTestCase {
             )
         }
     }
+
+    func testIntelMacAlwaysResolvesDXVK() {
+        let runtime = WhiskyWineVersion(version: SemanticVersion(3, 1, 1), dxmtVersion: "0.80")
+
+        XCTAssertEqual(
+            GraphicsBackendResolver.resolve(
+                runtimeInfo: runtime,
+                d3dMetalInstalled: true,
+                dxmtRuntimeNative: true,
+                isAppleSilicon: false
+            ),
+            .dxvk
+        )
+    }
 }

@@ -50,7 +50,7 @@ enum AppUpdateFormat: String, Sendable {
 
     func assetName(version: AppUpdateVersion) -> String {
         switch self {
-        case .macOS: "Maltoria-\(version)-arm64.zip"
+        case .macOS: "Maltoria-\(version)-universal.zip"
         case .appImage: "Maltoria-\(version)-x86_64.AppImage"
         case .deb: "whisky_\(version)_amd64.deb"
         case .rpm: "whisky-\(version)-1.x86_64.rpm"
@@ -58,7 +58,7 @@ enum AppUpdateFormat: String, Sendable {
     }
 
     var sumsName: String {
-        self == .macOS ? "SHA256SUMS-macos-arm64" : "SHA256SUMS-linux-amd64"
+        self == .macOS ? "SHA256SUMS-macos-universal" : "SHA256SUMS-linux-amd64"
     }
 }
 

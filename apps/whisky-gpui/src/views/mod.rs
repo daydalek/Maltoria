@@ -387,77 +387,104 @@ impl WhiskyApp {
         index: usize,
         cx: &Context<Self>,
     ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
-        let game = self.game(index);
-        let hidden = game.is_some_and(|game| game.hidden);
-        let is_folder = game.is_some_and(|game| game.is_folder);
-        let multi_exe = game.is_some_and(|game| game.multi_executable);
-        let has_path = game.is_some_and(|game| game.executable.is_some());
-        let entry_tags: Vec<String> = game.map(|g| g.tags.clone()).unwrap_or_default();
-        let library_tags: Vec<String> =
-            crate::library_view::collect_tag_counts(self.games(), true)
-                .into_iter()
-                .map(|(tag, _)| tag)
-                .collect();
+        // Build lazily on right-click instead of scanning tags and allocating MenuEntry
+        // vectors for every visible card on every render frame.
         let view = cx.entity().downgrade();
-        let strings = crate::i18n::s();
-        let l = &strings.library;
-        let mut items = vec![
-            self.menu_item(strings.common.run, Command::Runtime(index), cx),
-            MenuEntry::separator(cx.entity().downgrade()),
-            self.menu_item(
-                if hidden { l.unhide_game } else { l.hide_game },
-                Command::Hide(index),
-                cx,
-            ),
-            self.menu_item(l.game_details, Command::Details(index), cx),
-        ];
-        if let Some(studio) = game.and_then(|game| game.studio_name()) {
-            items.push(self.menu_item(
-                crate::i18n::s().library.filter_same_studio(&studio),
-                Command::FilterStudio(index),
-                cx,
-            ));
-        }
-        items.extend([
-            self.menu_item(l.game_info_cover_ellipsis, Command::GameInfo(index), cx),
-            self.menu_item(
-                l.run_settings_ellipsis,
-                Command::Sheet(PreviewSheet::RunSettings(index)),
-                cx,
-            ),
-        ]);
-        items.push(self.menu_item(l.game_translation_ellipsis, Command::Translation(index), cx));
-        if has_path {
-            items.push(self.menu_item(crate::platform::reveal_label(), Command::Reveal(index), cx));
-        }
-        if game.is_some_and(|game| game.game_directory().is_some()) {
-            items.push(self.menu_item(l.open_game_dir, Command::OpenGameDirectory(index), cx));
-        }
-        items.extend([
-            MenuEntry::separator(cx.entity().downgrade()),
-            self.menu_item(l.configure_bottle, Command::Configure(index), cx),
-        ]);
-        if has_path && self.service_available("entry.move")
-            && !game.is_some_and(|game| game.id.starts_with("steam:")) {
-            items.push(self.menu_item(l.move_to_bottle_ellipsis, Command::Move(index), cx));
-        }
-        // Only a folder entry or a multi-exe work picks launch executables from
-        // its directory; a single pinned or Steam entry runs its fixed target.
-        if is_folder || multi_exe {
-            items.push(MenuEntry::separator(cx.entity().downgrade()));
-            items.push(self.menu_item(
-                if multi_exe {
-                    l.manage_launch_entries_ellipsis
-                } else {
-                    l.select_launch_exe_ellipsis
-                },
-                Command::Executable(index),
-                cx,
-            ));
-        }
-        let tags_label = l.tab_tags;
-        let edit_tags_label = l.edit_new_tag_ellipsis;
         move |mut menu, window, cx| {
+            let Some(app) = view.upgrade() else {
+                return menu;
+            };
+            let (items, library_tags, entry_tags) = {
+                let this = app.read(cx);
+                let game = this.game(index);
+                let hidden = game.is_some_and(|game| game.hidden);
+                let is_folder = game.is_some_and(|game| game.is_folder);
+                let multi_exe = game.is_some_and(|game| game.multi_executable);
+                let has_path = game.is_some_and(|game| game.executable.is_some());
+                let entry_tags: Vec<String> =
+                    game.map(|g| g.tags.clone()).unwrap_or_default();
+                let library_tags: Vec<String> = this
+                    .cached_tag_counts(true)
+                    .0
+                    .iter()
+                    .map(|(tag, _)| tag.clone())
+                    .collect();
+                let strings = crate::i18n::s();
+                let l = &strings.library;
+                let item = |label: SharedString, command: Command| MenuEntry {
+                    label,
+                    command: Some(command),
+                    checked: false,
+                    view: view.clone(),
+                };
+                let mut items = vec![
+                    item(strings.common.run.into(), Command::Runtime(index)),
+                    MenuEntry::separator(view.clone()),
+                    item(
+                        (if hidden { l.unhide_game } else { l.hide_game }).into(),
+                        Command::Hide(index),
+                    ),
+                    item(l.game_details.into(), Command::Details(index)),
+                ];
+                if let Some(studio) = game.and_then(|game| game.studio_name()) {
+                    items.push(item(
+                        crate::i18n::s().library.filter_same_studio(&studio).into(),
+                        Command::FilterStudio(index),
+                    ));
+                }
+                items.extend([
+                    item(l.game_info_cover_ellipsis.into(), Command::GameInfo(index)),
+                    item(
+                        l.run_settings_ellipsis.into(),
+                        Command::Sheet(PreviewSheet::RunSettings(index)),
+                    ),
+                    item(
+                        l.game_translation_ellipsis.into(),
+                        Command::Translation(index),
+                    ),
+                ]);
+                if has_path {
+                    items.push(item(
+                        crate::platform::reveal_label().into(),
+                        Command::Reveal(index),
+                    ));
+                }
+                if game.is_some_and(|game| game.game_directory().is_some()) {
+                    items.push(item(
+                        l.open_game_dir.into(),
+                        Command::OpenGameDirectory(index),
+                    ));
+                }
+                items.extend([
+                    MenuEntry::separator(view.clone()),
+                    item(l.configure_bottle.into(), Command::Configure(index)),
+                ]);
+                if has_path
+                    && this.service_available("entry.move")
+                    && !game.is_some_and(|game| game.id.starts_with("steam:"))
+                {
+                    items.push(item(
+                        l.move_to_bottle_ellipsis.into(),
+                        Command::Move(index),
+                    ));
+                }
+                if is_folder || multi_exe {
+                    items.push(MenuEntry::separator(view.clone()));
+                    items.push(item(
+                        (if multi_exe {
+                            l.manage_launch_entries_ellipsis
+                        } else {
+                            l.select_launch_exe_ellipsis
+                        })
+                        .into(),
+                        Command::Executable(index),
+                    ));
+                }
+                (items, library_tags, entry_tags)
+            };
+            let l = &crate::i18n::s().library;
+            let tags_label = l.tab_tags;
+            let edit_tags_label = l.edit_new_tag_ellipsis;
             let mut inserted_tags = false;
             for (idx, item) in items.iter().enumerate() {
                 menu = menu.item(item.build());

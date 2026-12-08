@@ -36,13 +36,21 @@ extension MacOSApplicationServices {
             return self.setupStatus()
         case "setup.gptk.status":
             return await Task.detached(priority: .utility) {
-                // Status reads stand in for the old settings page's task:
-                // a runtime install clears Libraries and takes a deployed
-                // payload with it, so the store redeploys here.
-                GPTKImporter.deployStoredPayloadIfCapable()
+                if HostArchitecture.isAppleSilicon {
+                    // Status reads stand in for the old settings page's task:
+                    // a runtime install clears Libraries and takes a deployed
+                    // payload with it, so the store redeploys here.
+                    GPTKImporter.deployStoredPayloadIfCapable()
+                }
                 return Self.gptkStatus()
             }.value
         case "setup.gptk.import":
+            guard HostArchitecture.isAppleSilicon else {
+                throw BridgeFailure(
+                    "unsupported_architecture",
+                    "Game Porting Toolkit (D3DMetal) requires Apple Silicon"
+                )
+            }
             let url = try params.path("path")
             return try await Task.detached(priority: .userInitiated) {
                 var mountsToDetach: [URL] = []
@@ -84,6 +92,12 @@ extension MacOSApplicationServices {
                 ])
             }
         case "setup.installRosetta":
+            guard HostArchitecture.isAppleSilicon else {
+                throw BridgeFailure(
+                    "unsupported_architecture",
+                    "Rosetta 2 is only needed on Apple Silicon Macs"
+                )
+            }
             return try jobs.start(name: "setup.installRosetta") { progress in
                 progress(.object(["stage": .string("rosetta")]))
                 let installed = try await Rosetta2.installRosetta()
@@ -263,7 +277,7 @@ extension MacOSApplicationServices {
 
     private nonisolated static func gptkStatus() -> JSONValue {
         let record = GPTKImporter.storedRecord()
-        let capable = GPTKImporter.isRuntimeGPTKCapable()
+        let capable = HostArchitecture.isAppleSilicon && GPTKImporter.isRuntimeGPTKCapable()
         let deployed = GPTKImporter.isDeployed()
         var unverified = false
         var failureReason: String?

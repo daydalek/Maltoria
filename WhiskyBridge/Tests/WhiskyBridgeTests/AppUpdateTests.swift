@@ -30,7 +30,7 @@ struct AppUpdateTests {
         _ tag: String, version: String, draft: Bool = false, missing: String? = nil, duplicate: String? = nil
     ) throws -> [String: Any] {
         let version = try #require(AppUpdateVersion(version))
-        var names = Set(["SHA256SUMS-macos-arm64", "SHA256SUMS-linux-amd64"])
+        var names = Set(["SHA256SUMS-macos-universal", "SHA256SUMS-linux-amd64"])
         let formats: [AppUpdateFormat] = [.macOS, .appImage, .deb, .rpm]
         names.formUnion(formats.map { $0.assetName(version: version) })
         if let missing { names.remove(missing) }
@@ -49,7 +49,7 @@ struct AppUpdateTests {
         let data = try JSONSerialization.data(withJSONObject: [
             release("v0.9.2", version: "0.9.2"),
             release("v0.10.0", version: "0.10.0"),
-            release("v0.11.0", version: "0.11.0", missing: "SHA256SUMS-macos-arm64"),
+            release("v0.11.0", version: "0.11.0", missing: "SHA256SUMS-macos-universal"),
             release("v0.12.0", version: "0.12.0", draft: true),
             release("v0.13.0", version: "0.13.0", duplicate: "SHA256SUMS-linux-amd64"),
             release("linux-v1.0.0", version: "1.0.0")

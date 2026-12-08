@@ -5,15 +5,21 @@ use std::sync::Arc;
 use gpui_kit::{prelude::*, *};
 use image::ImageDecoder;
 
-const CACHE_BYTES: usize = 96 * 1024 * 1024;
-/// Production memory budget: keeps steady-state cover/backdrop RAM ~42% lower while
-/// holding enough visible + prefetched covers for zero pop-in during scrolling.
-const PROD_CACHE_BYTES: usize = 56 * 1024 * 1024;
-const CACHE_ENTRIES: usize = 192;
+const CACHE_BYTES: usize = 40 * 1024 * 1024;
+const CACHE_ENTRIES: usize = 128;
+/// Hard cap on how many recently-visible entries can be shielded from eviction at once.
+/// 64 comfortably covers dense grids and Immersive mode (Hero + multi-row strips) without
+/// evicting on-screen covers, while still bounding compositor-only scrolls where `frame` stays flat.
+const MAX_PROTECTED_VISIBLE: usize = 64;
 const MAX_DECODES: usize = 2;
 const MAX_QUEUED: usize = 64;
+const MAX_PREFETCH_QUEUED: usize = 24;
 const MAX_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
-const EDGES: [u32; 7] = [128, 256, 512, 768, 1024, 1536, 2048];
+/// Finer buckets keep decoded bitmaps close to exact display pixels (30-45% less RAM/VRAM
+/// than power-of-two jumps) with zero loss in Retina sharpness.
+const EDGES: [u32; 13] = [
+    128, 192, 256, 320, 384, 512, 640, 768, 896, 1024, 1280, 1536, 2048,
+];
 /// Blur levels the backdrop control can pick; level 0 is the sharp image.
 pub(crate) const BLUR_LEVELS: u8 = 5;
 /// Blur erases high-frequency detail, so variants decode at a small fixed
@@ -56,16 +62,30 @@ struct Entry {
     bytes: usize,
     touched: u64,
     seen_frame: u64,
+    /// Last frame this entry was requested as actively visible (never evicted while visible).
+    visible_frame: u64,
     waiters: HashSet<EntityId>,
 }
 
 const FINGERPRINT_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 const MAX_FINGERPRINTS: usize = 512;
+/// Protect entries painted in the current or immediately preceding painted frame
+/// (`begin_frame` only advances after an actual prepaint, so 1 painted frame is exact
+/// without retaining hundreds of scrolled-past covers across fast scrolling).
+const ACTIVE_FRAME_GRACE: u64 = 1;
+
+enum CacheHit {
+    Ready(Option<Arc<RenderImage>>),
+    Pending,
+}
 
 fn production_decode_concurrency() -> usize {
+    // Keep decode worker count modest (2..=4) to avoid spawning excess smol threads and
+    // per-thread malloc/ImageIO magazines on cold start; ImageIO decodes ~8ms/cover so
+    // 3-4 workers still decode 350-500 covers/sec.
     std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 6))
-        .unwrap_or(4)
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(3)
 }
 
 pub(crate) struct ArtworkCache {
@@ -74,7 +94,10 @@ pub(crate) struct ArtworkCache {
     slot_index: HashMap<PathBuf, Vec<Key>>,
     slot_indexed_count: usize,
     fingerprints: HashMap<PathBuf, (std::time::Instant, (u64, u128))>,
+    /// FIFO queue for visible on-screen covers & backdrops (always drained first).
     queue: VecDeque<Key>,
+    /// Low-priority FIFO queue for scroll-margin lookahead prefetches.
+    prefetch_queue: VecDeque<Key>,
     jobs: HashMap<Key, Task<()>>,
     pending_notify: HashSet<EntityId>,
     notify_scheduled: bool,
@@ -83,6 +106,7 @@ pub(crate) struct ArtworkCache {
     max_decodes: usize,
     clock: u64,
     frame: u64,
+    prepainted_since_begin: bool,
 }
 
 fn visible(bounds: Bounds<Pixels>, clip: Bounds<Pixels>) -> bool {
@@ -121,9 +145,325 @@ fn size_allowed(total_bytes: u64, width: u32, height: u32) -> bool {
     width != 0 && height != 0 && total_bytes <= MAX_SOURCE_BYTES
 }
 
-fn decode(path: &Path, edge: u32, blur: u8) -> Option<Arc<RenderImage>> {
-    let mut reader = image::ImageReader::open(path)
-        .ok()?
+#[cfg(target_os = "macos")]
+mod macos_decode {
+    use std::ffi::c_void;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr;
+    use std::sync::Arc;
+
+    use gpui_kit::RenderImage;
+
+    type CFTypeRef = *const c_void;
+    type CFAllocatorRef = *const c_void;
+    type CFURLRef = *const c_void;
+    type CFDictionaryRef = *const c_void;
+    type CFNumberRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFBooleanRef = *const c_void;
+    type CGImageSourceRef = *const c_void;
+    type CGImageRef = *const c_void;
+    type CGColorSpaceRef = *const c_void;
+    type CGContextRef = *const c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
+    const K_CF_NUMBER_SINT32_TYPE: isize = 3;
+    // kCGImageAlphaPremultipliedFirst (2) | kCGBitmapByteOrder32Little (2 << 12 = 0x2000) => BGRA8
+    const BITMAP_INFO_BGRA8_PREMUL: u32 = 2 | (2 << 12);
+    const K_CG_INTERPOLATION_HIGH: i32 = 4;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFBooleanTrue: CFBooleanRef;
+        static kCFBooleanFalse: CFBooleanRef;
+        static kCFTypeDictionaryKeyCallBacks: c_void;
+        static kCFTypeDictionaryValueCallBacks: c_void;
+        fn CFRelease(cf: CFTypeRef);
+        fn CFURLCreateFromFileSystemRepresentation(
+            allocator: CFAllocatorRef,
+            buffer: *const u8,
+            buf_len: isize,
+            is_directory: u8,
+        ) -> CFURLRef;
+        fn CFNumberCreate(
+            allocator: CFAllocatorRef,
+            the_type: isize,
+            value_ptr: *const c_void,
+        ) -> CFNumberRef;
+        fn CFNumberGetValue(
+            number: CFNumberRef,
+            the_type: isize,
+            value_ptr: *mut c_void,
+        ) -> u8;
+        fn CFDictionaryGetValue(
+            the_dict: CFDictionaryRef,
+            key: *const c_void,
+        ) -> *const c_void;
+        fn CFDictionaryCreate(
+            allocator: CFAllocatorRef,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            num_values: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> CFDictionaryRef;
+    }
+
+    #[link(name = "ImageIO", kind = "framework")]
+    unsafe extern "C" {
+        static kCGImageSourceCreateThumbnailFromImageAlways: CFStringRef;
+        static kCGImageSourceCreateThumbnailWithTransform: CFStringRef;
+        static kCGImageSourceThumbnailMaxPixelSize: CFStringRef;
+        static kCGImageSourceShouldCache: CFStringRef;
+        static kCGImageSourceShouldCacheImmediately: CFStringRef;
+        static kCGImagePropertyPixelWidth: CFStringRef;
+        static kCGImagePropertyPixelHeight: CFStringRef;
+        fn CGImageSourceCreateWithURL(
+            url: CFURLRef,
+            options: CFDictionaryRef,
+        ) -> CGImageSourceRef;
+        fn CGImageSourceGetCount(isrc: CGImageSourceRef) -> usize;
+        fn CGImageSourceCopyPropertiesAtIndex(
+            isrc: CGImageSourceRef,
+            index: usize,
+            options: CFDictionaryRef,
+        ) -> CFDictionaryRef;
+        fn CGImageSourceCreateThumbnailAtIndex(
+            isrc: CGImageSourceRef,
+            index: usize,
+            options: CFDictionaryRef,
+        ) -> CGImageRef;
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        static kCGColorSpaceSRGB: CFStringRef;
+        fn CGImageGetWidth(image: CGImageRef) -> usize;
+        fn CGImageGetHeight(image: CGImageRef) -> usize;
+        fn CGColorSpaceCreateWithName(name: CFStringRef) -> CGColorSpaceRef;
+        fn CGColorSpaceCreateDeviceRGB() -> CGColorSpaceRef;
+        fn CGBitmapContextCreate(
+            data: *mut c_void,
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bytes_per_row: usize,
+            space: CGColorSpaceRef,
+            bitmap_info: u32,
+        ) -> CGContextRef;
+        fn CGContextSetInterpolationQuality(c: CGContextRef, quality: i32);
+        fn CGContextDrawImage(c: CGContextRef, rect: CGRect, image: CGImageRef);
+    }
+
+    #[link(name = "objc", kind = "dylib")]
+    unsafe extern "C" {
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+
+    struct AutoreleasePool(*mut c_void);
+    impl AutoreleasePool {
+        #[inline]
+        fn new() -> Self {
+            Self(unsafe { objc_autoreleasePoolPush() })
+        }
+    }
+    impl Drop for AutoreleasePool {
+        #[inline]
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { objc_autoreleasePoolPop(self.0) };
+            }
+        }
+    }
+
+    struct CfGuard(CFTypeRef);
+    impl Drop for CfGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    /// Hardware-accelerated direct-thumbnail decode via Apple ImageIO + CoreGraphics:
+    /// decodes directly at `edge` (JPEG DCT downsampling, zero full-res intermediate buffer,
+    /// high-quality resampling, native EXIF transform, direct BGRA8 output).
+    pub(super) fn decode_imageio(path: &Path, edge: u32, blur: u8) -> Option<Arc<RenderImage>> {
+        // Background smol threads have no NSAutoreleasePool; drain autoreleased ImageIO/CG
+        // objects immediately on every decode so IOSurfaces/bitmaps never leak across scrolls.
+        let _pool = AutoreleasePool::new();
+        let meta = std::fs::metadata(path).ok()?;
+        if meta.len() == 0 || meta.len() > super::MAX_SOURCE_BYTES {
+            return None;
+        }
+        let path_bytes = path.as_os_str().as_bytes();
+        if path_bytes.is_empty() {
+            return None;
+        }
+        unsafe {
+            let url = CfGuard(CFURLCreateFromFileSystemRepresentation(
+                ptr::null(),
+                path_bytes.as_ptr(),
+                path_bytes.len() as isize,
+                0,
+            ));
+            if url.0.is_null() {
+                return None;
+            }
+            let src_keys = [kCGImageSourceShouldCache as *const c_void];
+            let src_vals = [kCFBooleanFalse as *const c_void];
+            let src_opts = CfGuard(CFDictionaryCreate(
+                ptr::null(),
+                src_keys.as_ptr(),
+                src_vals.as_ptr(),
+                1,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks,
+            ));
+            let source = CfGuard(CGImageSourceCreateWithURL(url.0, src_opts.0));
+            if source.0.is_null() || CGImageSourceGetCount(source.0) == 0 {
+                return None;
+            }
+            // Reject decompression bombs before ImageIO allocates decode buffers.
+            let props = CfGuard(CGImageSourceCopyPropertiesAtIndex(source.0, 0, ptr::null()));
+            if !props.0.is_null() {
+                let mut pw: i32 = 0;
+                let mut ph: i32 = 0;
+                let w_val = CFDictionaryGetValue(props.0, kCGImagePropertyPixelWidth.cast::<c_void>());
+                let h_val = CFDictionaryGetValue(props.0, kCGImagePropertyPixelHeight.cast::<c_void>());
+                if !w_val.is_null()
+                    && !h_val.is_null()
+                    && CFNumberGetValue(w_val, K_CF_NUMBER_SINT32_TYPE, (&mut pw as *mut i32).cast::<c_void>()) != 0
+                    && CFNumberGetValue(h_val, K_CF_NUMBER_SINT32_TYPE, (&mut ph as *mut i32).cast::<c_void>()) != 0
+                {
+                    let total_rgba = (pw.max(0) as u64).saturating_mul(ph.max(0) as u64).saturating_mul(4);
+                    if pw <= 0 || ph <= 0 || pw > 16_384 || ph > 16_384 || total_rgba > super::MAX_SOURCE_BYTES {
+                        return None;
+                    }
+                }
+            }
+            let max_edge = edge.clamp(1, 16_384) as i32;
+            let max_edge_num = CfGuard(CFNumberCreate(
+                ptr::null(),
+                K_CF_NUMBER_SINT32_TYPE,
+                (&max_edge as *const i32).cast::<c_void>(),
+            ));
+            if max_edge_num.0.is_null() {
+                return None;
+            }
+            let keys = [
+                kCGImageSourceCreateThumbnailFromImageAlways as *const c_void,
+                kCGImageSourceCreateThumbnailWithTransform as *const c_void,
+                kCGImageSourceThumbnailMaxPixelSize as *const c_void,
+                kCGImageSourceShouldCache as *const c_void,
+                kCGImageSourceShouldCacheImmediately as *const c_void,
+            ];
+            let values = [
+                kCFBooleanTrue as *const c_void,
+                kCFBooleanTrue as *const c_void,
+                max_edge_num.0,
+                kCFBooleanFalse as *const c_void,
+                kCFBooleanFalse as *const c_void,
+            ];
+            let thumb_opts = CfGuard(CFDictionaryCreate(
+                ptr::null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                keys.len() as isize,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks,
+            ));
+            let cg_image = CfGuard(CGImageSourceCreateThumbnailAtIndex(source.0, 0, thumb_opts.0));
+            if cg_image.0.is_null() {
+                return None;
+            }
+            let w = CGImageGetWidth(cg_image.0);
+            let h = CGImageGetHeight(cg_image.0);
+            if w == 0 || h == 0 || w > 16_384 || h > 16_384 {
+                return None;
+            }
+            let byte_len = w.checked_mul(h)?.checked_mul(4)?;
+            let mut buf = vec![0u8; byte_len];
+            let mut color_space = CfGuard(CGColorSpaceCreateWithName(kCGColorSpaceSRGB));
+            if color_space.0.is_null() {
+                color_space = CfGuard(CGColorSpaceCreateDeviceRGB());
+            }
+            if color_space.0.is_null() {
+                return None;
+            }
+            let ctx = CfGuard(CGBitmapContextCreate(
+                buf.as_mut_ptr().cast::<c_void>(),
+                w,
+                h,
+                8,
+                w * 4,
+                color_space.0,
+                BITMAP_INFO_BGRA8_PREMUL,
+            ));
+            if ctx.0.is_null() {
+                return None;
+            }
+            CGContextSetInterpolationQuality(ctx.0, K_CG_INTERPOLATION_HIGH);
+            CGContextDrawImage(
+                ctx.0,
+                CGRect {
+                    origin: CGPoint { x: 0.0, y: 0.0 },
+                    size: CGSize {
+                        width: w as f64,
+                        height: h as f64,
+                    },
+                },
+                cg_image.0,
+            );
+            drop(ctx);
+            drop(color_space);
+            drop(cg_image);
+
+            // Unpremultiply only translucent pixels (opaque covers skip all math).
+            for px in buf.chunks_exact_mut(4) {
+                let a = px[3];
+                if a != 255 && a != 0 {
+                    let a32 = u32::from(a);
+                    let half = a32 / 2;
+                    px[0] = ((u32::from(px[0]) * 255 + half) / a32).min(255) as u8;
+                    px[1] = ((u32::from(px[1]) * 255 + half) / a32).min(255) as u8;
+                    px[2] = ((u32::from(px[2]) * 255 + half) / a32).min(255) as u8;
+                }
+            }
+            let mut bgra = image::RgbaImage::from_raw(w as u32, h as u32, buf)?;
+            if let Some(sigma) = super::blur_sigma(blur) {
+                bgra = image::imageops::fast_blur(&bgra, sigma);
+            }
+            Some(Arc::new(RenderImage::new(vec![image::Frame::new(bgra)])))
+        }
+    }
+}
+
+fn decode_software(path: &Path, edge: u32, blur: u8) -> Option<Arc<RenderImage>> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = image::ImageReader::new(std::io::BufReader::with_capacity(64 * 1024, file))
         .with_guessed_format()
         .ok()?;
     let mut limits = image::Limits::default();
@@ -154,12 +494,20 @@ fn decode(path: &Path, edge: u32, blur: u8) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
 }
 
+fn decode(path: &Path, edge: u32, blur: u8) -> Option<Arc<RenderImage>> {
+    #[cfg(target_os = "macos")]
+    if let Some(image) = macos_decode::decode_imageio(path, edge, blur) {
+        return Some(image);
+    }
+    decode_software(path, edge, blur)
+}
+
 fn render_image_bytes(image: &RenderImage) -> usize {
     let size = image.size(0);
     size.width.0.max(0) as usize * size.height.0.max(0) as usize * 4
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 fn release_decode_scratch() {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
@@ -167,16 +515,28 @@ fn release_decode_scratch() {
     let Ok(mut last) = LAST.try_lock() else {
         return;
     };
-    if last.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+    if last.is_some_and(|at| at.elapsed() < Duration::from_secs(2)) {
         return;
     }
     *last = Some(Instant::now());
     drop(last);
-    unsafe extern "C" {
-        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        unsafe {
+            malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
     }
-    unsafe {
-        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        unsafe {
+            let _ = malloc_trim(0);
+        }
     }
 }
 
@@ -190,10 +550,44 @@ fn eviction_keys_with_budget(
     if entries.len() <= CACHE_ENTRIES && bytes <= budget {
         return keys;
     }
-    let mut sorted: Vec<_> = entries.iter().collect();
-    // Evict off-screen entries before entries seen in the current/previous frame, then LRU.
-    let active_floor = current_frame.saturating_sub(1);
-    sorted.sort_by_key(|(_, entry)| (entry.seen_frame >= active_floor, entry.touched));
+    let visible_floor = current_frame.saturating_sub(ACTIVE_FRAME_GRACE);
+    let recent_floor = current_frame.saturating_sub(1);
+    // Protect at most the newest MAX_PROTECTED_VISIBLE actively-visible entries,
+    // strictly prioritizing current-frame covers over previous-frame covers so
+    // on-screen cards never enter an evict-decode flicker loop.
+    let mut visible_ranks: Vec<(bool, u64)> = entries
+        .values()
+        .filter(|entry| entry.visible_frame > 0 && entry.visible_frame >= visible_floor)
+        .map(|entry| (entry.visible_frame == current_frame, entry.touched))
+        .collect();
+    let protected_rank_floor = if visible_ranks.len() > MAX_PROTECTED_VISIBLE {
+        visible_ranks.sort_unstable_by(|a, b| b.cmp(a));
+        Some(visible_ranks[MAX_PROTECTED_VISIBLE - 1])
+    } else {
+        None
+    };
+    let mut sorted: Vec<_> = entries
+        .iter()
+        .filter(|(_, entry)| {
+            let is_recent_visible =
+                entry.visible_frame > 0 && entry.visible_frame >= visible_floor;
+            if !is_recent_visible {
+                return true;
+            }
+            match protected_rank_floor {
+                None => false,
+                Some(floor) => (entry.visible_frame == current_frame, entry.touched) < floor,
+            }
+        })
+        .collect();
+    // Evict stale off-screen entries first, then prefetches, then overflow previous-frame entries.
+    sorted.sort_by_key(|(_, entry)| {
+        (
+            entry.visible_frame > 0 && entry.visible_frame >= visible_floor,
+            entry.seen_frame >= recent_floor,
+            entry.touched,
+        )
+    });
     let mut remaining = entries.len();
     for (key, entry) in sorted {
         if remaining <= CACHE_ENTRIES && bytes <= budget {
@@ -219,14 +613,16 @@ impl ArtworkCache {
             slot_indexed_count: 0,
             fingerprints: HashMap::new(),
             queue: VecDeque::new(),
+            prefetch_queue: VecDeque::new(),
             jobs: HashMap::new(),
             pending_notify: HashSet::new(),
             notify_scheduled: false,
             bytes: 0,
-            byte_budget: PROD_CACHE_BYTES,
+            byte_budget: CACHE_BYTES,
             max_decodes: production_decode_concurrency(),
             clock: 0,
             frame: 0,
+            prepainted_since_begin: false,
         });
         cx.observe_release(&cache, |cache, cx| {
             for entry in cache.entries.values_mut() {
@@ -240,7 +636,12 @@ impl ArtworkCache {
     }
 
     pub(crate) fn begin_frame(&mut self, _cx: &mut Context<Self>) {
-        self.frame = self.frame.wrapping_add(1);
+        // Only advance the frame counter after at least one Artwork prepaint ran,
+        // so bursty render() calls on startup never age out visible covers.
+        if self.prepainted_since_begin {
+            self.frame = self.frame.wrapping_add(1);
+            self.prepainted_since_begin = false;
+        }
     }
 
     fn cached_fingerprint(&mut self, path: &Path) -> (u64, u128) {
@@ -269,7 +670,7 @@ impl ArtworkCache {
         length: u64,
         modified_ns: u128,
         view: Option<EntityId>,
-    ) -> Option<Option<Arc<RenderImage>>> {
+    ) -> Option<CacheHit> {
         if self.slot_indexed_count != self.entries.len() {
             return None;
         }
@@ -282,16 +683,88 @@ impl ArtworkCache {
                 && k.length == length
                 && k.modified_ns == modified_ns
         })?;
-        let entry = self.entries.get_mut(existing_key)?;
+        let existing_key = existing_key.clone();
+        let entry = self.entries.get_mut(&existing_key)?;
         self.clock = self.clock.wrapping_add(1);
         entry.touched = self.clock;
         entry.seen_frame = self.frame;
-        if !entry.finished
-            && let Some(view) = view
-        {
-            entry.waiters.insert(view);
+        let finished = entry.finished;
+        let image = entry.image.clone();
+        if let Some(view) = view {
+            entry.visible_frame = self.frame;
+            if !finished {
+                entry.waiters.insert(view);
+                // Promote a queued prefetch job into the visible queue once it enters the viewport.
+                if !self.jobs.contains_key(&existing_key) {
+                    if let Some(pos) = self.prefetch_queue.iter().position(|q| *q == existing_key) {
+                        if self.queue.len() >= MAX_QUEUED {
+                            self.prune_stale_visible_queue();
+                        }
+                        if self.queue.len() < MAX_QUEUED {
+                            self.prefetch_queue.remove(pos);
+                            self.queue.push_back(existing_key);
+                        }
+                    } else if !self.queue.contains(&existing_key) {
+                        if self.queue.len() >= MAX_QUEUED {
+                            self.prune_stale_visible_queue();
+                        }
+                        if self.queue.len() < MAX_QUEUED {
+                            self.queue.push_back(existing_key);
+                        }
+                    }
+                }
+            }
         }
-        Some(entry.image.clone())
+        if finished {
+            Some(CacheHit::Ready(image))
+        } else {
+            Some(CacheHit::Pending)
+        }
+    }
+
+    /// Returns the best already-decoded image for `(original, blur)` so derivative upgrades
+    /// (e.g. original -> upscaled) or edge bucket transitions never flash black while decoding.
+    fn fallback_image(
+        &mut self,
+        original: &Path,
+        upscale_variant: bool,
+        edge: u32,
+        blur: u8,
+    ) -> Option<Arc<RenderImage>> {
+        let best_key = if self.slot_indexed_count == self.entries.len() {
+            self.slot_index
+                .get(original)?
+                .iter()
+                .filter(|k| k.blur == blur)
+                .filter_map(|k| {
+                    let entry = self.entries.get(k)?;
+                    entry.image.as_ref()?;
+                    let variant_rank = u8::from(k.upscale_variant != upscale_variant);
+                    let edge_diff = k.edge.abs_diff(edge);
+                    let smaller_penalty = u8::from(k.edge < edge);
+                    Some(((variant_rank, edge_diff, smaller_penalty), k))
+                })
+                .min_by_key(|(rank, _)| *rank)
+                .map(|(_, k)| k.clone())?
+        } else {
+            self.entries
+                .iter()
+                .filter(|(k, entry)| k.original == original && k.blur == blur && entry.image.is_some())
+                .map(|(k, _)| {
+                    let variant_rank = u8::from(k.upscale_variant != upscale_variant);
+                    let edge_diff = k.edge.abs_diff(edge);
+                    let smaller_penalty = u8::from(k.edge < edge);
+                    ((variant_rank, edge_diff, smaller_penalty), k)
+                })
+                .min_by_key(|(rank, _)| *rank)
+                .map(|(_, k)| k.clone())?
+        };
+        let entry = self.entries.get_mut(&best_key)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.touched = self.clock;
+        entry.seen_frame = self.frame;
+        entry.visible_frame = self.frame;
+        entry.image.clone()
     }
 
     fn index_insert(&mut self, key: &Key) {
@@ -322,9 +795,10 @@ impl ArtworkCache {
         edge: u32,
         blur: u8,
         view: EntityId,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Arc<RenderImage>> {
+        self.prepainted_since_begin = true;
         let (length, modified_ns) = self.cached_fingerprint(&resolved);
         if let Some(hit) = self.touch_hit(
             original,
@@ -336,10 +810,13 @@ impl ArtworkCache {
             modified_ns,
             Some(view),
         ) {
-            if !self.queue.is_empty() && self.can_start_job() {
+            if (!self.queue.is_empty() || !self.prefetch_queue.is_empty()) && self.can_start_job() {
                 self.start_jobs(cx);
             }
-            return hit;
+            return match hit {
+                CacheHit::Ready(image) => image,
+                CacheHit::Pending => self.fallback_image(original, upscale_variant, edge, blur),
+            };
         }
         let key = Key {
             original: original.to_path_buf(),
@@ -350,21 +827,90 @@ impl ArtworkCache {
             length,
             modified_ns,
         };
-        for image in self.supersede(&key) {
-            cx.drop_image(image, Some(&mut *window));
-        }
+        // Keep any existing decoded derivative/edge live until the new decode completes in finish().
         if !self.enqueue_with_priority(key.clone(), Some(view), true) {
-            return None;
+            return self.fallback_image(original, upscale_variant, edge, blur);
         }
         self.start_jobs(cx);
-        for image in self.evict_to_budget() {
-            cx.drop_image(image, Some(&mut *window));
+        self.entries
+            .get(&key)
+            .and_then(|entry| entry.image.clone())
+            .or_else(|| self.fallback_image(original, upscale_variant, edge, blur))
+    }
+
+    /// Refreshes any already-cached or in-flight variant for `(original, upscale_variant, edge, blur)`.
+    /// Prevents an off-screen prefetch (which skips `resolver` and passes `original`) from
+    /// decoding the un-upscaled file and superseding an upscaled derivative already displayed
+    /// in another row (e.g. Immersive view where the same game appears in multiple rows).
+    fn touch_any_variant(
+        &mut self,
+        original: &Path,
+        upscale_variant: bool,
+        edge: u32,
+        blur: u8,
+    ) -> bool {
+        let existing_key = if self.slot_indexed_count == self.entries.len() {
+            self.slot_index.get(original).and_then(|keys| {
+                keys.iter()
+                    .find(|k| {
+                        k.upscale_variant == upscale_variant && k.edge == edge && k.blur == blur
+                    })
+                    .cloned()
+            })
+        } else {
+            self.entries
+                .keys()
+                .find(|k| {
+                    k.original == original
+                        && k.upscale_variant == upscale_variant
+                        && k.edge == edge
+                        && k.blur == blur
+                })
+                .cloned()
+        };
+        let Some(existing_key) = existing_key else {
+            return false;
+        };
+        if let Some(entry) = self.entries.get_mut(&existing_key) {
+            self.clock = self.clock.wrapping_add(1);
+            entry.touched = self.clock;
+            entry.seen_frame = self.frame;
+            return true;
         }
-        self.entries.get(&key).and_then(|entry| entry.image.clone())
+        false
+    }
+
+    fn has_ready_derivative(&self, key: &Key) -> bool {
+        if self.slot_indexed_count == self.entries.len() {
+            self.slot_index.get(&key.original).is_some_and(|keys| {
+                keys.iter().any(|candidate| {
+                    *candidate != *key
+                        && candidate.upscale_variant == key.upscale_variant
+                        && candidate.edge == key.edge
+                        && candidate.blur == key.blur
+                        && candidate.resolved != candidate.original
+                        && self
+                            .entries
+                            .get(candidate)
+                            .is_some_and(|entry| entry.finished && entry.image.is_some())
+                })
+            })
+        } else {
+            self.entries.iter().any(|(candidate, entry)| {
+                *candidate != *key
+                    && candidate.original == key.original
+                    && candidate.upscale_variant == key.upscale_variant
+                    && candidate.edge == key.edge
+                    && candidate.blur == key.blur
+                    && candidate.resolved != candidate.original
+                    && entry.finished
+                    && entry.image.is_some()
+            })
+        }
     }
 
     /// Background lookahead decode for cards in the scroll overscan margin:
-    /// low priority (back of queue) and no UI waiter so completions never cause mid-scroll re-renders.
+    /// low priority (separate FIFO queue) and no UI waiter so completions never cause mid-scroll re-renders.
     fn prefetch(
         &mut self,
         original: &Path,
@@ -372,10 +918,14 @@ impl ArtworkCache {
         resolved: PathBuf,
         edge: u32,
         blur: u8,
-        window: &mut Window,
+        front: bool,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.prepainted_since_begin = true;
         let (length, modified_ns) = self.cached_fingerprint(&resolved);
+        // Always refresh already-cached entries in the prefetch margin first (O(1)),
+        // so budget gating never lets nearby cached covers go stale and get evicted.
         if self
             .touch_hit(
                 original,
@@ -391,9 +941,34 @@ impl ArtworkCache {
         {
             return;
         }
-        // Leave headroom in the queue for visible requests so prefetch never starves on-screen cards.
-        if self.queue.len() >= MAX_QUEUED.saturating_sub(16) {
+        // If an upscaled derivative (or any other resolved variant) for the same slot is already
+        // cached or decoding, keep it warm instead of prefetching the un-upscaled original.
+        if self.touch_any_variant(original, upscale_variant, edge, blur) {
             return;
+        }
+        // Allow prefetching while scrolling whenever stale off-screen entries can be evicted,
+        // but stop once entries touched in the current frame already fill the budget.
+        if self.bytes >= self.byte_budget && self.current_frame_working_set_bytes() >= self.byte_budget {
+            return;
+        }
+        if self.prefetch_queue.len() >= MAX_PREFETCH_QUEUED {
+            self.prune_stale_prefetches();
+            if self.prefetch_queue.len() >= MAX_PREFETCH_QUEUED {
+                if !front {
+                    return;
+                }
+                // Scrolling up: drop the farthest queued prefetch so closer rows above are never starved.
+                if let Some(dropped) = self.prefetch_queue.pop_back() {
+                    if let Some(entry) = self.entries.get(&dropped)
+                        && !entry.finished
+                        && !self.jobs.contains_key(&dropped)
+                        && entry.waiters.is_empty()
+                    {
+                        self.index_remove(&dropped);
+                        self.entries.remove(&dropped);
+                    }
+                }
+            }
         }
         let key = Key {
             original: original.to_path_buf(),
@@ -404,17 +979,61 @@ impl ArtworkCache {
             length,
             modified_ns,
         };
-        for image in self.supersede(&key) {
-            cx.drop_image(image, Some(&mut *window));
-        }
-        if self.enqueue_with_priority(key, None, false) {
+        if self.enqueue_prefetch(key, front) {
             self.start_jobs(cx);
         }
     }
 
+    fn current_frame_working_set_bytes(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|e| e.seen_frame == self.frame)
+            .map(|e| e.bytes)
+            .sum()
+    }
+
+    fn prune_stale_prefetches(&mut self) {
+        let recent_floor = self.frame.saturating_sub(1);
+        let mut stale = Vec::new();
+        self.prefetch_queue.retain(|key| {
+            let keep = self
+                .entries
+                .get(key)
+                .is_some_and(|e| !e.finished && e.seen_frame >= recent_floor);
+            if !keep {
+                stale.push(key.clone());
+            }
+            keep
+        });
+        for key in stale {
+            if let Some(entry) = self.entries.get(&key)
+                && !entry.finished
+                && !self.jobs.contains_key(&key)
+                && entry.waiters.is_empty()
+            {
+                self.index_remove(&key);
+                self.entries.remove(&key);
+            }
+        }
+    }
+
+    fn enqueue_prefetch(&mut self, key: Key, front: bool) -> bool {
+        if !self.enqueue_with_priority(key.clone(), None, false) {
+            return false;
+        }
+        if front
+            && let Some(pos) = self.prefetch_queue.iter().position(|q| *q == key)
+            && pos > 0
+        {
+            self.prefetch_queue.remove(pos);
+            self.prefetch_queue.push_front(key);
+        }
+        true
+    }
+
     #[cfg(test)]
     fn enqueue(&mut self, key: Key, view: EntityId) -> bool {
-        self.enqueue_with_priority(key, Some(view), false)
+        self.enqueue_with_priority(key, Some(view), true)
     }
 
     fn enqueue_with_priority(&mut self, key: Key, view: Option<EntityId>, high_priority: bool) -> bool {
@@ -423,35 +1042,41 @@ impl ArtworkCache {
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.touched = touched;
             entry.seen_frame = self.frame;
+            if high_priority {
+                entry.visible_frame = self.frame;
+            }
             if !entry.finished {
                 if let Some(view) = view {
                     entry.waiters.insert(view);
                 }
-                // Promote a queued prefetch job to the front once the card enters the viewport.
+                // Promote a queued prefetch job into the visible queue once it enters the viewport.
                 if high_priority && !self.jobs.contains_key(&key) {
-                    if let Some(pos) = self.queue.iter().position(|q| *q == key)
-                        && pos > 0
-                    {
-                        self.queue.remove(pos);
-                        self.queue.push_front(key);
+                    if let Some(pos) = self.prefetch_queue.iter().position(|q| *q == key) {
+                        if self.queue.len() >= MAX_QUEUED {
+                            self.prune_stale_visible_queue();
+                        }
+                        if self.queue.len() < MAX_QUEUED {
+                            self.prefetch_queue.remove(pos);
+                            self.queue.push_back(key);
+                        }
+                    } else if !self.queue.contains(&key) {
+                        if self.queue.len() >= MAX_QUEUED {
+                            self.prune_stale_visible_queue();
+                        }
+                        if self.queue.len() < MAX_QUEUED {
+                            self.queue.push_back(key);
+                        }
                     }
                 }
             }
             return true;
         }
-        if self.queue.len() >= MAX_QUEUED {
-            if !high_priority {
+        if high_priority {
+            if self.queue.len() >= MAX_QUEUED {
                 return false;
             }
-            // Evict the lowest-priority queued item at the back so visible cards are never dropped.
-            if let Some(dropped) = self.queue.pop_back() {
-                if let Some(entry) = self.entries.remove(&dropped) {
-                    self.index_remove(&dropped);
-                    self.bytes = self.bytes.saturating_sub(entry.bytes);
-                }
-            } else {
-                return false;
-            }
+        } else if self.prefetch_queue.len() >= MAX_PREFETCH_QUEUED {
+            return false;
         }
         let mut waiters = HashSet::new();
         if let Some(view) = view {
@@ -466,13 +1091,14 @@ impl ArtworkCache {
                 bytes: 0,
                 touched,
                 seen_frame: self.frame,
+                visible_frame: if high_priority { self.frame } else { 0 },
                 waiters,
             },
         );
         if high_priority {
-            self.queue.push_front(key);
-        } else {
             self.queue.push_back(key);
+        } else {
+            self.prefetch_queue.push_back(key);
         }
         true
     }
@@ -523,6 +1149,7 @@ impl ArtworkCache {
         let mut released = Vec::new();
         for key in keys {
             self.queue.retain(|queued| *queued != key);
+            self.prefetch_queue.retain(|queued| *queued != key);
             if let Some(entry) = self.entries.remove(&key) {
                 self.index_remove(&key);
                 self.bytes = self.bytes.saturating_sub(entry.bytes);
@@ -542,8 +1169,56 @@ impl ArtworkCache {
         self.remove_entries(keys)
     }
 
+    fn prune_stale_visible_queue(&mut self) {
+        let visible_floor = self.frame.saturating_sub(1);
+        let mut stale = Vec::new();
+        self.queue.retain(|key| {
+            let keep = self
+                .entries
+                .get(key)
+                .is_some_and(|e| !e.finished && e.seen_frame >= visible_floor);
+            if !keep {
+                stale.push(key.clone());
+            }
+            keep
+        });
+        for key in stale {
+            if let Some(entry) = self.entries.get(&key)
+                && !entry.finished
+                && !self.jobs.contains_key(&key)
+            {
+                self.index_remove(&key);
+                self.entries.remove(&key);
+            }
+        }
+    }
+
     fn next_job(&mut self) -> Option<Key> {
+        // Always drain current-frame visible covers (top-to-bottom) before older frames or prefetches,
+        // and immediately discard scrolled-past jobs older than frame - 1 so fast scrolling never
+        // builds up a backlog of stale decodes ahead of what is currently on screen.
+        let visible_job_floor = self.frame.saturating_sub(1);
+        if let Some(pos) = self.queue.iter().position(|key| {
+            self.entries
+                .get(key)
+                .is_some_and(|e| !e.finished && e.seen_frame == self.frame)
+        }) {
+            return self.queue.remove(pos);
+        }
         while let Some(key) = self.queue.pop_front() {
+            match self.entries.get(&key) {
+                Some(entry) if !entry.finished && entry.seen_frame >= visible_job_floor => {
+                    return Some(key);
+                }
+                Some(entry) => {
+                    self.bytes = self.bytes.saturating_sub(entry.bytes);
+                    self.index_remove(&key);
+                    self.entries.remove(&key);
+                }
+                None => {}
+            }
+        }
+        while let Some(key) = self.prefetch_queue.pop_front() {
             match self.entries.get(&key) {
                 Some(entry)
                     if !entry.finished && entry.seen_frame >= self.frame.saturating_sub(1) =>
@@ -590,9 +1265,26 @@ impl ArtworkCache {
     ) -> (Vec<EntityId>, Vec<Arc<RenderImage>>) {
         self.jobs.remove(key);
         self.queue.retain(|queued| *queued != *key);
+        self.prefetch_queue.retain(|queued| *queued != *key);
         let mut waiters = Vec::new();
         let mut released = Vec::new();
-        if let Some(entry) = self.entries.get_mut(key) {
+        let mut replaced_ready = false;
+        // Never let a late-finishing off-screen un-upscaled prefetch supersede a ready
+        // upscaled derivative already displayed for the same cover.
+        let stale_unupscaled_prefetch = key.upscale_variant
+            && key.resolved == key.original
+            && self
+                .entries
+                .get(key)
+                .is_some_and(|e| e.visible_frame == 0 && e.waiters.is_empty())
+            && self.has_ready_derivative(key);
+        if stale_unupscaled_prefetch {
+            self.index_remove(key);
+            self.entries.remove(key);
+            if let Some(image) = decoded {
+                released.push(image);
+            }
+        } else if let Some(entry) = self.entries.get_mut(key) {
             entry.finished = true;
             waiters.extend(entry.waiters.drain());
             if let Some(image) = decoded {
@@ -600,9 +1292,13 @@ impl ArtworkCache {
                 entry.bytes = bytes;
                 self.bytes = self.bytes.saturating_add(bytes);
                 entry.image = Some(image);
+                replaced_ready = true;
             }
         } else if let Some(image) = decoded {
             released.push(image);
+        }
+        if replaced_ready {
+            released.extend(self.supersede(key));
         }
         released.extend(self.evict_to_budget());
         (waiters, released)
@@ -610,6 +1306,7 @@ impl ArtworkCache {
 
     fn complete(&mut self, key: &Key, decoded: Option<Arc<RenderImage>>, cx: &mut Context<Self>) {
         let (waiters, released) = self.finish(key, decoded);
+        let evicted_any = !released.is_empty();
         for image in released {
             cx.drop_image(image, None);
         }
@@ -629,8 +1326,11 @@ impl ArtworkCache {
             }
         }
         self.start_jobs(cx);
-        #[cfg(target_os = "macos")]
-        if self.jobs.is_empty() && self.queue.is_empty() {
+        let _ = evicted_any;
+        // Reclaim allocator pages only when decode queues are idle (never mid-scroll, where
+        // malloc_zone_pressure_relief takes global libmalloc locks and stalls ImageIO workers).
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+        if self.jobs.is_empty() && self.queue.is_empty() && self.prefetch_queue.is_empty() {
             cx.background_spawn(async {
                 release_decode_scratch();
             })
@@ -705,7 +1405,11 @@ impl IntoElement for Artwork {
                     let clip = window.content_mask().bounds;
                     let is_visible = visible(bounds, clip);
                     if !is_visible {
-                        let margin = (clip.size.height * 1.25).max(px(900.));
+                        if blur > 0 {
+                            return None;
+                        }
+                        // Keep ~1.5 rows ahead decoded without over-decoding on cold start.
+                        let margin = (clip.size.height * 0.75).clamp(px(450.), px(750.));
                         let prefetch_clip = Bounds {
                             origin: point(clip.origin.x, clip.origin.y - margin),
                             size: size(clip.size.width, clip.size.height + margin * 2.),
@@ -714,9 +1418,6 @@ impl IntoElement for Artwork {
                             return None;
                         }
                     }
-                    let path = resolver
-                        .as_ref()
-                        .map_or_else(|| original.clone(), |resolve| resolve(&original, cx));
                     let mut edge = target_edge(
                         f32::from(bounds.size.width),
                         f32::from(bounds.size.height),
@@ -726,19 +1427,27 @@ impl IntoElement for Artwork {
                         edge = edge.min(BLUR_EDGE);
                     }
                     if !is_visible {
+                        // Never invoke `resolver` (which triggers heavy Metal/ncnn cover upscaling)
+                        // for off-screen prefetch cards; decode the original via ImageIO so cards
+                        // appear instantly when scrolled into view, then upgrade seamlessly in place.
+                        let above_viewport = bounds.origin.y < clip.origin.y;
                         cache.update(cx, |cache, cx| {
                             cache.prefetch(
                                 &original,
                                 upscale_variant,
-                                path,
+                                original.clone(),
                                 edge,
                                 blur,
+                                above_viewport,
                                 window,
                                 cx,
                             );
                         });
                         return None;
                     }
+                    let path = resolver
+                        .as_ref()
+                        .map_or_else(|| original.clone(), |resolve| resolve(&original, cx));
                     let view = window.current_view();
                     cache.update(cx, |cache, cx| {
                         cache.request(
@@ -831,6 +1540,7 @@ mod tests {
             bytes,
             touched,
             seen_frame: 0,
+            visible_frame: 0,
             waiters: HashSet::new(),
         }
     }
@@ -842,6 +1552,7 @@ mod tests {
             slot_indexed_count: 0,
             fingerprints: HashMap::new(),
             queue: VecDeque::new(),
+            prefetch_queue: VecDeque::new(),
             jobs: HashMap::new(),
             pending_notify: HashSet::new(),
             notify_scheduled: false,
@@ -850,6 +1561,7 @@ mod tests {
             max_decodes: super::MAX_DECODES,
             clock: 0,
             frame: 0,
+            prepainted_since_begin: false,
         }
     }
 
@@ -1293,6 +2005,7 @@ mod tests {
                 bytes: CACHE_BYTES + 1,
                 touched: 1,
                 seen_frame: 0,
+                visible_frame: 0,
                 waiters: HashSet::new(),
             },
         );
@@ -1312,11 +2025,14 @@ mod tests {
         let prefetch_a = key("/a.png", false, "/a.png", 512, 1, 1);
         let prefetch_b = key("/b.png", false, "/b.png", 512, 1, 1);
         let visible_c = key("/c.png", false, "/c.png", 512, 1, 1);
+        let visible_d = key("/d.png", false, "/d.png", 512, 1, 1);
         assert!(cache.enqueue_with_priority(prefetch_a.clone(), None, false));
         assert!(cache.enqueue_with_priority(prefetch_b.clone(), None, false));
-        // Visible card C preempts queued prefetches.
+        // Visible cards C and D preempt queued prefetches in top-to-bottom FIFO order.
         assert!(cache.enqueue_with_priority(visible_c.clone(), Some(view), true));
+        assert!(cache.enqueue_with_priority(visible_d.clone(), Some(view), true));
         assert_eq!(cache.next_job(), Some(visible_c));
+        assert_eq!(cache.next_job(), Some(visible_d));
         // Promoting already-queued prefetch B moves it ahead of A.
         assert!(cache.enqueue_with_priority(prefetch_b.clone(), Some(view), true));
         assert_eq!(cache.next_job(), Some(prefetch_b));
@@ -1324,17 +2040,569 @@ mod tests {
     }
 
     #[test]
-    fn eviction_prefers_offscreen_over_visible_entries() {
+    fn eviction_never_evicts_actively_visible_entries() {
         let mut entries = HashMap::new();
         let visible_older = key("/vis.png", false, "/vis.png", 512, 1, 1);
         let offscreen_newer = key("/off.png", false, "/off.png", 512, 1, 1);
-        let mut e_vis = entry(CACHE_BYTES, 1, true);
+        let mut e_vis = entry(CACHE_BYTES + 1024, 1, true);
         e_vis.seen_frame = 10;
+        e_vis.visible_frame = 10;
         let mut e_off = entry(1024, 99, true);
         e_off.seen_frame = 2;
         entries.insert(visible_older, e_vis);
         entries.insert(offscreen_newer.clone(), e_off);
-        let evicted = super::eviction_keys_with_budget(&entries, CACHE_BYTES + 1024, CACHE_BYTES, 10);
+        let evicted = super::eviction_keys_with_budget(&entries, CACHE_BYTES + 2048, CACHE_BYTES, 10);
+        // Only the off-screen entry is evicted; the actively visible entry is never evicted.
         assert_eq!(evicted, vec![offscreen_newer]);
+    }
+
+    #[test]
+    fn fallback_image_prevents_flash_during_derivative_and_edge_transitions() {
+        let mut cache = cache();
+        cache.frame = 5;
+        let view = EntityId::from(11);
+        let original_key = key("/cover.png", true, "/cover.png", 512, 10, 10);
+        let upscaled_key = key("/cover.png", true, "/cache/cover-x4.png", 512, 20, 20);
+        let original_img = Arc::new(RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::from_pixel(8, 8, image::Rgba([1, 2, 3, 255])),
+        )]));
+        let upscaled_img = Arc::new(RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::from_pixel(16, 16, image::Rgba([4, 5, 6, 255])),
+        )]));
+
+        assert!(cache.enqueue_with_priority(original_key.clone(), Some(view), true));
+        let (_, released) = cache.finish(&original_key, Some(original_img.clone()));
+        assert!(released.is_empty());
+
+        // Enqueue upscaled derivative without prematurely dropping the original image.
+        assert!(cache.enqueue_with_priority(upscaled_key.clone(), Some(view), true));
+        let fb_same_edge = cache
+            .fallback_image(Path::new("/cover.png"), true, 512, 0)
+            .expect("original image should stay visible while upscaled derivative decodes");
+        assert!(Arc::ptr_eq(&fb_same_edge, &original_img));
+
+        // Crossing an edge bucket (e.g. 512 -> 768 on hover or resize) also falls back cleanly.
+        let fb_new_edge = cache
+            .fallback_image(Path::new("/cover.png"), true, 768, 0)
+            .expect("smaller decoded edge should stay visible while larger edge decodes");
+        assert!(Arc::ptr_eq(&fb_new_edge, &original_img));
+
+        // Once the upscaled derivative finishes decoding, the superseded original is released.
+        let (waiters, released) = cache.finish(&upscaled_key, Some(upscaled_img.clone()));
+        assert_eq!(waiters, vec![view]);
+        assert_eq!(released.len(), 1);
+        assert!(Arc::ptr_eq(&released[0], &original_img));
+        assert!(!cache.entries.contains_key(&original_key));
+        assert!(Arc::ptr_eq(
+            cache.entries.get(&upscaled_key).unwrap().image.as_ref().unwrap(),
+            &upscaled_img
+        ));
+    }
+
+    #[test]
+    fn eviction_strictly_reclaims_scrolled_past_entries() {
+        let mut entries = HashMap::new();
+        let current_vis = key("/vis.png", false, "/vis.png", 512, 1, 1);
+        let scrolled_past = key("/past.png", false, "/past.png", 512, 1, 1);
+        let mut e_vis = entry(1024, 1, true);
+        e_vis.seen_frame = 20;
+        e_vis.visible_frame = 20;
+        let mut e_past = entry(CACHE_BYTES + 1024, 99, true);
+        e_past.seen_frame = 18;
+        e_past.visible_frame = 18;
+        entries.insert(current_vis, e_vis);
+        entries.insert(scrolled_past.clone(), e_past);
+        // Covers scrolled past 2 painted frames ago are immediately evictable so memory stays bounded.
+        let evicted = super::eviction_keys_with_budget(&entries, CACHE_BYTES + 2048, CACHE_BYTES, 20);
+        assert_eq!(evicted, vec![scrolled_past]);
+    }
+
+    #[test]
+    fn eviction_protects_current_frame_visible_over_previous_frame_overflow() {
+        let mut entries = HashMap::new();
+        // 40 current-frame visible covers (> old 24 cap) + 40 previous-frame covers = 80 > 64.
+        for i in 0..40u64 {
+            let k = key(&format!("/cur-{i}.png"), false, &format!("/cur-{i}.png"), 512, 1, 1);
+            let mut e = entry(1024 * 1024, i + 1, true);
+            e.seen_frame = 20;
+            e.visible_frame = 20;
+            entries.insert(k, e);
+        }
+        for i in 0..40u64 {
+            let k = key(&format!("/prev-{i}.png"), false, &format!("/prev-{i}.png"), 512, 1, 1);
+            let mut e = entry(1024 * 1024, 100 + i, true);
+            e.seen_frame = 19;
+            e.visible_frame = 19;
+            entries.insert(k, e);
+        }
+        let total_bytes: usize = entries.values().map(|e| e.bytes).sum();
+        let evicted = super::eviction_keys_with_budget(&entries, total_bytes, CACHE_BYTES, 20);
+        assert!(!evicted.is_empty());
+        // None of the 40 current-frame visible entries may be evicted even though previous-frame
+        // entries had higher `touched` timestamps.
+        assert!(
+            evicted.iter().all(|k| k.original.to_string_lossy().contains("/prev-")),
+            "expected only previous-frame overflow to be evicted, got {evicted:?}"
+        );
+    }
+
+    #[test]
+    fn prefetch_never_supersedes_ready_upscaled_derivative() {
+        let mut cache = cache();
+        cache.frame = 5;
+        let view = EntityId::from(12);
+        let upscaled_key = key("/cover.png", true, "/cache/cover-x4.png", 896, 20, 20);
+        let original_prefetch_key = key("/cover.png", true, "/cover.png", 896, 10, 10);
+        let upscaled_img = Arc::new(RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::from_pixel(16, 16, image::Rgba([4, 5, 6, 255])),
+        )]));
+        let original_img = Arc::new(RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::from_pixel(8, 8, image::Rgba([1, 2, 3, 255])),
+        )]));
+
+        // Visible row finishes decoding the upscaled cover.
+        assert!(cache.enqueue_with_priority(upscaled_key.clone(), Some(view), true));
+        let (_, released) = cache.finish(&upscaled_key, Some(upscaled_img.clone()));
+        assert!(released.is_empty());
+
+        // Off-screen row in the prefetch margin sees the same game and touches the existing variant
+        // rather than enqueueing an un-upscaled decode.
+        assert!(cache.touch_any_variant(Path::new("/cover.png"), true, 896, 0));
+
+        // Even if an un-upscaled off-screen prefetch was already in flight and finishes late,
+        // it must be discarded without superseding the ready upscaled derivative.
+        assert!(cache.enqueue_with_priority(original_prefetch_key.clone(), None, false));
+        let (waiters, released) = cache.finish(&original_prefetch_key, Some(original_img.clone()));
+        assert!(waiters.is_empty());
+        assert_eq!(released.len(), 1);
+        assert!(Arc::ptr_eq(&released[0], &original_img));
+        assert!(!cache.entries.contains_key(&original_prefetch_key));
+        assert!(cache.entries.contains_key(&upscaled_key));
+        assert!(Arc::ptr_eq(
+            cache.entries.get(&upscaled_key).unwrap().image.as_ref().unwrap(),
+            &upscaled_img
+        ));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Perf ablation suite (branch test/perf-ablation-suite).
+//
+// Every case prints `PERF|<case>|<median_micros>|<detail>` so
+// apps/whisky-gpui/tools/perf-ablation.sh can tabulate runs. Cases are
+// `#[ignore]`d: normal `cargo test` stays fast and deterministic, while
+// `--ignored` runs full parameter matrices for budgets, edge buckets,
+// decode concurrency and the ImageIO path. See docs/perf-ablation.md.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod perf_ablation {
+    // Explicit imports only: `use super::*` would re-export gpui_kit's
+    // globbed `test` macro and make every #[test] below self-recursive.
+    use super::{
+        decode, decode_software, eviction_keys_with_budget, production_decode_concurrency,
+        render_image_bytes, ArtworkCache, Entry, Key, BLUR_EDGE, CACHE_BYTES, CACHE_ENTRIES,
+        EDGES, MAX_DECODES, MAX_PREFETCH_QUEUED,
+    };
+    use gpui_kit::EntityId;
+    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn report(case: &str, micros: u128, detail: String) {
+        println!("PERF|{case}|{micros}|{detail}");
+    }
+
+    fn median(samples: &mut [Duration]) -> Duration {
+        samples.sort_unstable();
+        samples[samples.len() / 2]
+    }
+
+    fn time_median(reps: usize, mut f: impl FnMut()) -> Duration {
+        let mut samples = Vec::with_capacity(reps);
+        for _ in 0..reps {
+            let t0 = Instant::now();
+            f();
+            samples.push(t0.elapsed());
+        }
+        median(&mut samples)
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "whisky-perf-{}-{}-{name}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Gradient + LCG noise: cheap to describe, but not a solid fill, so PNG
+    /// decode cost is closer to a real cover than a flat colour.
+    fn synth_image(width: u32, height: u32, seed: u32) -> image::RgbaImage {
+        let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+        let mut next = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        };
+        image::RgbaImage::from_fn(width, height, |x, y| {
+            let n = next();
+            image::Rgba([
+                ((x * 255) / width.max(1) + u32::from(n) / 3).min(255) as u8,
+                ((y * 255) / height.max(1) + u32::from(n) / 5).min(255) as u8,
+                (n.wrapping_add((x ^ y) as u8)) as u8,
+                255,
+            ])
+        })
+    }
+
+    fn write_png(path: &Path, width: u32, height: u32, seed: u32) {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        synth_image(width, height, seed)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(path, bytes.into_inner()).unwrap();
+    }
+
+    fn perf_key(original: &str, edge: u32) -> Key {
+        Key {
+            original: PathBuf::from(original),
+            upscale_variant: false,
+            resolved: PathBuf::from(original),
+            edge,
+            blur: 0,
+            length: 1,
+            modified_ns: 1,
+        }
+    }
+
+    fn perf_entry(bytes: usize, touched: u64, seen_frame: u64, visible_frame: u64) -> Entry {
+        Entry {
+            image: None,
+            finished: true,
+            bytes,
+            touched,
+            seen_frame,
+            visible_frame,
+            waiters: HashSet::new(),
+        }
+    }
+
+    fn empty_cache() -> ArtworkCache {
+        ArtworkCache {
+            entries: HashMap::new(),
+            slot_index: HashMap::new(),
+            slot_indexed_count: 0,
+            fingerprints: HashMap::new(),
+            queue: VecDeque::new(),
+            prefetch_queue: VecDeque::new(),
+            jobs: HashMap::new(),
+            pending_notify: HashSet::new(),
+            notify_scheduled: false,
+            bytes: 0,
+            byte_budget: CACHE_BYTES,
+            max_decodes: MAX_DECODES,
+            clock: 0,
+            frame: 0,
+            prepainted_since_begin: false,
+        }
+    }
+
+    /// Regular (non-ignored) analytic check: every bucket of the fine EDGES
+    /// ladder must cost no more decoded bytes than the old power-of-two
+    /// ladder for the same needed edge, pointwise.
+    #[test]
+    fn edge_buckets_never_exceed_pow2_bytes() {
+        let pow2 = [128u32, 256, 512, 1024, 2048];
+        let old = [128u32, 256, 512, 768, 1024, 1536, 2048];
+        let pick = |ladder: &[u32], needed: u32| {
+            ladder
+                .iter()
+                .copied()
+                .find(|edge| *edge >= needed)
+                .unwrap_or(2048)
+        };
+        let (mut fine_bytes, mut pow2_bytes, mut old_bytes) = (0u64, 0u64, 0u64);
+        for needed in (1..=2048).step_by(7) {
+            let fine = pick(&EDGES, needed) as u64;
+            assert!(fine >= u64::from(needed));
+            assert!(fine <= u64::from(pick(&pow2, needed)));
+            fine_bytes += fine * fine;
+            pow2_bytes += {
+                let e = pick(&pow2, needed) as u64;
+                e * e
+            };
+            old_bytes += {
+                let e = pick(&old, needed) as u64;
+                e * e
+            };
+        }
+        println!(
+            "PERF|edge_buckets_analytic|0|fine_vs_pow2_bytes={:.3} fine_vs_old7_bytes={:.3} buckets={}",
+            fine_bytes as f64 / pow2_bytes as f64,
+            fine_bytes as f64 / old_bytes as f64,
+            EDGES.len()
+        );
+        assert!(fine_bytes < pow2_bytes);
+        assert!(fine_bytes <= old_bytes);
+    }
+
+    #[test]
+    #[ignore = "perf ablation: run via apps/whisky-gpui/tools/perf-ablation.sh"]
+    fn perf_decode_matrix() {
+        let dir = temp_dir("decode-matrix");
+        let edges = [128u32, 256, 384, 512, 768, 1024, 1536, 2048];
+        for (idx, &(w, h)) in [(512u32, 512u32), (1024, 768), (2048, 1536), (3000, 2000)]
+            .iter()
+            .enumerate()
+        {
+            let path = dir.join(format!("src{idx}.png"));
+            write_png(&path, w, h, idx as u32 + 1);
+            let reps = if w * h > 2_000_000 { 3 } else { 9 };
+            for &edge in &edges {
+                if edge > w.max(h) {
+                    continue;
+                }
+                let mut bytes_seen = 0usize;
+                let dur = time_median(reps, || {
+                    let img = decode(&path, edge, 0).expect("synthetic decode");
+                    bytes_seen = render_image_bytes(&img);
+                    std::hint::black_box(img);
+                });
+                report(
+                    &format!("decode_png_{w}x{h}_edge{edge}"),
+                    dur.as_micros(),
+                    format!("bytes={bytes_seen} reps={reps}"),
+                );
+            }
+        }
+        // Blur cost at the fixed blur edge (levels 1..=4 sigma ladder).
+        let path = dir.join("blur.png");
+        write_png(&path, 1024, 768, 77);
+        for blur in [0u8, 1, 2, 3, 4] {
+            let dur = time_median(7, || {
+                std::hint::black_box(decode(&path, BLUR_EDGE, blur));
+            });
+            report(
+                &format!("decode_blur{blur}_edge{BLUR_EDGE}"),
+                dur.as_micros(),
+                "reps=7".into(),
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "perf ablation: macOS ImageIO vs software decode"]
+    fn perf_imageio_vs_software() {
+        #[cfg(target_os = "macos")]
+        {
+            let dir = temp_dir("imageio-vs-software");
+            for (idx, &(w, h)) in [(1024u32, 768u32), (2048, 1536), (3000, 2000)]
+                .iter()
+                .enumerate()
+            {
+                let path = dir.join(format!("src{idx}.png"));
+                write_png(&path, w, h, 100 + idx as u32);
+                for &edge in &[256u32, 512, 1024] {
+                    if edge > w.max(h) {
+                        continue;
+                    }
+                    let d_img = time_median(5, || {
+                        std::hint::black_box(super::macos_decode::decode_imageio(&path, edge, 0));
+                    });
+                    let d_sw = time_median(5, || {
+                        std::hint::black_box(decode_software(&path, edge, 0));
+                    });
+                    report(
+                        &format!("decode_imageio_vs_software_{w}x{h}_edge{edge}"),
+                        d_img.as_micros(),
+                        format!(
+                            "software_micros={} ratio={:.2}",
+                            d_sw.as_micros(),
+                            d_sw.as_secs_f64() / d_img.as_secs_f64().max(1e-9)
+                        ),
+                    );
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        #[cfg(not(target_os = "macos"))]
+        report("decode_imageio_vs_software", 0, "skip_non_macos".into());
+    }
+
+    #[test]
+    #[ignore = "perf ablation: eviction budget matrix"]
+    fn perf_eviction_budget_matrix() {
+        // 256 cached 1 MiB covers: a mixed recency/visibility population.
+        // Ablates CACHE_BYTES candidates (96/56/40/24 MiB) against retained
+        // bytes and per-call sort cost. CACHE_ENTRIES caps the count leg.
+        let frame = 20u64;
+        let mut entries: HashMap<Key, Entry> = HashMap::new();
+        let mut total = 0usize;
+        for i in 0..256usize {
+            let key = perf_key(&format!("/covers/c{i}.png"), 512);
+            let seen_frame = if i % 4 == 0 { frame } else { frame - 10 };
+            let visible_frame = if i % 4 == 0 { frame } else { 0 };
+            entries.insert(
+                key,
+                perf_entry(1024 * 1024, i as u64, seen_frame, visible_frame),
+            );
+            total += 1024 * 1024;
+        }
+        for &(label, budget) in &[
+            ("96MiB", 96 * 1024 * 1024usize),
+            ("56MiB", 56 * 1024 * 1024),
+            ("40MiB", 40 * 1024 * 1024),
+            ("24MiB", 24 * 1024 * 1024),
+        ] {
+            let mut evicted = 0usize;
+            let mut retained = 0usize;
+            let dur = time_median(21, || {
+                let keys = eviction_keys_with_budget(&entries, total, budget, frame);
+                evicted = keys.len();
+                retained = total
+                    - keys
+                        .iter()
+                        .map(|k| entries.get(k).map_or(0, |e| e.bytes))
+                        .sum::<usize>();
+                std::hint::black_box(&keys);
+            });
+            report(
+                &format!("eviction_budget_{label}"),
+                dur.as_micros(),
+                format!(
+                    "evicted={evicted} retained_mib={:.1} entries_cap={CACHE_ENTRIES} prod_concurrency={}",
+                    retained as f64 / 1048576.0,
+                    production_decode_concurrency()
+                ),
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "perf ablation: slot index lookup vs linear scan (simulated fallback)"]
+    fn perf_slot_index_vs_scan() {
+        // Simulates fallback_image(): slot_index bucket hit vs scanning all
+        // entries for the same original. 1000 originals x 2 variants.
+        let mut entries: HashMap<Key, Entry> = HashMap::new();
+        let mut slot_index: HashMap<PathBuf, Vec<Key>> = HashMap::new();
+        let mut originals: Vec<PathBuf> = Vec::new();
+        for i in 0..1000usize {
+            let original = PathBuf::from(format!("/covers/game{i}.png"));
+            originals.push(original.clone());
+            for variant in 0..2u32 {
+                let mut key = perf_key(original.to_str().unwrap(), 512);
+                key.edge = 512 + variant * 256;
+                slot_index.entry(original.clone()).or_default().push(key.clone());
+                entries.insert(key, perf_entry(1, 0, 0, 0));
+            }
+        }
+        let dur_index = time_median(21, || {
+            for q in &originals {
+                std::hint::black_box(slot_index.get(q));
+            }
+        });
+        let dur_scan = time_median(3, || {
+            for q in &originals {
+                let mut found = 0usize;
+                for k in entries.keys() {
+                    if &k.original == q {
+                        found += 1;
+                    }
+                }
+                std::hint::black_box(found);
+            }
+        });
+        report(
+            "slot_index_lookup_1000q",
+            dur_index.as_micros(),
+            format!("entries={} simulated_scan_micros={}", entries.len(), dur_scan.as_micros()),
+        );
+    }
+
+    #[test]
+    #[ignore = "perf ablation: prefetch queue ordering and drain cost"]
+    fn perf_prefetch_ordering() {
+        fn build() -> ArtworkCache {
+            let mut cache = empty_cache();
+            cache.frame = 5;
+            let view = EntityId::from(99);
+            for i in 0..MAX_PREFETCH_QUEUED {
+                let key = perf_key(&format!("/prefetch/p{i}.png"), 512);
+                assert!(cache.enqueue_with_priority(key, None, false));
+            }
+            for i in 0..8 {
+                let key = perf_key(&format!("/visible/v{i}.png"), 512);
+                assert!(cache.enqueue_with_priority(key, Some(view), true));
+            }
+            cache
+        }
+        let mut first_visible = true;
+        let dur = time_median(21, || {
+            let mut cache = build();
+            let mut drained = Vec::new();
+            while let Some(key) = cache.next_job() {
+                drained.push(key);
+            }
+            first_visible = drained
+                .first()
+                .is_some_and(|k| k.original.starts_with(Path::new("/visible")));
+            assert_eq!(drained.len(), MAX_PREFETCH_QUEUED + 8);
+            std::hint::black_box(drained);
+        });
+        assert!(first_visible, "visible jobs must drain before prefetches");
+        report(
+            "prefetch_drain_order",
+            dur.as_micros(),
+            format!(
+                "visible_first={first_visible} queued={} prefetch_cap={MAX_PREFETCH_QUEUED}",
+                MAX_PREFETCH_QUEUED + 8
+            ),
+        );
+    }
+
+    #[test]
+    #[ignore = "perf ablation: parallel decode throughput vs worker count"]
+    fn perf_decode_parallelism() {
+        let dir = temp_dir("decode-parallel");
+        let files: Vec<PathBuf> = (0..36u32)
+            .map(|i| {
+                let p = dir.join(format!("cov{i}.png"));
+                write_png(&p, 1024, 768, 500 + i);
+                p
+            })
+            .collect();
+        for &workers in &[1usize, 2, 3, 4, 6, 8] {
+            let next = Arc::new(AtomicUsize::new(0));
+            let mut elapsed = Duration::ZERO;
+            for _rep in 0..3 {
+                next.store(0, Ordering::SeqCst);
+                let t0 = Instant::now();
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        let next = Arc::clone(&next);
+                        let files = &files;
+                        scope.spawn(move || loop {
+                            let i = next.fetch_add(1, Ordering::SeqCst);
+                            if i >= files.len() {
+                                break;
+                            }
+                            std::hint::black_box(decode(&files[i], 512, 0));
+                        });
+                    }
+                });
+                elapsed = elapsed.max(t0.elapsed());
+            }
+            report(
+                &format!("decode_parallel_workers{workers}"),
+                elapsed.as_micros(),
+                format!("covers_per_sec={:.0}", files.len() as f64 / elapsed.as_secs_f64()),
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

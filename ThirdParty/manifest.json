@@ -139,7 +139,7 @@
     "lunahook-pipe-guard.patch": "99468ead58bcfe90469d857f96e27a6b16ab0de395c7cf3f0cb5c97e128795cc"
   },
   "repository_files": {
-    "Libraries/cabextract": "28aa6f9a89db20a42e6482dcdf592f5e0370bb86042d91da2bb44cc4c4568371",
+    "Libraries/cabextract": "ad85b463eccbe7bb2fc467bd70ce7acf74b6d9e6b51c6cad76111fc3de885ac5",
     "Libraries/winetricks": "431f82fc74000e6c864409f1d8fb495d696c03928808e3e8acffc45179312a7b",
     "Libraries/verbs.txt": "0e74e55349b6035256e06085e2ac7a4a84baeed7b497d879ee9016fc466160cf"
   }

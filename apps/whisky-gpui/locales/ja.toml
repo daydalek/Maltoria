@@ -2111,6 +2111,7 @@ loading_entries = "項目を読み込み中…"
 "truncated_frame" = "フレームが途中で切れています"
 "unknown_engine" = "不明なWineエンジンです"
 "unknown_entry" = "不明なエントリです"
+"unsupported_architecture" = "この CPU アーキテクチャには対応していません"
 "unverified" = "有効にする前にユーザーの明示的な確認が必要です"
 "wineserver_unknown" = "このコンテナの wineserver 状態を確認できません"
 

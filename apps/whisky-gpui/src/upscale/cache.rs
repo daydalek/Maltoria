@@ -79,6 +79,35 @@ fn directory() -> Option<PathBuf> {
     Some(base.join("whisky-gpui").join("cover-upscale"))
 }
 
+/// Fast validation for an already-published cache entry: verifies regular non-symlink file,
+/// exact PNG header dimensions, and intact 12-byte PNG IEND trailer without allocating a
+/// full-resolution decoded bitmap (~40-64 MB Malloc Large per 4K cover). Small files (< 64 KB,
+/// including synthetic test fixtures) still run full decode validation.
+pub(super) fn valid_cached_png(path: &Path, expected: (u32, u32)) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    const PNG_IEND: [u8; 12] = [0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82];
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if metadata.is_symlink() || !metadata.is_file() || metadata.len() < 33 {
+        return false;
+    }
+    if metadata.len() < 64 * 1024 {
+        return valid_output(path, expected);
+    }
+    if super::dimensions(path) != Some(expected) {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    if file.seek(SeekFrom::End(-12)).is_err() {
+        return false;
+    }
+    let mut tail = [0u8; 12];
+    file.read_exact(&mut tail).is_ok() && tail == PNG_IEND
+}
+
 /// Output validation shared by every engine: a real file, never a symlink,
 /// that fully decodes to exactly `expected` pixels.
 pub(super) fn valid_output(path: &Path, expected: (u32, u32)) -> bool {

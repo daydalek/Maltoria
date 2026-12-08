@@ -88,9 +88,12 @@ pub const MAX_COVER_WIDTH: f32 = 320.;
 pub const DEFAULT_COVER_WIDTH: f32 = 140.;
 /// No chosen width: covers divide the row between them.
 pub const AUTOMATIC_COVER_WIDTH: f32 = 0.;
-/// The margin a shelf row keeps on each side, and the gap between covers.
-const SHELF_MARGIN: f32 = 18.;
-const SHELF_GAP: f32 = 12.;
+/// Outer margin, horizontal gutter, vertical row gap, and external caption band
+/// for the bookshelf-aligned grid presentation.
+pub const SHELF_MARGIN: f32 = 24.;
+const SHELF_GAP: f32 = 18.;
+const SHELF_ROW_GAP: f32 = 24.;
+pub const SHELF_CAPTION_HEIGHT: f32 = 34.;
 
 /// `None` means the row is filled, `Some` is the desired cover width.
 ///
@@ -164,7 +167,7 @@ impl LibraryLayout {
                 .max(1.) as usize,
         };
         let unit = (available - (columns - 1) as f32 * SHELF_GAP) / columns as f32;
-        let card_height = unit * 1.5;
+        let card_height = unit * 1.5 + SHELF_CAPTION_HEIGHT;
         let spans: Vec<u32> = indices
             .iter()
             .map(|&index| if landscape(index) { columns.min(2) as u32 } else { 1 })
@@ -172,7 +175,7 @@ impl LibraryLayout {
         let mut cards = Vec::with_capacity(indices.len());
         let mut row_count = 0usize;
         pack_for_each(&spans, columns, |row| {
-            let y = SHELF_MARGIN + row_count as f32 * (card_height + SHELF_GAP);
+            let y = SHELF_MARGIN + row_count as f32 * (card_height + SHELF_ROW_GAP);
             let mut column = 0usize;
             for &index in row {
                 let span = spans[index] as usize;
@@ -191,8 +194,8 @@ impl LibraryLayout {
         });
         Self {
             cards,
-            height: SHELF_MARGIN * 2. + row_count as f32 * (card_height + SHELF_GAP)
-                - if row_count == 0 { 0. } else { SHELF_GAP },
+            height: SHELF_MARGIN * 2. + row_count as f32 * (card_height + SHELF_ROW_GAP)
+                - if row_count == 0 { 0. } else { SHELF_ROW_GAP },
             cover_width: unit,
         }
     }
@@ -811,7 +814,7 @@ mod tests {
 
     #[test]
     fn mixed_shelf_preserves_baseline_packing_and_padding() {
-        let layout = shelf(&[0, 1, 2, 3, 4], 480., |i| i == 1 || i == 2);
+        let layout = shelf(&[0, 1, 2, 3, 4], 520., |i| i == 1 || i == 2);
         // Three columns: portrait + landscape, landscape + portrait, portrait.
         assert_eq!(
             layout.cards.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
@@ -819,9 +822,11 @@ mod tests {
         );
         let a = layout.cards[0].1;
         let b = layout.cards[1].1;
-        assert_eq!((a.x, a.y), (18., 18.));
-        assert!((b.width - (a.width * 2. + 12.)).abs() < 0.01);
-        assert!((layout.height - (36. + 3. * a.height + 24.)).abs() < 0.01);
+        assert_eq!((a.x, a.y), (SHELF_MARGIN, SHELF_MARGIN));
+        assert!((b.width - (a.width * 2. + SHELF_GAP)).abs() < 0.01);
+        assert!(
+            (layout.height - (SHELF_MARGIN * 2. + 3. * a.height + 2. * SHELF_ROW_GAP)).abs() < 0.01
+        );
     }
 
     #[test]
@@ -844,16 +849,16 @@ mod tests {
 
     #[test]
     fn chosen_cover_width_snaps_to_the_nearest_flush_level() {
-        // 964 usable: five columns fill at 183.2, the level nearest 180.
         let layout = LibraryLayout::shelf_with_width(&[0, 1, 2, 3, 4], 1000., 180., |_| false);
-        let unit = 976. / 5. - 12.;
+        let available = shelf_available(1000.);
+        let unit = (available + SHELF_GAP) / 5. - SHELF_GAP;
         assert!((layout.cover_width - unit).abs() < 0.01);
         assert_eq!(layout.cards.len(), 5);
         // Flush on both edges: first card at the margin, last card at the far margin.
-        assert!((layout.cards[0].1.x - 18.).abs() < 0.01);
-        assert!((layout.cards[0].1.height - unit * 1.5).abs() < 0.01);
+        assert!((layout.cards[0].1.x - SHELF_MARGIN).abs() < 0.01);
+        assert!((layout.cards[0].1.height - (unit * 1.5 + SHELF_CAPTION_HEIGHT)).abs() < 0.01);
         assert!(
-            (layout.cards[4].1.x + layout.cards[4].1.width - (1000. - 18.)).abs() < 0.01
+            (layout.cards[4].1.x + layout.cards[4].1.width - (1000. - SHELF_MARGIN)).abs() < 0.01
         );
     }
 
@@ -868,9 +873,9 @@ mod tests {
                 let layout =
                     LibraryLayout::shelf_with_width(&(0..24).collect::<Vec<_>>(), width, chosen, |_| false);
                 assert!(levels.iter().any(|level| (layout.cover_width - level).abs() < 0.01));
-                assert!((layout.cards[0].1.x - 18.).abs() < 0.01);
+                assert!((layout.cards[0].1.x - SHELF_MARGIN).abs() < 0.01);
                 for (_, card) in &layout.cards {
-                    assert!(card.x + card.width <= width - 18. + 0.01);
+                    assert!(card.x + card.width <= width - SHELF_MARGIN + 0.01);
                 }
             }
         }
@@ -878,10 +883,11 @@ mod tests {
 
     #[test]
     fn automatic_width_still_fills_the_row() {
-        let layout = shelf(&[0, 1, 2], 480., |_| false);
-        assert!((layout.cover_width - (480. - 36. - 24.) / 3.).abs() < 0.01);
-        assert!((layout.cards[0].1.x - 18.).abs() < 0.01);
-        assert!((layout.cards[2].1.x + layout.cards[2].1.width - (480. - 18.)).abs() < 0.01);
+        let layout = shelf(&[0, 1, 2], 520., |_| false);
+        let expected = (shelf_available(520.) - 2. * SHELF_GAP) / 3.;
+        assert!((layout.cover_width - expected).abs() < 0.01);
+        assert!((layout.cards[0].1.x - SHELF_MARGIN).abs() < 0.01);
+        assert!((layout.cards[2].1.x + layout.cards[2].1.width - (520. - SHELF_MARGIN)).abs() < 0.01);
     }
 
     #[test]
@@ -1039,15 +1045,159 @@ mod tests {
 
     #[test]
     fn wide_shelf_covers_include_the_gutter_and_share_height() {
-        // 464 of usable width → three columns, matching WhiskyCore at width 464.
-        let layout = shelf(&[0, 1, 2], 500., |index| index == 0 || index == 2);
+        let layout = shelf(&[0, 1, 2], 520., |index| index == 0 || index == 2);
         let (_, portrait) = layout.cards[1];
         let (_, landscape) = layout.cards[0];
         let (_, second_row) = layout.cards[2];
-        assert!((landscape.width - (portrait.width * 2. + 12.)).abs() < 0.01);
+        assert!((landscape.width - (portrait.width * 2. + SHELF_GAP)).abs() < 0.01);
         assert_eq!(landscape.height, portrait.height);
-        assert_eq!((landscape.x, landscape.y), (18., 18.));
-        assert!((portrait.x - (18. + landscape.width + 12.)).abs() < 0.01);
-        assert!((second_row.y - (18. + portrait.height + 12.)).abs() < 0.01);
+        assert_eq!((landscape.x, landscape.y), (SHELF_MARGIN, SHELF_MARGIN));
+        assert!((portrait.x - (SHELF_MARGIN + landscape.width + SHELF_GAP)).abs() < 0.01);
+        assert!((second_row.y - (SHELF_MARGIN + portrait.height + SHELF_ROW_GAP)).abs() < 0.01);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Perf ablation suite (branch test/perf-ablation-suite).
+// `pack` is the allocation-heavy reference retained under #[cfg(test)];
+// `pack_for_each` is the zero-allocation production path. The regular test
+// proves row-for-row equivalence on deterministic pseudo-random spans, the
+// ignored cases time both paths and every layout entry point at library
+// sizes up to 50k cards. See docs/perf-ablation.md.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod perf_ablation {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn report(case: &str, micros: u128, detail: String) {
+        println!("PERF|{case}|{micros}|{detail}");
+    }
+
+    fn median(samples: &mut [Duration]) -> Duration {
+        samples.sort_unstable();
+        samples[samples.len() / 2]
+    }
+
+    fn time_median(reps: usize, mut f: impl FnMut() -> usize) -> Duration {
+        f();
+        let mut samples = Vec::with_capacity(reps);
+        for _ in 0..reps {
+            let t0 = Instant::now();
+            std::hint::black_box(f());
+            samples.push(t0.elapsed());
+        }
+        median(&mut samples)
+    }
+
+    fn lcg_spans(len: usize, seed: u32) -> Vec<u32> {
+        let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(97);
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                1 + ((state >> 24) % 2) as u32
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pack_fast_matches_reference_pack() {
+        for &seed in &[1u32, 7, 42, 1337, 90210] {
+            for &len in &[0usize, 1, 5, 12, 13, 40, 64, 200] {
+                let spans = lcg_spans(len, seed.wrapping_add(len as u32));
+                for columns in [1usize, 2, 3, 4, 6, 8] {
+                    let expected = pack(&spans, columns);
+                    let mut got: Vec<Vec<usize>> = Vec::new();
+                    pack_for_each(&spans, columns, |row| got.push(row.to_vec()));
+                    assert_eq!(got, expected, "seed={seed} len={len} columns={columns}");
+                    // Every card placed exactly once.
+                    let flat: Vec<usize> = got.iter().flatten().copied().collect();
+                    let mut sorted = flat.clone();
+                    sorted.sort_unstable();
+                    assert_eq!(sorted, (0..len).collect::<Vec<_>>());
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "perf ablation: pack reference vs fast path"]
+    fn perf_pack_fast_vs_reference() {
+        for &n in &[500usize, 2000, 10000] {
+            let spans = lcg_spans(n, 4242);
+            for &columns in &[3usize, 6] {
+                let reps = if n >= 10000 { 5 } else { 21 };
+                let d_ref = time_median(reps, || pack(&spans, columns).len());
+                let d_fast = time_median(reps, || {
+                    let mut rows = 0usize;
+                    let mut checksum = 0usize;
+                    pack_for_each(&spans, columns, |row| {
+                        rows += 1;
+                        checksum += row.iter().sum::<usize>();
+                    });
+                    rows + checksum % 7
+                });
+                report(
+                    &format!("pack_n{n}_cols{columns}"),
+                    d_fast.as_micros(),
+                    format!(
+                        "reference_micros={} speedup={:.2}",
+                        d_ref.as_micros(),
+                        d_ref.as_secs_f64() / d_fast.as_secs_f64().max(1e-9)
+                    ),
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "perf ablation: layout entry-point scaling"]
+    fn perf_layout_scaling() {
+        for &n in &[24usize, 100, 500, 2000, 10000, 50000] {
+            let indices: Vec<usize> = (0..n).collect();
+            let reps = if n <= 500 {
+                21
+            } else if n <= 2000 {
+                11
+            } else {
+                5
+            };
+            let d = time_median(reps, || {
+                LibraryLayout::shelf_with_width(&indices, 1440., AUTOMATIC_COVER_WIDTH, |i| {
+                    i % 3 == 0
+                })
+                .cards
+                .len()
+            });
+            report(
+                &format!("layout_shelf_n{n}"),
+                d.as_micros(),
+                format!("ns_per_item={:.0}", d.as_nanos() as f64 / n as f64),
+            );
+            let d = time_median(reps, || LibraryLayout::classic(&indices, 1440.).cards.len());
+            report(
+                &format!("layout_classic_n{n}"),
+                d.as_micros(),
+                format!("ns_per_item={:.0}", d.as_nanos() as f64 / n as f64),
+            );
+            let d = time_median(reps, || LibraryLayout::timeline(&indices, 1440.).cards.len());
+            report(
+                &format!("layout_timeline_n{n}"),
+                d.as_micros(),
+                format!("ns_per_item={:.0}", d.as_nanos() as f64 / n as f64),
+            );
+            let d = time_median(reps, || {
+                LibraryLayout::staggered(&indices, 1440., |index, _| {
+                    (index % 250 == 0).then(|| "2024".to_string())
+                })
+                .cards
+                .len()
+            });
+            report(
+                &format!("layout_staggered_n{n}"),
+                d.as_micros(),
+                format!("ns_per_item={:.0}", d.as_nanos() as f64 / n as f64),
+            );
+        }
     }
 }

@@ -51,10 +51,6 @@ def verify_app(app: Path, version: str) -> None:
     if not executable.is_file():
         raise FileNotFoundError(f"Main executable not found: {executable}")
 
-    archs = subprocess.check_output(['lipo', '-archs', str(executable)], text=True).strip()
-    if 'arm64' not in archs:
-        raise ValueError(f"Expected arm64 architecture, got: {archs}")
-
     required_resources = (
         'whisky-bridge',
         'cabextract',
@@ -69,6 +65,19 @@ def verify_app(app: Path, version: str) -> None:
         if not res_path.exists():
             raise FileNotFoundError(f"Missing required resource in app bundle: {res}")
 
+    mach_o_binaries = [
+        executable,
+        app / 'Contents/Resources/whisky-bridge',
+        app / 'Contents/Resources/cabextract',
+    ]
+    realcugan_helper = app / 'Contents/Resources/realcugan-helper'
+    if realcugan_helper.is_file():
+        mach_o_binaries.append(realcugan_helper)
+    for binary in mach_o_binaries:
+        archs = set(subprocess.check_output(['lipo', '-archs', str(binary)], text=True).split())
+        if not {'arm64', 'x86_64'}.issubset(archs):
+            raise ValueError(f"Expected universal2 (arm64 + x86_64) for {binary.name}, got: {' '.join(sorted(archs))}")
+
     subprocess.run(['codesign', '--verify', '--deep', '--strict', str(app)], check=True)
 
 
@@ -76,7 +85,7 @@ def package(app: Path, version: str, output: Path, build_number: int = 1) -> Non
     verify_app(app, version)
     output.mkdir(parents=True, exist_ok=True)
 
-    archive_name = f"Maltoria-{version}-arm64.zip"
+    archive_name = f"Maltoria-{version}-universal.zip"
     archive_path = output / archive_name
     if archive_path.exists():
         archive_path.unlink()
@@ -107,7 +116,7 @@ def package(app: Path, version: str, output: Path, build_number: int = 1) -> Non
     build_info = {
         'app_version': version,
         'build_number': build_number,
-        'architecture': 'arm64',
+        'architecture': 'universal',
         'ui': 'gpui',
         'commit': commit,
         'checkout_dirty': checkout_dirty,
@@ -117,11 +126,11 @@ def package(app: Path, version: str, output: Path, build_number: int = 1) -> Non
     }
     (output / 'build-info.json').write_text(json.dumps(build_info, indent=2) + '\n')
 
-    release_notes = f"""Maltoria {version} for Apple Silicon (GPUI).
+    release_notes = f"""Maltoria {version} for macOS Universal2 (Apple Silicon & Intel, GPUI).
 
 Download {archive_name}, extract Maltoria.app and drag it into Applications.
 The app downloads CrossOver-based GE Wine Libraries separately on first setup.
-The current Wine runtime requires macOS 15+ and Rosetta 2.
+Requires macOS 15+ (Apple Silicon requires Rosetta 2 for Wine; Intel runs Wine natively).
 Source code is included in {sources_name}.
 Third-party licenses, source attribution, and cabextract source are included in
 Maltoria.app/Contents/Resources/ThirdParty/ and THIRD-PARTY-NOTICES.md.

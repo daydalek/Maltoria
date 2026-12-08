@@ -36,11 +36,11 @@ class CIReleaseTests(unittest.TestCase):
         mac = root / 'mac'
         mac.mkdir()
         records = {}
-        for name in ['Maltoria-0.6.0-arm64.zip', 'Maltoria-0.6.0-sources.tar.gz',
+        for name in ['Maltoria-0.6.0-universal.zip', 'Maltoria-0.6.0-sources.tar.gz',
                      'RELEASE-NOTES.md', 'build-info.json']:
             data = b'fixture'
             if name == 'build-info.json':
-                data = json.dumps(dict(app_version='0.6.0', architecture='arm64',
+                data = json.dumps(dict(app_version='0.6.0', architecture='universal',
                                        commit=COMMIT, checkout_dirty=False)).encode()
             (mac / name).write_bytes(data)
             records[name] = hashlib.sha256(data).hexdigest()
@@ -64,7 +64,7 @@ class CIReleaseTests(unittest.TestCase):
             self.fixtures(root)
             output = release.prepare_assets(root, '0.6.0', COMMIT)
             self.assertTrue((output / 'SHA256SUMS-linux-amd64').is_file())
-            self.assertTrue((output / 'SHA256SUMS-macos-arm64').is_file())
+            self.assertTrue((output / 'SHA256SUMS-macos-universal').is_file())
             self.assertEqual(3, sum(len(list(output.glob('*.' + fmt))) for fmt in ('deb', 'rpm', 'AppImage')))
 
     def test_wrong_commit_dirty_source_and_tampered_payload_are_rejected(self):
@@ -136,7 +136,7 @@ class CIReleaseTests(unittest.TestCase):
                 release.validate_uploaded_assets(uploaded, output, inventory)
 
     def test_final_contract_rejects_installable_packages_over_one_gib(self):
-        for name in ('Maltoria-0.6.0-arm64.zip', 'Maltoria-0.6.0-x86_64.AppImage',
+        for name in ('Maltoria-0.6.0-universal.zip', 'Maltoria-0.6.0-x86_64.AppImage',
                      'whisky_0.6.0_amd64.deb', 'whisky-0.6.0-1.x86_64.rpm'):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)

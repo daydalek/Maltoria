@@ -105,8 +105,8 @@ def release_inventory(version):
     if not valid_version(version):
         raise ValueError('Invalid unified release version')
     return {
-        'SHA256SUMS-macos-arm64': {
-            f'Maltoria-{version}-arm64.zip', f'Maltoria-{version}-sources.tar.gz',
+        'SHA256SUMS-macos-universal': {
+            f'Maltoria-{version}-universal.zip', f'Maltoria-{version}-sources.tar.gz',
             'build-info.json', 'RELEASE-NOTES-macos.md'
         },
         'SHA256SUMS-linux-amd64': {
@@ -157,10 +157,10 @@ def prepare_assets(root, version, commit):
     output.mkdir()
     mac = root / 'mac'
     info = json.loads((mac / 'build-info.json').read_text())
-    if not (info['app_version'] == version and info['architecture'] == 'arm64'
+    if not (info['app_version'] == version and info['architecture'] == 'universal'
             and info['commit'] == commit and info['checkout_dirty'] is False):
         raise ValueError('macOS artifact version or source mismatch')
-    expected_mac = {f'Maltoria-{version}-arm64.zip', f'Maltoria-{version}-sources.tar.gz',
+    expected_mac = {f'Maltoria-{version}-universal.zip', f'Maltoria-{version}-sources.tar.gz',
                     'build-info.json', 'RELEASE-NOTES.md'}
     records = {}
     for line in (mac / 'SHA256SUMS').read_text().splitlines():
@@ -177,7 +177,7 @@ def prepare_assets(root, version, commit):
         destination = 'RELEASE-NOTES-macos.md' if name == 'RELEASE-NOTES.md' else name
         shutil.copyfile(path, output / destination)
         mac_names.append(destination)
-    with (output / 'SHA256SUMS-macos-arm64').open('w') as checksums:
+    with (output / 'SHA256SUMS-macos-universal').open('w') as checksums:
         for name in mac_names:
             checksums.write(sha256_file(output / name) + '  ' + name + '\n')
 
@@ -238,7 +238,7 @@ def publish(repository, run_id):
 
     with tempfile.TemporaryDirectory(prefix='maltoria-ci-release-') as temporary:
         root = Path(temporary)
-        for folder, artifact in [('mac', f'macos-arm64-{version}'),
+        for folder, artifact in [('mac', f'macos-universal-{version}'),
                                  ('deb', 'linux-deb'), ('rpm', 'linux-rpm'), ('appimage', 'linux-appimage')]:
             gh('run', 'download', run_id, '--repo', repository, '--name', artifact,
                '--dir', str(root / folder))
@@ -251,7 +251,7 @@ def publish(repository, run_id):
             f'{MARKER}\nMaltoria {version} (prerelease).\n\n'
             + (changes + '\n\n' if changes else '')
             + '### Downloads\n\n'
-            '- macOS: Apple Silicon ZIP, ad-hoc signed.\n'
+            '- macOS: Universal2 (Apple Silicon & Intel) ZIP, ad-hoc signed.\n'
             '- Linux amd64: deb (Debian/Ubuntu), rpm (Fedora/openSUSE/RHEL), and AppImage.\n'
             '- Linux baseline: glibc 2.34 or newer; Wine downloads separately.\n'
             '- Sources, package reports and platform-specific SHA256SUMS are attached.\n\n'

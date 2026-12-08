@@ -125,7 +125,7 @@ impl WhiskyApp {
         } else {
             parts.join(" · ").into()
         };
-        let mut grid = col().w_full().flex_shrink_0().gap(px(if self.group_by_studio { 18. } else { 12. }));
+        let mut grid = col().relative().w_full().flex_shrink_0().gap(px(if self.group_by_studio { 18. } else { 12. }));
         if self.group_by_studio {
             let clusters = self.cached_studio_clusters(cx);
             for (ci, cluster) in clusters.iter().enumerate()
@@ -195,17 +195,17 @@ impl WhiskyApp {
         } else {
             let row_pitch = layout.card_height + 12.0;
             let total_rows = indices.len().div_ceil(layout.columns);
-            let virt = self.virtual_window(4, indices.len());
+            let virt = self.virtual_window(4, indices.len(), window);
+            // In stacked narrow layout, the summary card sits above the wall in the same scroller.
+            let stacked_top_pad = if layout.stacked { 720.0 } else { 0.0 };
             let (first_row, last_row_excl) = if let Some((vt, vb, _)) = virt {
-                let start = ((vt / row_pitch).floor() as usize).min(total_rows);
+                let adj_vt = (vt - stacked_top_pad).max(0.0);
+                let start = ((adj_vt / row_pitch).floor() as usize).min(total_rows);
                 let end = (((vb / row_pitch).ceil() as usize) + 1).min(total_rows);
                 (start, end.max(start))
             } else {
                 (0, total_rows)
             };
-            if let Some((_, _, overscan)) = virt {
-                grid = grid.child(self.virtual_scroll_sentinel(4, overscan, cx));
-            }
             if first_row > 0 {
                 let top_h = (first_row as f32 * row_pitch - 12.0).max(0.0);
                 grid = grid.child(div().w_full().h(px(top_h)).flex_shrink_0());
@@ -230,6 +230,9 @@ impl WhiskyApp {
                 let remaining = total_rows - last_row_excl;
                 let bottom_h = (remaining as f32 * row_pitch - 12.0).max(0.0);
                 grid = grid.child(div().w_full().h(px(bottom_h)).flex_shrink_0());
+            }
+            if let Some((_, _, overscan)) = virt {
+                grid = grid.child(self.virtual_scroll_sentinel(4, overscan, cx));
             }
         }
         col()
@@ -282,12 +285,13 @@ impl WhiskyApp {
                 .overflow_hidden()
                 .border_2()
                 .border_color(if selected {
-                    rgb(ACCENT).into()
+                    rgba((ACCENT << 8) | 0xd8)
                 } else if is_hovered {
                     rgba(energy_surface_border())
                 } else {
                     rgba(card_border())
                 })
+                .when(selected, |d| d.shadow_md())
                 .cursor_pointer()
                 .on_hover(cx.listener(move |this, active, _, cx| {
                     let changed = if *active {
@@ -335,18 +339,18 @@ impl WhiskyApp {
                     .bottom_0()
                     .left_0()
                     .right_0()
-                    .h(px(30.))
-                    .bg(gradient(0x00000000, 0x000000a8)),
+                    .h(px(48.))
+                    .bg(gradient(0x00000000, 0x000000cc)),
             )
             .child(
                 div()
                     .absolute()
-                    .bottom(px(5.))
+                    .bottom(px(6.))
                     .left(px(8.))
                     .right(px(8.))
                     .typ(theme::TypeRole::LabelLarge)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xf4f4f6))
+                    .text_color(rgb(0xf5f5f7))
                     .truncate()
                     .child(title.clone()),
             )
@@ -367,21 +371,6 @@ impl WhiskyApp {
                 }
                 _ => div().into_any_element(),
             })
-            .when(selected, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .top(px(7.))
-                        .left(px(7.))
-                        .size(px(18.))
-                        .rounded_full()
-                        .bg(rgb(ACCENT))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon("check", theme::ICON_XS).text_color(rgb(0xffffff))),
-                )
-            })
             .tooltip(move |_, cx| cx.new(|_| Tooltip::new(title.clone())).into())
             .context_menu(self.game_menu(index, cx))
             .into_any_element()
@@ -392,7 +381,7 @@ impl WhiskyApp {
     fn gallery_summary(
         &self,
         index: usize,
-        width: f32,
+        _width: f32,
         fill: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -400,7 +389,6 @@ impl WhiskyApp {
             return div().into_any_element();
         };
         let strings = crate::i18n::s();
-        let hero_height = ((width - 32.) * 0.60).clamp(150., 300.);
         let artwork = self.artwork(index);
         let (ph_start, ph_end) = placeholder_gradient();
         let bottle = if game.bottle > 0 {
@@ -431,7 +419,7 @@ impl WhiskyApp {
             .then(|| crate::model::format_play_time(Some(week_seconds)))
             .flatten();
         let install_dir = game.game_directory();
-        let mut badges = row().flex_shrink_0().flex_wrap().gap(px(theme::SPACE_MD));
+        let mut badges = row().flex_shrink_0().flex_wrap().gap(px(theme::SPACE_SM));
         badges = badges.child(badge("package", "Wine"));
         if let Some(state) = self.runtime_state(index) {
             if state == RuntimeState::Running {
@@ -442,49 +430,23 @@ impl WhiskyApp {
                 ));
             }
         }
-        col()
-            .w_full()
-            .when(fill, |d| d.h_full())
-            .when(!fill, |d| d.flex_shrink_0())
-            .p(px(theme::SPACE_2XL))
-            .gap(px(theme::SPACE_XL))
-            .child(
+        let (poster_w, poster_h) = if game.landscape {
+            (148., 96.)
+        } else {
+            (96., 140.)
+        };
+        let header_meta = {
+            let studio_opt = game.studio_name();
+            let year_opt = game.year().map(str::to_owned);
+            let mut meta_col = col().flex_1().min_w_0().gap(px(theme::SPACE_SM));
+            meta_col = meta_col.child(
                 div()
-                    .w_full()
-                    .h(px(hero_height))
-                    .flex_shrink_0()
-                    .rounded(px(RADIUS_MD))
-                    .overflow_hidden()
-                    .bg(rgb(surface_container()))
-                    .child(match artwork {
-                        Some(path) => self.cover_image(path, cx)
-                            .size_full()
-                            .object_fit(if game.landscape {
-                                ObjectFit::Cover
-                            } else {
-                                ObjectFit::Contain
-                            })
-                            .into_any_element(),
-                        None => div()
-                            .size_full()
-                            .bg(gradient(ph_start, ph_end))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon("package", theme::ICON_3XL).text_color(rgb(muted_color())))
-                            .into_any_element(),
-                    }),
-            )
-            .child(
-                div()
-                    .typ_leading(theme::TypeRole::DisplayLarge)
+                    .typ_leading(theme::TypeRole::HeadlineMedium)
                     .font_weight(FontWeight::BOLD)
-                    .line_clamp(3)
+                    .line_clamp(2)
                     .child(game.title.clone()),
-            )
-            .when(game.studio_name().is_some() || game.year().is_some(), |d| {
-                let studio_opt = game.studio_name();
-                let year_opt = game.year().map(str::to_owned);
+            );
+            if studio_opt.is_some() || year_opt.is_some() {
                 let mut meta_row = row().flex_wrap().items_center().gap(px(theme::SPACE_SM));
                 if let Some(studio_name) = studio_opt {
                     let active = self.studio_filter.is_studio(&studio_name);
@@ -536,9 +498,116 @@ impl WhiskyApp {
                 if let Some(year) = year_opt {
                     meta_row = meta_row.child(muted(year));
                 }
-                d.child(meta_row)
+                meta_col = meta_col.child(meta_row);
+            }
+            meta_col.child(badges)
+        };
+        let atmospheric_header = div()
+            .relative()
+            .w_full()
+            .flex_shrink_0()
+            .rounded(px(RADIUS_MD))
+            .overflow_hidden()
+            .bg(rgb(surface_container()))
+            .when_some(artwork.clone(), |d, path| {
+                d.child(
+                    self.cover_image(path, cx)
+                        .blur(3)
+                        .absolute()
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .opacity(if is_dark() { 0.42 } else { 0.28 }),
+                )
             })
-            .child(badges)
+            .child(
+                div()
+                    .absolute()
+                    .size_full()
+                    .bg(linear_gradient(
+                        180.,
+                        linear_color_stop(rgba(if is_dark() { 0x00000040 } else { 0xffffff55 }), 0.),
+                        linear_color_stop(rgba((surface_container_low() << 8) | 0xf0), 1.),
+                    )),
+            )
+            .child(
+                row()
+                    .relative()
+                    .w_full()
+                    .items_end()
+                    .p(px(theme::SPACE_XL))
+                    .gap(px(theme::SPACE_XL))
+                    .child(
+                        div()
+                            .w(px(poster_w))
+                            .h(px(poster_h))
+                            .flex_shrink_0()
+                            .rounded(px(RADIUS_MD))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(rgba(if is_dark() { 0xffffff28 } else { 0x00000018 }))
+                            .shadow_lg()
+                            .child(match artwork {
+                                Some(path) => self.cover_image(path, cx)
+                                    .size_full()
+                                    .object_fit(ObjectFit::Cover)
+                                    .into_any_element(),
+                                None => div()
+                                    .size_full()
+                                    .bg(gradient(ph_start, ph_end))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon("package", theme::ICON_2XL).text_color(rgb(muted_color())))
+                                    .into_any_element(),
+                            }),
+                    )
+                    .child(header_meta),
+            );
+        let action_bar = row()
+            .w_full()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(theme::SPACE_SM))
+            .child(
+                self.play_button(("gallery-play", index), index, strings.library.launch_game, cx)
+                    .flex_1()
+                    .h(px(40.)),
+            )
+            .child(gallery_icon_btn(
+                ("gallery-settings", index),
+                "sliders-horizontal",
+                strings.library.game_settings,
+                false,
+                cx.listener(move |this, _, _, cx| {
+                    this.open_preview_sheet(PreviewSheet::RunSettings(index), cx);
+                }),
+            ))
+            .child(gallery_icon_btn(
+                ("gallery-translation", index),
+                "sparkles",
+                strings.library.game_translation_capture,
+                true,
+                cx.listener(move |this, _, _, cx| {
+                    this.open_translation_for_game(index, cx);
+                }),
+            ))
+            .child(gallery_icon_btn(
+                ("gallery-details-link", index),
+                "info",
+                strings.library.view_full_details,
+                false,
+                cx.listener(move |this, _, window, cx| {
+                    this.open_detail_from(index, window, cx);
+                }),
+            ));
+        col()
+            .w_full()
+            .when(fill, |d| d.h_full())
+            .when(!fill, |d| d.flex_shrink_0())
+            .p(px(theme::SPACE_XL))
+            .gap(px(theme::SPACE_LG))
+            .child(atmospheric_header)
+            .child(action_bar)
             .when(!self.demo && (!game.tags.is_empty() || !game.is_launcher), |d| {
                 let mut tag_row = row().flex_shrink_0().flex_wrap().items_center().gap(px(theme::SPACE_SM));
                 for (ti, tag) in game.tags.iter().enumerate() {
@@ -578,16 +647,10 @@ impl WhiskyApp {
                     div()
                         .w_full()
                         .flex_shrink_0()
-                        .rounded(px(RADIUS_MD))
-                        .bg(rgb(surface_container()))
-                        .border_1()
-                        .border_color(rgba(card_border()))
-                        .px(px(theme::SPACE_LG))
-                        .py(px(theme::SPACE_MD))
                         .typ(theme::TypeRole::BodyMedium)
-                        .line_height(px(17.))
+                        .line_height(px(18.))
                         .text_color(rgb(subtext()))
-                        .line_clamp(5)
+                        .line_clamp(3)
                         .child(description),
                 )
             })
@@ -681,109 +744,43 @@ impl WhiskyApp {
                 }
                 card
             })
-            .when(fill, |d| {
-                d.child(div().flex_1().min_h(px(8.))).child(
-                    div().w_full().h(px(1.)).bg(rgba(divider())),
-                )
-            })
-            .child(
-                self.play_button(("gallery-play", index), index, strings.library.launch_game, cx)
-                    .w_full()
-                    .h(px(44.)),
-            )
-            .child(gallery_action_pill(
-                ("gallery-settings", index),
-                "sliders-horizontal",
-                strings.library.game_settings,
-                cx.listener(move |this, _, _, cx| {
-                    this.open_preview_sheet(PreviewSheet::RunSettings(index), cx);
-                }),
-            ))
-            .child(gallery_energy_pill(
-                ("gallery-translation", index),
-                strings.library.game_translation_capture,
-                cx.listener(move |this, _, _, cx| {
-                    this.open_translation_for_game(index, cx);
-                }),
-            ))
-            .child(
-                row()
-                    .id(("gallery-details-link", index))
-                    .w_full()
-                    .h(px(30.))
-                    .flex_shrink_0()
-                    .justify_center()
-                    .rounded_full()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgba(hover())))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_detail_from(index, window, cx);
-                    }))
-                    .child(muted(strings.library.view_full_details))
-                    .key_focus(("gallery-details-link", index)),
-            )
             .into_any_element()
     }
 }
 
-fn gallery_action_pill(
+fn gallery_icon_btn(
     id: impl Into<ElementId>,
     icon_name: &str,
-    label: &'static str,
+    tip: &'static str,
+    energy: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> FocusableControl {
     let id = id.into();
     row()
         .id(id.clone())
-        .w_full()
-        .h(px(44.))
+        .size(px(40.))
         .flex_shrink_0()
         .justify_center()
-        .gap(px(theme::SPACE_SM))
         .rounded_full()
-        .bg(rgb(surface_container()))
+        .bg(if energy {
+            rgba(energy_surface_bg())
+        } else {
+            rgb(surface_container()).into()
+        })
         .border_1()
-        .border_color(rgba(card_border()))
+        .border_color(rgba(if energy {
+            energy_surface_border()
+        } else {
+            card_border()
+        }))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(surface_container_high())))
+        .tooltip(move |_, cx| cx.new(|_| Tooltip::new(tip)).into())
         .on_click(on_click)
-        .child(icon(icon_name, theme::ICON_MD))
-        .child(
-            div()
-                .typ(theme::TypeRole::BodyMedium)
-                .font_weight(FontWeight::BOLD)
-                .child(label),
-        )
-        .key_focus(id)
-}
-
-fn gallery_energy_pill(
-    id: impl Into<ElementId>,
-    label: &'static str,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> FocusableControl {
-    let id = id.into();
-    row()
-        .id(id.clone())
-        .w_full()
-        .h(px(44.))
-        .flex_shrink_0()
-        .justify_center()
-        .gap(px(theme::SPACE_MD))
-        .rounded_full()
-        .bg(rgba(energy_surface_bg()))
-        .border_1()
-        .border_color(rgba(energy_surface_border()))
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(surface_container_high())))
-        .on_click(on_click)
-        .child(icon("sparkles", theme::ICON_MD).text_color(rgb(module_translation_fg())))
-        .child(
-            div()
-                .typ(theme::TypeRole::BodyMedium)
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(module_translation_fg()))
-                .child(label),
-        )
+        .child(if energy {
+            icon(icon_name, theme::ICON_MD).text_color(rgb(module_translation_fg()))
+        } else {
+            icon(icon_name, theme::ICON_MD)
+        })
         .key_focus(id)
 }
