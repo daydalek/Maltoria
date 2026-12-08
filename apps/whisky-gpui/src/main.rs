@@ -51,6 +51,8 @@ mod windows;
 mod winetricks;
 #[cfg(test)]
 mod headless_state_machine_tests;
+#[cfg(test)]
+mod perf_harness;
 
 use crate::controls::{col, icon, row};
 #[cfg(feature = "visual-test")]

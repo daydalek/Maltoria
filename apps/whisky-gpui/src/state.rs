@@ -11440,3 +11440,448 @@ mod about_tab_tests {
         assert_eq!(tab, AboutTab::Overview);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Perf ablation suite (`state_cache`).
+//
+// Directly exercises production `ViewCache` and its key structs (`ViewKey`,
+// `OrderKey`, `ShelfLayoutKey`, etc.) across steady-state `Arc::clone` hits,
+// uncached recomputes, and 20-step alternating single-entry memo thrash.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod perf_ablation {
+    use super::{OrderKey, ShelfLayoutKey, ViewCache, ViewKey};
+    use crate::library_layout::{LibraryLayout, AUTOMATIC_COVER_WIDTH};
+    use crate::library_view::{self, Sort, StudioFilter, TagFilter};
+    use crate::perf_harness::{
+        measure_us, realistic_bottles, realistic_games, reps, PerfRecord, SummaryStats,
+    };
+    use crate::views::statistics::CachedStatistics;
+    use std::cell::RefCell;
+    use std::hint::black_box;
+    use std::sync::Arc;
+
+    fn view_key(show_hidden: bool) -> ViewKey {
+        ViewKey {
+            query: String::new(),
+            tag_filter: TagFilter::All,
+            studio_filter: StudioFilter::All,
+            slot: 0,
+            show_hidden,
+            revision: 1,
+        }
+    }
+
+    fn order_key(sort: usize, show_hidden: bool) -> OrderKey {
+        OrderKey {
+            view: view_key(show_hidden),
+            sort,
+            reversed: false,
+            groups_launchers: true,
+        }
+    }
+
+    #[test]
+    #[ignore = "perf ablation: ViewCache Arc memoisation vs uncached recompute vs single-entry thrash"]
+    fn perf_state_view_cache_memo() {
+        const FRAMES: usize = 20;
+        let bottles = realistic_bottles();
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let yesterday = today - chrono::Duration::days(1);
+
+        for &n in &[500usize, 2000, 10000] {
+            let games = realistic_games(n, 5005 + n as u64);
+            let n_reps = if n >= 10000 { reps(5, 3) } else { reps(9, 3) };
+
+            // Helper emitting all 3 variants for one operation over FRAMES requests.
+            let emit_op = |op: &str,
+                           uncached: Vec<f64>,
+                           hit: Vec<f64>,
+                           thrash: Vec<f64>| {
+                let group = format!("state_view_cache_{op}_n{n}");
+                let params = serde_json::json!({"n": n, "op": op, "frames": FRAMES});
+                let u_med = SummaryStats::compute(&uncached).median;
+                let h_med = SummaryStats::compute(&hit).median;
+                let t_med = SummaryStats::compute(&thrash).median;
+
+                PerfRecord::from_samples(
+                    "state_cache",
+                    format!("view_cache_{op}_n{n}__uncached_recompute"),
+                    &group,
+                    "uncached_recompute",
+                    true,
+                    params.clone(),
+                    "us",
+                    uncached,
+                    serde_json::json!({"hit_rate": 0.0, "us_per_frame": u_med / FRAMES as f64}),
+                )
+                .emit(&format!("op={op} n={n} variant=uncached_recompute"));
+
+                PerfRecord::from_samples(
+                    "state_cache",
+                    format!("view_cache_{op}_n{n}__cache_hit_arc"),
+                    &group,
+                    "cache_hit_arc",
+                    false,
+                    params.clone(),
+                    "us",
+                    hit,
+                    serde_json::json!({"hit_rate": 1.0, "us_per_frame": h_med / FRAMES as f64}),
+                )
+                .emit(&format!("op={op} n={n} variant=cache_hit_arc"));
+
+                PerfRecord::from_samples(
+                    "state_cache",
+                    format!("view_cache_{op}_n{n}__single_entry_thrash"),
+                    &group,
+                    "single_entry_thrash",
+                    false,
+                    params,
+                    "us",
+                    thrash,
+                    serde_json::json!({
+                        "hit_rate": 0.0,
+                        "misses": FRAMES,
+                        "us_per_frame": t_med / FRAMES as f64,
+                    }),
+                )
+                .emit(&format!("op={op} n={n} variant=single_entry_thrash"));
+            };
+
+            // 1. filtered_arc
+            {
+                let get_filtered = |cache: &RefCell<ViewCache>, key: ViewKey| -> Arc<Vec<usize>> {
+                    {
+                        let c = cache.borrow();
+                        if let Some((cached, idx)) = &c.view
+                            && *cached == key
+                        {
+                            return Arc::clone(idx);
+                        }
+                    }
+                    let idx = Arc::new(library_view::filter_indices_with_filters(
+                        &games,
+                        &key.query,
+                        &key.tag_filter,
+                        &key.studio_filter,
+                        key.slot,
+                        key.show_hidden,
+                    ));
+                    cache.borrow_mut().view = Some((key, Arc::clone(&idx)));
+                    idx
+                };
+                let uncached = measure_us(1, n_reps, || {
+                    let mut sum = 0usize;
+                    for _ in 0..FRAMES {
+                        sum += library_view::filter_indices_with_filters(
+                            black_box(&games),
+                            "",
+                            &TagFilter::All,
+                            &StudioFilter::All,
+                            0,
+                            false,
+                        )
+                        .len();
+                    }
+                    sum
+                });
+                let cache = RefCell::new(ViewCache::default());
+                black_box(get_filtered(&cache, view_key(false)));
+                let hit = measure_us(1, n_reps, || {
+                    let mut sum = 0usize;
+                    for _ in 0..FRAMES {
+                        sum += get_filtered(&cache, black_box(view_key(false))).len();
+                    }
+                    sum
+                });
+                let thrash_cache = RefCell::new(ViewCache::default());
+                let thrash = measure_us(1, n_reps, || {
+                    let mut sum = 0usize;
+                    for f in 0..FRAMES {
+                        sum += get_filtered(&thrash_cache, black_box(view_key(f % 2 == 1))).len();
+                    }
+                    sum
+                });
+                emit_op("filtered_arc", uncached, hit, thrash);
+            }
+
+            // 2. ordered_arc
+            {
+                let base_filtered = Arc::new(library_view::filter_indices_with_filters(
+                    &games,
+                    "",
+                    &TagFilter::All,
+                    &StudioFilter::All,
+                    0,
+                    false,
+                ));
+                let get_ordered = |cache: &RefCell<ViewCache>, key: OrderKey| -> Arc<Vec<usize>> {
+                    {
+                        let c = cache.borrow();
+                        if let Some((cached, idx)) = &c.ordered
+                            && *cached == key
+                        {
+                            return Arc::clone(idx);
+                        }
+                    }
+                    let mut idx = (*base_filtered).clone();
+                    library_view::sort_indices(
+                        &games,
+                        &mut idx,
+                        Sort::from_index(key.sort),
+                        &bottles,
+                        key.groups_launchers,
+                    );
+                    let idx = Arc::new(idx);
+                    cache.borrow_mut().ordered = Some((key, Arc::clone(&idx)));
+                    idx
+                };
+                let uncached = measure_us(1, n_reps, || {
+                    let mut sum = 0usize;
+                    for _ in 0..FRAMES {
+                        let mut idx = (*base_filtered).clone();
+                        library_view::sort_indices(
+                            black_box(&games),
+                            &mut idx,
+                            Sort::Name,
+                            &bottles,
+                            true,
+                        );
+                        sum += idx.len();
+                    }
+                    sum
+                });
+                let cache = RefCell::new(ViewCache::default());
+                black_box(get_ordered(&cache, order_key(1, false)));
+                let hit = measure_us(1, n_reps, || {
+                    let mut sum = 0usize;
+                    for _ in 0..FRAMES {
+                        sum += get_ordered(&cache, black_box(order_key(1, false))).len();
+                    }
+                    sum
+                });
+                let thrash_cache = RefCell::new(ViewCache::default());
+                let thrash = measure_us(1, n_reps, || {
+                    let mut sum = 0usize;
+                    for f in 0..FRAMES {
+                        sum += get_ordered(&thrash_cache, black_box(order_key(f % 2, false))).len();
+                    }
+                    sum
+                });
+                emit_op("ordered_arc", uncached, hit, thrash);
+            }
+
+            // 3. tag_counts
+            {
+                let get_tags = |cache: &RefCell<ViewCache>,
+                                show_hidden: bool|
+                 -> Arc<(Vec<(String, usize)>, usize)> {
+                    {
+                        let c = cache.borrow();
+                        if let Some((cached_hidden, data)) = &c.tag_counts
+                            && *cached_hidden == show_hidden
+                        {
+                            return Arc::clone(data);
+                        }
+                    }
+                    let data = Arc::new(library_view::collect_tag_counts_and_untagged(
+                        &games,
+                        show_hidden,
+                    ));
+                    cache.borrow_mut().tag_counts = Some((show_hidden, Arc::clone(&data)));
+                    data
+                };
+                let uncached = measure_us(1, n_reps, || {
+                    let mut sum = 0usize;
+                    for _ in 0..FRAMES {
+                        sum += library_view::collect_tag_counts_and_untagged(
+                            black_box(&games),
+                            false,
+                        )
+                        .0
+                        .len();
+                    }
+                    sum
+                });
+                let cache = RefCell::new(ViewCache::default());
+                black_box(get_tags(&cache, false));
+                let hit = measure_us(1, n_reps, || {
+                    let mut sum = 0usize;
+                    for _ in 0..FRAMES {
+                        sum += get_tags(&cache, black_box(false)).0.len();
+                    }
+                    sum
+                });
+                let thrash_cache = RefCell::new(ViewCache::default());
+                let thrash = measure_us(1, n_reps, || {
+                    let mut sum = 0usize;
+                    for f in 0..FRAMES {
+                        sum += get_tags(&thrash_cache, black_box(f % 2 == 1)).0.len();
+                    }
+                    sum
+                });
+                emit_op("tag_counts", uncached, hit, thrash);
+            }
+
+            // 4. studio_clusters
+            {
+                let indices: Vec<usize> = (0..n).collect();
+                let get_clusters = |cache: &RefCell<ViewCache>,
+                                    key: OrderKey|
+                 -> Arc<Vec<library_view::StudioCluster>> {
+                    {
+                        let c = cache.borrow();
+                        if let Some((cached, clusters)) = &c.studio_clusters
+                            && *cached == key
+                        {
+                            return Arc::clone(clusters);
+                        }
+                    }
+                    let clusters = Arc::new(library_view::group_indices_by_studio(&games, &indices));
+                    cache.borrow_mut().studio_clusters = Some((key, Arc::clone(&clusters)));
+                    clusters
+                };
+                let uncached = measure_us(1, n_reps, || {
+                    let mut sum = 0usize;
+                    for _ in 0..FRAMES {
+                        sum += library_view::group_indices_by_studio(
+                            black_box(&games),
+                            black_box(&indices),
+                        )
+                        .len();
+                    }
+                    sum
+                });
+                let cache = RefCell::new(ViewCache::default());
+                black_box(get_clusters(&cache, order_key(0, false)));
+                let hit = measure_us(1, n_reps, || {
+                    let mut sum = 0usize;
+                    for _ in 0..FRAMES {
+                        sum += get_clusters(&cache, black_box(order_key(0, false))).len();
+                    }
+                    sum
+                });
+                let thrash_cache = RefCell::new(ViewCache::default());
+                let thrash = measure_us(1, n_reps, || {
+                    let mut sum = 0usize;
+                    for f in 0..FRAMES {
+                        sum +=
+                            get_clusters(&thrash_cache, black_box(order_key(f % 2, false))).len();
+                    }
+                    sum
+                });
+                emit_op("studio_clusters", uncached, hit, thrash);
+            }
+
+            // 5. shelf_layout (width oscillation simulates live resize / split-pane toggle)
+            {
+                let indices: Vec<usize> = (0..n).collect();
+                let make_key = |w: f32| ShelfLayoutKey {
+                    order: order_key(0, false),
+                    width_bits: w.to_bits(),
+                    cover_width_bits: AUTOMATIC_COVER_WIDTH.to_bits(),
+                    mixed: true,
+                };
+                let get_shelf = |cache: &RefCell<ViewCache>, w: f32| -> Arc<LibraryLayout> {
+                    let key = make_key(w);
+                    {
+                        let c = cache.borrow();
+                        if let Some((cached, layout)) = &c.shelf_layout
+                            && *cached == key
+                        {
+                            return Arc::clone(layout);
+                        }
+                    }
+                    let layout = Arc::new(LibraryLayout::shelf_with_width(
+                        &indices,
+                        w,
+                        AUTOMATIC_COVER_WIDTH,
+                        |i| games[i].landscape,
+                    ));
+                    cache.borrow_mut().shelf_layout = Some((key, Arc::clone(&layout)));
+                    layout
+                };
+                let uncached = measure_us(1, n_reps, || {
+                    let mut sum = 0usize;
+                    for _ in 0..FRAMES {
+                        sum += LibraryLayout::shelf_with_width(
+                            black_box(&indices),
+                            1440.0,
+                            AUTOMATIC_COVER_WIDTH,
+                            |i| games[i].landscape,
+                        )
+                        .cards
+                        .len();
+                    }
+                    sum
+                });
+                let cache = RefCell::new(ViewCache::default());
+                black_box(get_shelf(&cache, 1440.0));
+                let hit = measure_us(1, n_reps, || {
+                    let mut sum = 0usize;
+                    for _ in 0..FRAMES {
+                        sum += get_shelf(&cache, black_box(1440.0)).cards.len();
+                    }
+                    sum
+                });
+                let thrash_cache = RefCell::new(ViewCache::default());
+                let thrash = measure_us(1, n_reps, || {
+                    let mut sum = 0usize;
+                    for f in 0..FRAMES {
+                        let w = if f % 2 == 0 { 1440.0 } else { 1280.0 };
+                        sum += get_shelf(&thrash_cache, black_box(w)).cards.len();
+                    }
+                    sum
+                });
+                emit_op("shelf_layout", uncached, hit, thrash);
+            }
+
+            // 6. statistics
+            {
+                let get_stats = |cache: &RefCell<ViewCache>,
+                                 day: chrono::NaiveDate|
+                 -> Arc<CachedStatistics> {
+                    {
+                        let c = cache.borrow();
+                        if let Some((cached_day, stats)) = &c.statistics
+                            && *cached_day == day
+                        {
+                            return Arc::clone(stats);
+                        }
+                    }
+                    let stats = Arc::new(CachedStatistics::build(&games, day));
+                    cache.borrow_mut().statistics = Some((day, Arc::clone(&stats)));
+                    stats
+                };
+                let uncached = measure_us(1, n_reps, || {
+                    let mut sum = 0usize;
+                    for _ in 0..FRAMES {
+                        sum += CachedStatistics::build(black_box(&games), today)
+                            .top_games
+                            .len();
+                    }
+                    sum
+                });
+                let cache = RefCell::new(ViewCache::default());
+                black_box(get_stats(&cache, today));
+                let hit = measure_us(1, n_reps, || {
+                    let mut sum = 0usize;
+                    for _ in 0..FRAMES {
+                        sum += get_stats(&cache, black_box(today)).top_games.len();
+                    }
+                    sum
+                });
+                let thrash_cache = RefCell::new(ViewCache::default());
+                let thrash = measure_us(1, n_reps, || {
+                    let mut sum = 0usize;
+                    for f in 0..FRAMES {
+                        let d = if f % 2 == 0 { today } else { yesterday };
+                        sum += get_stats(&thrash_cache, black_box(d)).top_games.len();
+                    }
+                    sum
+                });
+                emit_op("statistics", uncached, hit, thrash);
+            }
+        }
+    }
+}

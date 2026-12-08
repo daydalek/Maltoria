@@ -616,6 +616,310 @@ fn test_symlink_target_is_rejected_and_untouched() {
     assert!(stray_working_files(dir.path()).is_empty());
 }
 
+/// Fast non-ignored equivalence check proving `cache::valid_cached_png`
+/// matches `cache::valid_output` on realistic `>= 64 KiB` PNGs (valid,
+/// wrong dimensions, truncated IEND, and symlink).
+#[test]
+fn valid_cached_png_matches_valid_output() {
+    let dir = crate::perf_harness::TempDir::new("valid-cached-png-eq");
+    let valid_path = dir.join("valid_512x512.png");
+    let len = crate::perf_harness::write_png(&valid_path, 512, 512, 42, true);
+    assert!(
+        len >= 64 * 1024,
+        "test fixture must be >= 64 KiB to exercise fast header+IEND path (got {len})"
+    );
+    assert!(cache::valid_output(&valid_path, (512, 512)));
+    assert!(cache::valid_cached_png(&valid_path, (512, 512)));
+    assert!(!cache::valid_output(&valid_path, (512, 510)));
+    assert!(!cache::valid_cached_png(&valid_path, (512, 510)));
+
+    // Truncate the last 6 bytes (corrupting the IEND trailer): both must reject.
+    let truncated_path = dir.join("truncated.png");
+    let mut bytes = std::fs::read(&valid_path).unwrap();
+    bytes.truncate(bytes.len() - 6);
+    std::fs::write(&truncated_path, &bytes).unwrap();
+    assert!(!cache::valid_output(&truncated_path, (512, 512)));
+    assert!(!cache::valid_cached_png(&truncated_path, (512, 512)));
+
+    // Symlink: both must reject.
+    let link_path = dir.join("link.png");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&valid_path, &link_path).unwrap();
+        assert!(!cache::valid_output(&link_path, (512, 512)));
+        assert!(!cache::valid_cached_png(&link_path, (512, 512)));
+    }
+}
+
+#[test]
+#[ignore = "perf ablation: upscale cache valid_cached_png (header+IEND) vs valid_output (full PNG decode)"]
+fn perf_upscale_cache_validation() {
+    use crate::perf_harness::{measure_us, reps, write_png, PerfRecord, TempDir};
+    use std::hint::black_box;
+
+    let dir = TempDir::new("upscale-cache-val");
+    for &(w, h) in &[(1024u32, 1536u32), (2048, 3072)] {
+        let path = dir.join(format!("upscaled_{w}x{h}.png"));
+        let file_bytes = write_png(&path, w, h, u64::from(w) + u64::from(h), true);
+        assert!(
+            file_bytes >= 64 * 1024,
+            "upscale validation fixture {w}x{h} must be >= 64 KiB (got {file_bytes} B)"
+        );
+
+        let group = format!("upscale_cache_validation_{w}x{h}");
+        let params = serde_json::json!({
+            "width": w,
+            "height": h,
+            "file_bytes": file_bytes,
+        });
+        let bitmap_mib = (f64::from(w) * f64::from(h) * 4.0) / 1_048_576.0;
+        let full_reps = if w >= 2048 { reps(5, 3) } else { reps(9, 3) };
+        let fast_reps = reps(21, 5);
+
+        let full_samples = measure_us(1, full_reps, || {
+            let ok = cache::valid_output(black_box(path.as_path()), (w, h));
+            assert!(ok);
+            ok
+        });
+        PerfRecord::from_samples(
+            "upscale",
+            format!("upscale_cache_val_{w}x{h}__valid_output_full_decode"),
+            &group,
+            "valid_output_full_decode",
+            true,
+            params.clone(),
+            "us",
+            full_samples,
+            serde_json::json!({
+                "file_bytes": file_bytes,
+                "decoded_bitmap_mib": bitmap_mib,
+            }),
+        )
+        .emit(&format!(
+            "{w}x{h} variant=valid_output_full_decode file_bytes={file_bytes}"
+        ));
+
+        let fast_samples = measure_us(2, fast_reps, || {
+            let ok = cache::valid_cached_png(black_box(path.as_path()), (w, h));
+            assert!(ok);
+            ok
+        });
+        PerfRecord::from_samples(
+            "upscale",
+            format!("upscale_cache_val_{w}x{h}__valid_cached_png_header_iend"),
+            &group,
+            "valid_cached_png_header_iend",
+            false,
+            params,
+            "us",
+            fast_samples,
+            serde_json::json!({
+                "file_bytes": file_bytes,
+                "decoded_bitmap_mib": 0.0,
+            }),
+        )
+        .emit(&format!(
+            "{w}x{h} variant=valid_cached_png_header_iend file_bytes={file_bytes}"
+        ));
+    }
+}
+
+#[test]
+#[ignore = "perf ablation: bounded deduped MAX_COVER_QUEUE=32 vs unbounded enqueue + capped_passes audit"]
+fn perf_upscale_queue_and_cap() {
+    use crate::perf_harness::{measure_us, reps, PerfRecord};
+    use std::collections::{HashSet, VecDeque};
+    use std::hint::black_box;
+
+    const BURST: usize = 120;
+    const MAX_COVER_QUEUE: usize = 32;
+    // 25% duplicate re-requests simulating scroll jitter over 90 unique covers.
+    let requests: Vec<(PathBuf, u8, Engine)> = (0..BURST)
+        .map(|i| {
+            let id = if i % 4 == 3 { i - 3 } else { i };
+            (
+                PathBuf::from(format!("/covers/scroll_{id:03}.jpg")),
+                2u8,
+                Engine::Anime4K,
+            )
+        })
+        .collect();
+
+    let n_reps = reps(21, 5);
+    let params = serde_json::json!({
+        "burst": BURST,
+        "max_queue": MAX_COVER_QUEUE,
+        "dup_pct": 25,
+    });
+
+    // Baseline: unbounded queue without deduplication.
+    let mut unbounded_peak = 0usize;
+    let unbounded_us = measure_us(2, n_reps, || {
+        let mut queue: VecDeque<(PathBuf, u8, Engine)> = VecDeque::new();
+        for req in black_box(&requests) {
+            queue.push_back(req.clone());
+        }
+        unbounded_peak = queue.len();
+        queue.len()
+    });
+
+    // Optimized: production bounded deduped FIFO queue (`MAX_COVER_QUEUE = 32`).
+    let mut bounded_peak = 0usize;
+    let mut bounded_deduped = 0usize;
+    let mut bounded_dropped = 0usize;
+    let bounded_us = measure_us(2, n_reps, || {
+        let mut jobs: HashSet<(PathBuf, u8, Engine)> = HashSet::new();
+        let mut queue: VecDeque<(PathBuf, u8, Engine)> = VecDeque::new();
+        let mut deduped = 0usize;
+        let mut dropped = 0usize;
+        for req in black_box(&requests) {
+            let key = req.clone();
+            if !jobs.insert(key.clone()) {
+                deduped += 1;
+                continue;
+            }
+            if queue.len() >= MAX_COVER_QUEUE
+                && let Some(old) = queue.pop_front()
+            {
+                jobs.remove(&old);
+                dropped += 1;
+            }
+            queue.push_back(key);
+        }
+        bounded_peak = queue.len();
+        bounded_deduped = deduped;
+        bounded_dropped = dropped;
+        queue.len()
+    });
+
+    assert_eq!(unbounded_peak, BURST);
+    assert_eq!(bounded_peak, MAX_COVER_QUEUE);
+
+    PerfRecord::from_samples(
+        "upscale",
+        "upscale_queue_depth__unbounded_no_dedup",
+        "upscale_queue_depth_burst120",
+        "unbounded_no_dedup",
+        true,
+        params.clone(),
+        "count",
+        vec![unbounded_peak as f64],
+        serde_json::json!({
+            "submitted": BURST,
+            "deduped": 0,
+            "dropped": 0,
+            "peak_queue_depth": unbounded_peak,
+        }),
+    )
+    .emit(&format!("peak_queue={unbounded_peak} burst={BURST}"));
+
+    PerfRecord::from_samples(
+        "upscale",
+        "upscale_queue_depth__bounded_dedup_32",
+        "upscale_queue_depth_burst120",
+        "bounded_dedup_32",
+        false,
+        params.clone(),
+        "count",
+        vec![bounded_peak as f64],
+        serde_json::json!({
+            "submitted": BURST,
+            "deduped": bounded_deduped,
+            "dropped": bounded_dropped,
+            "peak_queue_depth": bounded_peak,
+        }),
+    )
+    .emit(&format!(
+        "peak_queue={bounded_peak} deduped={bounded_deduped} dropped={bounded_dropped}"
+    ));
+
+    PerfRecord::from_samples(
+        "upscale",
+        "upscale_queue_enqueue__unbounded_no_dedup",
+        "upscale_queue_enqueue_burst120",
+        "unbounded_no_dedup",
+        true,
+        params.clone(),
+        "us",
+        unbounded_us,
+        serde_json::json!({"peak_queue_depth": unbounded_peak}),
+    )
+    .emit("variant=unbounded_no_dedup");
+
+    PerfRecord::from_samples(
+        "upscale",
+        "upscale_queue_enqueue__bounded_dedup_32",
+        "upscale_queue_enqueue_burst120",
+        "bounded_dedup_32",
+        false,
+        params,
+        "us",
+        bounded_us,
+        serde_json::json!({
+            "peak_queue_depth": bounded_peak,
+            "deduped": bounded_deduped,
+            "dropped": bounded_dropped,
+        }),
+    )
+    .emit("variant=bounded_dedup_32");
+
+    // Ceiling audit: `capped_passes` keeps every derivation <= MAX_OUTPUT_PIXELS (24 Mi px).
+    let audit_sizes: [(u32, u32); 6] = [
+        (250, 375),
+        (460, 215),
+        (1024, 1536),
+        (2048, 3072),
+        (4000, 3000),
+        (6000, 4000),
+    ];
+    let mut uncapped_peak_mp = 0.0f64;
+    let mut capped_peak_mp = 0.0f64;
+    for &(w, h) in &audit_sizes {
+        let requested = 2u8;
+        let uncapped_px = f64::from(w) * f64::from(h) * 4_f64.powi(i32::from(requested));
+        let eff_passes = capped_passes(requested, w, h);
+        let capped_px = f64::from(w) * f64::from(h) * 4_f64.powi(i32::from(eff_passes));
+        if eff_passes > 0 {
+            assert!(
+                capped_px <= MAX_OUTPUT_PIXELS,
+                "{w}x{h} with {eff_passes} passes exceeded MAX_OUTPUT_PIXELS"
+            );
+        }
+        uncapped_peak_mp = uncapped_peak_mp.max(uncapped_px / 1_048_576.0);
+        capped_peak_mp = capped_peak_mp.max(capped_px / 1_048_576.0);
+    }
+    let audit_params = serde_json::json!({
+        "requested_passes": 2,
+        "max_output_mp": MAX_OUTPUT_PIXELS / 1_048_576.0,
+        "cases": audit_sizes.len(),
+    });
+    PerfRecord::from_samples(
+        "upscale",
+        "upscale_capped_passes_peak_mp__uncapped_x4",
+        "upscale_capped_passes_ceiling",
+        "uncapped_x4",
+        true,
+        audit_params.clone(),
+        "mib",
+        vec![uncapped_peak_mp * 16.0], // RGBA32Float working texture = 16 B/px
+        serde_json::json!({"peak_megapixels": uncapped_peak_mp}),
+    )
+    .emit(&format!("uncapped_peak_mp={uncapped_peak_mp:.1}"));
+
+    PerfRecord::from_samples(
+        "upscale",
+        "upscale_capped_passes_peak_mp__capped_24mp",
+        "upscale_capped_passes_ceiling",
+        "capped_24mp",
+        false,
+        audit_params,
+        "mib",
+        vec![capped_peak_mp * 16.0],
+        serde_json::json!({"peak_megapixels": capped_peak_mp}),
+    )
+    .emit(&format!("capped_peak_mp={capped_peak_mp:.1}"));
+}
+
 // ---------------------------------------------------------------------------
 // Optional real-engine smoke: ignored by default, requires explicit env
 // ---------------------------------------------------------------------------

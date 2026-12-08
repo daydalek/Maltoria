@@ -4970,3 +4970,501 @@ mod detail_text_tests {
         assert_eq!(strip_trailing_ellipsis("Launch"), "Launch");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Perf ablation suite (`virtualization`).
+//
+// Ablates viewport culling (`virtual_window` + `virtual_scroll_sentinel`),
+// sparse `ambient_active` backdrop tracking, and lazy `game_menu` closure
+// capture. Module is named `perf_virtualization` so `--suite virtualization`
+// or `perf_virtualization` filters all 3 tests cleanly.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod perf_virtualization {
+    use crate::library_layout::{CardRect, LibraryLayout, AUTOMATIC_COVER_WIDTH};
+    use crate::perf_harness::{measure_us, reps, PerfRecord, SummaryStats};
+    use std::hint::black_box;
+
+    /// Lightweight stand-in representing per-card GPUI element assembly work
+    /// (card slot rect + title/badge metadata) executed for every mounted card.
+    #[allow(dead_code)]
+    #[derive(Clone, Debug)]
+    struct MountedCard {
+        index: usize,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        title_hash: u64,
+    }
+
+    #[inline]
+    fn mount_card(index: usize, rect: CardRect) -> MountedCard {
+        let mut h = 0xcbf2_9ce4_8422_2325_u64 ^ (index as u64);
+        for b in rect.x.to_bits().to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+        MountedCard {
+            index,
+            x: rect.x,
+            y: rect.y,
+            w: rect.width,
+            h: rect.height,
+            title_hash: h,
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct VirtualStats {
+        avg_rendered_cards: f64,
+        max_rendered_cards: usize,
+        cull_ratio: f64,
+        sentinel_repaints: usize,
+        blank_frames: usize,
+        checksum: u64,
+    }
+
+    fn run_virtual_scroll_trace(
+        layout: &LibraryLayout,
+        viewport_h: f32,
+        scroll_trace: &[f32],
+        overscan_px: Option<f32>,
+        trigger_frac: f32,
+    ) -> VirtualStats {
+        let total = layout.cards.len();
+        let mut rendered_y = scroll_trace.first().copied().unwrap_or(0.0);
+        let mut sentinel_repaints = 0usize;
+        let mut blank_frames = 0usize;
+        let mut total_rendered_cards = 0usize;
+        let mut max_rendered_cards = 0usize;
+        let mut checksum = 0u64;
+
+        let mount_window = |anchor_y: f32| -> (f32, f32, usize, u64) {
+            let (vt, vb) = match overscan_px {
+                Some(os) => ((anchor_y - os).max(0.0), anchor_y + viewport_h + os),
+                None => (0.0, f32::INFINITY),
+            };
+            let mut mounted = Vec::with_capacity(if overscan_px.is_some() { 64 } else { total });
+            for &(index, target) in &layout.cards {
+                if overscan_px.is_some() && (target.y + target.height < vt || target.y > vb) {
+                    continue;
+                }
+                mounted.push(mount_card(index, target));
+            }
+            let acc = mounted
+                .iter()
+                .fold(0u64, |a, c| a.wrapping_add(c.title_hash ^ c.index as u64));
+            (vt, vb, mounted.len(), acc)
+        };
+
+        // Initial render at frame 0.
+        let (mut vis_top, mut vis_bottom, count0, acc0) = mount_window(rendered_y);
+        sentinel_repaints += 1;
+        total_rendered_cards += count0;
+        max_rendered_cards = max_rendered_cards.max(count0);
+        checksum = checksum.wrapping_add(acc0);
+
+        let trigger = overscan_px.map(|os| (os * trigger_frac).max(120.0));
+        let max_y = (layout.height - viewport_h).max(0.0);
+
+        for &current_y in scroll_trace.iter().skip(1) {
+            // Paint current frame using previously mounted window (sentinel notifies for NEXT frame).
+            if overscan_px.is_some() && max_y > 0.0 {
+                let top_clipped = current_y < vis_top && vis_top > 0.0;
+                let bot_clipped =
+                    current_y + viewport_h > vis_bottom && vis_bottom < layout.height;
+                if top_clipped || bot_clipped {
+                    blank_frames += 1;
+                }
+            }
+            // Check sentinel trigger (unculled path rebuilds all N cards on scroll repaint too).
+            let should_repaint = match trigger {
+                Some(trig) => (current_y - rendered_y).abs() > trig,
+                None => (current_y - rendered_y).abs() > 120.0,
+            };
+            if should_repaint {
+                rendered_y = current_y;
+                let (vt, vb, cnt, acc) = mount_window(rendered_y);
+                vis_top = vt;
+                vis_bottom = vb;
+                sentinel_repaints += 1;
+                total_rendered_cards += cnt;
+                max_rendered_cards = max_rendered_cards.max(cnt);
+                checksum = checksum.wrapping_add(acc);
+            }
+        }
+
+        let avg_rendered_cards = total_rendered_cards as f64 / sentinel_repaints.max(1) as f64;
+        let cull_ratio = if total > 0 {
+            1.0 - (avg_rendered_cards / total as f64)
+        } else {
+            0.0
+        };
+        VirtualStats {
+            avg_rendered_cards,
+            max_rendered_cards,
+            cull_ratio,
+            sentinel_repaints,
+            blank_frames,
+            checksum,
+        }
+    }
+
+    fn build_scroll_trace(layout_height: f32, viewport_h: f32) -> Vec<f32> {
+        let max_scroll = (layout_height - viewport_h).max(0.0);
+        let mut trace = Vec::with_capacity(61);
+        let mut y = 0.0f32;
+        trace.push(y);
+        // 30 steady scroll frames @ 120 px/frame
+        for _ in 0..30 {
+            y = (y + 120.0).min(max_scroll);
+            trace.push(y);
+        }
+        // 30 fast fling frames @ 600 px/frame (reversing when hitting bottom)
+        let mut dir = 1.0f32;
+        for _ in 0..30 {
+            let next = y + dir * 600.0;
+            if next >= max_scroll {
+                y = max_scroll;
+                dir = -1.0;
+            } else if next <= 0.0 {
+                y = 0.0;
+                dir = 1.0;
+            } else {
+                y = next;
+            }
+            trace.push(y);
+        }
+        trace
+    }
+
+    #[test]
+    #[ignore = "perf ablation: virtual_window culling + overscan/sentinel sensitivity"]
+    fn perf_virtual_window_culling() {
+        const VIEWPORT_W: f32 = 1440.0;
+        const VIEWPORT_H: f32 = 900.0;
+
+        let configs: [(&str, Option<f32>, f32, bool); 7] = [
+            ("unculled", None, 0.20, true),
+            ("overscan_0.5x_trig_0.20", Some(VIEWPORT_H * 0.5), 0.20, false),
+            ("overscan_1.0x_trig_0.20", Some(VIEWPORT_H * 1.0), 0.20, false),
+            (
+                "overscan_1.4x_trig_0.20",
+                Some((VIEWPORT_H * 1.4).max(1200.0)),
+                0.20,
+                false,
+            ),
+            ("overscan_2.0x_trig_0.20", Some(VIEWPORT_H * 2.0), 0.20, false),
+            (
+                "overscan_1.4x_trig_0.10",
+                Some((VIEWPORT_H * 1.4).max(1200.0)),
+                0.10,
+                false,
+            ),
+            (
+                "overscan_1.4x_trig_0.50",
+                Some((VIEWPORT_H * 1.4).max(1200.0)),
+                0.50,
+                false,
+            ),
+        ];
+
+        for &n in &[100usize, 500, 2000, 10000] {
+            let indices: Vec<usize> = (0..n).collect();
+            let layout = LibraryLayout::shelf_with_width(
+                &indices,
+                VIEWPORT_W,
+                AUTOMATIC_COVER_WIDTH,
+                |i| i % 3 == 0,
+            );
+            let trace = build_scroll_trace(layout.height, VIEWPORT_H);
+            let n_reps = if n >= 10000 { reps(7, 3) } else { reps(21, 5) };
+            let group = format!("virtual_window_culling_n{n}");
+
+            for &(variant, overscan_px, trig_frac, is_base) in &configs {
+                let mut last_stats = VirtualStats {
+                    avg_rendered_cards: 0.0,
+                    max_rendered_cards: 0,
+                    cull_ratio: 0.0,
+                    sentinel_repaints: 0,
+                    blank_frames: 0,
+                    checksum: 0,
+                };
+                let samples = measure_us(1, n_reps, || {
+                    let st = run_virtual_scroll_trace(
+                        black_box(&layout),
+                        VIEWPORT_H,
+                        black_box(&trace),
+                        overscan_px,
+                        trig_frac,
+                    );
+                    last_stats = st;
+                    st.checksum
+                });
+                PerfRecord::from_samples(
+                    "virtualization",
+                    format!("virtual_window_n{n}__{variant}"),
+                    &group,
+                    variant,
+                    is_base,
+                    serde_json::json!({
+                        "n": n,
+                        "viewport_w": VIEWPORT_W,
+                        "viewport_h": VIEWPORT_H,
+                        "frames": trace.len(),
+                        "overscan_px": overscan_px.unwrap_or(0.0).round() as i64,
+                        "trigger_frac": (f64::from(trig_frac) * 100.0).round() / 100.0,
+                    }),
+                    "us",
+                    samples,
+                    serde_json::json!({
+                        "avg_rendered_cards": last_stats.avg_rendered_cards,
+                        "max_rendered_cards": last_stats.max_rendered_cards,
+                        "cull_ratio": last_stats.cull_ratio,
+                        "sentinel_repaints": last_stats.sentinel_repaints,
+                        "blank_frames": last_stats.blank_frames,
+                    }),
+                )
+                .emit(&format!(
+                    "n={n} variant={variant} avg_cards={:.1} repaints={} blanks={}",
+                    last_stats.avg_rendered_cards,
+                    last_stats.sentinel_repaints,
+                    last_stats.blank_frames,
+                ));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "perf ablation: sparse ambient_active backdrop tracking vs O(N) loop"]
+    fn perf_ambient_backdrop_tracking() {
+        const FRAMES: usize = 60;
+        const TARGET_ALPHA: f32 = 0.24;
+        const STEP: f32 = 0.24 / 14.0; // ~240ms cross-fade at 60fps
+
+        let hover_at = |frame: usize, n: usize| -> Option<usize> {
+            if frame < 20 {
+                Some(0)
+            } else if frame < 40 {
+                Some((n / 3).min(n.saturating_sub(1)))
+            } else {
+                Some(((n * 2) / 3).min(n.saturating_sub(1)))
+            }
+        };
+
+        let run_full_scan = |n: usize| -> (Vec<(usize, f32)>, usize) {
+            let mut alphas = vec![0.0f32; n];
+            let mut last_drawn = Vec::new();
+            let mut total_checked = 0usize;
+            for frame in 0..FRAMES {
+                let hovered = hover_at(frame, n);
+                last_drawn.clear();
+                for (i, alpha) in alphas.iter_mut().enumerate() {
+                    total_checked += 1;
+                    let target = if hovered == Some(i) { TARGET_ALPHA } else { 0.0 };
+                    if *alpha < target {
+                        *alpha = (*alpha + STEP).min(target);
+                    } else if *alpha > target {
+                        *alpha = (*alpha - STEP).max(target);
+                    }
+                    if *alpha > 0.001 {
+                        last_drawn.push((i, *alpha));
+                    }
+                }
+            }
+            (last_drawn, total_checked)
+        };
+
+        let run_sparse_active = |n: usize| -> (Vec<(usize, f32)>, usize) {
+            let mut active: Vec<(usize, f32)> = Vec::with_capacity(4);
+            let mut last_drawn = Vec::new();
+            let mut total_checked = 0usize;
+            for frame in 0..FRAMES {
+                let hovered = hover_at(frame, n);
+                if let Some(h) = hovered
+                    && h < n
+                    && !active.iter().any(|&(idx, _)| idx == h)
+                {
+                    active.push((h, 0.0));
+                }
+                last_drawn.clear();
+                let mut keep = Vec::with_capacity(active.len());
+                for &(i, mut alpha) in &active {
+                    total_checked += 1;
+                    let target = if hovered == Some(i) { TARGET_ALPHA } else { 0.0 };
+                    if alpha < target {
+                        alpha = (alpha + STEP).min(target);
+                    } else if alpha > target {
+                        alpha = (alpha - STEP).max(target);
+                    }
+                    if alpha > 0.001 || target > 0.0 {
+                        keep.push((i, alpha));
+                    }
+                    if alpha > 0.001 {
+                        last_drawn.push((i, alpha));
+                    }
+                }
+                active = keep;
+            }
+            (last_drawn, total_checked)
+        };
+
+        for &n in &[100usize, 500, 2000, 10000] {
+            // Verify bit-for-bit identical active cross-fade output before timing.
+            let (mut full_out, _) = run_full_scan(n);
+            let (mut sparse_out, sparse_checked) = run_sparse_active(n);
+            full_out.sort_by_key(|&(i, _)| i);
+            sparse_out.sort_by_key(|&(i, _)| i);
+            assert_eq!(full_out.len(), sparse_out.len());
+            for (a, b) in full_out.iter().zip(sparse_out.iter()) {
+                assert_eq!(a.0, b.0);
+                assert!((a.1 - b.1).abs() < 1e-6);
+            }
+
+            let n_reps = if n >= 10000 { reps(9, 3) } else { reps(21, 5) };
+            let group = format!("ambient_backdrop_tracking_n{n}");
+            let params = serde_json::json!({"n": n, "frames": FRAMES});
+
+            let full_samples = measure_us(2, n_reps, || {
+                let (drawn, checked) = run_full_scan(black_box(n));
+                drawn.len() + checked
+            });
+            PerfRecord::from_samples(
+                "virtualization",
+                format!("ambient_backdrop_n{n}__full_scan_on"),
+                &group,
+                "full_scan_on",
+                true,
+                params.clone(),
+                "us",
+                full_samples,
+                serde_json::json!({"avg_active_channels": n as f64, "frames": FRAMES}),
+            )
+            .emit(&format!("n={n} variant=full_scan_on"));
+
+            let sparse_samples = measure_us(2, n_reps, || {
+                let (drawn, checked) = run_sparse_active(black_box(n));
+                drawn.len() + checked
+            });
+            PerfRecord::from_samples(
+                "virtualization",
+                format!("ambient_backdrop_n{n}__sparse_active"),
+                &group,
+                "sparse_active",
+                false,
+                params,
+                "us",
+                sparse_samples,
+                serde_json::json!({
+                    "avg_active_channels": sparse_checked as f64 / FRAMES as f64,
+                    "frames": FRAMES,
+                }),
+            )
+            .emit(&format!(
+                "n={n} variant=sparse_active avg_channels={:.2}",
+                sparse_checked as f64 / FRAMES as f64
+            ));
+        }
+    }
+
+    #[test]
+    #[ignore = "perf ablation: lazy game_menu closure capture vs eager per-card menu build"]
+    fn perf_lazy_context_menu() {
+        const VISIBLE_CARDS: usize = 40;
+        const TAG_COUNT: usize = 60;
+        let library_tags: Vec<String> = (0..TAG_COUNT).map(|t| format!("Tag-{t:02}")).collect();
+        let card_tags: Vec<Vec<String>> = (0..VISIBLE_CARDS)
+            .map(|c| {
+                (0..4)
+                    .map(|k| library_tags[(c * 3 + k) % TAG_COUNT].clone())
+                    .collect()
+            })
+            .collect();
+
+        #[allow(dead_code)]
+        struct EagerMenu {
+            items: Vec<(String, usize)>,
+            library_tags: Vec<String>,
+            entry_tags: Vec<String>,
+        }
+
+        let build_eager_menu = |card_idx: usize| -> EagerMenu {
+            let items = vec![
+                ("Run".to_owned(), card_idx),
+                ("Hide".to_owned(), card_idx),
+                ("Details".to_owned(), card_idx),
+                ("Filter Same Studio".to_owned(), card_idx),
+                ("Game Info & Cover".to_owned(), card_idx),
+                ("Run Settings".to_owned(), card_idx),
+                ("Translation".to_owned(), card_idx),
+                ("Reveal in Finder".to_owned(), card_idx),
+                ("Open Game Directory".to_owned(), card_idx),
+                ("Configure Bottle".to_owned(), card_idx),
+                ("Move to Bottle".to_owned(), card_idx),
+            ];
+            EagerMenu {
+                items,
+                library_tags: library_tags.clone(),
+                entry_tags: card_tags[card_idx].clone(),
+            }
+        };
+
+        let n_reps = reps(21, 5);
+        let group = "lazy_context_menu_40cards_60tags";
+        let params = serde_json::json!({
+            "visible_cards": VISIBLE_CARDS,
+            "library_tags": TAG_COUNT,
+        });
+
+        // Baseline: eager per-card menu build on every render frame.
+        let eager_samples = measure_us(2, n_reps, || {
+            let mut menus = Vec::with_capacity(VISIBLE_CARDS);
+            for card_idx in 0..VISIBLE_CARDS {
+                menus.push(build_eager_menu(black_box(card_idx)));
+            }
+            let total_tags: usize = menus
+                .iter()
+                .map(|m| m.items.len() + m.library_tags.len() + m.entry_tags.len())
+                .sum();
+            (menus.len(), total_tags)
+        });
+        let eager_med = SummaryStats::compute(&eager_samples).median;
+        PerfRecord::from_samples(
+            "virtualization",
+            "lazy_context_menu__eager_per_card",
+            group,
+            "eager_per_card",
+            true,
+            params.clone(),
+            "us",
+            eager_samples,
+            serde_json::json!({"ns_per_card": (eager_med * 1000.0) / VISIBLE_CARDS as f64}),
+        )
+        .emit("variant=eager_per_card cards=40 tags=60");
+
+        // Optimized: lazy closure capture `(view_handle_id, card_idx)` per card.
+        let lazy_samples = measure_us(2, n_reps, || {
+            let view_handle_id = black_box(0x1234_5678_u64);
+            let mut builders: Vec<Box<dyn FnOnce() -> usize>> = Vec::with_capacity(VISIBLE_CARDS);
+            for card_idx in 0..VISIBLE_CARDS {
+                let idx = black_box(card_idx);
+                builders.push(Box::new(move || (view_handle_id as usize) ^ idx));
+            }
+            builders.len()
+        });
+        let lazy_med = SummaryStats::compute(&lazy_samples).median;
+        PerfRecord::from_samples(
+            "virtualization",
+            "lazy_context_menu__lazy_closure",
+            group,
+            "lazy_closure",
+            false,
+            params,
+            "us",
+            lazy_samples,
+            serde_json::json!({"ns_per_card": (lazy_med * 1000.0) / VISIBLE_CARDS as f64}),
+        )
+        .emit("variant=lazy_closure cards=40 tags=60");
+    }
+}
