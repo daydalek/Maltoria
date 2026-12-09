@@ -51,6 +51,7 @@ public protocol NativeApplicationServices: AnyObject {
         translation: ApplicationTranslationService,
         workspace: ApplicationWorkspace
     )
+    func noteLaunchedEntry(container: URL, entry: EntryRecord, preset: CapturePreset)
     func presentCaptureHUDOnLaunch(container: URL, entry: EntryRecord, preset: CapturePreset)
     func handleRuntimeEntriesEnded(_ entryIDs: Set<String>, stoppedCapture: Bool)
 }
@@ -73,6 +74,7 @@ public extension NativeApplicationServices {
         translation: ApplicationTranslationService,
         workspace: ApplicationWorkspace
     ) {}
+    func noteLaunchedEntry(container: URL, entry: EntryRecord, preset: CapturePreset) {}
     func presentCaptureHUDOnLaunch(container: URL, entry: EntryRecord, preset: CapturePreset) {}
     func handleRuntimeEntriesEnded(_ entryIDs: Set<String>, stoppedCapture: Bool) {}
 }
@@ -344,13 +346,16 @@ extension ApplicationService {
     private func triggerCaptureHUDOnLaunchIfEnabled(params: [String: JSONValue]) async {
         guard let native,
               let containerURL = try? workspace.resolve(params),
-              let entry = try? await workspace.entry(params),
-              let preset = await capture.preset(container: containerURL, entryID: entry.id),
-              preset.translationEnabled,
-              preset.promptAttachOnLaunch
+              let entry = try? await workspace.entry(params)
         else { return }
+        let preset = await capture.preset(container: containerURL, entryID: entry.id) ?? CapturePreset()
         let visibility = (try? LibraryVisibility.load(bottleURL: containerURL)) ?? LibraryVisibility()
-        if let record = try? EntryRecord(entry, visibility: visibility) {
+        guard let record = try? EntryRecord(entry, visibility: visibility) else { return }
+        // Always record the launched game context so the global translation HUD
+        // hotkey (Option+Shift+T) can summon and enable translation on the fly
+        // even for games that did not have translation enabled beforehand.
+        native.noteLaunchedEntry(container: containerURL, entry: record, preset: preset)
+        if preset.translationEnabled, preset.promptAttachOnLaunch {
             native.presentCaptureHUDOnLaunch(container: containerURL, entry: record, preset: preset)
         }
     }

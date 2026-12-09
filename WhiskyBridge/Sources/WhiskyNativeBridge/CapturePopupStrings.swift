@@ -35,6 +35,8 @@ final class CapturePopupStrings {
         "expand": "Expand",
         "collapse": "Collapse",
         "close": "Close",
+        "close_hotkey_tip": "Close (Press Option+Shift+T anytime to reopen)",
+        "shortcut_hint": "Shortcuts: Option+Shift+T Toggle HUD · Ctrl+Option+M Free Mouse",
         "subtitle_overlay": "Subtitle Overlay",
         "sub_on": "Subs On",
         "sub_off": "Subs Off",

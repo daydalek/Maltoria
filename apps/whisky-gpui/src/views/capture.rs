@@ -1521,6 +1521,9 @@ fn capture_preset_bar(
                     )
                 }),
         )
+        .when(hud_available, |bar| {
+            bar.child(muted(crate::i18n::s().capture.hud_hotkey_tip).line_height(relative(1.4)))
+        })
         .when(has_saved_state, |bar| {
             bar.child(divider_line()).child(
                 row()

@@ -589,6 +589,12 @@ impl WhiskyApp {
                                 )
                             }),
                     )
+                    .when(hud_available, |col| {
+                        col.child(
+                            muted(crate::i18n::s().capture.hud_hotkey_tip)
+                                .line_height(relative(1.4)),
+                        )
+                    })
                     .into_any_element(),
             ],
             cx,

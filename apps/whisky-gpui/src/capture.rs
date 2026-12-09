@@ -29,6 +29,8 @@ pub(crate) fn native_popup_strings() -> serde_json::Value {
         ("expand", strings.common.expand.to_string()),
         ("collapse", strings.common.collapse.to_string()),
         ("close", strings.common.close.to_string()),
+        ("close_hotkey_tip", strings.capture.hud_close_hotkey_tip.to_string()),
+        ("shortcut_hint", strings.capture.hud_shortcut_bar.to_string()),
         ("subtitle_overlay", strings.linux_hud.subtitle_overlay.to_string()),
         ("sub_on", strings.linux_hud.sub_on.to_string()),
         ("sub_off", strings.linux_hud.sub_off.to_string()),

@@ -749,3 +749,68 @@ import WhiskyBridgeProtocol
         _ = try overlay.call("translation.overlay.configure", params: ["maxEntries": .integer(11)])
     }
 }
+
+@Test @MainActor func captureHUDHotKeyReopensClosedHUDAndEnablesTranslation() async throws {
+    let domain = "com.daydalek.Maltoria.hud.hotkey.test.\(UUID().uuidString)"
+    defer { UserDefaults(suiteName: domain)?.removePersistentDomain(forName: domain) }
+    let overlay = MacOSSubtitleOverlay(domain: domain)
+    let hud = MacOSCaptureHUD(subtitleOverlay: overlay)
+    defer {
+        hud.hide()
+        hud.invalidate()
+        overlay.hide()
+        overlay.invalidate()
+    }
+
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("whisky-hud-hotkey-\(UUID())")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let container = root.appendingPathComponent("Bottle")
+    let executable = container.appendingPathComponent("drive_c/Game/play.exe")
+    try FileManager.default.createDirectory(
+        at: executable.deletingLastPathComponent(),
+        withIntermediateDirectories: true
+    )
+    try Data([0x4D, 0x5A]).write(to: executable)
+    let metadata: [String: Any] = ["info": ["name": "Test", "pins": [], "blocklist": []]]
+    try PropertyListSerialization.data(fromPropertyList: metadata, format: .xml, options: 0)
+        .write(to: container.appendingPathComponent("Metadata.plist"))
+
+    let workspace = ApplicationWorkspace(containers: [container])
+    let translation = ApplicationTranslationService(directory: root.appendingPathComponent("Translation"))
+    let capture = ApplicationCaptureService(profiles: translation, requirePayload: false) { _, _, _ in
+        TranslationHelperHandle {}
+    }
+    let service = ApplicationService(workspace: workspace, translationService: translation)
+    _ = try await service.call("programs.pin", params: [
+        "container": .string(container.path),
+        "executable": .string(executable.path),
+        "name": .string("Game"),
+        "pinned": .bool(true)
+    ])
+    let libraryEntry = try #require(try await workspace.entries(in: container).first)
+    let encodedEntries = try await service.call("library.entries", params: ["container": .string(container.path)])
+    let record = try #require(try encodedEntries.decoded([EntryRecord].self).first)
+
+    // Configure HUD and simulate launching a game with translation disabled.
+    hud.configure(capture: capture, translation: translation, workspace: workspace)
+    let disabledPreset = CapturePreset(translationEnabled: false, promptAttachOnLaunch: false)
+    hud.rememberLaunchedEntry(container: container, entry: record, preset: disabledPreset)
+    #expect(!hud.isVisibleForTesting)
+
+    // Summoning via hotkey opens the HUD AND enables translation on the fly.
+    await hud.summonFromHotKey()
+    #expect(hud.isVisibleForTesting)
+    #expect(!hud.isCollapsedForTesting)
+    let savedPreset = await capture.preset(container: container, entryID: libraryEntry.id)
+    #expect(savedPreset?.translationEnabled == true)
+
+    // Pressing hotkey while expanded hides it.
+    hud.toggleFromHotKey()
+    #expect(!hud.isVisibleForTesting)
+
+    // Summoning again reopens it cleanly after being closed.
+    await hud.summonFromHotKey()
+    #expect(hud.isVisibleForTesting)
+}

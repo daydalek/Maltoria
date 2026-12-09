@@ -21,10 +21,11 @@ import AppKit
 import Carbon.HIToolbox
 import CoreGraphics
 
-private let mouseReleaseHotKeySignature: OSType = 0x4D4C_5452 // 'MLTR'
+private let overlayHotKeySignature: OSType = 0x4D4C_5452 // 'MLTR'
 private let mouseReleaseHotKeyID: UInt32 = 1
+private let translationHUDHotKeyID: UInt32 = 2
 
-private func handleMouseReleaseHotKeyEvent(
+private func handleGlobalOverlayHotKeyEvent(
     _: EventHandlerCallRef?,
     event: EventRef?,
     _: UnsafeMutableRawPointer?
@@ -41,38 +42,53 @@ private func handleMouseReleaseHotKeyEvent(
         &hotKeyID
     )
     guard status == noErr,
-          hotKeyID.signature == mouseReleaseHotKeySignature,
-          hotKeyID.id == mouseReleaseHotKeyID
+          hotKeyID.signature == overlayHotKeySignature
     else {
         return OSStatus(eventNotHandledErr)
     }
-    Task { @MainActor in
-        FullscreenOverlaySupport.releaseWineMouseCapture(container: nil, resyncWindow: true)
+    switch hotKeyID.id {
+    case mouseReleaseHotKeyID:
+        Task { @MainActor in
+            FullscreenOverlaySupport.releaseWineMouseCapture(container: nil, resyncWindow: true)
+        }
+        return noErr
+    case translationHUDHotKeyID:
+        Task { @MainActor in
+            GlobalMouseReleaseHotKey.shared.onToggleTranslationHUD?()
+        }
+        return noErr
+    default:
+        return OSStatus(eventNotHandledErr)
     }
-    return noErr
 }
 
-/// Registers a global Ctrl+Option+M shortcut via Carbon EventHotKey (which requires
-/// no Accessibility permission) so users can always ungrab a trapped cursor and
-/// resynchronize fullscreen/windowed coordinates mid-game.
+/// Registers global Carbon EventHotKey shortcuts (requiring no Accessibility
+/// permission) that work even above fullscreen Wine games:
+/// - `Ctrl+Option+M`: ungrab a trapped cursor and resync coordinates mid-game.
+/// - `Option+Shift+T`: summon/toggle the floating translation HUD (enabling
+///   translation on the fly if the active game did not have it enabled). Avoids
+///   `Ctrl` so visual novels that use `Ctrl` for fast-forward/skip are unaffected.
 @MainActor
 final class GlobalMouseReleaseHotKey {
     static let shared = GlobalMouseReleaseHotKey()
 
+    var onToggleTranslationHUD: (@MainActor () -> Void)?
+
     private var eventHandlerRef: EventHandlerRef?
-    private var hotKeyRef: EventHotKeyRef?
+    private var mouseHotKeyRef: EventHotKeyRef?
+    private var hudHotKeyRef: EventHotKeyRef?
 
     private init() {}
 
     func installIfNeeded() {
-        guard hotKeyRef == nil else { return }
+        guard eventHandlerRef == nil else { return }
         var eventSpec = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
             eventKind: UInt32(kEventHotKeyPressed)
         )
         let installStatus = InstallEventHandler(
             GetApplicationEventTarget(),
-            handleMouseReleaseHotKeyEvent,
+            handleGlobalOverlayHotKeyEvent,
             1,
             &eventSpec,
             nil,
@@ -80,16 +96,27 @@ final class GlobalMouseReleaseHotKey {
         )
         guard installStatus == noErr else { return }
 
-        let hotKeyID = EventHotKeyID(signature: mouseReleaseHotKeySignature, id: mouseReleaseHotKeyID)
-        let registerStatus = RegisterEventHotKey(
+        let mouseID = EventHotKeyID(signature: overlayHotKeySignature, id: mouseReleaseHotKeyID)
+        let mouseStatus = RegisterEventHotKey(
             UInt32(kVK_ANSI_M),
             UInt32(controlKey | optionKey),
-            hotKeyID,
+            mouseID,
             GetApplicationEventTarget(),
             0,
-            &hotKeyRef
+            &mouseHotKeyRef
         )
-        if registerStatus != noErr, let handler = eventHandlerRef {
+
+        let hudID = EventHotKeyID(signature: overlayHotKeySignature, id: translationHUDHotKeyID)
+        let hudStatus = RegisterEventHotKey(
+            UInt32(kVK_ANSI_T),
+            UInt32(optionKey | shiftKey),
+            hudID,
+            GetApplicationEventTarget(),
+            0,
+            &hudHotKeyRef
+        )
+
+        if mouseStatus != noErr, hudStatus != noErr, let handler = eventHandlerRef {
             RemoveEventHandler(handler)
             eventHandlerRef = nil
         }

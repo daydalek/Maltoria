@@ -92,6 +92,9 @@ public final class MacOSApplicationServices: NativeApplicationServices {
         self.nativeEngineStore = nativeEngineStore
         WhiskyPreferences.configureSharedDomain(preferencesDomain)
         if wineEnabled {
+            GlobalMouseReleaseHotKey.shared.onToggleTranslationHUD = { [weak self] in
+                self?.captureHUD.toggleFromHotKey()
+            }
             GlobalMouseReleaseHotKey.shared.installIfNeeded()
         }
     }
@@ -202,6 +205,11 @@ public final class MacOSApplicationServices: NativeApplicationServices {
         capture.onStateUpdate = { [weak self] snapshot in
             self?.captureHUD.handleStateUpdate(snapshot)
         }
+    }
+
+    public func noteLaunchedEntry(container: URL, entry: EntryRecord, preset: CapturePreset) {
+        guard wineEnabled else { return }
+        captureHUD.rememberLaunchedEntry(container: container, entry: entry, preset: preset)
     }
 
     public func presentCaptureHUDOnLaunch(container: URL, entry: EntryRecord, preset: CapturePreset) {

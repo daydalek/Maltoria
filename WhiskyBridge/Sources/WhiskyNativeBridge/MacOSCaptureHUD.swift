@@ -217,6 +217,79 @@ final class MacOSCaptureHUD: NSObject, NSWindowDelegate {
         return false
     }
 
+    func rememberLaunchedEntry(container: URL, entry: EntryRecord, preset: CapturePreset) {
+        activeContainer = container
+        activeEntry = entry
+        activePreset = preset
+        selectedArchitecture = ["x86", "x64"].contains(preset.architecture) ? preset.architecture : "x64"
+        selectedProviderID = preset.providerID
+    }
+
+    /// Global hotkey (`Option+Shift+T`) entry point:
+    /// - Visible & expanded -> hides the HUD.
+    /// - Visible & collapsed -> expands the HUD and frees mouse capture.
+    /// - Hidden -> summons the HUD; if a launched game is known and did not have
+    ///   translation enabled yet, enables translation for it and starts scanning.
+    func toggleFromHotKey() {
+        if isVisible {
+            if isCollapsed {
+                FullscreenOverlaySupport.releaseWineMouseCapture(container: activeContainer, resyncWindow: false)
+                isCollapsed = false
+                rebuildUI(preservingScroll: false)
+                if let panel {
+                    FullscreenOverlaySupport.applyOrderAndLevel(panel)
+                }
+            } else {
+                hide()
+            }
+            return
+        }
+        launchTask?.cancel()
+        launchTask = Task { @MainActor [weak self] in
+            await self?.summonFromHotKey()
+        }
+    }
+
+    func summonFromHotKey() async {
+        errorMessage = nil
+        isCollapsed = false
+        isWaitingForLaunch = false
+        FullscreenOverlaySupport.releaseWineMouseCapture(container: activeContainer, resyncWindow: false)
+        await loadProviders()
+        if let capture {
+            latestSnapshot = await capture.currentSnapshot()
+        }
+        showPanel()
+
+        guard let container = activeContainer,
+              let entry = activeEntry,
+              let capture,
+              let workspace
+        else { return }
+
+        var preset = await capture.preset(container: container, entryID: entry.id) ?? activePreset
+        if !preset.translationEnabled {
+            preset.translationEnabled = true
+            activePreset = preset
+            _ = try? await capture.call(
+                "translation.capture.preset/save",
+                params: [
+                    "container": .string(container.path(percentEncoded: false)),
+                    "entryID": .string(entry.id),
+                    "translationEnabled": .bool(true)
+                ],
+                workspace: workspace
+            )
+        } else {
+            activePreset = preset
+        }
+
+        let currentState = latestSnapshot.object?["captureState"]?.string ?? "stopped"
+        if currentState == "stopped" || currentState == "targetExited" {
+            await startCaptureForLaunch(container: container, entryID: entry.id, preset: preset)
+        }
+    }
+
     func presentOnLaunch(container: URL, entry: EntryRecord, preset: CapturePreset) {
         launchTask?.cancel()
         actionTask?.cancel()
@@ -771,6 +844,16 @@ final class MacOSCaptureHUD: NSObject, NSWindowDelegate {
         let bodyView = buildBodySection()
         stack.addArrangedSubview(bodyView)
         bodyView.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+        let shortcutHint = makeLabel(
+            strings.text("shortcut_hint"),
+            size: 10,
+            weight: .regular,
+            color: NSColor.white.withAlphaComponent(0.55),
+            lines: 2
+        )
+        stack.addArrangedSubview(shortcutHint)
+        shortcutHint.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
         root.layoutSubtreeIfNeeded()
         let fittingHeight = stack.fittingSize.height + 24
@@ -1437,7 +1520,7 @@ final class MacOSCaptureHUD: NSObject, NSWindowDelegate {
     // MARK: - View Helpers
 
     private func makeCloseButton() -> NSView {
-        HUDActionButton(
+        let button = HUDActionButton(
             title: "✕",
             background: NSColor.white.withAlphaComponent(0.10),
             foreground: .lightGray,
@@ -1448,6 +1531,8 @@ final class MacOSCaptureHUD: NSObject, NSWindowDelegate {
         ) { [weak self] in
             self?.hide()
         }
+        button.toolTip = strings.text("close_hotkey_tip")
+        return button
     }
 
     private func makeLabel(
