@@ -461,6 +461,8 @@ impl WhiskyApp {
                 self.translation_entry_section(cx),
                 metadata,
                 self.runtime_section(cx),
+                #[cfg(target_os = "macos")]
+                self.hitode_section(cx),
                 network,
                 #[cfg(not(target_os = "linux"))]
                 self.gptk_section(cx),
@@ -483,6 +485,8 @@ impl WhiskyApp {
             SettingsSection::Metadata => vec![self.metadata_section(window, cx)],
             SettingsSection::Runtime => vec![
                 self.runtime_section(cx),
+                #[cfg(target_os = "macos")]
+                self.hitode_section(cx),
                 #[cfg(not(target_os = "linux"))]
                 self.gptk_section(cx),
                 self.engines_section(cx),
@@ -1047,6 +1051,208 @@ impl WhiskyApp {
             },
             cx,
         )
+    }
+
+
+    #[cfg(target_os = "macos")]
+    fn hitode_section(&self, cx: &Context<Self>) -> AnyElement {
+        let strings = crate::i18n::s();
+        let s = &strings.settings;
+        let status = self.adv_run_status.as_ref();
+        let mut rows = Vec::new();
+
+        if self.adv_run_busy {
+            let stage_label = match self.adv_run_install_stage.as_deref() {
+                Some("checking") => strings.runtime.checking_launch,
+                Some("downloading") => s.hitode_downloading_cli,
+                Some("verifying" | "verifying_wine") => strings.dialogs.verifying_download,
+                Some("downloading_wine") => strings.dialogs.downloading_wine_runtime,
+                Some("installing") => strings.dialogs.extracting_and_installing_runtime,
+                _ => s.hitode_working,
+            };
+            rows.push(
+                row()
+                    .gap(px(theme::SPACE_MD))
+                    .py(px(theme::SPACE_LG))
+                    .child(Spinner::new().with_size(px(14.)))
+                    .child(muted(stage_label))
+                    .into_any_element(),
+            );
+            if let Some((received, total)) = self.adv_run_install_progress {
+                if total > 0 {
+                    let fraction = (received as f32 / total as f32).clamp(0., 1.);
+                    rows.push(
+                        div()
+                            .h(px(6.))
+                            .w_full()
+                            .rounded(px(theme::RADIUS_XS))
+                            .bg(rgba(crate::theme::hover_strong()))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(fraction))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(rgb(crate::theme::SUCCESS)),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                let mib = |bytes: u64| bytes as f64 / 1_048_576.0;
+                let text = if total > 0 {
+                    format!(
+                        "{:.0}%  ·  {:.1} / {:.1} MB",
+                        (received as f64 / total as f64 * 100.0).min(100.0),
+                        mib(received),
+                        mib(total)
+                    )
+                } else {
+                    format!("{:.1} MB", mib(received))
+                };
+                rows.push(
+                    muted(text)
+                        .typ(theme::TypeRole::LabelLarge)
+                        .into_any_element(),
+                );
+            }
+        }
+
+        if let Some(remote_version) = self.adv_run_available_update.as_deref() {
+            rows.push(
+                muted(strings.state.hitode_update_available(remote_version))
+                    .text_color(rgb(installed_fg()))
+                    .typ(theme::TypeRole::LabelLarge)
+                    .into_any_element(),
+            );
+        }
+
+        if status.is_some_and(|status| !status.supported) {
+            rows.push(self.info(strings.common.status, s.hitode_unsupported));
+            return self.section("hitode-runtime", s.hitode_runtime_title, rows, cx);
+        }
+
+        let status_text = match status {
+            None => strings.common.unknown.to_owned(),
+            Some(status) if status.installed => status.version.clone().map_or_else(
+                || strings.common.installed.to_owned(),
+                |version| s.runtime_installed_version(&version),
+            ),
+            Some(_) => strings.common.not_installed.to_owned(),
+        };
+        rows.push(self.info(strings.common.status, status_text));
+
+        if let Some(source) = status.and_then(|status| status.source.as_deref()) {
+            let label = match source {
+                "env" => s.hitode_source_env,
+                "bundle" => s.hitode_source_bundle,
+                "application-support" => s.hitode_source_managed,
+                "path" => s.hitode_source_path,
+                other => other,
+            };
+            rows.push(self.info(s.hitode_source, label));
+        }
+        if let Some(path) = status.and_then(|status| status.path.clone()) {
+            rows.push(
+                row()
+                    .gap(px(theme::SPACE_3XL))
+                    .py(px(theme::SPACE_LG))
+                    .items_start()
+                    .child(div().flex_1().min_w_0().child(s.hitode_location))
+                    .child(muted(path).max_w(relative(0.65)).truncate())
+                    .into_any_element(),
+            );
+        }
+
+        let download_ready = status.is_some_and(|status| status.download_configured);
+        let has_managed = status.is_some_and(|status| status.managed || status.managed_installed);
+
+        let mut buttons = row()
+            .py(px(theme::SPACE_SM))
+            .gap(px(theme::SPACE_XL))
+            .child(
+                Button::new("hitode-install")
+                    .label(s.hitode_install_update)
+                    .disabled(
+                        self.adv_run_busy
+                            || !download_ready
+                            || !self.service_available("setup.advrun.install"),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.install_hitode_runtime(cx))),
+            )
+            .child(
+                Button::new("hitode-check-update")
+                    .label(s.hitode_check_update)
+                    .disabled(
+                        self.adv_run_busy
+                            || !download_ready
+                            || !self.service_available("setup.advrun.checkUpdate"),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.check_hitode_update(cx))),
+            )
+            .child(
+                Button::new("hitode-refresh")
+                    .label(strings.common.refresh)
+                    .ghost()
+                    .disabled(
+                        self.adv_run_busy || !self.service_available("setup.advrun.status"),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_hitode_runtime(cx))),
+            );
+        if has_managed {
+            if self.adv_run_confirm_remove {
+                buttons = buttons
+                    .child(
+                        Button::new("hitode-remove-confirm")
+                            .label(strings.common.confirm)
+                            .danger()
+                            .disabled(
+                                self.adv_run_busy
+                                    || !self.service_available("setup.advrun.remove"),
+                            )
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.remove_hitode_runtime(cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("hitode-remove-cancel")
+                            .label(strings.common.cancel)
+                            .ghost()
+                            .disabled(self.adv_run_busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.adv_run_confirm_remove = false;
+                                cx.notify();
+                            })),
+                    );
+            } else {
+                buttons = buttons.child(
+                    Button::new("hitode-remove")
+                        .label(s.hitode_remove_managed)
+                        .danger()
+                        .disabled(
+                            self.adv_run_busy
+                                || !self.service_available("setup.advrun.remove"),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.adv_run_confirm_remove = true;
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+        rows.push(buttons.into_any_element());
+
+        if status.is_some_and(|status| !status.download_configured) {
+            let repository = status
+                .map(|status| status.repository.as_str())
+                .filter(|repository| !repository.is_empty())
+                .unwrap_or("daydalek/hitode");
+            rows.push(
+                muted(s.hitode_release_unpublished(repository))
+                    .typ(theme::TypeRole::LabelLarge)
+                    .into_any_element(),
+            );
+        }
+
+        self.section("hitode-runtime", s.hitode_runtime_title, rows, cx)
     }
 
     fn network_section(&mut self, cx: &Context<Self>) -> AnyElement {

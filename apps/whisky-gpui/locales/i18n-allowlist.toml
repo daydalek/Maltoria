@@ -500,6 +500,12 @@ reason = "max abbreviation identical in fr/it"
 [identical."settings.general_title"]
 reason = "identical cognate in es"
 
+[identical."settings.hitode_source"]
+reason = "identical cognate in fr"
+
+[identical."settings.hitode_source_path"]
+reason = "POSIX PATH environment variable name"
+
 [identical."settings.section_general"]
 reason = "identical cognate in es"
 

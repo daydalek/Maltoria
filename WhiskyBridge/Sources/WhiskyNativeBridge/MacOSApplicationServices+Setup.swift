@@ -108,6 +108,18 @@ extension MacOSApplicationServices {
             }
         case "setup.install":
             return try await installWineRuntime(params: params)
+        case "setup.advrun.status":
+            return await Task.detached(priority: .utility) {
+                Self.advRunStatusValue(Self.currentAdvRunStatus())
+            }.value
+        case "setup.advrun.install":
+            return try await installAdvRunRuntime(params: params)
+        case "setup.advrun.checkUpdate":
+            return try await checkAdvRunUpdate(params: params)
+        case "setup.advrun.remove":
+            return try await Task.detached(priority: .userInitiated) {
+                try Self.removeAdvRun()
+            }.value
         default:
             throw BridgeFailure("method_unavailable", "Native method is unavailable")
         }
@@ -296,6 +308,352 @@ extension MacOSApplicationServices {
             "unverified": .bool(unverified),
             "error": failureReason.map(JSONValue.string) ?? .null
         ])
+    }
+
+    private nonisolated static func currentAdvRunStatus() -> AdvRunRuntimeStatus {
+        AdvRunInstaller.status(
+            downloadConfigured: AdvRunDistribution.isDownloadConfigured,
+            repository: AdvRunDistribution.repository
+        )
+    }
+
+    private nonisolated static func advRunStatusValue(_ status: AdvRunRuntimeStatus) -> JSONValue {
+        .object([
+            "supported": .bool(status.supported),
+            "installed": .bool(status.installed),
+            "version": status.version.map(JSONValue.string) ?? .null,
+            "path": status.path.map(JSONValue.string) ?? .null,
+            "source": status.source.map(JSONValue.string) ?? .null,
+            "managed": .bool(status.managed),
+            "managedInstalled": .bool(status.managedInstalled),
+            "downloadConfigured": .bool(status.downloadConfigured),
+            "repository": .string(status.repository)
+        ])
+    }
+
+    /// Downloads, verifies, and atomically installs/updates the Hitode `adv-run`
+    /// CLI and companion Wine 11 runtime in a background job so byte-level
+    /// progress keeps flowing to the frontend.
+    private func installAdvRunRuntime(params: [String: JSONValue]) async throws -> JSONValue {
+        guard AdvRunPlatform.isSupported else {
+            throw BridgeFailure(
+                "unsupported_platform",
+                AdvRunInstaller.InstallError.unsupportedPlatform.localizedDescription
+            )
+        }
+        guard AdvRunDistribution.isDownloadConfigured else {
+            throw BridgeFailure(
+                "release_unavailable",
+                AdvRunInstaller.InstallError.downloadPlaceholderNotConfigured(
+                    repository: AdvRunDistribution.repository
+                ).localizedDescription
+            )
+        }
+        let force: Bool = params["force"].map {
+            if case .bool(true) = $0 {
+                true
+            } else {
+                false
+            }
+        } ?? false
+
+        return try jobs.start(name: "setup.advrun.install") { progress in
+            progress(.object(["stage": .string("checking")]))
+            let manifest: AdvRunDistribution.ReleaseManifest
+            let cliURL: URL
+            let wineURL: URL
+            do {
+                manifest = try await AdvRunDistribution.fetchManifest(useCache: false)
+                cliURL = try AdvRunDistribution.cliDownloadURL(for: manifest)
+                wineURL = try AdvRunDistribution.wineRuntimeDownloadURL(for: manifest)
+            } catch let error as AdvRunDistribution.ManifestError {
+                switch error {
+                case .notConfigured:
+                    throw BridgeFailure("release_unavailable", error.localizedDescription)
+                case .httpStatus(404):
+                    throw BridgeFailure("release_unavailable", error.localizedDescription)
+                case .httpStatus, .invalidManifest:
+                    throw BridgeFailure("download_failed", error.localizedDescription)
+                }
+            }
+
+            guard let cliSHA256 = manifest.cliSHA256,
+                  let wineSHA256 = manifest.wineRuntimeSHA256
+            else {
+                throw BridgeFailure(
+                    "download_failed",
+                    AdvRunDistribution.ManifestError.invalidManifest.localizedDescription
+                )
+            }
+
+            let managedRoot = AdvRunRuntimeLocator.defaultInstallRoot()
+            if !force, AdvRunInstaller.isManagedCurrent(
+                managedRoot: managedRoot,
+                remoteVersion: manifest.version,
+                remoteCLISHA256: cliSHA256,
+                remoteWineSHA256: wineSHA256
+            ) {
+                return Self.advRunStatusValue(Self.currentAdvRunStatus())
+            }
+
+            let cliArchive = try await Self.fetchVerifiedAdvRunArchive(
+                url: cliURL,
+                filename: AdvRunDistribution.cliArchiveName(version: manifest.version),
+                expectedSHA256: cliSHA256,
+                label: "Hitode CLI",
+                downloadStage: "downloading",
+                verifyStage: "verifying",
+                progress: progress
+            )
+
+            let reuseExistingWine = !force && AdvRunInstaller.canReuseWineDist(
+                in: managedRoot,
+                expectedSHA256: wineSHA256
+            )
+            let wineArchive: URL? = if reuseExistingWine {
+                nil
+            } else {
+                try await Self.fetchVerifiedAdvRunArchive(
+                    url: wineURL,
+                    filename: AdvRunDistribution.wineRuntimeAssetName,
+                    expectedSHA256: wineSHA256,
+                    label: "Hitode Wine 11 runtime",
+                    downloadStage: "downloading_wine",
+                    verifyStage: "verifying_wine",
+                    progress: progress
+                )
+            }
+
+            try Task.checkCancellation()
+            progress(.object(["stage": .string("installing")]))
+
+            let installedManifest = AdvRunInstalledManifest(
+                version: manifest.version,
+                tag: manifest.tag,
+                cliSHA256: cliSHA256,
+                wineRuntimeSHA256: wineSHA256
+            )
+            try await Task.detached(priority: .userInitiated) {
+                do {
+                    _ = try AdvRunInstaller.stageAndActivate(
+                        managedRoot: managedRoot,
+                        manifest: installedManifest,
+                        populateCLI: { binDir in
+                            try Tar.untar(tarBall: cliArchive, toURL: binDir)
+                        },
+                        populateWine: wineArchive.map { archive in
+                            { stagingRoot in
+                                try Tar.untar(tarBall: archive, toURL: stagingRoot)
+                            }
+                        }
+                    )
+                } catch {
+                    throw BridgeFailure("install_failed", error.localizedDescription)
+                }
+                WhiskyWineInstaller.cleanupTarball(at: cliArchive)
+                if let wineArchive {
+                    WhiskyWineInstaller.cleanupTarball(at: wineArchive)
+                }
+            }.value
+
+            return Self.advRunStatusValue(Self.currentAdvRunStatus())
+        }
+    }
+
+    private nonisolated static func fetchVerifiedAdvRunArchive(
+        url: URL,
+        filename: String,
+        expectedSHA256: String,
+        label: String,
+        downloadStage: String,
+        verifyStage: String,
+        progress: @escaping @MainActor @Sendable (JSONValue) -> Void
+    ) async throws -> URL {
+        let destination = advRunArchiveDestination(filename: filename)
+        var archive = await reusableArchive(at: destination, sha256: expectedSHA256)
+        if archive == nil {
+            await progress(.object(["stage": .string(downloadStage)]))
+            archive = try await downloadArchive(
+                from: url,
+                to: destination,
+                label: label
+            ) { received, total in
+                progress(.object([
+                    "stage": .string(downloadStage),
+                    "received": .integer(received),
+                    "total": .integer(total)
+                ]))
+            }
+        }
+        guard let archive else {
+            throw BridgeFailure("download_failed", "\(label) download produced no archive")
+        }
+        await progress(.object(["stage": .string(verifyStage)]))
+        let matches = await Task.detached(priority: .userInitiated) {
+            WhiskyWineInstaller.sha256(ofFileAt: archive) == expectedSHA256
+        }.value
+        guard matches else {
+            ResumableDownloader.discardArtifacts(at: archive)
+            throw BridgeFailure(
+                "checksum_mismatch",
+                "Downloaded \(label) archive failed its SHA-256 check"
+            )
+        }
+        return archive
+    }
+
+    private nonisolated static func advRunArchiveDestination(filename: String) -> URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appending(path: Bundle.whiskyBundleIdentifier)
+            .appending(path: "AdvRunDownload")
+            .appending(path: filename)
+    }
+
+    private nonisolated static func reusableArchive(at archive: URL, sha256 expected: String?) async -> URL? {
+        guard let expected,
+              FileManager.default.fileExists(atPath: archive.path(percentEncoded: false))
+        else { return nil }
+        let matches = await Task.detached(priority: .userInitiated) {
+            WhiskyWineInstaller.sha256(ofFileAt: archive) == expected
+        }.value
+        if matches {
+            return archive
+        }
+        ResumableDownloader.discardArtifacts(at: archive)
+        return nil
+    }
+
+    private nonisolated static func downloadArchive(
+        from url: URL,
+        to destination: URL,
+        label: String,
+        progress: @escaping @MainActor @Sendable (Int64, Int64) -> Void
+    ) async throws -> URL {
+        let config = URLSessionConfiguration.ephemeral
+        config.waitsForConnectivity = true
+        config.timeoutIntervalForRequest = 60
+        let downloader = ResumableDownloader(sessionConfiguration: config)
+        let gate = ProgressReportGate()
+        do {
+            try await downloader.download(from: url, to: destination, progress: { update in
+                guard gate.shouldReport() else { return }
+                let received = update.bytesOnDisk
+                let total = update.expectedBytes ?? 0
+                Task { @MainActor in progress(received, total) }
+            })
+        } catch let ResumableDownloadError.httpStatus(code) {
+            throw BridgeFailure("download_failed", "\(label) download returned HTTP \(code)")
+        }
+        let size = Int64((try? destination.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        await progress(size, size)
+        return destination
+    }
+
+    private func checkAdvRunUpdate(params: [String: JSONValue]) async throws -> JSONValue {
+        let status = Self.currentAdvRunStatus()
+        guard status.supported else {
+            throw BridgeFailure(
+                "unsupported_platform",
+                AdvRunInstaller.InstallError.unsupportedPlatform.localizedDescription
+            )
+        }
+        guard status.downloadConfigured else {
+            return .object([
+                "updateAvailable": .bool(false),
+                "downloadConfigured": .bool(false),
+                "repository": .string(status.repository),
+                "localVersion": status.version.map(JSONValue.string) ?? .null,
+                "remoteVersion": .null
+            ])
+        }
+        let automatic: Bool = params["automatic"].map {
+            if case .bool(true) = $0 {
+                true
+            } else {
+                false
+            }
+        } ?? false
+        let useCache: Bool = params["useCache"].map {
+            if case .bool(true) = $0 {
+                true
+            } else {
+                false
+            }
+        } ?? automatic
+
+        let managedRoot = AdvRunRuntimeLocator.defaultInstallRoot()
+        if automatic,
+           !status.managedInstalled || !NetworkSettings.shouldCheckWineUpdates() {
+            return .object([
+                "updateAvailable": .bool(false),
+                "downloadConfigured": .bool(true),
+                "repository": .string(status.repository),
+                "localVersion": status.version.map(JSONValue.string) ?? .null,
+                "remoteVersion": .null
+            ])
+        }
+
+        let manifest: AdvRunDistribution.ReleaseManifest
+        do {
+            manifest = try await AdvRunDistribution.fetchManifest(useCache: useCache)
+        } catch let error as AdvRunDistribution.ManifestError {
+            switch error {
+            case .notConfigured, .httpStatus(404):
+                throw BridgeFailure("release_unavailable", error.localizedDescription)
+            case .httpStatus, .invalidManifest:
+                throw BridgeFailure("download_failed", error.localizedDescription)
+            }
+        } catch {
+            throw BridgeFailure("download_failed", error.localizedDescription)
+        }
+
+        let managedVersion = AdvRunInstaller.installedManifest(in: managedRoot)?.version ?? status.version
+        let managedInstalled = AdvRunRuntimeLocator.locate(
+            environment: ["PATH": ""],
+            managedRoot: managedRoot
+        ) != nil
+        let updateAvailable = if managedInstalled {
+            AdvRunInstaller.isUpdateAvailable(
+                managedRoot: managedRoot,
+                remoteVersion: manifest.version,
+                remoteCLISHA256: manifest.cliSHA256 ?? "",
+                remoteWineSHA256: manifest.wineRuntimeSHA256
+            )
+        } else {
+            !automatic
+        }
+        return .object([
+            "updateAvailable": .bool(updateAvailable),
+            "downloadConfigured": .bool(true),
+            "repository": .string(status.repository),
+            "localVersion": managedVersion.map(JSONValue.string) ?? .null,
+            "remoteVersion": .string(manifest.version)
+        ])
+    }
+
+    private nonisolated static func removeAdvRun() throws -> JSONValue {
+        do {
+            let before = currentAdvRunStatus()
+            let after = try AdvRunInstaller.removeManagedInstallation(
+                downloadConfigured: AdvRunDistribution.isDownloadConfigured,
+                repository: AdvRunDistribution.repository
+            )
+            var value = advRunStatusValue(after)
+            if case var .object(object) = value {
+                object["removed"] = .bool(before.managedInstalled && !after.managedInstalled)
+                value = .object(object)
+            }
+            return value
+        } catch let error as AdvRunInstaller.InstallError {
+            switch error {
+            case .unsupportedPlatform:
+                throw BridgeFailure("unsupported_platform", error.localizedDescription)
+            case .downloadPlaceholderNotConfigured:
+                throw BridgeFailure("release_unavailable", error.localizedDescription)
+            case .missingBinaryAfterExtraction, .incompleteWineRuntime, .activationFailed:
+                throw BridgeFailure("operation_failed", error.localizedDescription)
+            }
+        }
     }
 }
 

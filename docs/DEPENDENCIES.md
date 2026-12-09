@@ -39,6 +39,18 @@ substitute for HTTPS transport trust. When cutting a runtime release, compute th
 published asset (`shasum -a 256 Libraries.tar.gz`) and update **both** this table and the plist — an
 incorrect value will block every fresh install.
 
+The shared runtime installs at `Libraries/`.
+
+## Separately downloaded Hitode (`adv-run`) backend (macOS Apple Silicon)
+
+Maltoria also supports an optional **Hitode (`adv-run`)** execution backend on Apple Silicon macOS, installed on demand into `~/Library/Application Support/com.daydalek.Maltoria/Runtimes/adv-run/`.
+
+| Artifact | Producer | Upstream / License | Notes |
+|----------|----------|--------------------|-------|
+| `adv-run-manifest.json` | [daydalek/hitode (`runtime-channel`)](https://raw.githubusercontent.com/daydalek/hitode/runtime-channel/adv-run-manifest.json) | [hitode-project/hitode](https://github.com/hitode-project/hitode) (`GPL-3.0-or-later`) | Static JSON manifest pinning `version`, `tag`, GitHub Release asset URLs, and lowercase SHA-256 digests for both archives. |
+| `Hitode-<version>-adv-run-macos-arm64.tar.gz` | [daydalek/hitode Releases](https://github.com/daydalek/hitode/releases) (`adv-run-v*`) | Hitode (`GPL-3.0-or-later`), static FFmpeg 8 (`LGPL-2.1-or-later`), FluidR3Mono 2.312 (`MIT`) | Standalone Apple Silicon `adv-run` executable with static decode-only FFmpeg, GPU + Media features, and Hardened Runtime `allow-jit` ad-hoc signature. |
+| `wine11-sse-strip.tar.xz` | [daydalek/hitode Releases](https://github.com/daydalek/hitode/releases) (`adv-run-v*`) | Wine 11.0 (`LGPL-2.1-or-later`), OpenAL Soft 1.19.1 (`LGPL-2.0-or-later`) | Stripped i386 scalar-SSE2 PE + Linux ELF Wine userland with Hitode and ported GE-Proton compatibility patches, prefix template, and code identity tables. Reused across CLI-only updates when `wineRuntimeSHA256` is unchanged. |
+
 ## Bundled in the app
 
 These ship **inside the app bundle** (`Maltoria.app/Contents/Resources/`), committed to this repo under

@@ -22,9 +22,9 @@ import WhiskyCore
 
 /// First-class execution backend selector persisted per program.
 public enum ExecutionBackend: String, Codable, Equatable, Sendable {
-    case wine = "wine"
+    case wine
     case advRun = "adv-run"
-    case native = "native"
+    case native
 }
 
 /// Platform capability gate and constants for the Hitode `adv-run` backend.
@@ -43,15 +43,20 @@ public enum AdvRunPlatform {
     }
 }
 
-/// Code-only download/install endpoint placeholder for the GitHub-built `adv-run`
+/// Download/install endpoint configuration for the GitHub-built `adv-run`
 /// CLI artifact (`Hitode-<version>-adv-run-macos-arm64.tar.gz`) and stripped Wine 11
-/// companion runtime. Kept strictly in code (never surfaced in UI).
+/// companion runtime published by `daydalek/hitode`.
 public enum AdvRunDownloadPlaceholder {
     public static let repository = "daydalek/hitode"
+    public static let channelBranch = "runtime-channel"
+    public static let manifestAssetName = "adv-run-manifest.json"
+    public static let releaseTagPrefix = "adv-run-v"
     public static let releasesBaseURL = "https://github.com/\(repository)/releases/download"
-    /// Populate with the published manifest URL once GitHub Releases publishes `adv-run`.
-    public static let manifestURL: URL? = nil
-    /// Populate with a pinned tag (e.g. `"v0.1.0"`) for direct release downloads.
+    /// Public static manifest URL maintained by `daydalek/hitode`'s `adv-run-runtime.yml`.
+    public static let manifestURL: URL? = URL(
+        string: "https://raw.githubusercontent.com/\(repository)/\(channelBranch)/\(manifestAssetName)"
+    )
+    /// Optional pinned release tag override (nil = follow `manifestURL`).
     public static let pinnedTag: String? = nil
     public static let wineRuntimeAssetName = "wine11-sse-strip.tar.xz"
 
@@ -60,14 +65,44 @@ public enum AdvRunDownloadPlaceholder {
     }
 
     public static func cliArchiveName(version: String) -> String {
-        let clean = version.hasPrefix("v") ? String(version.dropFirst()) : version
+        let clean = normalizedVersion(version)
         return "Hitode-\(clean)-adv-run-macos-arm64.tar.gz"
     }
 
-    public static func cliDownloadURL(version: String) -> URL? {
-        let clean = version.hasPrefix("v") ? String(version.dropFirst()) : version
-        guard !clean.isEmpty else { return nil }
-        return URL(string: "\(releasesBaseURL)/v\(clean)/\(cliArchiveName(version: clean))")
+    public static func cliDownloadURL(version: String, tag: String? = nil) -> URL? {
+        let clean = normalizedVersion(version)
+        guard !clean.isEmpty,
+              !clean.contains(".."),
+              !clean.contains("/"),
+              !clean.contains("?"),
+              !clean.contains("#")
+        else { return nil }
+        let asset = cliArchiveName(version: clean)
+        let effectiveTag = tag ?? "\(releaseTagPrefix)\(clean)"
+        let raw = "\(releasesBaseURL)/\(effectiveTag)/\(asset)"
+        guard let url = URL(string: raw),
+              url.scheme == "https",
+              url.host == "github.com",
+              url.user == nil,
+              url.password == nil,
+              url.query == nil,
+              url.fragment == nil,
+              url.path.hasPrefix("/\(repository)/releases/download/"),
+              url.lastPathComponent == asset
+        else {
+            return nil
+        }
+        return url
+    }
+
+    private static func normalizedVersion(_ raw: String) -> String {
+        if raw.hasPrefix(releaseTagPrefix) {
+            return String(raw.dropFirst(releaseTagPrefix.count))
+        }
+        if raw.hasPrefix("v") {
+            return String(raw.dropFirst())
+        }
+        return raw
     }
 }
 
@@ -242,7 +277,7 @@ public struct AdvRunSettings: Codable, Equatable, Sendable {
     }
 
     public static func parse(json object: [String: JSONValue]) throws -> AdvRunSettings {
-        let allowedKeys: Set<String> = [
+        let allowedKeys: Set = [
             "codepage",
             "cpuBackend",
             "compileStrategy",
@@ -357,7 +392,10 @@ public struct AdvRunInstallation: Equatable, Sendable {
 public enum AdvRunRuntimeLocator {
     public static func defaultInstallRoot() -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
+                "Library/Application Support",
+                isDirectory: true
+            )
         return base
             .appendingPathComponent("com.daydalek.Maltoria", isDirectory: true)
             .appendingPathComponent("Runtimes", isDirectory: true)
@@ -365,20 +403,21 @@ public enum AdvRunRuntimeLocator {
     }
 
     public static func locate(
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        managedRoot: URL = defaultInstallRoot()
     ) -> AdvRunInstallation? {
         guard AdvRunPlatform.isSupported else { return nil }
-        let fm = FileManager.default
+        let fileManager = FileManager.default
 
         let envWineDist = environment["MALTORIA_ADV_RUN_WINE_DIST"]
             .map { URL(fileURLWithPath: $0).standardizedFileURL }
-            .flatMap { isDirectory($0, fm: fm) ? $0 : nil }
+            .flatMap { isDirectory($0, fileManager: fileManager) ? $0 : nil }
 
         // 1. Explicit environment override (useful for local Hitode dev builds).
         if let explicitBin = environment["MALTORIA_ADV_RUN_BIN"], !explicitBin.isEmpty {
             let url = URL(fileURLWithPath: explicitBin).standardizedFileURL
-            if fm.isExecutableFile(atPath: url.path) {
-                let siblingWine = envWineDist ?? discoverWineDist(near: url, fm: fm)
+            if fileManager.isExecutableFile(atPath: url.path) {
+                let siblingWine = envWineDist ?? discoverWineDist(near: url, fileManager: fileManager)
                 return AdvRunInstallation(executableURL: url, wineDistURL: siblingWine, source: "env")
             }
         }
@@ -386,14 +425,23 @@ public enum AdvRunRuntimeLocator {
         // 2. App bundle embedded runtime (`Contents/Resources/adv-run/bin/adv-run`).
         if let resourceURL = Bundle.main.resourceURL {
             let bundleRoot = resourceURL.appendingPathComponent("adv-run", isDirectory: true)
-            if let found = locate(inRoot: bundleRoot, envWineDist: envWineDist, source: "bundle", fm: fm) {
+            if let found = locate(
+                inRoot: bundleRoot,
+                envWineDist: envWineDist,
+                source: "bundle",
+                fileManager: fileManager
+            ) {
                 return found
             }
         }
 
         // 3. Managed Application Support runtime directory (populated by future GitHub downloader).
-        let managedRoot = defaultInstallRoot()
-        if let found = locate(inRoot: managedRoot, envWineDist: envWineDist, source: "application-support", fm: fm) {
+        if let found = locate(
+            inRoot: managedRoot,
+            envWineDist: envWineDist,
+            source: "application-support",
+            fileManager: fileManager
+        ) {
             return found
         }
 
@@ -402,8 +450,8 @@ public enum AdvRunRuntimeLocator {
             for dir in pathValue.split(separator: ":") where !dir.isEmpty {
                 let candidate = URL(fileURLWithPath: String(dir), isDirectory: true)
                     .appendingPathComponent("adv-run")
-                if fm.isExecutableFile(atPath: candidate.path) {
-                    let wineDist = envWineDist ?? discoverWineDist(near: candidate, fm: fm)
+                if fileManager.isExecutableFile(atPath: candidate.path) {
+                    let wineDist = envWineDist ?? discoverWineDist(near: candidate, fileManager: fileManager)
                     return AdvRunInstallation(executableURL: candidate, wineDistURL: wineDist, source: "path")
                 }
             }
@@ -416,82 +464,516 @@ public enum AdvRunRuntimeLocator {
         inRoot root: URL,
         envWineDist: URL?,
         source: String,
-        fm: FileManager
+        fileManager: FileManager
     ) -> AdvRunInstallation? {
         let candidates = [
             root.appendingPathComponent("bin/adv-run"),
             root.appendingPathComponent("adv-run")
         ]
-        for bin in candidates where fm.isExecutableFile(atPath: bin.path) {
-            let wineDist = envWineDist ?? discoverWineDist(near: bin, fm: fm) ?? discoverWineDist(inRoot: root, fm: fm)
+        for bin in candidates where fileManager.isExecutableFile(atPath: bin.path) {
+            let wineDist = envWineDist ?? discoverWineDist(near: bin, fileManager: fileManager) ?? discoverWineDist(
+                inRoot: root,
+                fileManager: fileManager
+            )
             return AdvRunInstallation(executableURL: bin, wineDistURL: wineDist, source: source)
         }
         return nil
     }
 
-    private static func discoverWineDist(near binaryURL: URL, fm: FileManager) -> URL? {
+    private static func discoverWineDist(near binaryURL: URL, fileManager: FileManager) -> URL? {
         let binDir = binaryURL.deletingLastPathComponent()
         let parentDir = binDir.deletingLastPathComponent()
-        return discoverWineDist(inRoot: binDir, fm: fm) ?? discoverWineDist(inRoot: parentDir, fm: fm)
+        return discoverWineDist(inRoot: binDir, fileManager: fileManager) ?? discoverWineDist(
+            inRoot: parentDir,
+            fileManager: fileManager
+        )
     }
 
-    private static func discoverWineDist(inRoot root: URL, fm: FileManager) -> URL? {
+    private static func discoverWineDist(inRoot root: URL, fileManager: FileManager) -> URL? {
         let candidates = [
             root.appendingPathComponent("wine11-sse-strip", isDirectory: true),
             root.appendingPathComponent("wine", isDirectory: true),
             root.appendingPathComponent("share/adv-run/wine", isDirectory: true)
         ]
-        for dir in candidates where isDirectory(dir, fm: fm) {
+        for dir in candidates where isDirectory(dir, fileManager: fileManager) {
             return dir
         }
         return nil
     }
 
-    private static func isDirectory(_ url: URL, fm: FileManager) -> Bool {
+    private static func isDirectory(_ url: URL, fileManager: FileManager) -> Bool {
         var isDir: ObjCBool = false
-        return fm.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
+        return fileManager.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
     }
 }
 
-/// Code-only installer placeholder for fetching the GitHub Actions `adv-run` CLI
-/// release artifact. Intentionally has no UI trigger until release URLs are live.
+/// Local metadata written alongside a managed Hitode `adv-run` installation
+/// so updates can verify whether the `adv-run` binary or companion Wine 11
+/// runtime changed without re-downloading unchanged archives.
+public struct AdvRunInstalledManifest: Codable, Equatable, Sendable {
+    public let version: String
+    public let tag: String?
+    public let cliSHA256: String
+    public let wineRuntimeSHA256: String?
+
+    public init(
+        version: String,
+        tag: String? = nil,
+        cliSHA256: String,
+        wineRuntimeSHA256: String? = nil
+    ) {
+        self.version = version
+        self.tag = tag
+        self.cliSHA256 = cliSHA256
+        self.wineRuntimeSHA256 = wineRuntimeSHA256
+    }
+}
+
+/// Manages local staging, atomic activation, version inspection, and cleanup for
+/// the managed Hitode `adv-run` runtime under Application Support.
 public enum AdvRunInstaller {
     public enum InstallError: LocalizedError, Equatable {
         case unsupportedPlatform
         case downloadPlaceholderNotConfigured(repository: String)
+        case missingBinaryAfterExtraction
+        case incompleteWineRuntime(missing: String)
+        case activationFailed(String)
 
         public var errorDescription: String? {
             switch self {
             case .unsupportedPlatform:
                 "Hitode (adv-run) is only supported on Apple Silicon macOS."
             case let .downloadPlaceholderNotConfigured(repository):
-                "Automatic download for adv-run from \(repository) is reserved as a code-only placeholder until GitHub Releases publishes the CLI artifact."
+                "Automatic download for adv-run from \(repository) is unavailable until GitHub Releases publishes the CLI artifact."
+            case .missingBinaryAfterExtraction:
+                "Extracted Hitode archive did not contain an executable adv-run binary."
+            case let .incompleteWineRuntime(missing):
+                "Extracted Hitode Wine 11 runtime is incomplete (missing \(missing))."
+            case let .activationFailed(detail):
+                "Failed to activate staged Hitode runtime: \(detail)"
             }
         }
     }
 
-    /// Reserved entrypoint for downloading and extracting the GitHub-built `adv-run`
-    /// tarball into `AdvRunRuntimeLocator.defaultInstallRoot()`.
+    /// Files required inside `wine11-sse-strip/` for `adv-run --wine` to launch games.
+    public static let requiredWineFiles = [
+        "lib/wine/i386-windows/ntdll.dll",
+        "lib/wine/i386-unix/win32u.so",
+        "share/hitode/prefix/system.reg"
+    ]
+
+    public static let wineDistDirectoryName = "wine11-sse-strip"
+    public static let manifestFileName = "manifest.json"
+
+    /// Verifies that a `wine11-sse-strip` directory contains all essential userland files.
+    public static func firstMissingWineFile(in wineDistRoot: URL) -> String? {
+        let fileManager = FileManager.default
+        for rel in requiredWineFiles {
+            let file = wineDistRoot.appendingPathComponent(rel)
+            if !fileManager.fileExists(atPath: file.path) {
+                return rel
+            }
+        }
+        return nil
+    }
+
+    public static func isWineDistComplete(at wineDistRoot: URL) -> Bool {
+        firstMissingWineFile(in: wineDistRoot) == nil
+    }
+
+    /// Reads the stored managed manifest from `<managedRoot>/manifest.json`, if present and valid.
+    public static func installedManifest(
+        in managedRoot: URL = AdvRunRuntimeLocator.defaultInstallRoot()
+    ) -> AdvRunInstalledManifest? {
+        let file = managedRoot.appendingPathComponent(manifestFileName)
+        guard let data = try? Data(contentsOf: file) else { return nil }
+        return try? JSONDecoder().decode(AdvRunInstalledManifest.self, from: data)
+    }
+
+    /// Returns `true` when the managed installation already has a complete `wine11-sse-strip`
+    /// directory matching `expectedSHA256`, allowing CLI-only updates to skip re-downloading Wine.
+    public static func canReuseWineDist(
+        in managedRoot: URL = AdvRunRuntimeLocator.defaultInstallRoot(),
+        expectedSHA256: String
+    ) -> Bool {
+        guard let existing = installedManifest(in: managedRoot),
+              existing.wineRuntimeSHA256 == expectedSHA256
+        else {
+            return false
+        }
+        let wineDir = managedRoot.appendingPathComponent(wineDistDirectoryName, isDirectory: true)
+        return isWineDistComplete(at: wineDir)
+    }
+
+    /// Compares two Hitode version strings (`X.Y.Z` or `X.Y.Z-prerelease`),
+    /// ordering stable releases above prereleases with the same base version.
+    public static func compareVersions(_ lhs: String, _ rhs: String) -> ComparisonResult {
+        guard let left = parseVersion(lhs), let right = parseVersion(rhs) else {
+            return lhs.compare(rhs, options: .numeric)
+        }
+        if left.major != right.major {
+            return left.major < right.major ? .orderedAscending : .orderedDescending
+        }
+        if left.minor != right.minor {
+            return left.minor < right.minor ? .orderedAscending : .orderedDescending
+        }
+        if left.patch != right.patch {
+            return left.patch < right.patch ? .orderedAscending : .orderedDescending
+        }
+        if left.prerelease.isEmpty && right.prerelease.isEmpty {
+            return .orderedSame
+        }
+        if left.prerelease.isEmpty {
+            return .orderedDescending
+        }
+        if right.prerelease.isEmpty {
+            return .orderedAscending
+        }
+        for (lPart, rPart) in zip(left.prerelease, right.prerelease) {
+            if lPart == rPart {
+                continue
+            }
+            if let lNum = UInt64(lPart), let rNum = UInt64(rPart) {
+                return lNum < rNum ? .orderedAscending : .orderedDescending
+            }
+            if UInt64(lPart) != nil {
+                return .orderedAscending
+            }
+            if UInt64(rPart) != nil {
+                return .orderedDescending
+            }
+            return lPart < rPart ? .orderedAscending : .orderedDescending
+        }
+        if left.prerelease.count == right.prerelease.count {
+            return .orderedSame
+        }
+        return left.prerelease.count < right.prerelease.count ? .orderedAscending : .orderedDescending
+    }
+
+    /// Determines whether a managed installation at `managedRoot` should be updated
+    /// to match the remote release manifest.
+    public static func isUpdateAvailable(
+        managedRoot: URL = AdvRunRuntimeLocator.defaultInstallRoot(),
+        remoteVersion: String,
+        remoteCLISHA256: String,
+        remoteWineSHA256: String?
+    ) -> Bool {
+        let managed = AdvRunRuntimeLocator.locate(environment: ["PATH": ""], managedRoot: managedRoot)
+        guard let managed else { return false }
+        let localManifest = installedManifest(in: managedRoot)
+        if let localVersion = localManifest?.version ?? readVersionFile(in: managedRoot) {
+            let order = compareVersions(localVersion, remoteVersion)
+            if order == .orderedAscending {
+                return true
+            }
+            if order == .orderedDescending {
+                return false
+            }
+        }
+        if let localManifest {
+            if localManifest.cliSHA256 != remoteCLISHA256 {
+                return true
+            }
+            if let remoteWineSHA256, localManifest.wineRuntimeSHA256 != remoteWineSHA256 {
+                return true
+            }
+        }
+        if let wineDir = managed.wineDistURL {
+            return !isWineDistComplete(at: wineDir)
+        }
+        return remoteWineSHA256 != nil
+    }
+
+    /// Returns `true` when the managed installation already matches the remote
+    /// manifest's version, CLI digest, and complete Wine 11 runtime digest.
+    public static func isManagedCurrent(
+        managedRoot: URL = AdvRunRuntimeLocator.defaultInstallRoot(),
+        remoteVersion: String,
+        remoteCLISHA256: String,
+        remoteWineSHA256: String
+    ) -> Bool {
+        guard let managed = AdvRunRuntimeLocator.locate(environment: ["PATH": ""], managedRoot: managedRoot),
+              managed.wineDistURL != nil,
+              let localManifest = installedManifest(in: managedRoot)
+        else {
+            return false
+        }
+        return compareVersions(localManifest.version, remoteVersion) != .orderedAscending
+            && localManifest.cliSHA256 == remoteCLISHA256
+            && canReuseWineDist(in: managedRoot, expectedSHA256: remoteWineSHA256)
+    }
+
+    /// Stages a new managed runtime next to `managedRoot`, validates both the `adv-run`
+    /// binary and `wine11-sse-strip` userland, writes `version` and `manifest.json`, and
+    /// atomically swaps the staged tree into place. Any failure leaves an existing
+    /// managed installation untouched.
+    ///
+    /// - Parameters:
+    ///   - managedRoot: Destination directory (typically `AdvRunRuntimeLocator.defaultInstallRoot()`).
+    ///   - manifest: Metadata describing the staged runtime.
+    ///   - populateCLI: Closure that extracts/places `adv-run` inside the provided `bin/` URL.
+    ///   - populateWine: Closure that extracts `wine11-sse-strip/` into the provided staging root URL,
+    ///     or `nil` to copy/clone the already-verified `wine11-sse-strip/` from `managedRoot`.
+    @discardableResult
+    public static func stageAndActivate(
+        managedRoot: URL = AdvRunRuntimeLocator.defaultInstallRoot(),
+        manifest: AdvRunInstalledManifest,
+        populateCLI: (URL) throws -> Void,
+        populateWine: ((URL) throws -> Void)?
+    ) throws -> AdvRunInstallation {
+        guard AdvRunPlatform.isSupported else {
+            throw InstallError.unsupportedPlatform
+        }
+        let fileManager = FileManager.default
+        let parent = managedRoot.deletingLastPathComponent()
+        try fileManager.createDirectory(at: parent, withIntermediateDirectories: true)
+
+        let stagingRoot = parent.appendingPathComponent(".adv-run-staging-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(at: stagingRoot, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: stagingRoot) }
+
+        let binDir = stagingRoot.appendingPathComponent("bin", isDirectory: true)
+        try fileManager.createDirectory(at: binDir, withIntermediateDirectories: true)
+        try populateCLI(binDir)
+
+        let stagedBinary = binDir.appendingPathComponent("adv-run")
+        guard fileManager.fileExists(atPath: stagedBinary.path) else {
+            throw InstallError.missingBinaryAfterExtraction
+        }
+        try fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stagedBinary.path)
+        guard fileManager.isExecutableFile(atPath: stagedBinary.path) else {
+            throw InstallError.missingBinaryAfterExtraction
+        }
+
+        let stagedWine = stagingRoot.appendingPathComponent(wineDistDirectoryName, isDirectory: true)
+        if let populateWine {
+            try populateWine(stagingRoot)
+        } else {
+            let existingWine = managedRoot.appendingPathComponent(wineDistDirectoryName, isDirectory: true)
+            if let missing = firstMissingWineFile(in: existingWine) {
+                throw InstallError.incompleteWineRuntime(missing: missing)
+            }
+            // On APFS, copyItem clones files copy-on-write without disturbing
+            // the live managed directory if a later step fails.
+            try fileManager.copyItem(at: existingWine, to: stagedWine)
+        }
+
+        if let missing = firstMissingWineFile(in: stagedWine) {
+            throw InstallError.incompleteWineRuntime(missing: missing)
+        }
+
+        let versionURL = stagingRoot.appendingPathComponent("version")
+        try Data("\(manifest.version)\n".utf8).write(to: versionURL, options: .atomic)
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let manifestData = try encoder.encode(manifest)
+        try manifestData.write(to: stagingRoot.appendingPathComponent(manifestFileName), options: .atomic)
+
+        if pathExistsOrSymlink(managedRoot) {
+            _ = try fileManager.replaceItemAt(
+                managedRoot,
+                withItemAt: stagingRoot,
+                backupItemName: nil,
+                options: [.usingNewMetadataOnly]
+            )
+        } else {
+            try fileManager.moveItem(at: stagingRoot, to: managedRoot)
+        }
+
+        guard let installed = AdvRunRuntimeLocator.locate(
+            environment: ["PATH": ""],
+            managedRoot: managedRoot
+        ), installed.wineDistURL != nil
+        else {
+            throw InstallError.activationFailed("Staged runtime could not be located after activation.")
+        }
+        return installed
+    }
+
+    /// Compatibility entrypoint for callers that do not pass concrete downloaders.
+    /// Production macOS installs run through `MacOSApplicationServices` (`setup.advrun.install`).
     public static func downloadAndInstall(
-        targetDirectory: URL = AdvRunRuntimeLocator.defaultInstallRoot()
+        targetDirectory: URL = AdvRunRuntimeLocator.defaultInstallRoot(),
+        downloadConfigured: Bool = AdvRunDownloadPlaceholder.isConfigured,
+        repository: String = AdvRunDownloadPlaceholder.repository
     ) async throws -> AdvRunInstallation {
         _ = targetDirectory
         guard AdvRunPlatform.isSupported else {
             throw InstallError.unsupportedPlatform
         }
-        guard AdvRunDownloadPlaceholder.isConfigured else {
-            throw InstallError.downloadPlaceholderNotConfigured(
-                repository: AdvRunDownloadPlaceholder.repository
-            )
-        }
-        // Future implementation:
-        // 1. Fetch manifest from `AdvRunDownloadPlaceholder.manifestURL` (or `pinnedTag`).
-        // 2. Download `Hitode-<version>-adv-run-macos-arm64.tar.gz` and verify SHA-256.
-        // 3. Extract `adv-run` + optional `wine11-sse-strip` atomically into `targetDirectory`.
-        // 4. Return `AdvRunRuntimeLocator.locate()` result.
         throw InstallError.downloadPlaceholderNotConfigured(
-            repository: AdvRunDownloadPlaceholder.repository
+            repository: repository
         )
+    }
+
+    private static func readVersionFile(in managedRoot: URL) -> String? {
+        let url = managedRoot.appendingPathComponent("version")
+        guard let raw = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty || trimmed.count > 64 ? nil : trimmed
+    }
+
+    private struct ParsedVersion {
+        let major: UInt64
+        let minor: UInt64
+        let patch: UInt64
+        let prerelease: [String]
+    }
+
+    private static func parseVersion(_ raw: String) -> ParsedVersion? {
+        guard !raw.isEmpty, raw.count <= 64 else { return nil }
+        let split = raw.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        let coreParts = split[0].split(separator: ".", omittingEmptySubsequences: false)
+        guard coreParts.count == 3,
+              let major = UInt64(coreParts[0]),
+              let minor = UInt64(coreParts[1]),
+              let patch = UInt64(coreParts[2])
+        else {
+            return nil
+        }
+        var pre: [String] = []
+        if split.count == 2 {
+            let suffix = String(split[1])
+            guard !suffix.isEmpty else { return nil }
+            let parts = suffix.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+            for part in parts {
+                guard !part.isEmpty else { return nil }
+            }
+            pre = parts
+        }
+        return ParsedVersion(major: major, minor: minor, patch: patch, prerelease: pre)
+    }
+}
+
+/// Status snapshot for the Settings Hitode runtime entry.
+public struct AdvRunRuntimeStatus: Sendable, Equatable {
+    public var supported: Bool
+    public var installed: Bool
+    public var version: String?
+    public var path: String?
+    public var source: String?
+    public var managed: Bool
+    public var managedInstalled: Bool
+    public var downloadConfigured: Bool
+    public var repository: String
+
+    public init(
+        supported: Bool,
+        installed: Bool,
+        version: String?,
+        path: String?,
+        source: String?,
+        managed: Bool,
+        managedInstalled: Bool = false,
+        downloadConfigured: Bool,
+        repository: String
+    ) {
+        self.supported = supported
+        self.installed = installed
+        self.version = version
+        self.path = path
+        self.source = source
+        self.managed = managed
+        self.managedInstalled = managedInstalled
+        self.downloadConfigured = downloadConfigured
+        self.repository = repository
+    }
+}
+
+extension AdvRunInstaller {
+    public static func status(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        managedRoot: URL = AdvRunRuntimeLocator.defaultInstallRoot(),
+        downloadConfigured: Bool = AdvRunDownloadPlaceholder.isConfigured,
+        repository: String = AdvRunDownloadPlaceholder.repository
+    ) -> AdvRunRuntimeStatus {
+        let supported = AdvRunPlatform.isSupported
+        let installation = supported
+            ? AdvRunRuntimeLocator.locate(environment: environment, managedRoot: managedRoot)
+            : nil
+        let source = installation?.source
+        let managedExists = supported && pathExistsOrSymlink(managedRoot)
+        return AdvRunRuntimeStatus(
+            supported: supported,
+            installed: installation != nil,
+            version: installedVersion(for: installation, managedRoot: managedRoot),
+            path: installation?.executableURL.path,
+            source: source,
+            managed: source == "application-support",
+            managedInstalled: managedExists,
+            downloadConfigured: downloadConfigured,
+            repository: repository
+        )
+    }
+
+    /// Removes only the managed Application Support copy (even when shadowed by
+    /// an environment override or bundle, or left incomplete on disk).
+    /// Environment, bundle, and PATH installs are left untouched.
+    @discardableResult
+    public static func removeManagedInstallation(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        managedRoot: URL = AdvRunRuntimeLocator.defaultInstallRoot(),
+        downloadConfigured: Bool = AdvRunDownloadPlaceholder.isConfigured,
+        repository: String = AdvRunDownloadPlaceholder.repository
+    ) throws -> AdvRunRuntimeStatus {
+        guard AdvRunPlatform.isSupported else {
+            throw InstallError.unsupportedPlatform
+        }
+        if pathExistsOrSymlink(managedRoot) {
+            try FileManager.default.removeItem(at: managedRoot)
+        }
+        return status(
+            environment: environment,
+            managedRoot: managedRoot,
+            downloadConfigured: downloadConfigured,
+            repository: repository
+        )
+    }
+
+    private static func pathExistsOrSymlink(_ url: URL) -> Bool {
+        let fileManager = FileManager.default
+        if fileManager.fileExists(atPath: url.path) {
+            return true
+        }
+        return (try? fileManager.attributesOfItem(atPath: url.path)) != nil
+    }
+
+    private static func installedVersion(
+        for installation: AdvRunInstallation?,
+        managedRoot: URL
+    ) -> String? {
+        guard let installation else { return nil }
+        // Only read companion `version` files inside controlled runtime trees
+        // (`application-support` or `bundle`). Never fall back to the managed
+        // directory for `env`/`path` installs, and never scan parent system
+        // directories such as `/usr/local/version`.
+        let fileManager = FileManager.default
+        let binaryDir = installation.executableURL.deletingLastPathComponent()
+        let candidates: [URL]
+        switch installation.source {
+        case "application-support":
+            candidates = [
+                binaryDir.appendingPathComponent("version"),
+                binaryDir.deletingLastPathComponent().appendingPathComponent("version"),
+                managedRoot.appendingPathComponent("version")
+            ]
+        case "bundle":
+            candidates = [
+                binaryDir.appendingPathComponent("version"),
+                binaryDir.deletingLastPathComponent().appendingPathComponent("version")
+            ]
+        default:
+            return nil
+        }
+        for url in candidates where fileManager.isReadableFile(atPath: url.path) {
+            guard let raw = try? String(contentsOf: url, encoding: .utf8) else { continue }
+            let version = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !version.isEmpty, version.count <= 64 {
+                return version
+            }
+        }
+        return nil
     }
 }
 
@@ -597,18 +1079,21 @@ public enum AdvRunCommandBuilder {
         )
     }
 
-
     private static func expandTilde(_ raw: String) -> String {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        if raw == "~" { return home }
-        if raw.hasPrefix("~/") { return home + String(raw.dropFirst()) }
+        if raw == "~" {
+            return home
+        }
+        if raw.hasPrefix("~/") {
+            return home + String(raw.dropFirst())
+        }
         return raw
     }
 
     private static func sanitizeComponent(_ raw: String) -> String {
-        let cleaned = raw.map { ch -> Character in
-            if ch.isASCII && (ch.isLetter || ch.isNumber || ch == "-" || ch == "_" || ch == ".") {
-                return ch
+        let cleaned = raw.map { char -> Character in
+            if char.isASCII, char.isLetter || char.isNumber || char == "-" || char == "_" || char == "." {
+                return char
             }
             return "_"
         }

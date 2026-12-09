@@ -82,24 +82,30 @@ public enum DistributionConfig {
     }
 }
 
-/// Code-only download configuration placeholder for the standalone Hitode `adv-run`
-/// CLI release built by GitHub Actions for Apple Silicon macOS.
-///
-/// Intentionally not exposed in the UI: once `daydalek/hitode` publishes a stable
-/// release channel manifest, populate ``versionManifestURL`` (or ``pinnedReleaseTag``)
-/// and wire `AdvRunInstaller` in `WhiskyApplication` to download and verify it.
+/// Download configuration and static manifest discovery for the standalone
+/// Hitode `adv-run` CLI + stripped Wine 11 companion runtime built by
+/// `daydalek/hitode/.github/workflows/adv-run-runtime.yml` for Apple Silicon macOS.
 public enum AdvRunDistribution {
-    /// Upstream repository that builds the standalone `adv-run` CLI archive.
+    /// Upstream repository that builds the standalone `adv-run` CLI and Wine 11 runtime archives.
     public static let repository = "daydalek/hitode"
+
+    /// Static branch holding the latest validated manifest.
+    public static let channelBranch = "runtime-channel"
+
+    /// Manifest filename published on ``channelBranch`` and attached to each release.
+    public static let manifestAssetName = "adv-run-manifest.json"
+
+    /// Tag prefix used by `adv-run-runtime.yml` releases (e.g. `adv-run-v0.3.1`).
+    public static let releaseTagPrefix = "adv-run-v"
 
     /// Base URL for GitHub Release asset downloads.
     public static let releasesBaseURL = "https://github.com/\(repository)/releases/download"
 
-    /// Placeholder manifest URL for automated `adv-run` CLI version discovery.
-    /// Set to the published raw/Pages manifest URL once the release channel is live.
-    public static let versionManifestURL: String? = nil
+    /// Public static manifest URL maintained by `adv-run-runtime.yml`.
+    public static let versionManifestURL: String? =
+        "https://raw.githubusercontent.com/\(repository)/\(channelBranch)/\(manifestAssetName)"
 
-    /// Optional pinned release tag placeholder (e.g. `"v0.1.0"`) for direct downloads.
+    /// Optional pinned release tag override for direct downloads (nil = follow manifest channel).
     public static let pinnedReleaseTag: String? = nil
 
     /// Expected stripped Wine 11 runtime archive companion asset name.
@@ -110,71 +116,300 @@ public enum AdvRunDistribution {
         versionManifestURL != nil || pinnedReleaseTag != nil
     }
 
-    /// Expected standalone CLI archive filename produced by `hitode/.github/workflows/release.yml`.
+    public enum ManifestError: LocalizedError, Equatable {
+        case notConfigured
+        case invalidManifest
+        case httpStatus(Int)
+
+        public var errorDescription: String? {
+            switch self {
+            case .notConfigured:
+                "Hitode runtime manifest URL is not configured."
+            case .invalidManifest:
+                "The Hitode runtime manifest has an invalid version, archive URL, or SHA-256."
+            case let .httpStatus(status):
+                "Hitode runtime manifest download returned HTTP \(status)."
+            }
+        }
+    }
+
+    /// Expected standalone CLI archive filename produced by `hitode/.github/workflows/adv-run-runtime.yml`.
     public static func cliArchiveName(version: String) -> String {
-        "Hitode-\(version)-adv-run-macos-arm64.tar.gz"
+        let normalized = normalizedVersion(version)
+        return "Hitode-\(normalized)-adv-run-macos-arm64.tar.gz"
+    }
+
+    /// Normalizes a version string by stripping an optional `adv-run-v` or `v` prefix.
+    public static func normalizedVersion(_ raw: String) -> String {
+        if raw.hasPrefix(releaseTagPrefix) {
+            return String(raw.dropFirst(releaseTagPrefix.count))
+        }
+        if raw.hasPrefix("v") {
+            return String(raw.dropFirst())
+        }
+        return raw
+    }
+
+    /// Validates canonical `X.Y.Z` or `X.Y.Z-suffix` version strings.
+    public static func isValidVersion(_ raw: String) -> Bool {
+        parseVersion(raw) != nil
+    }
+
+    /// Compares two Hitode runtime versions (`X.Y.Z` / `X.Y.Z-prerelease`),
+    /// ordering stable releases above prereleases with the same base version.
+    public static func compareVersions(_ lhs: String, _ rhs: String) -> ComparisonResult {
+        guard let left = parseVersion(lhs), let right = parseVersion(rhs) else {
+            return lhs.compare(rhs, options: .numeric)
+        }
+        let leftCore = (left.major, left.minor, left.patch)
+        let rightCore = (right.major, right.minor, right.patch)
+        if leftCore != rightCore {
+            return leftCore < rightCore ? .orderedAscending : .orderedDescending
+        }
+        return comparePrerelease(left.prerelease, right.prerelease)
+    }
+
+    private static func comparePrerelease(_ lhs: [String], _ rhs: [String]) -> ComparisonResult {
+        if lhs.isEmpty || rhs.isEmpty {
+            if lhs.isEmpty, rhs.isEmpty {
+                return .orderedSame
+            }
+            return lhs.isEmpty ? .orderedDescending : .orderedAscending
+        }
+        for (lPart, rPart) in zip(lhs, rhs) where lPart != rPart {
+            switch (UInt64(lPart), UInt64(rPart)) {
+            case let (.some(lNum), .some(rNum)):
+                return lNum < rNum ? .orderedAscending : .orderedDescending
+            case (.some, .none):
+                return .orderedAscending
+            case (.none, .some):
+                return .orderedDescending
+            case (.none, .none):
+                return lPart < rPart ? .orderedAscending : .orderedDescending
+            }
+        }
+        if lhs.count == rhs.count {
+            return .orderedSame
+        }
+        return lhs.count < rhs.count ? .orderedAscending : .orderedDescending
+    }
+
+    public static func isValidSHA256(_ value: String?) -> Bool {
+        guard let value, value.count == 64 else { return false }
+        return value.unicodeScalars.allSatisfy { scalar in
+            (scalar >= "0" && scalar <= "9") || (scalar >= "a" && scalar <= "f")
+        }
     }
 
     /// Constructs and validates the GitHub Release URL for the `adv-run` CLI tarball.
-    public static func cliDownloadURL(version: String) -> URL? {
-        let normalized = version.hasPrefix("v") ? String(version.dropFirst()) : version
-        guard !normalized.isEmpty else { return nil }
+    public static func cliDownloadURL(version: String, tag: String? = nil) -> URL? {
+        let normalized = normalizedVersion(version)
+        guard isValidVersion(normalized) else { return nil }
+        let effectiveTag = tag ?? "\(releaseTagPrefix)\(normalized)"
         let asset = cliArchiveName(version: normalized)
-        let raw = "\(releasesBaseURL)/v\(normalized)/\(asset)"
-        guard let url = URL(string: raw),
-              url.scheme == "https",
-              url.host == "github.com",
-              url.user == nil,
-              url.password == nil,
-              url.query == nil,
-              url.path.hasPrefix("/\(repository)/releases/download/"),
-              url.lastPathComponent == asset
-        else {
-            return nil
-        }
-        return url
+        return validatedReleaseAssetURL("\(releasesBaseURL)/\(effectiveTag)/\(asset)", expectedFilename: asset)
     }
 
     /// Constructs and validates the GitHub Release URL for the stripped Wine 11 companion archive.
-    public static func wineRuntimeDownloadURL(version: String) -> URL? {
-        let normalized = version.hasPrefix("v") ? String(version.dropFirst()) : version
-        guard !normalized.isEmpty else { return nil }
-        let raw = "\(releasesBaseURL)/v\(normalized)/\(wineRuntimeAssetName)"
-        guard let url = URL(string: raw),
+    public static func wineRuntimeDownloadURL(version: String, tag: String? = nil) -> URL? {
+        let normalized = normalizedVersion(version)
+        guard isValidVersion(normalized) else { return nil }
+        let effectiveTag = tag ?? "\(releaseTagPrefix)\(normalized)"
+        return validatedReleaseAssetURL(
+            "\(releasesBaseURL)/\(effectiveTag)/\(wineRuntimeAssetName)",
+            expectedFilename: wineRuntimeAssetName
+        )
+    }
+
+    /// Validates and returns the CLI archive URL from a decoded release manifest.
+    public static func cliDownloadURL(for manifest: ReleaseManifest) throws -> URL {
+        guard isValidVersion(manifest.version) else { throw ManifestError.invalidManifest }
+        let asset = cliArchiveName(version: manifest.version)
+        let candidate = manifest.cliDownloadURL
+            ?? "\(releasesBaseURL)/\(manifest.tag ?? "\(releaseTagPrefix)\(manifest.version)")/\(asset)"
+        guard let url = validatedReleaseAssetURL(candidate, expectedFilename: asset) else {
+            throw ManifestError.invalidManifest
+        }
+        return url
+    }
+
+    /// Validates and returns the Wine 11 companion archive URL from a decoded release manifest.
+    public static func wineRuntimeDownloadURL(for manifest: ReleaseManifest) throws -> URL {
+        guard isValidVersion(manifest.version) else { throw ManifestError.invalidManifest }
+        let candidate = manifest.wineRuntimeDownloadURL
+            ?? "\(releasesBaseURL)/\(manifest.tag ?? "\(releaseTagPrefix)\(manifest.version)")/\(wineRuntimeAssetName)"
+        guard let url = validatedReleaseAssetURL(candidate, expectedFilename: wineRuntimeAssetName) else {
+            throw ManifestError.invalidManifest
+        }
+        return url
+    }
+
+    /// Validates every required field of a decoded release manifest.
+    public static func validateManifest(_ manifest: ReleaseManifest) throws {
+        guard isValidVersion(manifest.version),
+              isValidSHA256(manifest.cliSHA256),
+              isValidSHA256(manifest.wineRuntimeSHA256)
+        else {
+            throw ManifestError.invalidManifest
+        }
+        _ = try cliDownloadURL(for: manifest)
+        _ = try wineRuntimeDownloadURL(for: manifest)
+    }
+
+    private static let manifestCache = AdvRunManifestCache()
+
+    /// Fetches and validates `adv-run-manifest.json` from the static `runtime-channel` branch.
+    /// Normal checks share a one-hour cache; explicit checks and installs pass `useCache: false`.
+    public static func fetchManifest(
+        session: URLSession = .shared,
+        useCache: Bool = true,
+        manifestURL: String? = versionManifestURL
+    ) async throws -> ReleaseManifest {
+        try NetworkSettings.requireNetwork()
+        guard let manifestURL else {
+            throw ManifestError.notConfigured
+        }
+        let data = try await manifestCache.fetch(
+            session: session,
+            useCache: useCache,
+            manifestURL: manifestURL
+        )
+        let manifest = try JSONDecoder().decode(ReleaseManifest.self, from: data)
+        try validateManifest(manifest)
+        return manifest
+    }
+
+    private static func validatedReleaseAssetURL(_ raw: String, expectedFilename: String) -> URL? {
+        guard !raw.contains(".."),
+              let url = URL(string: raw),
               url.scheme == "https",
               url.host == "github.com",
               url.user == nil,
               url.password == nil,
               url.query == nil,
+              url.fragment == nil,
               url.path.hasPrefix("/\(repository)/releases/download/"),
-              url.lastPathComponent == wineRuntimeAssetName
+              url.lastPathComponent == expectedFilename
         else {
+            return nil
+        }
+        let components = url.pathComponents
+        // ["/", owner, repo, "releases", "download", tag, asset]
+        guard components.count == 7, !components[5].isEmpty, components[5] != ".", components[5] != ".." else {
             return nil
         }
         return url
     }
 
-    /// Metadata schema reserved for the future GitHub release manifest.
+    private struct ParsedVersion {
+        let major: UInt64
+        let minor: UInt64
+        let patch: UInt64
+        let prerelease: [String]
+    }
+
+    private static func parseVersion(_ raw: String) -> ParsedVersion? {
+        guard !raw.isEmpty, raw.count <= 64 else { return nil }
+        let split = raw.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        let coreParts = split[0].split(separator: ".", omittingEmptySubsequences: false)
+        guard coreParts.count == 3,
+              let major = UInt64(coreParts[0]),
+              let minor = UInt64(coreParts[1]),
+              let patch = UInt64(coreParts[2])
+        else {
+            return nil
+        }
+        var pre: [String] = []
+        if split.count == 2 {
+            let suffix = String(split[1])
+            guard !suffix.isEmpty else { return nil }
+            let parts = suffix.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+            for part in parts {
+                guard !part.isEmpty,
+                      part.unicodeScalars.allSatisfy({
+                          ($0 >= "0" && $0 <= "9") || ($0 >= "A" && $0 <= "Z")
+                              || ($0 >= "a" && $0 <= "z") || $0 == "-"
+                      })
+                else {
+                    return nil
+                }
+            }
+            pre = parts
+        }
+        return ParsedVersion(major: major, minor: minor, patch: patch, prerelease: pre)
+    }
+
+    /// Metadata schema published at `runtime-channel/adv-run-manifest.json`.
     public struct ReleaseManifest: Codable, Equatable, Sendable {
+        public let schemaVersion: Int?
         public let version: String
+        public let tag: String?
         public let cliDownloadURL: String?
         public let cliSHA256: String?
         public let wineRuntimeDownloadURL: String?
         public let wineRuntimeSHA256: String?
+        public let publishedAt: String?
 
         public init(
+            schemaVersion: Int? = 1,
             version: String,
+            tag: String? = nil,
             cliDownloadURL: String? = nil,
             cliSHA256: String? = nil,
             wineRuntimeDownloadURL: String? = nil,
-            wineRuntimeSHA256: String? = nil
+            wineRuntimeSHA256: String? = nil,
+            publishedAt: String? = nil
         ) {
+            self.schemaVersion = schemaVersion
             self.version = version
+            self.tag = tag
             self.cliDownloadURL = cliDownloadURL
             self.cliSHA256 = cliSHA256
             self.wineRuntimeDownloadURL = wineRuntimeDownloadURL
             self.wineRuntimeSHA256 = wineRuntimeSHA256
+            self.publishedAt = publishedAt
         }
+    }
+}
+
+private actor AdvRunManifestCache {
+    private var cachedURL: String?
+    private var data: Data?
+    private var checkedAt: Date?
+
+    func fetch(session: URLSession, useCache: Bool, manifestURL: String) async throws -> Data {
+        if useCache,
+           cachedURL == manifestURL,
+           let data,
+           let checkedAt,
+           Date().timeIntervalSince(checkedAt) < 3_600 {
+            return data
+        }
+        guard let url = URL(string: manifestURL), url.scheme == "https" else {
+            throw AdvRunDistribution.ManifestError.invalidManifest
+        }
+        var request = URLRequest(url: url)
+        request.cachePolicy = .reloadRevalidatingCacheData
+        request.timeoutInterval = 30
+        try NetworkSettings.requireNetwork()
+        let (fresh, response) = try await session.data(for: request)
+        if let http = response as? HTTPURLResponse, !(200 ... 299).contains(http.statusCode) {
+            throw AdvRunDistribution.ManifestError.httpStatus(http.statusCode)
+        }
+        guard fresh.count <= 65_536 else {
+            throw AdvRunDistribution.ManifestError.invalidManifest
+        }
+        let manifest: AdvRunDistribution.ReleaseManifest
+        do {
+            manifest = try JSONDecoder().decode(AdvRunDistribution.ReleaseManifest.self, from: fresh)
+        } catch {
+            throw AdvRunDistribution.ManifestError.invalidManifest
+        }
+        try AdvRunDistribution.validateManifest(manifest)
+        cachedURL = manifestURL
+        data = fresh
+        checkedAt = Date()
+        return fresh
     }
 }
 

@@ -154,6 +154,7 @@ impl AcknowledgmentItem {
         match self.badge {
             "HIllya51/LunaTranslator · GPL-3.0" => crate::i18n::s().dialogs.ack_lunahook_desc,
             "whisky-app/whisky / frankea/Whisky · GPL-3.0" => crate::i18n::s().dialogs.ack_whisky_desc,
+            "hitode-project/hitode · GPL-3.0-or-later" => crate::i18n::s().dialogs.ack_hitode_desc,
             "LGPL-2.1+" => crate::i18n::s().dialogs.ack_wine_desc,
             "LGPL-2.1+ · GPL-2.0+ / LGPL-2.1+" => crate::i18n::s().dialogs.ack_winetricks_desc,
             "Apache-2.0" => crate::i18n::s().dialogs.ack_gpui_desc,
@@ -172,6 +173,11 @@ const ACKNOWLEDGMENTS: &[AcknowledgmentItem] = &[
     AcknowledgmentItem {
         name: "Whisky & Contributors",
         badge: "whisky-app/whisky / frankea/Whisky · GPL-3.0",
+        highlighted: false,
+    },
+    AcknowledgmentItem {
+        name: "Hitode (adv-run)",
+        badge: "hitode-project/hitode · GPL-3.0-or-later",
         highlighted: false,
     },
     AcknowledgmentItem {
@@ -815,6 +821,7 @@ impl WhiskyApp {
         let is_adv_run_backend = settings.is_adv_run();
         let is_native_backend = settings.is_native_engine();
         let adv_run_supported = self.adv_run_backend_supported();
+        let adv_run_installed = self.adv_run_backend_installed();
         let selected_native_id = settings
             .native_engine_id
             .as_deref()
@@ -848,11 +855,15 @@ impl WhiskyApp {
         ));
 
         if self.service_available("native.engines.list")
-            || adv_run_supported
+            || adv_run_installed
             || !settings.is_wine()
         {
             let backend_label = if is_adv_run_backend {
-                "Hitode (adv-run)".to_owned()
+                if adv_run_supported && !adv_run_installed {
+                    p.backend_adv_run_missing.to_owned()
+                } else {
+                    "Hitode (adv-run)".to_owned()
+                }
             } else if is_native_backend {
                 match &selected_native_engine {
                     Some(engine) => engine.name.clone(),
@@ -876,7 +887,7 @@ impl WhiskyApp {
                             this.set_program_execution_backend("wine", None, cx);
                         });
                     }));
-                    if adv_run_supported {
+                    if adv_run_installed {
                         let adv_view = view.clone();
                         menu = menu.item(PopupMenuItem::new(adv_run_label).on_click(
                             move |_, _, cx| {
@@ -912,10 +923,12 @@ impl WhiskyApp {
 
         if is_adv_run_backend {
             rows.push(
-                muted(if adv_run_supported {
-                    p.backend_adv_run_info
-                } else {
+                muted(if !adv_run_supported {
                     p.backend_adv_run_unsupported
+                } else if !adv_run_installed {
+                    p.backend_adv_run_unavailable
+                } else {
+                    p.backend_adv_run_info
                 })
                 .typ_leading(theme::TypeRole::LabelLarge)
                 .py(px(theme::SPACE_XS))
@@ -8176,10 +8189,16 @@ mod about_tests {
     fn embedded_legal_documents_contain_expected_notices() {
         assert!(GPL_LICENSE_TEXT.contains("GNU GENERAL PUBLIC LICENSE"));
         assert!(THIRD_PARTY_NOTICES_TEXT.contains("LunaTranslator"));
+        assert!(THIRD_PARTY_NOTICES_TEXT.contains("Hitode"));
         assert!(
             ACKNOWLEDGMENTS
                 .iter()
                 .any(|item| item.name.contains("LunaHook / LunaTranslator"))
+        );
+        assert!(
+            ACKNOWLEDGMENTS
+                .iter()
+                .any(|item| item.name.contains("Hitode"))
         );
     }
 }

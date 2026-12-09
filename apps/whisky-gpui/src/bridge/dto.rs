@@ -576,6 +576,49 @@ pub(crate) struct SetupStatusDto {
     pub(crate) apple_silicon: bool,
 }
 
+/// `setup.advrun.status`, `setup.advrun.install`, and `setup.advrun.remove`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AdvRunStatusDto {
+    #[serde(default)]
+    pub(crate) supported: bool,
+    #[serde(default)]
+    pub(crate) installed: bool,
+    #[serde(default)]
+    pub(crate) version: Option<String>,
+    #[serde(default)]
+    pub(crate) path: Option<String>,
+    #[serde(default)]
+    pub(crate) source: Option<String>,
+    #[serde(default)]
+    pub(crate) managed: bool,
+    #[serde(default)]
+    pub(crate) managed_installed: bool,
+    #[serde(default)]
+    pub(crate) download_configured: bool,
+    #[serde(default)]
+    pub(crate) repository: String,
+    /// Present on `setup.advrun.remove`: whether the managed copy was deleted.
+    #[serde(default)]
+    pub(crate) removed: bool,
+}
+
+/// `setup.advrun.checkUpdate`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AdvRunUpdateDto {
+    #[serde(default)]
+    pub(crate) update_available: bool,
+    #[serde(default)]
+    pub(crate) download_configured: bool,
+    #[serde(default)]
+    pub(crate) repository: String,
+    #[serde(default)]
+    pub(crate) local_version: Option<String>,
+    #[serde(default)]
+    pub(crate) remote_version: Option<String>,
+}
+
 /// `setup.gptk.status` and the completed `setup.gptk.import` / `setup.gptk.remove`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]

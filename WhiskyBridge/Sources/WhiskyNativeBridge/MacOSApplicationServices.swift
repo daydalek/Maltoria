@@ -125,6 +125,7 @@ public final class MacOSApplicationServices: NativeApplicationServices {
             "translation.capture.hud/localize",
             "setup.status", "setup.install", "setup.checkUpdate", "setup.installRosetta",
             "setup.gptk.status", "setup.gptk.import", "setup.gptk.remove",
+            "setup.advrun.status", "setup.advrun.install", "setup.advrun.checkUpdate", "setup.advrun.remove",
             "programs.settings.read", "programs.settings.set",
             "programs.history.read", "programs.history.delete",
             "programs.shortcut.create", "entry.move"

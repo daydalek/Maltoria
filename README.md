@@ -50,7 +50,7 @@
 
 ### 存储路径与彻底卸载
 
-- **macOS 本地存储路径**：共享运行库安装在 `~/Library/Application Support/com.daydalek.Maltoria/Libraries/`；默认容器、文件夹游戏库配置（`Folder Games.json`、`Library Visibility.json`）及刮削缓存（`Game Metadata/`）位于 `~/Library/Containers/com.daydalek.Maltoria/`（或您自定义的 Bottle 路径）下。
+- **macOS 本地存储路径**：Wine 共享运行库安装在 `~/Library/Application Support/com.daydalek.Maltoria/Libraries/`，可选的 Hitode (`adv-run`) 托管运行时安装在 `~/Library/Application Support/com.daydalek.Maltoria/Runtimes/adv-run/`；默认容器、文件夹游戏库配置（`Folder Games.json`、`Library Visibility.json`）及刮削缓存（`Game Metadata/`）位于 `~/Library/Containers/com.daydalek.Maltoria/`（或您自定义的 Bottle 路径）下。
 - **Linux 本地存储路径**：程序文件安装在 `/opt/whisky/`（启动器为 `/usr/bin/whisky`）；Wine 运行库位于 `$XDG_DATA_HOME/whisky/runtime/wine/`（默认 `~/.local/share/whisky/runtime/wine/`），默认 Bottle、游戏库配置与刮削缓存位于 `~/.local/share/whisky/Bottles/`。
 - **macOS 彻底卸载**：将 `Maltoria.app` 移至废纸篓默认保留运行库与 Bottle 数据。如需彻底清除（**请先备份重要存档与容器**），可删除以下目录：
 
@@ -87,6 +87,7 @@ rm -rf ~/.local/share/whisky
 
 - **应用源码归属 (Application Source)**：本仓库（[daydalek/Maltoria](https://github.com/daydalek/Maltoria)）fork 自 **[frankea/Whisky](https://github.com/frankea/Whisky)**，最初由 **[Isaac Marovitz](https://github.com/IsaacMarovitz)** 创建于 **[whisky-app/whisky](https://github.com/whisky-app/whisky)**。
 - **Wine 运行库归属 (Wine Runtime Source)**：配套 Wine 运行库由 **[daydalek/ge-proton-macos-wine](https://github.com/daydalek/ge-proton-macos-wine)** 构建并发布，基于 **CodeWeavers CrossOver Wine 26.3 开源核心** 与 **GE-Proton** 多媒体补丁移植。
+- **Hitode 运行时归属 (Hitode Runtime Source)**：面向 Apple Silicon macOS 的可选原生 ARM64 JIT 执行后端由 **[daydalek/hitode](https://github.com/daydalek/hitode)**（fork 自 **[hitode-project/hitode](https://github.com/hitode-project/hitode)**，`GPL-3.0-or-later`）通过 `adv-run-v*` 与 `runtime-channel` 自动构建发布，包含独立 `adv-run` CLI（静态 FFmpeg 与 FluidR3Mono 音色库）及精简 Wine 11.0 用户态运行时（`wine11-sse-strip`，含 OpenAL Soft 与视觉小说兼容补丁）。
 
 ### Credits & Acknowledgments（第三方组件与致谢）
 
@@ -104,8 +105,9 @@ Maltoria 得以实现，离不开以下优秀开源项目、协议标准与社�
 - **[uchardet](https://gitlab.freedesktop.org/uchardet/uchardet)**（`GPL-2.0-or-later` 分发选项）— 多语言文本编码自动检测，支持 Shift-JIS / UTF-8 / GBK 等日文及多语言游戏编码识别（Multi-encoding charset detection）。
 - **[nlohmann/json](https://github.com/nlohmann/json)** by Niels Lohmann（`MIT`）— `MaltoriaLunaHost` 辅助进程的 JSON IPC 通信库（JSON IPC serialization for `MaltoriaLunaHost32/64.exe`）。
 
-#### Wine 运行库、图形转换与辅助工具 (Wine Runtime, Graphics & Utilities)
+#### 运行时后端、图形转换与辅助工具 (Execution Backends, Graphics & Utilities)
 
+- **[Hitode](https://github.com/hitode-project/hitode)** & **[daydalek/hitode](https://github.com/daydalek/hitode)**（`GPL-3.0-or-later`）— 面向 Apple Silicon macOS 的可选 x86-32 → ARM64 JIT 视觉小说执行后端（`adv-run`），内置单进程 NT/wineserver 与 Metal 渲染，并配套精简 Wine 11.0 用户态（`LGPL-2.1-or-later`）、静态 FFmpeg（`LGPL-2.1-or-later`）、OpenAL Soft（`LGPL-2.0-or-later`）与 FluidR3Mono 音色库（`MIT`）。
 - **[CodeWeavers CrossOver](https://www.codeweavers.com/crossover)** & **[WineHQ](https://www.winehq.org/)**（`LGPL-2.1-or-later`）、**[GE-Proton](https://github.com/GloriousEggroll/proton-ge-custom)** by GloriousEggroll — 经由 **[daydalek/ge-proton-macos-wine](https://github.com/daydalek/ge-proton-macos-wine)** 移植构建的 Wine 运行库核心与多媒体兼容补丁（Upstream Wine core and GE-Proton patches）。
 - **[DXVK-macOS](https://github.com/Gcenx/DXVK-macOS)**（Gcenx, doitsujin）、**[DXMT](https://github.com/3Shain/dxmt)**（3Shain）、**[MoltenVK](https://github.com/KhronosGroup/MoltenVK)**（KhronosGroup）、**[msync](https://github.com/marzent/wine-msync)**（marzent）& **Apple D3DMetal** — Direct3D 到 Vulkan/Metal 的图形转换层、着色器翻译与内核同步机制（Direct3D translation layers, Vulkan-over-Metal, and synchronization primitives）。
 - **[Winetricks](https://github.com/Winetricks/winetricks)**（Dan Kegel, Austin English et al., `LGPL-2.1+`）& **[cabextract / libmspack](https://www.cabextract.org.uk/)**（Stuart Caie, `GPL-2.0+`）— Windows 运行库组件安装脚本与 Microsoft Cabinet 压缩包解压工具（Runtime dependency installer and CAB archive extractor）。
@@ -120,7 +122,7 @@ Maltoria 得以实现，离不开以下优秀开源项目、协议标准与社�
 
 #### 特别鸣谢 (Special Thanks)
 
-特别感谢 **HIllya51**、**GoldenPotato137**、**Gcenx**、**ohaiibuzzle**、**Nat Brown**、**[Frank](https://github.com/frankea)**、**[Isaac Marovitz](https://github.com/IsaacMarovitz)** 以及所有上游项目维护者与开源社区贡献者的长期支持与无私贡献！
+特别感谢 **[hitode-project](https://github.com/hitode-project/hitode)**、**HIllya51**、**GoldenPotato137**、**Gcenx**、**ohaiibuzzle**、**Nat Brown**、**[Frank](https://github.com/frankea)**、**[Isaac Marovitz](https://github.com/IsaacMarovitz)** 以及所有上游项目维护者与开源社区贡献者的长期支持与无私贡献！
 
 For full licensing terms, pinned revisions, and third-party notices, see [LICENSE](./LICENSE), [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md), and [ThirdParty/](ThirdParty/).
 

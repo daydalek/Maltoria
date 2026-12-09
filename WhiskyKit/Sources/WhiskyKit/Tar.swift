@@ -104,7 +104,8 @@ public class Tar {
         let pipe = Pipe()
 
         process.executableURL = tarBinary
-        process.arguments = ["-xzf", "\(tarBall.path)", "-C", "\(stagingDir.path)"]
+        // bsdtar auto-detects gzip, xz, bzip2, and uncompressed tar archives.
+        process.arguments = ["-xf", "\(tarBall.path)", "-C", "\(stagingDir.path)"]
         process.standardOutput = pipe
         process.standardError = pipe
 
@@ -126,7 +127,7 @@ public class Tar {
 
     /// Validates that all paths in a tarball are safe and won't escape the target directory.
     ///
-    /// Uses the non-verbose listing (`tar -tzf`): one path per line, with no
+    /// Uses the non-verbose listing (`tar -tf`): one path per line, with no
     /// metadata columns and no locale-dependent formatting to parse. Symlink
     /// safety — the reason the verbose listing was previously scraped — is
     /// handled by the post-extraction audit in ``untar(tarBall:toURL:)``.
@@ -141,7 +142,7 @@ public class Tar {
         let pipe = Pipe()
 
         process.executableURL = tarBinary
-        process.arguments = ["-tzf", "\(tarBall.path)"]
+        process.arguments = ["-tf", "\(tarBall.path)"]
         // Pin the C locale so bsdtar's escaping of non-printable filename bytes
         // is stable across machines. Escaping can't hide a traversal: `.` and
         // `/` are printable and never escaped, so `..` always appears literally.

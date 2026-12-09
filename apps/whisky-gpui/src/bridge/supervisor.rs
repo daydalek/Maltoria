@@ -30,7 +30,7 @@ use super::{
         ActivityDto, AudioResultDto, BottleOperationResultDto, BridgeFailureDto, CandidatesDto,
         ChecksReplyDto, ConfigChangeDto, Container, ContainerList, DescribeResponse,
         DiagnosticsReportDto, EntryDto, EntryList, EntryTagsReplyDto, FoldersDto,
-        GameConfigApplyReplyDto, GameConfigMatchReplyDto, GptkStatusDto, HiddenReplyDto, JobDto,
+        AdvRunStatusDto, AdvRunUpdateDto, GameConfigApplyReplyDto, GameConfigMatchReplyDto, GptkStatusDto, HiddenReplyDto, JobDto,
         JobStartDto, KillReplyDto, LaunchOptionsReplyDto, LaunchReplyDto, LaunchersDto,
         LibraryPageDto, MetadataSearchGroupDto, MetadataSearchReplyDto, MetadataSyncReplyDto,
         PathReplyDto, PreferencesSchemaDto, ProcessDto, ProgramDto, RUNTIME_METHODS,
@@ -784,6 +784,30 @@ pub(crate) enum BridgeEvent {
     GptkRemoveFailed {
         reason: String,
     },
+    AdvRunStatus(AdvRunStatusDto),
+    AdvRunStatusFailed {
+        reason: String,
+    },
+    AdvRunInstallProgress {
+        stage: Option<String>,
+        progress: Option<(u64, u64)>,
+    },
+    AdvRunInstalled(AdvRunStatusDto),
+    AdvRunInstallFailed {
+        reason: String,
+    },
+    AdvRunUpdateChecked {
+        update: AdvRunUpdateDto,
+        automatic: bool,
+    },
+    AdvRunUpdateFailed {
+        reason: String,
+        automatic: bool,
+    },
+    AdvRunRemoved(AdvRunStatusDto),
+    AdvRunRemoveFailed {
+        reason: String,
+    },
 }
 
 enum Command {
@@ -1132,6 +1156,16 @@ enum Command {
     /// `setup.status` at connection time.
     LoadSetupStatus,
     LoadGptkStatus,
+    #[cfg(target_os = "macos")]
+    LoadAdvRunStatus,
+    #[cfg(target_os = "macos")]
+    InstallAdvRun,
+    #[cfg(target_os = "macos")]
+    CheckAdvRunUpdate {
+        automatic: bool,
+    },
+    #[cfg(target_os = "macos")]
+    RemoveAdvRun,
     ImportGptk {
         path: String,
     },
@@ -2009,6 +2043,26 @@ impl BridgeSupervisor {
         let _ = self.commands.send(Command::LoadGptkStatus);
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn load_adv_run_status(&self) {
+        let _ = self.commands.send(Command::LoadAdvRunStatus);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn install_adv_run(&self) {
+        let _ = self.commands.send(Command::InstallAdvRun);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn check_adv_run_update(&self, automatic: bool) {
+        let _ = self.commands.send(Command::CheckAdvRunUpdate { automatic });
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn remove_adv_run(&self) {
+        let _ = self.commands.send(Command::RemoveAdvRun);
+    }
+
     pub(crate) fn import_gptk(&self, path: &str) {
         let _ = self.commands.send(Command::ImportGptk {
             path: path.to_owned(),
@@ -2189,6 +2243,7 @@ fn run_with_spawner_and_backoff<F, B>(
         }
         fetch_setup_status(&mut client, &events);
         fetch_gptk_status(&mut client, &events);
+        fetch_adv_run_status(&mut client, &events);
         if describe.methods.iter().any(|method| method == "system.terminals") {
             fetch_terminals(&mut client, &events);
         }
@@ -2225,6 +2280,9 @@ fn run_with_spawner_and_backoff<F, B>(
         let mut metadata_records: Vec<LiveMetadataRecord> = Vec::new();
         // At most one Wine runtime installation job.
         let mut setup: Option<LiveSetup> = None;
+        // At most one Hitode (adv-run) runtime installation job.
+        #[cfg(target_os = "macos")]
+        let mut adv_run_install: Option<LiveAdvRunInstall> = None;
         #[cfg(target_os = "linux")]
         let mut wine_restart_pending = false;
         // The one opened file being watched for startup failures.
@@ -2277,6 +2335,10 @@ fn run_with_spawner_and_backoff<F, B>(
                 wait_for = wait_for.min(job.due.saturating_duration_since(now));
             }
             if let Some(job) = &setup {
+                wait_for = wait_for.min(job.due.saturating_duration_since(now));
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(job) = &adv_run_install {
                 wait_for = wait_for.min(job.due.saturating_duration_since(now));
             }
             if let Some(job) = &update_check {
@@ -2694,6 +2756,27 @@ fn run_with_spawner_and_backoff<F, B>(
                                     },
                                 );
                                 setup = None;
+                            }
+                            Err(CallFailure::Session(reason)) => reconnect = Some(reason),
+                        }
+                    }
+                    #[cfg(target_os = "macos")]
+                    if let Some(active) = adv_run_install.as_mut()
+                        && active.due <= Instant::now()
+                    {
+                        match poll_adv_run_install(&mut client, active, &events) {
+                            Ok(None) => {}
+                            Ok(Some(AdvRunInstallTerminal::Completed(status))) => {
+                                emit_event(&events, BridgeEvent::AdvRunInstalled(status));
+                                adv_run_install = None;
+                            }
+                            Ok(Some(AdvRunInstallTerminal::Failed(reason))) => {
+                                emit_event(&events, BridgeEvent::AdvRunInstallFailed { reason });
+                                adv_run_install = None;
+                            }
+                            Err(CallFailure::Remote(reason)) => {
+                                emit_event(&events, BridgeEvent::AdvRunInstallFailed { reason });
+                                adv_run_install = None;
                             }
                             Err(CallFailure::Session(reason)) => reconnect = Some(reason),
                         }
@@ -4907,9 +4990,129 @@ fn run_with_spawner_and_backoff<F, B>(
                 Some(Command::LoadSetupStatus) => {
                     fetch_setup_status(&mut client, &events);
                     fetch_gptk_status(&mut client, &events);
+                    fetch_adv_run_status(&mut client, &events);
                 }
                 Some(Command::LoadGptkStatus) => {
                     fetch_gptk_status(&mut client, &events);
+                }
+                #[cfg(target_os = "macos")]
+                Some(Command::LoadAdvRunStatus) => {
+                    match client
+                        .call_with_timeout(
+                            "setup.advrun.status",
+                            json!({}),
+                            Duration::from_secs(45),
+                        )
+                        .map_err(classify)
+                    {
+                        Ok(reply) => match serde_json::from_value::<AdvRunStatusDto>(reply) {
+                            Ok(status) => emit_event(&events, BridgeEvent::AdvRunStatus(status)),
+                            Err(error) => emit_event(
+                                &events,
+                                BridgeEvent::AdvRunStatusFailed {
+                                    reason: format!("invalid Hitode runtime reply: {error}"),
+                                },
+                            ),
+                        },
+                        Err(CallFailure::Remote(reason)) => {
+                            emit_event(&events, BridgeEvent::AdvRunStatusFailed { reason });
+                        }
+                        Err(CallFailure::Session(reason)) => reconnect = Some(reason),
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                Some(Command::InstallAdvRun) => {
+                    if adv_run_install.is_some() {
+                        emit_event(
+                            &events,
+                            BridgeEvent::AdvRunInstallFailed {
+                                reason: crate::i18n::s().bridge.install_in_progress.into(),
+                            },
+                        );
+                    } else {
+                        match client.call("setup.advrun.install", json!({})).map_err(classify) {
+                            Ok(reply) => match serde_json::from_value::<JobStartDto>(reply) {
+                                Ok(start) => {
+                                    emit_event(
+                                        &events,
+                                        BridgeEvent::AdvRunInstallProgress {
+                                            stage: Some("checking".into()),
+                                            progress: None,
+                                        },
+                                    );
+                                    adv_run_install = Some(LiveAdvRunInstall {
+                                        job_id: start.job_id,
+                                        due: Instant::now() + SCAN_POLL,
+                                        last_stage: Some("checking".into()),
+                                        last_progress: None,
+                                    });
+                                }
+                                Err(error) => emit_event(
+                                    &events,
+                                    BridgeEvent::AdvRunInstallFailed {
+                                        reason: format!("invalid Hitode install reply: {error}"),
+                                    },
+                                ),
+                            },
+                            Err(CallFailure::Remote(reason)) => {
+                                emit_event(&events, BridgeEvent::AdvRunInstallFailed { reason });
+                            }
+                            Err(CallFailure::Session(reason)) => reconnect = Some(reason),
+                        }
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                Some(Command::CheckAdvRunUpdate { automatic }) => {
+                    match client
+                        .call_with_timeout(
+                            "setup.advrun.checkUpdate",
+                            json!({ "automatic": automatic, "useCache": automatic }),
+                            Duration::from_secs(45),
+                        )
+                        .map_err(classify)
+                    {
+                        Ok(reply) => match serde_json::from_value::<AdvRunUpdateDto>(reply) {
+                            Ok(update) => emit_event(
+                                &events,
+                                BridgeEvent::AdvRunUpdateChecked { update, automatic },
+                            ),
+                            Err(error) => emit_event(
+                                &events,
+                                BridgeEvent::AdvRunUpdateFailed {
+                                    reason: format!("invalid Hitode update reply: {error}"),
+                                    automatic,
+                                },
+                            ),
+                        },
+                        Err(CallFailure::Remote(reason)) => {
+                            emit_event(
+                                &events,
+                                BridgeEvent::AdvRunUpdateFailed { reason, automatic },
+                            );
+                        }
+                        Err(CallFailure::Session(reason)) => reconnect = Some(reason),
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                Some(Command::RemoveAdvRun) => {
+                    match client
+                        .call_with_timeout("setup.advrun.remove", json!({}), Duration::from_secs(60))
+                        .map_err(classify)
+                    {
+                        Ok(reply) => match serde_json::from_value::<AdvRunStatusDto>(reply) {
+                            Ok(status) => emit_event(&events, BridgeEvent::AdvRunRemoved(status)),
+                            Err(error) => emit_event(
+                                &events,
+                                BridgeEvent::AdvRunRemoveFailed {
+                                    reason: format!("invalid Hitode runtime reply: {error}"),
+                                },
+                            ),
+                        },
+                        Err(CallFailure::Remote(reason)) => {
+                            emit_event(&events, BridgeEvent::AdvRunRemoveFailed { reason });
+                        }
+                        Err(CallFailure::Session(reason)) => reconnect = Some(reason),
+                    }
                 }
                 Some(Command::ImportGptk { path }) => {
                     match client
@@ -6351,6 +6554,79 @@ enum SetupTerminal {
     Failed(String),
 }
 
+#[cfg(target_os = "macos")]
+struct LiveAdvRunInstall {
+    job_id: String,
+    due: Instant,
+    last_stage: Option<String>,
+    last_progress: Option<(u64, u64)>,
+}
+
+#[cfg(target_os = "macos")]
+enum AdvRunInstallTerminal {
+    Completed(AdvRunStatusDto),
+    Failed(String),
+}
+
+#[cfg(target_os = "macos")]
+fn poll_adv_run_install(
+    client: &mut Client,
+    install: &mut LiveAdvRunInstall,
+    events: &smol::channel::Sender<BridgeEvent>,
+) -> Result<Option<AdvRunInstallTerminal>, CallFailure> {
+    let reply = client
+        .call("jobs.get", json!({ "jobID": install.job_id }))
+        .map_err(classify)?;
+    let job: JobDto = serde_json::from_value(reply)
+        .map_err(|error| CallFailure::Remote(format!("invalid job payload: {error}")))?;
+    let status = JobStatus::from_wire(&job.status)
+        .ok_or_else(|| CallFailure::Remote(format!("unknown job status: {}", job.status)))?;
+    let stage = job.stage().map(str::to_owned);
+    let progress = job
+        .progress
+        .get("received")
+        .and_then(serde_json::Value::as_u64)
+        .zip(job.progress.get("total").and_then(serde_json::Value::as_u64));
+    if install.last_stage != stage || install.last_progress != progress {
+        emit_event(
+            events,
+            BridgeEvent::AdvRunInstallProgress {
+                stage: stage.clone(),
+                progress,
+            },
+        );
+        install.last_stage = stage;
+        install.last_progress = progress;
+    }
+    install.due = Instant::now() + SCAN_POLL;
+    match status {
+        JobStatus::Completed => {
+            let result = job
+                .result
+                .ok_or_else(|| CallFailure::Remote("Hitode install job has no result".into()))?;
+            let status: AdvRunStatusDto = serde_json::from_value(result).map_err(|error| {
+                CallFailure::Remote(format!("invalid Hitode runtime result: {error}"))
+            })?;
+            Ok(Some(AdvRunInstallTerminal::Completed(status)))
+        }
+        JobStatus::Failed | JobStatus::Cancelled => {
+            let reason = job
+                .error
+                .as_ref()
+                .map(BridgeFailureDto::reason)
+                .unwrap_or_else(|| {
+                    if status == JobStatus::Cancelled {
+                        crate::i18n::s().bridge.installation_cancelled.to_owned()
+                    } else {
+                        crate::i18n::s().bridge.wine_runtime_installation_failed.to_owned()
+                    }
+                });
+            Ok(Some(AdvRunInstallTerminal::Failed(reason)))
+        }
+        JobStatus::Queued | JobStatus::Running | JobStatus::Cancelling => Ok(None),
+    }
+}
+
 /// Refresh desktop state only through a method advertised by this session.
 fn fetch_desktop(client: &mut Client, events: &smol::channel::Sender<BridgeEvent>, install: bool) {
     let method = if install {
@@ -6434,6 +6710,26 @@ fn fetch_setup_status(client: &mut Client, events: &smol::channel::Sender<Bridge
             },
         },
     );
+}
+
+fn fetch_adv_run_status(client: &mut Client, events: &smol::channel::Sender<BridgeEvent>) {
+    if !client
+        .capabilities()
+        .methods
+        .iter()
+        .any(|method| method == "setup.advrun.status")
+    {
+        return;
+    }
+    let Ok(reply) =
+        client.call_with_timeout("setup.advrun.status", json!({}), Duration::from_secs(45))
+    else {
+        return;
+    };
+    let Ok(status) = serde_json::from_value::<AdvRunStatusDto>(reply) else {
+        return;
+    };
+    emit_event(events, BridgeEvent::AdvRunStatus(status));
 }
 
 fn fetch_gptk_status(client: &mut Client, events: &smol::channel::Sender<BridgeEvent>) {

@@ -99,7 +99,7 @@
   ],
   "files": {
     "LunaHook-BUILD.md": "79cf916be69efe5f0ed86989ac98a7cf6b3a829c7359a4fb75b0f2fca41b286b",
-    "THIRD-PARTY-NOTICES.md": "1b32549ead5cf51579f660d63513f3fd2be4b2a023999e48b7312977b57e3a06",
+    "THIRD-PARTY-NOTICES.md": "851fa8245346466e906fc2f0056ed14b89db38b67ee372713eb9115a5ba14157",
     "cabextract-BUILD.md": "9c4874855a932273e8ae22e1c47e1498869c1526a5d2c5ccc8ec3a20c2c13403",
     "licenses/Anime4K.txt": "8c5948e4aba1b19d1c78b098813ebf1854fb91f52821bb4e4d7b40b2fcc0cb4f",
     "licenses/GCC-Runtime-Exception.txt": "9d6b43ce4d8de0c878bf16b54d8e7a10d9bd42b75178153e3af6a815bdc90f74",
@@ -141,6 +141,7 @@
   "repository_files": {
     "Libraries/cabextract": "ad85b463eccbe7bb2fc467bd70ce7acf74b6d9e6b51c6cad76111fc3de885ac5",
     "Libraries/winetricks": "431f82fc74000e6c864409f1d8fb495d696c03928808e3e8acffc45179312a7b",
-    "Libraries/verbs.txt": "0e74e55349b6035256e06085e2ac7a4a84baeed7b497d879ee9016fc466160cf"
+    "Libraries/verbs.txt": "0e74e55349b6035256e06085e2ac7a4a84baeed7b497d879ee9016fc466160cf",
+    "THIRD-PARTY-NOTICES.md": "851fa8245346466e906fc2f0056ed14b89db38b67ee372713eb9115a5ba14157"
   }
 }

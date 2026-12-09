@@ -1049,6 +1049,14 @@ pub(crate) struct WhiskyApp {
     pub(crate) gptk_status: Option<crate::bridge::dto::GptkStatusDto>,
     pub(crate) gptk_importing: bool,
     pub(crate) gptk_error: Option<String>,
+    /// Hitode (`adv-run`) runtime status shown in Settings.
+    pub(crate) adv_run_status: Option<crate::bridge::dto::AdvRunStatusDto>,
+    pub(crate) adv_run_busy: bool,
+    pub(crate) adv_run_confirm_remove: bool,
+    pub(crate) adv_run_install_stage: Option<String>,
+    pub(crate) adv_run_install_progress: Option<(u64, u64)>,
+    pub(crate) adv_run_available_update: Option<String>,
+    adv_run_update_checked: bool,
     /// The one-shot WhiskyWine update check for this session.
     wine_update_checked: bool,
     pub(crate) installed_app: Option<crate::app_update::InstalledApp>,
@@ -1420,6 +1428,13 @@ impl WhiskyApp {
             gptk_status: None,
             gptk_importing: false,
             gptk_error: None,
+            adv_run_status: None,
+            adv_run_busy: false,
+            adv_run_confirm_remove: false,
+            adv_run_install_stage: None,
+            adv_run_install_progress: None,
+            adv_run_available_update: None,
+            adv_run_update_checked: false,
             wine_update_checked: false,
             installed_app: (!demo).then(crate::app_update::InstalledApp::detect).flatten(),
             app_update: crate::app_update::State::default(),
@@ -1679,6 +1694,13 @@ impl WhiskyApp {
                     self.gptk_status = None;
                     self.gptk_importing = false;
                     self.gptk_error = None;
+                    self.adv_run_status = None;
+                    self.adv_run_busy = false;
+                    self.adv_run_confirm_remove = false;
+                    self.adv_run_install_stage = None;
+                    self.adv_run_install_progress = None;
+                    self.adv_run_available_update = None;
+                    self.adv_run_update_checked = false;
                 }
                 if connected && !self.demo {
                     // One read per connected session; the reply carries both
@@ -3762,6 +3784,103 @@ impl WhiskyApp {
                 self.gptk_importing = false;
                 self.show_notice(crate::i18n::s().state.notice_remove_failed(&reason), cx);
             }
+            BridgeEvent::AdvRunStatus(status) => {
+                self.adv_run_status = Some(status);
+                self.adv_run_busy = false;
+                self.adv_run_confirm_remove = false;
+                self.adv_run_install_stage = None;
+                self.adv_run_install_progress = None;
+                self.maybe_check_updates();
+            }
+            BridgeEvent::AdvRunStatusFailed { reason } => {
+                self.adv_run_busy = false;
+                self.adv_run_confirm_remove = false;
+                self.adv_run_install_stage = None;
+                self.adv_run_install_progress = None;
+                self.show_notice(reason, cx);
+            }
+            BridgeEvent::AdvRunInstallProgress { stage, progress } => {
+                self.adv_run_busy = true;
+                self.adv_run_install_stage = stage;
+                self.adv_run_install_progress = progress;
+            }
+            BridgeEvent::AdvRunInstalled(status) => {
+                self.adv_run_status = Some(status);
+                self.adv_run_busy = false;
+                self.adv_run_confirm_remove = false;
+                self.adv_run_install_stage = None;
+                self.adv_run_install_progress = None;
+                self.adv_run_available_update = None;
+                self.show_notice(crate::i18n::s().state.hitode_installed, cx);
+            }
+            BridgeEvent::AdvRunInstallFailed { reason } => {
+                self.adv_run_busy = false;
+                self.adv_run_install_stage = None;
+                self.adv_run_install_progress = None;
+                self.show_notice(reason, cx);
+            }
+            BridgeEvent::AdvRunUpdateChecked { update, automatic } => {
+                if !automatic {
+                    self.adv_run_busy = false;
+                }
+                if update.update_available {
+                    self.adv_run_available_update = update.remote_version.clone();
+                } else {
+                    self.adv_run_available_update = None;
+                }
+                let strings = crate::i18n::s();
+                if !automatic {
+                    let message = if !update.download_configured {
+                        let repository = if update.repository.is_empty() {
+                            "daydalek/hitode"
+                        } else {
+                            update.repository.as_str()
+                        };
+                        strings.settings.hitode_release_unpublished(repository)
+                    } else if update.update_available {
+                        let version = update
+                            .remote_version
+                            .as_deref()
+                            .unwrap_or(strings.common.unknown);
+                        strings.state.hitode_update_available(version)
+                    } else {
+                        strings.state.hitode_up_to_date.to_owned()
+                    };
+                    self.show_notice(message, cx);
+                } else if update.update_available
+                    && let Some(version) = update.remote_version.as_deref()
+                {
+                    self.show_notice(strings.state.hitode_update_available(version), cx);
+                }
+            }
+            BridgeEvent::AdvRunUpdateFailed { reason, automatic } => {
+                if !automatic {
+                    self.adv_run_busy = false;
+                    self.show_notice(reason, cx);
+                } else {
+                    eprintln!("whisky-bridge: Hitode update check failed: {reason}");
+                }
+            }
+            BridgeEvent::AdvRunRemoved(status) => {
+                let removed = status.removed;
+                self.adv_run_status = Some(status);
+                self.adv_run_busy = false;
+                self.adv_run_confirm_remove = false;
+                self.adv_run_install_stage = None;
+                self.adv_run_install_progress = None;
+                self.adv_run_available_update = None;
+                let notice = if removed {
+                    crate::i18n::s().state.hitode_removed
+                } else {
+                    crate::i18n::s().state.hitode_remove_none
+                };
+                self.show_notice(notice, cx);
+            }
+            BridgeEvent::AdvRunRemoveFailed { reason } => {
+                self.adv_run_busy = false;
+                self.adv_run_confirm_remove = false;
+                self.show_notice(reason, cx);
+            }
         }
         self.loading = self.compute_loading();
         cx.notify();
@@ -4880,6 +4999,10 @@ impl WhiskyApp {
             #[cfg(not(target_os = "linux"))]
             self.bridge.load_gptk_status();
         }
+        #[cfg(target_os = "macos")]
+        if !self.demo && self.service_available("setup.advrun.status") {
+            self.bridge.load_adv_run_status();
+        }
         if !self.demo && self.service_available("wine.engines.list") {
             self.bridge.load_wine_engines();
         }
@@ -5177,6 +5300,107 @@ impl WhiskyApp {
         }
         self.bridge
             .choose_path("import-gptk", "open", None, None, &["dmg"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn hitode_repository(&self) -> String {
+        self.adv_run_status
+            .as_ref()
+            .map(|status| status.repository.clone())
+            .filter(|repository| !repository.is_empty())
+            .unwrap_or_else(|| "daydalek/hitode".to_owned())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn refresh_hitode_runtime(&mut self, cx: &mut Context<Self>) {
+        if self.demo {
+            self.show_notice(demo_notice(), cx);
+            return;
+        }
+        if !self.service_available("setup.advrun.status") {
+            self.show_notice(crate::i18n::s().state.hitode_service_unavailable, cx);
+            return;
+        }
+        self.adv_run_confirm_remove = false;
+        self.adv_run_busy = true;
+        self.bridge.load_adv_run_status();
+        cx.notify();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn install_hitode_runtime(&mut self, cx: &mut Context<Self>) {
+        if self.demo {
+            self.show_notice(demo_notice(), cx);
+            return;
+        }
+        if !self.service_available("setup.advrun.install") {
+            self.show_notice(crate::i18n::s().state.hitode_service_unavailable, cx);
+            return;
+        }
+        if self
+            .adv_run_status
+            .as_ref()
+            .is_some_and(|status| status.supported && !status.download_configured)
+        {
+            self.show_notice(
+                crate::i18n::s()
+                    .settings
+                    .hitode_release_unpublished(&self.hitode_repository()),
+                cx,
+            );
+            return;
+        }
+        self.adv_run_confirm_remove = false;
+        self.adv_run_busy = true;
+        self.adv_run_install_stage = Some("checking".to_owned());
+        self.adv_run_install_progress = None;
+        self.bridge.install_adv_run();
+        cx.notify();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn check_hitode_update(&mut self, cx: &mut Context<Self>) {
+        if self.demo {
+            self.show_notice(demo_notice(), cx);
+            return;
+        }
+        if !self.service_available("setup.advrun.checkUpdate") {
+            self.show_notice(crate::i18n::s().state.hitode_service_unavailable, cx);
+            return;
+        }
+        if self
+            .adv_run_status
+            .as_ref()
+            .is_some_and(|status| status.supported && !status.download_configured)
+        {
+            self.show_notice(
+                crate::i18n::s()
+                    .settings
+                    .hitode_release_unpublished(&self.hitode_repository()),
+                cx,
+            );
+            return;
+        }
+        self.adv_run_confirm_remove = false;
+        self.adv_run_busy = true;
+        self.bridge.check_adv_run_update(false);
+        cx.notify();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn remove_hitode_runtime(&mut self, cx: &mut Context<Self>) {
+        if self.demo {
+            self.show_notice(demo_notice(), cx);
+            return;
+        }
+        if !self.service_available("setup.advrun.remove") {
+            self.show_notice(crate::i18n::s().state.hitode_service_unavailable, cx);
+            return;
+        }
+        self.adv_run_confirm_remove = false;
+        self.adv_run_busy = true;
+        self.bridge.remove_adv_run();
+        cx.notify();
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -7117,6 +7341,16 @@ impl WhiskyApp {
             self.wine_update_checked = true;
             self.bridge.check_wine_update();
         }
+        #[cfg(target_os = "macos")]
+        if self.adv_run_status.as_ref().is_some_and(|status| {
+            status.supported && status.download_configured && status.managed_installed
+        }) && self.service_available("setup.advrun.checkUpdate")
+            && !self.adv_run_update_checked
+            && self.flag("updates")
+        {
+            self.adv_run_update_checked = true;
+            self.bridge.check_adv_run_update(true);
+        }
         if !self.app_update.checked && self.flag("app-updates") {
             self.check_app_update(true);
         }
@@ -8063,6 +8297,13 @@ impl WhiskyApp {
         if self.service_available("native.engines.list") && self.native_engines.is_empty() {
             self.bridge.load_native_engines();
         }
+        #[cfg(target_os = "macos")]
+        if self.service_available("setup.advrun.status")
+            && self.adv_run_status.is_none()
+            && !self.adv_run_busy
+        {
+            self.bridge.load_adv_run_status();
+        }
         cx.notify();
     }
 
@@ -8758,11 +8999,22 @@ impl WhiskyApp {
         cx.notify();
     }
 
-    /// Whether the first-class Hitode (`adv-run`) backend is available on this host.
+    /// Whether the host platform supports the Hitode (`adv-run`) backend.
     /// Strictly enabled on Apple Silicon macOS (or when advertised by the macOS arm64 bridge).
     pub(crate) fn adv_run_backend_supported(&self) -> bool {
-        cfg!(all(target_os = "macos", target_arch = "aarch64"))
-            || self.service_available("adv_run.backend")
+        if let Some(status) = &self.adv_run_status {
+            status.supported
+        } else {
+            cfg!(all(target_os = "macos", target_arch = "aarch64"))
+                || self.service_available("adv_run.backend")
+        }
+    }
+
+    /// Whether a runnable Hitode (`adv-run`) runtime is currently installed locally.
+    pub(crate) fn adv_run_backend_installed(&self) -> bool {
+        self.adv_run_status
+            .as_ref()
+            .is_some_and(|status| status.supported && status.installed)
     }
 
     /// Switch the program's execution backend between Wine, Hitode (`adv-run`),

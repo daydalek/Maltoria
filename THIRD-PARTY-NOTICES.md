@@ -134,8 +134,20 @@ msync, and other runtime libraries are distributed through
 patches, notices, and corresponding source belong with each runtime release.
 Consult that release's source and license materials for its exact payload.
 Apple's D3DMetal/Game Porting Toolkit components are imported under Apple's
-applicable terms by the user. This application notice covers the application
-and the bundled tools listed above.
+applicable terms by the user.
+
+The optional **Hitode (`adv-run`)** execution backend for Apple Silicon macOS
+is distributed separately through <https://github.com/daydalek/hitode> (forked
+from <https://github.com/hitode-project/hitode>, `GPL-3.0-or-later`). Each
+`adv-run-v*` release publishes the standalone `adv-run` CLI (linking a static
+decode-only FFmpeg build under `LGPL-2.1-or-later` and bundling the
+MIT-licensed FluidR3Mono 2.312 General MIDI bank) together with a stripped
+i386 Wine 11.0 userland (`wine11-sse-strip.tar.xz`, `LGPL-2.1-or-later`, with
+OpenAL Soft 1.19.1 under `LGPL-2.0-or-later` and compatibility patches) and is
+indexed via the `runtime-channel` branch (`adv-run-manifest.json`). Corresponding
+source, patches, and component notices accompany each `daydalek/hitode` release.
+
+This application notice covers the application and the bundled tools listed above.
 
 ## Native Windows text-hook build sources
 
