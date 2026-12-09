@@ -199,6 +199,18 @@ extension Wine {
         )
         dllResolver.managed.append(contentsOf: launcherOverrides)
 
+        // Local proxy DLLs beside the executable (e.g. UIF winmm.dll, VN
+        // translation patches, mod loaders). Added as managed `n,b` overrides
+        // unless an earlier managed layer already claimed the DLL; user bottle
+        // and program overrides still take precedence in DLLOverrideResolver.
+        if let targetURL {
+            let existingManaged = Set(dllResolver.managed.map { $0.entry.dllName.lowercased() })
+            let proxyOverrides = LocalProxyDLLDetector.detect(beside: targetURL)
+                .filter { !existingManaged.contains($0.dllName.lowercased()) }
+                .map { (entry: $0, source: DLLOverrideSource.localProxy) }
+            dllResolver.managed.append(contentsOf: proxyOverrides)
+        }
+
         // Input compatibility (bottleManaged layer -- input settings are bottle-managed toggles)
         bottle.settings.populateInputCompatibilityLayer(builder: &builder)
 

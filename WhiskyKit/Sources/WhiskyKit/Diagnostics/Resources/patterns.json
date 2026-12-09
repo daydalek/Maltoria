@@ -62,7 +62,7 @@
       "severity": "error",
       "confidence": 0.9,
       "substringPrefilter": "mscoree",
-      "regex": "err:.*(?:mscoree\\.dll|mscorlib\\.dll|fusion\\.dll).*(?:not found|could not be loaded)",
+      "regex": "err:.*(?:mscoree\\.dll|mscorlib\\.dll|fusion\\.dll).*(?:not found|could not be loaded)|err:mscoree:.*Wine Mono is not installed",
       "tags": ["dotnet", "clr", "mscoree"],
       "captureGroups": null,
       "remediationActionIds": ["install-dotnet"]

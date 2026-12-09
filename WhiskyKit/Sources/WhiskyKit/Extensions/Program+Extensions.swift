@@ -42,8 +42,9 @@ private let crashSignatures: Set<String> = [
     "DEVICE_HUNG",
     "Fatal error",
     // The head-of-log event behind "the game does nothing": a DLL the exe
-    // imports could not be loaded.
-    "import_dll"
+    // imports could not be loaded, or Wine Mono is missing for a .NET exe.
+    "import_dll",
+    "Wine Mono is not installed"
 ]
 
 public extension Program {
@@ -96,6 +97,12 @@ public extension Program {
             }
         }
 
+        // Pre-launch check: fail fast if a .NET assembly is launched in a bottle
+        // that has neither Wine Mono nor native .NET Framework installed.
+        if let dotNetError = DotNetRuntimeCheck.preflightError(for: self.url, in: self.bottle.url) {
+            return .launchFailed(programName: self.name, errorDescription: dotNetError)
+        }
+
         // Normal Wine launch with program-specific settings
         let arguments = settings.arguments.split { $0.isWhitespace }.map(String.init)
 
@@ -109,14 +116,19 @@ public extension Program {
             // Track the log file URL for diagnostics
             settings.lastLogFileURL = result.logFileURL
 
+            // `wine start /unix` can return exit code 0 even when the spawned child
+            // immediately fails (e.g. missing Wine Mono or missing imported DLL).
+            // Detect those fatal errors right away so the UI does not spin for 120s.
+            let startupFatalError = StartupLogFailureDetector.detectFatalError(in: result.logFileURL)
+
             // The exit code and the log this instant belong to the `start
             // /unix` stub, which returns seconds after launch, so this check
             // only sees failures that happen immediately. Anything later is
             // the watcher's job below.
-            if result.exitCode != 0 || logContainsCrashSignatures(result.logFileURL) {
+            if result.exitCode != 0 || startupFatalError != nil || logContainsCrashSignatures(result.logFileURL) {
                 triggerCrashClassification(
                     logFileURL: result.logFileURL,
-                    exitCode: result.exitCode
+                    exitCode: result.exitCode != 0 ? result.exitCode : 1
                 )
             } else {
                 watchForLateCrash(logFileURL: result.logFileURL)
@@ -125,7 +137,13 @@ public extension Program {
             if result.exitCode != 0 {
                 return .launchFailed(
                     programName: self.name,
-                    errorDescription: "Wine launch request failed (\(result.exitCode))"
+                    errorDescription: startupFatalError ?? "Wine launch request failed (\(result.exitCode))"
+                )
+            }
+            if let startupFatalError {
+                return .launchFailed(
+                    programName: self.name,
+                    errorDescription: startupFatalError
                 )
             }
             return .launchedSuccessfully(programName: self.name)

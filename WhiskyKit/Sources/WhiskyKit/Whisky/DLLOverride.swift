@@ -91,6 +91,9 @@ public enum DLLOverrideSource: Codable, Equatable, Sendable {
     /// a native translation DLL a saved deployment left behind stays inert on
     /// an engine whose backend no longer uses it.
     case enginePolicy
+    /// Override generated for a proxy/hook DLL sitting beside the executable
+    /// (e.g. UIF `winmm.dll`, translation patches, mod loaders).
+    case localProxy
     /// User-defined override at the bottle level.
     case userBottle
     /// User-defined override at the program level.
@@ -288,6 +291,8 @@ public struct DLLOverrideResolver: Sendable {
                     sourceDesc = name
                 case .enginePolicy:
                     sourceDesc = "engine policy"
+                case .localProxy:
+                    sourceDesc = "local proxy DLL"
                 case .userBottle, .userProgram:
                     continue
                 }
