@@ -38,6 +38,7 @@ playground.xcworkspace
 
 # Tooling
 .qoder/
+.commandcode/
 
 # Swift Package Manager
 #
