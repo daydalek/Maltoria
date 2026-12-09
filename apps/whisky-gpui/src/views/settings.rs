@@ -5,11 +5,13 @@ use gpui_kit::component::input::Input;
 #[cfg(target_os = "linux")]
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::{prelude::*, *};
 
 use crate::controls::{
-    col, energy_banner, energy_gradient_fill, energy_ribbon, icon, muted, pill_badge, row,
+    brand_mark, col, energy_banner, energy_gradient_fill, energy_ribbon, icon, muted, pill_badge,
+    row,
 };
 use crate::translation::credential_storage_label;
 use crate::preferences;
@@ -479,7 +481,7 @@ impl WhiskyApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let sections = match section {
-            SettingsSection::General => vec![self.general_section(cx)],
+            SettingsSection::General => vec![self.general_section(cx), self.app_icon_section(cx)],
             SettingsSection::Library => vec![self.library_prefs_section(cx)],
             SettingsSection::Translation => vec![self.translation_entry_section(cx)],
             SettingsSection::Metadata => vec![self.metadata_section(window, cx)],
@@ -567,6 +569,240 @@ impl WhiskyApp {
             ],
             cx,
         )
+    }
+
+    fn app_icon_section(&self, cx: &Context<Self>) -> AnyElement {
+        let s = &crate::i18n::s().settings;
+        let active_preset = self.app_icon.choice.active_preset();
+        let custom_path = self.app_icon.choice.custom_path();
+        let is_default = self.app_icon.choice.is_default();
+
+        let header = row()
+            .py(px(theme::SPACE_LG))
+            .gap(px(theme::SPACE_XL))
+            .items_center()
+            .child(brand_mark(52.))
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(theme::SPACE_XS))
+                    .child(s.app_icon_desc)
+                    .child(
+                        muted(s.app_icon_formats_hint)
+                            .typ(theme::TypeRole::LabelLarge)
+                            .line_height(relative(1.4)),
+                    ),
+            )
+            .child(
+                row()
+                    .gap(px(theme::SPACE_SM))
+                    .items_center()
+                    .child(
+                        Button::new("choose-app-icon")
+                            .icon(icon("image", theme::ICON_SM))
+                            .label(s.app_icon_choose_custom)
+                            .disabled(!self.service_available("system.choosePath"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.choose_custom_app_icon(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("reset-app-icon")
+                            .ghost()
+                            .label(s.app_icon_reset)
+                            .disabled(is_default)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reset_app_icon(cx);
+                            })),
+                    ),
+            )
+            .into_any_element();
+
+        let mut tiles: Vec<AnyElement> = crate::app_icon::PresetIcon::ALL
+            .into_iter()
+            .map(|preset| {
+                let selected = active_preset == Some(preset);
+                let preview = crate::app_icon::preset_preview(preset);
+                let tile_id = SharedString::from(format!("app-icon-preset-{}", preset.id()));
+                let mut tile = col()
+                    .id(tile_id)
+                    .w(px(76.))
+                    .py(px(theme::SPACE_SM))
+                    .px(px(theme::SPACE_XS))
+                    .gap(px(theme::SPACE_XS))
+                    .items_center()
+                    .rounded(px(theme::RADIUS_MD))
+                    .border_1()
+                    .border_color(if selected {
+                        rgb(ACCENT).into()
+                    } else {
+                        rgba(card_border())
+                    })
+                    .bg(if selected {
+                        rgba(accent_subtle_bg())
+                    } else {
+                        rgba(0x0000_0000)
+                    })
+                    .cursor_pointer()
+                    .hover(|style| {
+                        style.bg(if selected {
+                            rgba(accent_subtle_hover())
+                        } else {
+                            rgba(hover())
+                        })
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_preset_app_icon(preset, cx);
+                    }));
+
+                let mut icon_box = div()
+                    .size(px(44.))
+                    .rounded(px(11.))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(if selected {
+                        rgb(ACCENT).into()
+                    } else {
+                        rgba(card_border())
+                    });
+                if let Some(image) = preview {
+                    icon_box = icon_box.child(img(image).size_full().object_fit(ObjectFit::Cover));
+                } else {
+                    icon_box = icon_box.bg(rgb(ACCENT));
+                }
+
+                tile = tile.child(icon_box).child(
+                    div()
+                        .typ(theme::TypeRole::LabelSmall)
+                        .font_weight(if selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(rgb(if selected { text() } else { subtext() }))
+                        .truncate()
+                        .child(preset.label()),
+                );
+                tile.into_any_element()
+            })
+            .collect();
+
+        if let Some(path) = custom_path {
+            let preview = crate::app_icon::custom_preview(path);
+            let mut icon_box = div()
+                .size(px(44.))
+                .rounded(px(11.))
+                .overflow_hidden()
+                .border_1()
+                .border_color(rgb(ACCENT));
+            if let Some(image) = preview {
+                icon_box = icon_box.child(img(image).size_full().object_fit(ObjectFit::Cover));
+            } else {
+                icon_box = icon_box.bg(rgb(ACCENT));
+            }
+            tiles.push(
+                col()
+                    .id("app-icon-custom-active")
+                    .w(px(76.))
+                    .py(px(theme::SPACE_SM))
+                    .px(px(theme::SPACE_XS))
+                    .gap(px(theme::SPACE_XS))
+                    .items_center()
+                    .rounded(px(theme::RADIUS_MD))
+                    .border_1()
+                    .border_color(rgb(ACCENT))
+                    .bg(rgba(accent_subtle_bg()))
+                    .child(icon_box)
+                    .child(
+                        div()
+                            .typ(theme::TypeRole::LabelSmall)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(text()))
+                            .truncate()
+                            .child(s.app_icon_custom_label),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let picker_row = row()
+            .py(px(theme::SPACE_LG))
+            .gap(px(theme::SPACE_SM))
+            .flex_wrap()
+            .children(tiles)
+            .into_any_element();
+
+        let mut rows = vec![
+            header,
+            picker_row,
+            row()
+                .gap(px(theme::SPACE_3XL))
+                .py(px(theme::SPACE_LG))
+                .items_start()
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(theme::SPACE_XS))
+                        .child(s.app_icon_auto_appearance_title)
+                        .child(muted(s.app_icon_auto_appearance_desc).line_height(relative(1.4))),
+                )
+                .child(
+                    Switch::new("auto-appearance-icon")
+                        .accessibility_label(s.app_icon_auto_appearance_title)
+                        .checked(self.app_icon.auto_appearance_icon)
+                        .on_change(cx.listener(|this, _, _, cx| {
+                            this.toggle_auto_appearance_icon(cx);
+                        })),
+                )
+                .into_any_element(),
+        ];
+
+        #[cfg(target_os = "macos")]
+        {
+            let desc = if crate::app_icon::running_in_app_bundle() {
+                s.app_icon_persist_bundle_desc
+            } else {
+                s.app_icon_persist_bundle_dev_hint
+            };
+            rows.push(
+                row()
+                    .gap(px(theme::SPACE_3XL))
+                    .py(px(theme::SPACE_LG))
+                    .items_start()
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(theme::SPACE_XS))
+                            .child(s.app_icon_persist_bundle_title)
+                            .child(muted(desc).line_height(relative(1.4))),
+                    )
+                    .child(
+                        Switch::new("persist-bundle-icon")
+                            .accessibility_label(s.app_icon_persist_bundle_title)
+                            .checked(self.app_icon.persist_bundle_icon)
+                            .on_change(cx.listener(|this, _, _, cx| {
+                                this.toggle_persist_bundle_icon(cx);
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        if let Some(error) = self.app_icon_error.as_ref() {
+            rows.push(
+                div()
+                    .py(px(theme::SPACE_SM))
+                    .typ(theme::TypeRole::LabelLarge)
+                    .text_color(rgb(DANGER))
+                    .child(error.clone())
+                    .into_any_element(),
+            );
+        }
+
+        self.section("app-icon", s.app_icon_title, rows, cx)
     }
 
     fn library_prefs_section(&self, cx: &Context<Self>) -> AnyElement {

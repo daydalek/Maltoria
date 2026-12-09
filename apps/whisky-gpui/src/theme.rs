@@ -343,6 +343,7 @@ pub(crate) fn sync_theme(
     let resolved = mode.resolve(system);
     let dark = resolved.is_dark();
     set_dark(dark);
+    crate::app_icon::sync_appearance(dark);
     let target_tag = if dark { 2 } else { 1 };
     // `SYNCED_THEME_STATE` is process-wide while `Theme::global` is per-App:
     // a second `App` (tests, extra windows) whose tag already matches still

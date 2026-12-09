@@ -9,6 +9,7 @@ use std::time::Duration;
 use gpui_kit::base::{Presence, Spring, spring};
 use gpui_kit::{prelude::*, *};
 
+mod app_icon;
 mod app_update;
 mod artwork;
 mod bangumi_token;
@@ -948,6 +949,7 @@ fn main() {
             let appearance = ui_state::load_appearance();
             cx.set_window_appearance(appearance.window_override());
             theme::sync_theme(appearance, None, cx);
+            let _ = app_icon::init_on_startup();
             let bounds = ui_state::initial_window_bounds(cx);
             let (_handle, _view) = gpui_kit::open_window(
                 WindowOptions {

@@ -438,6 +438,7 @@ enum PathAction {
     Pin { container: String },
     DiagnosticsExport { container: String },
     MetadataCover { container: String, entry_id: String },
+    AppIcon,
 }
 
 #[derive(Clone)]
@@ -1110,6 +1111,8 @@ pub(crate) struct WhiskyApp {
     tag_manager_input_subscription: Subscription,
     pub(crate) tag_manager_fill: Option<String>,
     pub(crate) run_settings_target_exe: Option<String>,
+    pub(crate) app_icon: crate::app_icon::AppIconState,
+    pub(crate) app_icon_error: Option<String>,
     /// The library sidebar's presentation; `Hidden` leaves the toolbar's
     /// reveal button as the way back.
     pub(crate) sidebar: SidebarMode,
@@ -1438,6 +1441,8 @@ impl WhiskyApp {
             wine_update_checked: false,
             installed_app: (!demo).then(crate::app_update::InstalledApp::detect).flatten(),
             app_update: crate::app_update::State::default(),
+            app_icon: crate::app_icon::load_state(),
+            app_icon_error: None,
             setup_dialog: false,
             setup_installing: false,
             setup_stage: None,
@@ -3395,6 +3400,11 @@ impl WhiskyApp {
                                 }
                                 self.bridge
                                     .import_metadata_cover(&container, &entry_id, &path);
+                            }
+                        }
+                        ("app-icon", Some(PathAction::AppIcon)) => {
+                            if let Some(path) = path {
+                                self.apply_custom_app_icon_path(std::path::Path::new(&path), cx);
                             }
                         }
                         _ => {}
@@ -6234,6 +6244,108 @@ impl WhiskyApp {
         cx.notify();
     }
 
+    pub(crate) fn select_preset_app_icon(
+        &mut self,
+        preset: crate::app_icon::PresetIcon,
+        cx: &mut Context<Self>,
+    ) {
+        self.app_icon_error = None;
+        self.app_icon.choice = crate::app_icon::AppIconChoice::Preset { id: preset }.normalized();
+        let report = crate::app_icon::apply_state(&self.app_icon);
+        let s = &crate::i18n::s().settings;
+        if report.bundle_sync == crate::app_icon::BundleSyncOutcome::Failed {
+            self.app_icon_error = Some(s.app_icon_bundle_sync_failed.to_owned());
+        }
+        self.show_notice(s.app_icon_changed(preset.label()), cx);
+        cx.notify();
+    }
+
+    pub(crate) fn choose_custom_app_icon(&mut self, cx: &mut Context<Self>) {
+        self.app_icon_error = None;
+        self.pending_path_action = Some(PathAction::AppIcon);
+        self.bridge.choose_path(
+            "app-icon",
+            "file",
+            None,
+            None,
+            crate::app_icon::CUSTOM_ICON_EXTENSIONS,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn apply_custom_app_icon_path(
+        &mut self,
+        source: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) {
+        let s = &crate::i18n::s().settings;
+        match crate::app_icon::import_custom_icon(source) {
+            Ok(stored_path) => {
+                self.app_icon_error = None;
+                self.app_icon.choice = crate::app_icon::AppIconChoice::Custom {
+                    path: stored_path.to_string_lossy().into_owned(),
+                };
+                let report = crate::app_icon::apply_state(&self.app_icon);
+                if report.bundle_sync == crate::app_icon::BundleSyncOutcome::Failed {
+                    self.app_icon_error = Some(s.app_icon_bundle_sync_failed.to_owned());
+                }
+                self.show_notice(s.app_icon_custom_applied, cx);
+            }
+            Err(reason) => {
+                self.app_icon_error = Some(s.app_icon_import_failed(&reason));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn reset_app_icon(&mut self, cx: &mut Context<Self>) {
+        self.app_icon_error = None;
+        self.app_icon.choice = crate::app_icon::AppIconChoice::Default;
+        let report = crate::app_icon::apply_state(&self.app_icon);
+        let s = &crate::i18n::s().settings;
+        if report.bundle_sync == crate::app_icon::BundleSyncOutcome::Failed {
+            self.app_icon_error = Some(s.app_icon_bundle_sync_failed.to_owned());
+        }
+        self.show_notice(s.app_icon_reset_notice, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_auto_appearance_icon(&mut self, cx: &mut Context<Self>) {
+        self.app_icon_error = None;
+        self.app_icon.auto_appearance_icon = !self.app_icon.auto_appearance_icon;
+        let report = crate::app_icon::apply_state(&self.app_icon);
+        if report.bundle_sync == crate::app_icon::BundleSyncOutcome::Failed {
+            self.app_icon_error = Some(
+                crate::i18n::s()
+                    .settings
+                    .app_icon_bundle_sync_failed
+                    .to_owned(),
+            );
+        }
+        cx.notify();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn toggle_persist_bundle_icon(&mut self, cx: &mut Context<Self>) {
+        self.app_icon_error = None;
+        self.app_icon.persist_bundle_icon = !self.app_icon.persist_bundle_icon;
+        let bundle_sync = if self.app_icon.persist_bundle_icon {
+            crate::app_icon::apply_state(&self.app_icon).bundle_sync
+        } else {
+            crate::app_icon::save_state(&self.app_icon);
+            crate::app_icon::clear_bundle_icon()
+        };
+        if bundle_sync == crate::app_icon::BundleSyncOutcome::Failed {
+            self.app_icon_error = Some(
+                crate::i18n::s()
+                    .settings
+                    .app_icon_bundle_sync_failed
+                    .to_owned(),
+            );
+        }
+        cx.notify();
+    }
+
     /// An unsaved source list follows the UI language. A stored choice, including
     /// an explicit enable of Bangumi or 月幕, is left alone and no snapshot is
     /// fetched from here.
@@ -8807,6 +8919,7 @@ impl WhiskyApp {
             "disableControllerMapping" => overrides.disable_controller_mapping = Some(value),
             "useButtonLabels" => overrides.use_button_labels = Some(value),
             "disableMouseCapture" => overrides.disable_mouse_capture = Some(value),
+            "asciiLaunchPath" => overrides.ascii_launch_path = Some(value),
             "emulateModeset" => overrides.emulate_modeset = Some(value),
             "virtualDesktopEnabled" => overrides.virtual_desktop_enabled = Some(value),
             _ => {}

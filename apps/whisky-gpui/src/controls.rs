@@ -1,6 +1,6 @@
 //! Small shared widgets used by more than one surface.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::Icon;
@@ -1141,20 +1141,8 @@ pub(crate) fn segmented_item(
 
 // MARK: - Maltoria brand mark
 
-/// Bundled 128×128 Maltoria app emblem (derived from the root `Maltoria-logo.png`).
-const BRAND_MARK_PNG: &[u8] = include_bytes!("../resources/AppIcon.appiconset/128R128x1.png");
-
 fn brand_mark_image() -> Option<Arc<RenderImage>> {
-    static IMAGE: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
-    IMAGE
-        .get_or_init(|| {
-            let mut rgba = image::load_from_memory(BRAND_MARK_PNG).ok()?.to_rgba8();
-            for pixel in rgba.pixels_mut() {
-                pixel.0.swap(0, 2);
-            }
-            Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
-        })
-        .clone()
+    crate::app_icon::current_brand_mark()
 }
 
 /// Square Maltoria app emblem clipped to an M3 expressive rounded square.
@@ -1196,7 +1184,7 @@ mod brand_tests {
     fn brand_mark_decodes_bundled_icon() {
         let image = brand_mark_image().expect("bundled Maltoria emblem must decode");
         let size = image.size(0);
-        assert_eq!(size.width.0, 128);
-        assert_eq!(size.height.0, 128);
+        assert!(size.width.0 >= 128);
+        assert!(size.height.0 >= 128);
     }
 }
