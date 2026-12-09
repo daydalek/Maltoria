@@ -245,13 +245,19 @@ public final class LinuxWineRuntimeDriver: LibraryRuntimeDriver {
         host: LinuxWineHost,
         lease: LinuxWineEngineLease?
     ) throws -> StartedWineProcess {
+        let launchExecutable = ASCIILaunchPathBridge.resolve(
+            executableURL: executable,
+            bottleURL: entry.bottleURL,
+            locale: configuration.environment["LC_ALL"] ?? configuration.environment["LANG"],
+            enabled: configuration.asciiLaunchPath
+        )
         let process = host.process(
             host.loader,
-            arguments: configuration.wineArguments(for: executable),
+            arguments: configuration.wineArguments(for: launchExecutable),
             prefix: entry.bottleURL,
             environment: configuration.environment
         )
-        process.currentDirectoryURL = executable.deletingLastPathComponent()
+        process.currentDirectoryURL = launchExecutable.deletingLastPathComponent()
         let run = try LinuxProgramRunHistory.begin(
             container: entry.bottleURL,
             executable: executable,

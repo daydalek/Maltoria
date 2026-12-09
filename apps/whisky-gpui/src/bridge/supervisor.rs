@@ -3188,14 +3188,17 @@ fn run_with_spawner_and_backoff<F, B>(
                     });
                     match client.call("entry.rating", params).map_err(classify) {
                         Ok(value) => match serde_json::from_value::<ActivityDto>(value) {
-                            Ok(activity) => emit_event(
-                                &events,
-                                BridgeEvent::EntryRating {
-                                    container,
-                                    entry_id,
-                                    activity,
-                                },
-                            ),
+                            Ok(activity) => {
+                                cache = None;
+                                emit_event(
+                                    &events,
+                                    BridgeEvent::EntryRating {
+                                        container,
+                                        entry_id,
+                                        activity,
+                                    },
+                                );
+                            }
                             Err(error) => emit_event(
                                 &events,
                                 BridgeEvent::EntryFailed {
@@ -3275,14 +3278,17 @@ fn run_with_spawner_and_backoff<F, B>(
                     });
                     match client.call("entry.hidden", params).map_err(classify) {
                         Ok(value) => match serde_json::from_value::<HiddenReplyDto>(value) {
-                            Ok(reply) => emit_event(
-                                &events,
-                                BridgeEvent::EntryHidden {
-                                    container,
-                                    entry_id: reply.entry_id,
-                                    hidden: reply.hidden,
-                                },
-                            ),
+                            Ok(reply) => {
+                                cache = None;
+                                emit_event(
+                                    &events,
+                                    BridgeEvent::EntryHidden {
+                                        container,
+                                        entry_id: reply.entry_id,
+                                        hidden: reply.hidden,
+                                    },
+                                );
+                            }
                             Err(error) => emit_event(
                                 &events,
                                 BridgeEvent::EntryFailed {
@@ -9313,6 +9319,94 @@ mod tests {
             spawn_count.load(std::sync::atomic::Ordering::SeqCst),
             1,
             "no respawn after a remote error"
+        );
+        drop(supervisor);
+    }
+
+    #[test]
+    fn test_set_hidden_and_set_rating_invalidate_entries_cache() {
+        let server = whisky_bridge::MockBridgeServer::new_arc();
+        {
+            let state_arc = server.state();
+            let mut state = state_arc.lock().unwrap();
+            for method in ["library.entries", "entry.hidden", "entry.rating"] {
+                if !state.methods.iter().any(|m| m == method) {
+                    state.methods.push(method.into());
+                }
+            }
+        }
+        server.set_response("library.entries", json!([]));
+        server.set_response(
+            "entry.hidden",
+            json!({ "entryID": "folder:/g", "hidden": true }),
+        );
+        server.set_response(
+            "entry.rating",
+            json!({ "totalPlaySeconds": 0.0, "sessionCount": 0, "rating": 5 }),
+        );
+
+        let server_clone = server.clone();
+        let (delays_tx, _delays_rx) = mpsc::channel::<Duration>();
+        let (supervisor, rx) = BridgeSupervisor::start_with_spawner_and_backoff(
+            move || Client::new_mock(server_clone.clone()).map_err(|e| e.to_string()),
+            recording_backoff(delays_tx),
+        );
+
+        let wait_for = |pred: &dyn Fn(&BridgeEvent) -> bool, label: &str| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if let Ok(event) = rx.try_recv() {
+                    if pred(&event) {
+                        return;
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            panic!("Timed out waiting for {label}");
+        };
+
+        wait_for(
+            &|e| matches!(e, BridgeEvent::Status(BridgeStatus::Connected { .. })),
+            "Connected",
+        );
+
+        let container = "/virtual/bottles/Default";
+        supervisor.load_entries(container);
+        wait_for(&|e| matches!(e, BridgeEvent::Entries { .. }), "initial Entries");
+
+        supervisor.set_hidden(container, "folder:/g", true);
+        wait_for(
+            &|e| matches!(e, BridgeEvent::EntryHidden { hidden: true, .. }),
+            "EntryHidden",
+        );
+
+        supervisor.load_entries(container);
+        wait_for(
+            &|e| matches!(e, BridgeEvent::Entries { .. }),
+            "Entries after SetHidden",
+        );
+
+        supervisor.set_rating(container, "folder:/g", Some(5));
+        wait_for(
+            &|e| matches!(e, BridgeEvent::EntryRating { .. }),
+            "EntryRating",
+        );
+
+        supervisor.load_entries(container);
+        wait_for(
+            &|e| matches!(e, BridgeEvent::Entries { .. }),
+            "Entries after SetRating",
+        );
+
+        let entries_calls = server
+            .recorded_calls()
+            .iter()
+            .filter(|(method, _)| method == "library.entries")
+            .count();
+        assert_eq!(
+            entries_calls, 3,
+            "SetHidden and SetRating must both invalidate the entries cache"
         );
         drop(supervisor);
     }

@@ -941,9 +941,16 @@ public class Wine {
             writer: overrideWriter
         )
 
+        let launchURL = ASCIILaunchPathBridge.resolve(
+            executableURL: url,
+            bottleURL: bottle.url,
+            locale: wineEnvironment["LC_ALL"] ?? wineEnvironment["LANG"],
+            enabled: programOverrides?.asciiLaunchPath ?? true
+        )
+
         return PreparedLaunch(
             environment: wineEnvironment,
-            arguments: launchArguments(for: url, args: args, programOverrides: programOverrides),
+            arguments: launchArguments(for: launchURL, args: args, programOverrides: programOverrides),
             wineBinary: engine.wineBinary
         )
     }

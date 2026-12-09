@@ -35,6 +35,7 @@ public struct LinuxLaunchConfiguration: Sendable, Equatable {
     public var arguments: [String] = []
     var desktopResolution: String?
     var requiresDXVK = false
+    var asciiLaunchPath = true
 
     public init(environment: [String: String] = [:], arguments: [String] = []) {
         self.environment = environment
@@ -252,6 +253,7 @@ public struct LinuxLaunchConfiguration: Sendable, Equatable {
         let arguments = splitArguments(program["arguments"] as? String ?? "")
         var result = Self(environment: environment, arguments: arguments)
         result.requiresDXVK = backend == "dxvk" || (backend == "recommended" && overrideFlag("dxvk") == true)
+        result.asciiLaunchPath = overrideFlag("asciiLaunchPath") ?? true
         if overrideFlag("virtualDesktopEnabled") == true {
             var display: [String: ConfigurationValue] = [
                 "resolutionPreset": .text(overrideText("resolutionPreset") ?? "r1920x1080"),

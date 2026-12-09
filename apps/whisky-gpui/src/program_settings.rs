@@ -304,6 +304,8 @@ pub(crate) struct OverridesDto {
     #[serde(default)]
     pub(crate) disable_mouse_capture: Option<bool>,
     #[serde(default)]
+    pub(crate) ascii_launch_path: Option<bool>,
+    #[serde(default)]
     pub(crate) emulate_modeset: Option<bool>,
     #[serde(default)]
     pub(crate) virtual_desktop_enabled: Option<bool>,
@@ -728,6 +730,7 @@ pub(crate) fn settings_patch(
             "disableControllerMapping": overrides.disable_controller_mapping,
             "useButtonLabels": overrides.use_button_labels,
             "disableMouseCapture": overrides.disable_mouse_capture,
+            "asciiLaunchPath": overrides.ascii_launch_path,
             "emulateModeset": overrides.emulate_modeset,
             "virtualDesktopEnabled": overrides.virtual_desktop_enabled,
             "resolutionPreset": overrides.resolution_preset,
@@ -773,6 +776,9 @@ pub(crate) fn normalized_patch_for_dirty_check(
         let default_mouse = settings.defaults.disable_mouse_capture.unwrap_or(false);
         if overrides.get("disableMouseCapture").and_then(Value::as_bool) == Some(default_mouse) {
             overrides.insert("disableMouseCapture".to_owned(), Value::Null);
+        }
+        if overrides.get("asciiLaunchPath").and_then(Value::as_bool) == Some(true) {
+            overrides.insert("asciiLaunchPath".to_owned(), Value::Null);
         }
         if overrides.values().all(Value::is_null) {
             patch["overrides"] = Value::Null;

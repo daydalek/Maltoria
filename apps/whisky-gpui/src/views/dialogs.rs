@@ -984,6 +984,24 @@ impl WhiskyApp {
                 cx,
             );
             rows.push(self.program_choice_row(p.locale_label, locale));
+            let ascii_launch_path = settings
+                .overrides
+                .as_ref()
+                .and_then(|value| value.ascii_launch_path)
+                .unwrap_or(true);
+            rows.push(self.program_switch(
+                "ps-ascii-launch-path".into(),
+                p.ascii_launch_path_label,
+                ascii_launch_path,
+                false,
+                |this, on, cx| this.set_program_override_bool("asciiLaunchPath", on, cx),
+                cx,
+            ));
+            rows.push(
+                muted(p.ascii_launch_path_desc)
+                    .typ_leading(theme::TypeRole::LabelLarge)
+                    .into_any_element(),
+            );
         }
 
         rows.push(

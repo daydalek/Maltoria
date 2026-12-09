@@ -102,6 +102,11 @@ public struct ProgramOverrides: Codable, Equatable, Sendable {
     /// The custom virtual desktop height in pixels. `nil` inherits from bottle.
     public var customResolutionHeight: Int?
 
+    /// Whether to bridge non-ASCII game directories through a pure-ASCII symlink when
+    /// the active Wine locale's ANSI codepage cannot represent the real path.
+    /// `nil` defaults to enabled (`true`).
+    public var asciiLaunchPath: Bool?
+
     // MARK: - DLL Overrides
 
     /// Program-specific DLL overrides. `nil` inherits from bottle.
@@ -141,6 +146,7 @@ public struct ProgramOverrides: Codable, Equatable, Sendable {
             && resolutionPreset == nil
             && customResolutionWidth == nil
             && customResolutionHeight == nil
+            && asciiLaunchPath == nil
             && dllOverrides == nil
     }
 
@@ -173,6 +179,7 @@ public struct ProgramOverrides: Codable, Equatable, Sendable {
         self.resolutionPreset = container.decodeLenientIfPresent(ResolutionPreset.self, forKey: .resolutionPreset)
         self.customResolutionWidth = try container.decodeIfPresent(Int.self, forKey: .customResolutionWidth)
         self.customResolutionHeight = try container.decodeIfPresent(Int.self, forKey: .customResolutionHeight)
+        self.asciiLaunchPath = try container.decodeIfPresent(Bool.self, forKey: .asciiLaunchPath)
         self.dllOverrides = try container.decodeIfPresent([DLLOverrideEntry].self, forKey: .dllOverrides)
         self.taggedVerbs = try container.decodeIfPresent([String].self, forKey: .taggedVerbs)
     }
