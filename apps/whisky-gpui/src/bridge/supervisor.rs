@@ -438,6 +438,9 @@ pub(crate) enum BridgeEvent {
         /// The library entry the finished run belongs to, so the prompt can
         /// relaunch it directly after enabling the override.
         entry_id: String,
+        /// Monotonic generation captured when the probe was dispatched so
+        /// stale replies from a previous game never hijack a newer selection.
+        generation: u64,
     },
     /// A 32-bit executable on Apple Silicon imports a Microsoft-native
     /// `d3dx9_XX.dll` without a Wine builtin override, which triggers slow
@@ -449,6 +452,9 @@ pub(crate) enum BridgeEvent {
         entry_id: String,
         dlls: Vec<String>,
         existing_overrides: Vec<crate::program_settings::DllOverrideDto>,
+        /// Monotonic generation captured when the probe was dispatched so
+        /// stale replies from a previous game never hijack a newer selection.
+        generation: u64,
     },
     /// The helper stopped before launching and needs a clipboard decision.
     ClipboardPrompt(ClipboardPrompt),
@@ -1019,6 +1025,7 @@ enum Command {
         container: String,
         executable: String,
         entry_id: String,
+        generation: u64,
     },
     SaveProgramSettings {
         container: String,
@@ -1758,11 +1765,13 @@ impl BridgeSupervisor {
         container: &str,
         executable: &str,
         entry_id: &str,
+        generation: u64,
     ) {
         let _ = self.commands.send(Command::ProbeLegacyFullscreen {
             container: container.to_owned(),
             executable: executable.to_owned(),
             entry_id: entry_id.to_owned(),
+            generation,
         });
     }
 
@@ -4481,7 +4490,12 @@ fn run_with_spawner_and_backoff<F, B>(
                         Err(CallFailure::Session(reason)) => reconnect = Some(reason),
                     }
                 }
-                Some(Command::ProbeLegacyFullscreen { container, executable, entry_id }) => {
+                Some(Command::ProbeLegacyFullscreen {
+                    container,
+                    executable,
+                    entry_id,
+                    generation,
+                }) => {
                     match read_program_settings(&mut client, &container, &executable) {
                         // A probe that finds nothing actionable stays silent;
                         // failures never surface since this runs unattended.
@@ -4494,6 +4508,7 @@ fn run_with_spawner_and_backoff<F, B>(
                                         executable,
                                         program_name: settings.program_name,
                                         entry_id,
+                                        generation,
                                     },
                                 );
                             } else if settings.native_d3dx9_suggested() {
@@ -4510,6 +4525,7 @@ fn run_with_spawner_and_backoff<F, B>(
                                         entry_id,
                                         dlls: settings.native_d3dx9_dlls,
                                         existing_overrides,
+                                        generation,
                                     },
                                 );
                             }

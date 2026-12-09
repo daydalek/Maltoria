@@ -1219,6 +1219,12 @@ pub(crate) struct WhiskyApp {
     pub(crate) legacy_fullscreen_prompt: Option<LegacyFullscreenPrompt>,
     /// The post-run native 32-bit D3DX9 Rosetta x87 suggestion awaiting a decision, if any.
     pub(crate) native_d3dx9_prompt: Option<NativeD3dx9Prompt>,
+    /// Most recently launched `(container, entry_id)` so post-run prompts from
+    /// an earlier game never hijack a newly switched/launched game.
+    pub(crate) last_launched_entry: Option<(String, String)>,
+    /// Monotonic generation bumped on every new launch or bottle switch to drop
+    /// stale in-flight post-run probe replies.
+    pub(crate) post_run_prompt_gen: u64,
     pub(crate) bridge: BridgeSupervisor,
     pub(crate) bridge_status: BridgeStatus,
     pub(crate) service_methods: BTreeSet<String>,
@@ -1548,6 +1554,8 @@ impl WhiskyApp {
             clipboard_prompt: None,
             legacy_fullscreen_prompt: None,
             native_d3dx9_prompt: None,
+            last_launched_entry: None,
+            post_run_prompt_gen: 0,
             bridge,
             bridge_status: BridgeStatus::Locating,
             service_methods: BTreeSet::new(),
@@ -1574,8 +1582,7 @@ impl WhiskyApp {
         self.play_status_edits.clear();
         self.hidden_edits.clear();
         self.clipboard_prompt = None;
-        self.legacy_fullscreen_prompt = None;
-        self.native_d3dx9_prompt = None;
+        self.invalidate_post_run_prompts();
         self.active_executables.clear();
         self.bottle_dialog = None;
         self.bottle_operation = None;
@@ -1743,8 +1750,7 @@ impl WhiskyApp {
                     // A pending clipboard token belongs to a session that is
                     // gone; re-launching from the card gets a fresh one.
                     self.clipboard_prompt = None;
-                    self.legacy_fullscreen_prompt = None;
-                    self.native_d3dx9_prompt = None;
+                    self.invalidate_post_run_prompts();
                     self.active_executables.clear();
                     if self.entries.is_empty() {
                         self.load_error = reason;
@@ -2019,12 +2025,31 @@ impl WhiskyApp {
                         // Each finished run re-reads its settings: the newest
                         // run-history entry carries the display-mode failure
                         // flag, and the probe only prompts when the fix is
-                        // neither applied nor permanently dismissed.
-                        for entry_id in &exited_ids {
-                            if let Some(executable) = self.resolve_exited_executable(entry_id) {
-                                self.bridge
-                                    .probe_legacy_fullscreen(&container, &executable, entry_id);
-                            }
+                        // neither applied nor permanently dismissed. When the
+                        // user already switched to another game, only probe the
+                        // latest launched entry so an older game's delayed exit
+                        // cannot hijack the prompt or its Restart action.
+                        let probe_target = if let Some((last_c, last_id)) =
+                            self.last_launched_entry.as_ref()
+                        {
+                            exited_ids
+                                .iter()
+                                .find(|id| last_c == &container && *id == last_id)
+                                .cloned()
+                        } else {
+                            exited_ids.first().cloned()
+                        };
+                        if let Some(entry_id) = probe_target
+                            && !self.runtime.any_active_other_than(&entry_id)
+                            && let Some(executable) = self.resolve_exited_executable(&entry_id)
+                        {
+                            let generation = self.post_run_prompt_gen;
+                            self.bridge.probe_legacy_fullscreen(
+                                &container,
+                                &executable,
+                                &entry_id,
+                                generation,
+                            );
                         }
                         for entry_id in &idle_ids {
                             self.active_executables.remove(entry_id);
@@ -2119,8 +2144,9 @@ impl WhiskyApp {
                 executable,
                 program_name,
                 entry_id,
+                generation,
             } => {
-                if !self.demo {
+                if self.should_accept_post_run_prompt(&container, &entry_id, generation) {
                     self.legacy_fullscreen_prompt = Some(LegacyFullscreenPrompt {
                         container,
                         executable,
@@ -2137,8 +2163,9 @@ impl WhiskyApp {
                 entry_id,
                 dlls,
                 existing_overrides,
+                generation,
             } => {
-                if !self.demo {
+                if self.should_accept_post_run_prompt(&container, &entry_id, generation) {
                     self.native_d3dx9_prompt = Some(NativeD3dx9Prompt {
                         container,
                         executable,
@@ -3941,6 +3968,7 @@ impl WhiskyApp {
             self.settings = false;
         }
         self.selected_bottle = index;
+        self.invalidate_post_run_prompts();
         self.preview.page = if index.is_none() {
             PreviewPage::Library
         } else {
@@ -9909,6 +9937,7 @@ impl WhiskyApp {
                         .unwrap_or_else(|| path.to_owned())
                 });
             self.show_notice(crate::i18n::s().state.notice_launching(&title), cx);
+            self.note_game_launch(&picker.container, &picker.entry_id);
             self.active_executables
                 .insert(picker.entry_id.clone(), path.to_owned());
             self.runtime
@@ -10044,6 +10073,7 @@ impl WhiskyApp {
                     .map(|g| g.title.clone())
                     .unwrap_or_default();
                 self.show_notice(crate::i18n::s().state.notice_launching(&title), cx);
+                self.note_game_launch(&container, &entry_id);
                 self.runtime.set_state(&entry_id, RuntimeState::Preparing);
                 self.bridge.launch(&container, &entry_id, None);
                 if !cfg!(target_os = "linux") && self.capture.panel_open
@@ -10331,6 +10361,7 @@ impl WhiskyApp {
             json!({ "overrides": { "emulateModeset": prompt.enable } }),
         );
         if relaunch {
+            self.note_game_launch(&prompt.container, &prompt.entry_id);
             self.active_executables
                 .insert(prompt.entry_id.clone(), prompt.executable.clone());
             self.runtime
@@ -10389,6 +10420,7 @@ impl WhiskyApp {
             );
         }
         if relaunch {
+            self.note_game_launch(&prompt.container, &prompt.entry_id);
             self.active_executables
                 .insert(prompt.entry_id.clone(), prompt.executable.clone());
             self.runtime
@@ -10400,6 +10432,36 @@ impl WhiskyApp {
             );
         }
         cx.notify();
+    }
+
+    pub(crate) fn note_game_launch(&mut self, container: &str, entry_id: &str) {
+        self.last_launched_entry = Some((container.to_owned(), entry_id.to_owned()));
+        self.invalidate_post_run_prompts();
+    }
+
+    fn invalidate_post_run_prompts(&mut self) {
+        self.post_run_prompt_gen = self.post_run_prompt_gen.wrapping_add(1);
+        self.legacy_fullscreen_prompt = None;
+        self.native_d3dx9_prompt = None;
+    }
+
+    fn should_accept_post_run_prompt(
+        &self,
+        container: &str,
+        entry_id: &str,
+        generation: u64,
+    ) -> bool {
+        if self.demo || generation != self.post_run_prompt_gen {
+            return false;
+        }
+        if self
+            .last_launched_entry
+            .as_ref()
+            .is_some_and(|(c, id)| c != container || id != entry_id)
+        {
+            return false;
+        }
+        !self.runtime.any_active_other_than(entry_id)
     }
 
     /// Permanently silence the native D3DX9 suggestion for this program.
@@ -11849,6 +11911,7 @@ impl WhiskyApp {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| executable.to_owned());
         self.show_notice(crate::i18n::s().state.notice_launching_entry(&exe_name, &title), cx);
+        self.note_game_launch(container, entry_id);
         self.active_executables
             .insert(entry_id.to_owned(), executable.to_owned());
         self.runtime.set_state(entry_id, RuntimeState::Preparing);

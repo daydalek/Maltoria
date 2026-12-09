@@ -234,6 +234,12 @@ impl RuntimeTable {
         self.entries.values().any(|entry| entry.state.is_active())
     }
 
+    pub(crate) fn any_active_other_than(&self, entry_id: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|(id, entry)| id != entry_id && entry.state.is_active())
+    }
+
     pub(crate) fn apply(&mut self, update: RuntimeUpdate) {
         if update.resync {
             self.entries.clear();

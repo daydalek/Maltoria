@@ -2174,12 +2174,14 @@ fn legacy_fullscreen_prompt_auto_focuses_restart_button_and_executes_on_enter(
                     capabilities: 0,
                 }],
             });
+            let generation = this.post_run_prompt_gen;
             this.apply_bridge_event(
                 crate::bridge::BridgeEvent::LegacyFullscreenPrompt {
                     container: "/bottles/a".into(),
                     executable: "C:\\game.exe".into(),
                     program_name: "Game".into(),
                     entry_id: "entry:fullscreen".into(),
+                    generation,
                 },
                 cx,
             );
@@ -2230,6 +2232,93 @@ fn legacy_fullscreen_prompt_auto_focuses_restart_button_and_executes_on_enter(
             assert!(
                 this.focus_handle.is_focused(window),
                 "focus must return to app root after closing the prompt"
+            );
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn native_d3dx9_prompt_ignores_stale_first_game_and_restarts_current_game(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let window = engine_window(cx);
+    window
+        .update(cx, |this, _, cx| {
+            this.runtime.apply(crate::runtime::RuntimeUpdate {
+                container: "/bottles/a".into(),
+                resync: true,
+                entries: vec![
+                    crate::bridge::dto::RuntimeEntryDto {
+                        id: "entry:game1".into(),
+                        state: "idle".into(),
+                        capabilities: 0,
+                    },
+                    crate::bridge::dto::RuntimeEntryDto {
+                        id: "entry:game2".into(),
+                        state: "idle".into(),
+                        capabilities: 0,
+                    },
+                ],
+            });
+
+            // Launch Game 1 and capture its probe generation.
+            this.note_game_launch("/bottles/a", "entry:game1");
+            let gen1 = this.post_run_prompt_gen;
+
+            // User switches to Game 2 and launches it before Game 1's probe lands.
+            this.note_game_launch("/bottles/a", "entry:game2");
+            let gen2 = this.post_run_prompt_gen;
+            assert_ne!(gen1, gen2);
+
+            // Stale NativeD3dx9Prompt from Game 1 arrives late: must be dropped.
+            this.apply_bridge_event(
+                crate::bridge::BridgeEvent::NativeD3dx9Prompt {
+                    container: "/bottles/a".into(),
+                    executable: "/bottles/a/drive_c/game1/game1.exe".into(),
+                    program_name: "Game 1".into(),
+                    entry_id: "entry:game1".into(),
+                    dlls: vec!["d3dx9_43".into()],
+                    existing_overrides: vec![],
+                    generation: gen1,
+                },
+                cx,
+            );
+            assert!(
+                this.native_d3dx9_prompt.is_none(),
+                "stale d3dx9 prompt from Game 1 must be ignored after switching to Game 2"
+            );
+
+            // Current Game 2 prompt arrives: must be accepted.
+            this.apply_bridge_event(
+                crate::bridge::BridgeEvent::NativeD3dx9Prompt {
+                    container: "/bottles/a".into(),
+                    executable: "/bottles/a/drive_c/game2/game2.exe".into(),
+                    program_name: "Game 2".into(),
+                    entry_id: "entry:game2".into(),
+                    dlls: vec!["d3dx9_43".into()],
+                    existing_overrides: vec![],
+                    generation: gen2,
+                },
+                cx,
+            );
+            let prompt = this
+                .native_d3dx9_prompt
+                .as_ref()
+                .expect("Game 2 prompt must be active");
+            assert_eq!(prompt.entry_id, "entry:game2");
+
+            // Clicking Restart must relaunch Game 2, not Game 1.
+            this.native_d3dx9_apply(true, cx);
+            assert!(this.native_d3dx9_prompt.is_none());
+            assert_eq!(
+                this.runtime.entry("entry:game2").map(|e| e.state),
+                Some(crate::runtime::RuntimeState::Preparing),
+                "Restart must launch Game 2"
+            );
+            assert_eq!(
+                this.runtime.entry("entry:game1").map(|e| e.state),
+                Some(crate::runtime::RuntimeState::Idle),
+                "Game 1 must stay idle"
             );
         })
         .unwrap();
