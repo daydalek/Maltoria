@@ -1,5 +1,5 @@
 //
-//  main.swift
+//  BridgeHost.swift
 //  WhiskyCore
 //
 //  This file is part of Whisky.

@@ -156,8 +156,8 @@ check_wine_wiring() {
         "Missing $driver. The Linux Wine runtime wiring is currently uncommitted; " \
         "use a checkout that contains it."
     grep -q -- '--wine-runtime' \
-        "$repo_root/WhiskyBridge/Sources/WhiskyBridgeHost/main.swift" || die \
-        "WhiskyBridgeHost/main.swift does not accept --wine-runtime."
+        "$repo_root/WhiskyBridge/Sources/WhiskyBridgeHost/BridgeHost.swift" || die \
+        "WhiskyBridgeHost/BridgeHost.swift does not accept --wine-runtime."
     grep -q 'WHISKY_WINE_RUNTIME' \
         "$repo_root/apps/whisky-gpui/src/bridge/supervisor.rs" || die \
         "The GPUI supervisor does not forward WHISKY_WINE_RUNTIME."
