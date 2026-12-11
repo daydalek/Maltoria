@@ -65,7 +65,30 @@ class CIReleaseTests(unittest.TestCase):
             output = release.prepare_assets(root, '0.6.0', COMMIT)
             self.assertTrue((output / 'SHA256SUMS-linux-amd64').is_file())
             self.assertTrue((output / 'SHA256SUMS-macos-universal').is_file())
+            self.assertTrue((output / 'SHA256SUMS-macos-arm64').is_file())
             self.assertEqual(3, sum(len(list(output.glob('*.' + fmt))) for fmt in ('deb', 'rpm', 'AppImage')))
+
+    def test_arm64_alias_is_byte_identical_and_passes_the_final_contract(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.fixtures(root)
+            output = release.prepare_assets(root, '0.6.0', COMMIT)
+            alias = output / 'Maltoria-0.6.0-arm64.zip'
+            self.assertEqual((output / 'Maltoria-0.6.0-universal.zip').read_bytes(), alias.read_bytes())
+            inventory = release.validate_release_assets(output, '0.6.0')
+            self.assertIn('Maltoria-0.6.0-arm64.zip', inventory)
+            self.assertEqual({'Maltoria-0.6.0-arm64.zip'},
+                             {line.split(maxsplit=1)[1] for line in
+                              (output / 'SHA256SUMS-macos-arm64').read_text().splitlines()})
+
+    def test_arm64_alias_checksum_tampering_is_rejected(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.fixtures(root)
+            output = release.prepare_assets(root, '0.6.0', COMMIT)
+            (output / 'Maltoria-0.6.0-arm64.zip').write_bytes(b'tampered')
+            with self.assertRaises(ValueError):
+                release.validate_release_assets(output, '0.6.0')
 
     def test_wrong_commit_dirty_source_and_tampered_payload_are_rejected(self):
         for mutation in ('commit', 'dirty', 'bytes'):

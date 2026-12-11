@@ -109,6 +109,9 @@ def release_inventory(version):
             f'Maltoria-{version}-universal.zip', f'Maltoria-{version}-sources.tar.gz',
             'build-info.json', 'RELEASE-NOTES-macos.md'
         },
+        # Byte-identical compatibility copy for builds up to 0.8.x, whose updater
+        # only reads the arm64 name. Remove once those builds are out of support.
+        'SHA256SUMS-macos-arm64': {f'Maltoria-{version}-arm64.zip'},
         'SHA256SUMS-linux-amd64': {
             f'Maltoria-{version}-x86_64.AppImage', f'whisky_{version}_amd64.deb',
             f'whisky-{version}-1.x86_64.rpm', 'packages.json', 'elf-abi.json'
@@ -180,6 +183,13 @@ def prepare_assets(root, version, commit):
     with (output / 'SHA256SUMS-macos-universal').open('w') as checksums:
         for name in mac_names:
             checksums.write(sha256_file(output / name) + '  ' + name + '\n')
+    # Builds up to 0.8.x look for the arm64 name; the universal binary runs on
+    # Apple Silicon too, so publish the same bytes under that name.
+    universal = f'Maltoria-{version}-universal.zip'
+    arm64 = f'Maltoria-{version}-arm64.zip'
+    shutil.copyfile(output / universal, output / arm64)
+    with (output / 'SHA256SUMS-macos-arm64').open('w') as checksums:
+        checksums.write(sha256_file(output / arm64) + '  ' + arm64 + '\n')
 
     expected_linux = {'deb': f'whisky_{version}_amd64.deb',
                       'rpm': f'whisky-{version}-1.x86_64.rpm',
@@ -251,7 +261,8 @@ def publish(repository, run_id):
             f'{MARKER}\nMaltoria {version} (prerelease).\n\n'
             + (changes + '\n\n' if changes else '')
             + '### Downloads\n\n'
-            '- macOS: Universal2 (Apple Silicon & Intel) ZIP, ad-hoc signed.\n'
+            '- macOS: Universal2 (Apple Silicon & Intel) ZIP, ad-hoc signed. '
+            '`-arm64.zip` is an identical copy for updates from 0.8.x and earlier.\n'
             '- Linux amd64: deb (Debian/Ubuntu), rpm (Fedora/openSUSE/RHEL), and AppImage.\n'
             '- Linux baseline: glibc 2.34 or newer; Wine downloads separately.\n'
             '- Sources, package reports and platform-specific SHA256SUMS are attached.\n\n'
