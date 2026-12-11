@@ -297,7 +297,7 @@ public enum BangumiCommentMerger {
 
 /// Client for Bangumi API v0 game collection bidirectional sync.
 public struct BangumiCollectionClient: Sendable {
-    public static let defaultBaseURL = URL(string: "https://api.bgm.tv")!
+    public static let defaultBaseURL = URL(string: "https://api.bgm.tv") ?? URL(fileURLWithPath: "/")
     public static let userAgent = "daydalek/Maltoria (https://github.com/daydalek/Maltoria)"
     private static let gameSubjectType = 4
     private static let pageLimit = 50
