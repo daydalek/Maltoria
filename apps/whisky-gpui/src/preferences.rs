@@ -21,36 +21,36 @@
 /// The presentations, in `LibraryDisplayMode` declaration order plus the
 /// GPUI-only modes, which the SwiftUI enum has no case for (the bridge stores
 /// any string and SwiftUI falls back to covers for them).
-pub(crate) const MODE_VALUES: [&str; 6] = [
+pub(crate) const MODE_VALUES: [&str; 5] = [
     "covers",
     "timeline",
     "classic",
     "immersive",
-    "gallery",
     "staggered",
 ];
+/// Presentations that were removed; a persisted value still resolves to the
+/// presentation that replaced them.
+const LEGACY_MODE_VALUES: [(&str, usize); 1] = [("gallery", 1)];
 /// The staggered two-column timeline's mode index. It shares the 列表 picker
 /// entry — the toolbar's column toggle moves between it and mode 1.
-pub(crate) const STAGGERED_MODE: usize = 5;
+pub(crate) const STAGGERED_MODE: usize = 4;
 /// The picker's parent mode for a hidden timeline variant.
 pub(crate) fn picker_mode(mode: usize) -> usize {
     if mode == STAGGERED_MODE { 1 } else { mode }
 }
-pub(crate) fn visible_modes() -> [(usize, &'static str, &'static str, &'static str); 4] {
+pub(crate) fn visible_modes() -> [(usize, &'static str, &'static str, &'static str); 3] {
     let s = &crate::i18n::s().settings;
     [
         (0, "library-big", s.mode_grid, s.mode_grid_desc),
         (1, "rows-3", s.mode_list, s.mode_list_desc),
         (3, "tv-minimal-play", s.mode_immersive, s.mode_immersive_desc),
-        (4, "panel-left", s.mode_gallery, s.mode_gallery_desc),
     ]
 }
 #[cfg(test)]
-pub(crate) const VISIBLE_MODES: [(usize, &str, &str, &str); 4] = [
+pub(crate) const VISIBLE_MODES: [(usize, &str, &str, &str); 3] = [
     (0, "library-big", "网格", "紧凑排列，快速浏览全部封面"),
     (1, "rows-3", "列表", "按行查看游戏与游玩记录"),
     (3, "tv-minimal-play", "沉浸", "大幅精选画面与分类游戏架"),
-    (4, "panel-left", "画廊", "封面墙与游戏详情并排呈现"),
 ];
 /// `LibrarySort` raw values (`WhiskyCore/LibraryOrdering.swift:21`).
 pub(crate) const SORT_VALUES: [&str; 3] = ["recent", "name", "bottle"];
@@ -129,7 +129,7 @@ pub(crate) const DEFAULT_MODE: &str = "covers";
 pub(crate) const DEFAULT_SORT: &str = "recent";
 pub(crate) const DEFAULT_SHOW_HIDDEN: bool = false;
 pub(crate) const DEFAULT_SINGLE_LINE_TITLES: bool = false;
-pub(crate) const DEFAULT_MIXED_COVER_LAYOUT: bool = true;
+pub(crate) const DEFAULT_MIXED_COVER_LAYOUT: bool = false;
 /// Zero is the automatic shelf: covers divide the row, as before the control.
 pub(crate) const DEFAULT_COVER_WIDTH: f32 = crate::library_layout::AUTOMATIC_COVER_WIDTH;
 /// Covers are upscaled only when asked for: the pass costs a GPU burst and a
@@ -164,6 +164,9 @@ pub(crate) const DEFAULT_BANGUMI_AUTO_PLAYING_ON_LAUNCH: bool = false;
 
 /// Index of a `LibraryDisplayMode` raw value; unknown values keep the default.
 pub(crate) fn mode_index(raw: &str) -> Option<usize> {
+    if let Some((_, index)) = LEGACY_MODE_VALUES.iter().find(|(value, _)| *value == raw) {
+        return Some(*index);
+    }
     MODE_VALUES.iter().position(|value| *value == raw)
 }
 
@@ -244,14 +247,7 @@ mod tests {
         // LibraryDisplayMode, LibraryView.swift:26, plus the GPUI-only modes.
         assert_eq!(
             MODE_VALUES,
-            [
-                "covers",
-                "timeline",
-                "classic",
-                "immersive",
-                "gallery",
-                "staggered"
-            ]
+            ["covers", "timeline", "classic", "immersive", "staggered"]
         );
         // LibrarySort, WhiskyCore/LibraryOrdering.swift:21.
         assert_eq!(SORT_VALUES, ["recent", "name", "bottle"]);
@@ -272,10 +268,8 @@ mod tests {
         assert_eq!(visible_mode_index("classic"), Some(0));
         assert_eq!(visible_mode_index("immersive"), Some(3));
         assert_eq!(visible_mode_index("unknown"), None);
-        assert_eq!(mode_index("gallery"), Some(4));
-        assert_eq!(mode_value(4), "gallery");
-        assert_eq!(visible_mode_index(mode_value(4)), Some(4));
-        assert_eq!(visible_mode_index("gallery"), Some(4));
+        assert_eq!(mode_index("gallery"), Some(1));
+        assert_eq!(visible_mode_index("gallery"), Some(1));
         assert_eq!(mode_index("staggered"), Some(STAGGERED_MODE));
         assert_eq!(mode_value(STAGGERED_MODE), "staggered");
         assert_eq!(visible_mode_index("staggered"), Some(STAGGERED_MODE));
@@ -284,7 +278,7 @@ mod tests {
                 .iter()
                 .map(|(index, ..)| *index)
                 .collect::<Vec<_>>(),
-            vec![0, 1, 3, 4]
+            vec![0, 1, 3]
         );
         assert_eq!(sort_index("bottle"), Some(2));
         assert_eq!(mode_index("grid"), None);
@@ -309,7 +303,7 @@ mod tests {
         assert_eq!(DEFAULT_SORT, "recent");
         assert!(!DEFAULT_SHOW_HIDDEN);
         assert!(!DEFAULT_SINGLE_LINE_TITLES);
-        assert!(DEFAULT_MIXED_COVER_LAYOUT);
+        assert!(!DEFAULT_MIXED_COVER_LAYOUT);
         assert!(DEFAULT_REFRESH_AFTER_EXIT);
         assert!(DEFAULT_DETAIL_BLURRED_BACKGROUND);
         assert!(!DEFAULT_CENTER_WIDE_COVER_TEXT);

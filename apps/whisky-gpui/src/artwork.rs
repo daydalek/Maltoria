@@ -1545,6 +1545,7 @@ pub(crate) struct Artwork {
     fit: ObjectFit,
     blur: u8,
     style: StyleRefinement,
+    fallback: Option<AnyElement>,
 }
 impl Artwork {
     pub(crate) fn new(cache: Entity<ArtworkCache>, source: PathBuf) -> Self {
@@ -1555,6 +1556,7 @@ impl Artwork {
             fit: ObjectFit::Contain,
             blur: 0,
             style: StyleRefinement::default(),
+            fallback: None,
         }
     }
     pub(crate) fn with_resolver(
@@ -1572,6 +1574,12 @@ impl Artwork {
     /// the level's sigma applied once, off the render thread.
     pub(crate) fn blur(mut self, level: u8) -> Self {
         self.blur = level;
+        self
+    }
+    /// Drawn underneath the image, so a cover that is still decoding — or one
+    /// that never decodes — shows the placeholder instead of an empty box.
+    pub(crate) fn with_fallback(mut self, fallback: impl IntoElement) -> Self {
+        self.fallback = Some(fallback.into_any_element());
         self
     }
 }
@@ -1595,8 +1603,7 @@ impl IntoElement for Artwork {
         let resolver = self.resolver;
         let mut outer = div();
         *outer.style() = self.style;
-        outer.child(
-            canvas(
+        let image = canvas(
                 move |bounds, window, cx| {
                     if own_opacity <= 0.001 {
                         return None;
@@ -1675,8 +1682,17 @@ impl IntoElement for Artwork {
                     }
                 },
             )
-            .size_full(),
-        )
+            .size_full();
+        match self.fallback {
+            Some(fallback) => outer.child(
+                div()
+                    .relative()
+                    .size_full()
+                    .child(div().absolute().inset_0().child(fallback))
+                    .child(image),
+            ),
+            None => outer.child(image),
+        }
     }
 }
 

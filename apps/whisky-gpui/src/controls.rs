@@ -1147,7 +1147,9 @@ fn brand_mark_image() -> Option<Arc<RenderImage>> {
 
 /// Square Maltoria app emblem clipped to an M3 expressive rounded square.
 pub(crate) fn brand_mark(size: f32) -> Div {
-    let radius = (size * 0.24).clamp(theme::SPACE_XS, theme::RADIUS_MD);
+    // The emblem keeps the app-icon curvature (22% of its edge) independent of
+    // the UI shape scale, which is deliberately much tighter.
+    let radius = (size * 0.24).max(theme::SPACE_XS);
     let container = div()
         .size(px(size))
         .flex_shrink_0()

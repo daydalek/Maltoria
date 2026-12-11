@@ -14,7 +14,10 @@ use gpui_kit::{IntoElement, prelude::*, *};
 
 use crate::bridge::BridgeStatus;
 use crate::controls::*;
-use crate::library_layout::{CardRect, LibraryLayout};
+use crate::library_layout::{
+    CardRect, LibraryLayout, TIMELINE_CARD_PADDING, TIMELINE_DETAIL_GAP, TIMELINE_RAIL_COMPACT,
+    timeline_card_height, timeline_cover_width, timeline_list_width, timeline_rail,
+};
 use crate::model::{ambient, art};
 use crate::runtime::{RuntimeAction, RuntimeState};
 use crate::state::{PreviewPage, SidebarMode, WhiskyApp};
@@ -313,8 +316,7 @@ impl WhiskyApp {
             1 => self.timeline(width, window, cx),
             2 => self.classic(width, window, cx),
             3 => self.immersive(width, window, cx),
-            4 => self.gallery(width, window, cx),
-            5 => self.staggered(width, window, cx),
+            crate::preferences::STAGGERED_MODE => self.staggered(width, window, cx),
             _ => self.shelf(width, window, cx),
         };
         const FILTER_BAR_HEIGHT: f32 = 44.;
@@ -369,8 +371,8 @@ impl WhiskyApp {
                     };
                     let consumed = view
                         .update(cx, |this, cx| {
-                            if this.mode == 4 {
-                                let detail_bounds = this.gallery_detail_scroll.bounds();
+                            if this.mode == 1 && this.timeline_selection.is_some() {
+                                let detail_bounds = this.timeline_detail_scroll.bounds();
                                 if detail_bounds.size.height > px(0.)
                                     && detail_bounds.contains(&event.position)
                                 {
@@ -1677,7 +1679,6 @@ impl WhiskyApp {
         } else {
             String::new()
         };
-        let (ph_start, ph_end) = placeholder_gradient();
         track_key_focus(
             div()
                 .id(("cover", index))
@@ -1728,17 +1729,10 @@ impl WhiskyApp {
                     .w(px(iw))
                     .h(px(ih))
                     .object_fit(ObjectFit::Cover)
+                    .with_fallback(crate::views::cover_placeholder(theme::ICON_2XL))
                     .into_any_element(),
                 // Same frame, same gradient language as the demo covers.
-                None => div()
-                    .absolute()
-                    .size_full()
-                    .bg(gradient(ph_start, ph_end))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon("package", theme::ICON_2XL).text_color(rgb(muted_color())))
-                    .into_any_element(),
+                None => crate::views::cover_placeholder(theme::ICON_2XL).into_any_element(),
             })
             // Overlay title is used by the classic card; the shelf draws its
             // label below the artwork instead.
@@ -1797,8 +1791,10 @@ impl WhiskyApp {
             .context_menu(self.game_menu(index, cx))
             .into_any_element()
     }
-    /// Equal-height shelf card: clean rounded cover with subtle edge framing
-    /// and a crisp external single-line title below the artwork.
+    /// Equal-height shelf card: a rounded cover with a fixed two-line caption
+    /// (title plus studio/year) below it. The caption band is reserved whether
+    /// or not the meta line has text, so every row keeps one baseline and no
+    /// divider or hover lift breaks it.
     fn shelf_card(
         &self,
         index: usize,
@@ -1817,15 +1813,26 @@ impl WhiskyApp {
         );
         let caption_h = crate::library_layout::SHELF_CAPTION_HEIGHT;
         let art_h = (height - caption_h).max(40.);
-        let lift = amount * 4.0;
         let artwork = self.artwork(index);
         let title = self
             .game(index)
             .map(|game| game.title.clone())
             .unwrap_or_default();
+        let subtitle = self
+            .game(index)
+            .map(|game| {
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(studio) = game.studio_name() {
+                    parts.push(studio);
+                }
+                if let Some(year) = game.year() {
+                    parts.push(year.to_owned());
+                }
+                parts.join(" · ")
+            })
+            .unwrap_or_default();
         let center_wide = self.flag("center-cover-text")
             && self.game(index).is_some_and(|game| game.landscape);
-        let (ph_start, ph_end) = placeholder_gradient();
         let stage = div()
             .relative()
             .w(px(width))
@@ -1833,12 +1840,9 @@ impl WhiskyApp {
             .flex_shrink_0()
             .child(
                 div()
-                    .absolute()
-                    .left(px(0.))
-                    .top(px(-lift))
                     .w(px(width))
                     .h(px(art_h))
-                    .rounded(px(RADIUS_MD))
+                    .rounded(px(RADIUS_CARD))
                     .overflow_hidden()
                     .border_1()
                     .border_color(rgba(if hovering {
@@ -1852,14 +1856,9 @@ impl WhiskyApp {
                             .cover_image(path, cx)
                             .size_full()
                             .object_fit(ObjectFit::Cover)
+                            .with_fallback(crate::views::cover_placeholder(theme::ICON_2XL))
                             .into_any_element(),
-                        None => div()
-                            .size_full()
-                            .bg(gradient(ph_start, ph_end))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon("package", theme::ICON_2XL).text_color(rgb(muted_color())))
+                        None => crate::views::cover_placeholder(theme::ICON_2XL)
                             .into_any_element(),
                     }),
             )
@@ -1916,31 +1915,37 @@ impl WhiskyApp {
         )
             .child(stage)
             .child(
-                div()
+                col()
                     .w_full()
-                    .h(px(1.))
-                    .mt(px(6.))
-                    .bg(rgba(if hovering {
-                        accent_subtle_border()
-                    } else {
-                        divider()
-                    })),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .pt(px(6.))
-                    .px(px(2.))
-                    .typ(theme::TypeRole::BodyMedium)
-                    .font_weight(if hovering {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(rgb(if hovering { text() } else { subtext() }))
-                    .truncate()
-                    .when(center_wide, |d| d.text_center())
-                    .child(title),
+                    .h(px(caption_h))
+                    .flex_shrink_0()
+                    .pt(px(SPACE_MD))
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(18.))
+                            .typ(theme::TypeRole::BodyMedium)
+                            .font_weight(if hovering {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(rgb(if hovering { text() } else { subtext() }))
+                            .truncate()
+                            .when(center_wide, |d| d.text_center())
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(16.))
+                            .mt(px(SPACE_XXS))
+                            .typ(theme::TypeRole::BodySmall)
+                            .text_color(rgb(muted_color()))
+                            .truncate()
+                            .when(center_wide, |d| d.text_center())
+                            .child(subtitle),
+                    ),
             )
             .context_menu(self.game_menu(index, cx))
             .into_any_element()
@@ -2446,10 +2451,17 @@ impl WhiskyApp {
     }
     pub(crate) fn timeline(&self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let games = self.games();
-        let rail = if width > 1000. { 100. } else { 48. };
-        let cw = if width > 1000. { 145. } else { 125. };
-        let ch = cw * 1.5 + 26.;
-        let layout = self.cached_timeline_layout(width, cx);
+        let selected = self.timeline_selected_index(&self.timeline_ordered(cx));
+        // The list keeps the left of the window; a selected card hands the
+        // rest to its detail pane.
+        let list_width = timeline_list_width(width, selected.is_some());
+        let rail = timeline_rail(list_width);
+        let cw = timeline_cover_width(list_width);
+        let ch = timeline_card_height(list_width);
+        // The rail line sits near the card edge so the date stack can use the
+        // whole rail width.
+        let node_x = rail - 20.;
+        let layout = self.cached_timeline_layout(list_width, cx);
         let virt = self.virtual_window(1, layout.cards.len(), window);
         let mut content = div()
             .relative()
@@ -2470,44 +2482,80 @@ impl WhiskyApp {
             previous_group = group;
             if let Some((vt, vb, _)) = virt
                 && self.hovered != Some(index)
+                && selected != Some(index)
                 && (target.y + target.height < vt || target.y > vb)
             {
                 continue;
             }
             let rect = self.animated_rect(index, target, window, cx);
             let g = &games[index];
-            let mut meta = row().flex_shrink_0().flex_wrap().gap(px(theme::SPACE_MD)).mt(px(theme::SPACE_XS));
+            // A played entry splits into a big day and a month/year line; every
+            // other grouping keeps its plain label.
+            let date = if self.demo || self.group_by_studio {
+                None
+            } else {
+                crate::model::last_played_date(g.last_played)
+            };
+            let rail_text = if rail_label.is_empty() {
+                None
+            } else {
+                Some(match date {
+                    Some((day, month, year)) => {
+                        let month = crate::i18n::fmt::statistics_month(month);
+                        // The narrow rail cannot hold the combined month/year
+                        // line beside its node, so it stacks the two instead.
+                        let secondary = if rail > TIMELINE_RAIL_COMPACT {
+                            vec![crate::i18n::s().library.timeline_month_year(month, year)]
+                        } else {
+                            vec![month, year.to_string()]
+                        };
+                        (day.to_string(), secondary)
+                    }
+                    None => (rail_label.clone(), Vec::new()),
+                })
+            };
+            let mut meta_parts: Vec<String> = Vec::new();
             if self.demo {
-                meta = meta
-                    .child(icon("clock-3", theme::ICON_SM).text_color(rgb(muted_color())))
-                    .child(muted(if position == 0 {
+                meta_parts.push(
+                    if position == 0 {
                         crate::i18n::s().library.demo_time_even
                     } else if position == 1 {
                         crate::i18n::s().library.demo_time_odd
                     } else {
                         crate::i18n::s().library.demo_time_evening
-                    }))
-                    .child(badge("package", self.bottle_name_at(g.bottle)))
-                    .child(badge("clock-3", crate::i18n::s().library.demo_duration_8m));
+                    }
+                    .to_owned(),
+                );
+                meta_parts.push(self.bottle_name_at(g.bottle).to_owned());
+                meta_parts.push(crate::i18n::s().library.demo_duration_8m.to_owned());
             } else {
-                if let Some(label) = crate::model::format_last_played(g.last_played) {
-                    meta = meta
-                        .child(icon("clock-3", theme::ICON_SM).text_color(rgb(muted_color())))
-                        .child(muted(label));
-                }
                 if g.bottle > 0 {
-                    meta = meta.child(badge("package", self.bottle_name_at(g.bottle)));
+                    meta_parts.push(self.bottle_name_at(g.bottle).to_owned());
                 }
                 if let Some(label) = crate::model::format_play_time(g.play_time) {
-                    meta = meta.child(badge("clock-3", label));
+                    meta_parts.push(label);
                 }
             }
+            let mut meta = row()
+                .w_full()
+                .min_w_0()
+                .flex_nowrap()
+                .items_center()
+                .gap(px(theme::SPACE_MD));
+            meta = meta.child(
+                muted(meta_parts.join(" · "))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .typ(theme::TypeRole::LabelLarge),
+            );
             if !g.tags.is_empty() {
                 for (ti, tag) in g.tags.iter().take(2).enumerate() {
                     let tag_click = tag.clone();
                     meta = meta.child(
                         crate::controls::tag_badge_subtle(tag.clone())
                             .id(("timeline-tag", index * 16 + ti))
+                            .flex_shrink_0()
                             .cursor_pointer()
                             .hover(|s| s.bg(rgba(hover())))
                             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
@@ -2521,19 +2569,19 @@ impl WhiskyApp {
                     );
                 }
                 if g.tags.len() > 2 {
-                    meta = meta.child(crate::controls::tag_badge_subtle(format!(
-                        "+{}",
-                        g.tags.len() - 2
-                    )));
+                    meta = meta.child(
+                        crate::controls::tag_badge_subtle(format!("+{}", g.tags.len() - 2))
+                            .flex_shrink_0(),
+                    );
                 }
             }
             if let Some(state) = self.runtime_state(index) {
                 meta = if state == RuntimeState::Running {
-                    meta.child(live_badge(self.runtime_badge_label(index, crate::i18n::s().runtime.running)))
+                    meta.child(live_badge(self.runtime_badge_label(index, crate::i18n::s().runtime.running)).flex_shrink_0())
                 } else if state.is_active() {
                     meta.child(phase_badge(
                         self.runtime_badge_label(index, state.phase_label()),
-                    ))
+                    ).flex_shrink_0())
                 } else {
                     meta
                 };
@@ -2549,14 +2597,24 @@ impl WhiskyApp {
                 window,
                 cx,
             );
-            // A hovered row grows its link from the rail node to the card
-            // edge; the same curve as the staggered rail, always left→right.
-            if hover > 0.005 {
+            // The selected card stays lit, so its accent eases in and out
+            // instead of snapping when the pane opens or closes.
+            let focus = transition(
+                ElementId::from(("timeline-focus", index)),
+                if selected == Some(index) { 1_f32 } else { 0.0 },
+                self.timing(FOCUS_MS, cx),
+                window,
+                cx,
+            );
+            let hot = hover.max(focus);
+            // A hot row grows its link from the rail node to the card edge;
+            // the same curve as the staggered rail, always left→right.
+            if hot > 0.005 {
                 let node_y = rect.y + ch / 2.;
                 links.push(connector_curve(
-                    (rect.x + rail * 0.55 + 4.5, node_y),
+                    (rect.x + node_x + 4.5, node_y),
                     (rect.x + rail + 17., node_y),
-                    hover,
+                    hot,
                 ));
             }
             content = content.child(
@@ -2576,29 +2634,50 @@ impl WhiskyApp {
                                 .child(
                                     div()
                                         .absolute()
-                                        .left(px(rail * 0.55))
+                                        .left(px(node_x))
                                         .top(px(-12.))
                                         .bottom(px(-12.))
                                         .w(px(1.))
                                         .bg(rgba(surface_border())),
                                 )
-                                .child(
-                                    muted(rail_label)
-                                        .absolute()
-                                        .top(px(4.))
-                                        .left_0()
-                                        .max_w(px(rail * 0.55 - 8.))
-                                        .truncate()
-                                        .typ(theme::TypeRole::LabelLarge),
-                                )
+                                .when_some(rail_text, |d, (primary, secondary)| {
+                                    d.child(
+                                        col()
+                                            .absolute()
+                                            .top(px(4.))
+                                            .left_0()
+                                            .w(px(node_x - 14.))
+                                            .items_end()
+                                            .gap(px(theme::SPACE_XXS))
+                                            .child(
+                                                div()
+                                                    .max_w_full()
+                                                    .truncate()
+                                                    .text_size(px(if secondary.is_empty() {
+                                                        13.
+                                                    } else {
+                                                        22.
+                                                    }))
+                                                    .line_height(relative(1.1))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .child(primary),
+                                            )
+                                            .children(secondary.into_iter().map(|line| {
+                                                muted(line)
+                                                    .max_w_full()
+                                                    .truncate()
+                                                    .typ(theme::TypeRole::LabelLarge)
+                                            })),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .absolute()
-                                        .left(px(rail * 0.55 - 4.))
+                                        .left(px(node_x - 4.))
                                         .top(px(ch / 2. - 4.))
                                         .size(px(8.))
                                         .rounded_full()
-                                        .bg(rgb(if position == 0 || self.hovered == Some(index) {
+                                        .bg(rgb(if position == 0 || hot > 0.5 {
                                             ACCENT
                                         } else {
                                             timeline_dot_idle()
@@ -2612,7 +2691,7 @@ impl WhiskyApp {
                                 .min_w_0()
                                 .h(px(ch))
                                 .gap(px(theme::SPACE_3XL))
-                                .p(px(theme::SPACE_2XL))
+                                .p(px(TIMELINE_CARD_PADDING))
                                 .rounded(px(RADIUS_LG))
                                 .bg(rgb(if hover > 0.1 {
                                     surface_container_high()
@@ -2620,10 +2699,16 @@ impl WhiskyApp {
                                     surface_container_low()
                                 }))
                                 .border_1()
-                                .border_color(rgba(if hover > 0.1 {
+                                .border_color(rgba(if focus > 0.1 {
+                                    (ACCENT << 8) | 0xd8
+                                } else if hover > 0.1 {
                                     energy_surface_border()
                                 } else {
                                     card_border()
+                                }))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_timeline_game(index, cx);
                                 }))
                                 .on_hover(cx.listener(move |this, active, _, cx| {
                                     let changed = if *active {
@@ -2645,33 +2730,23 @@ impl WhiskyApp {
                                     div()
                                         .id(("timeline-art", index))
                                         .w(px(cw))
-                                        .h(px(ch - 28.))
+                                        .h(px(cw * 1.5))
                                         .flex_shrink_0()
-                                        .rounded(px(RADIUS_SM))
+                                        .rounded(px(RADIUS_MD))
                                         .overflow_hidden()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.open_detail(index, cx)
-                                        }))
+                                        .shadow_sm()
                                         .child(match self.artwork(index) {
                                             Some(path) => self.artwork_image(path)
                                                 .size_full()
                                                 .object_fit(ObjectFit::Cover)
+                                                .with_fallback(crate::views::cover_placeholder(
+                                                    theme::ICON_2XL,
+                                                ))
                                                 .into_any_element(),
-                                            None => {
-                                                let (ph_start, ph_end) = placeholder_gradient();
-                                                div()
-                                                    .size_full()
-                                                    .bg(gradient(ph_start, ph_end))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .child(
-                                                        icon("package", theme::ICON_2XL)
-                                                            .text_color(rgb(muted_color())),
-                                                    )
-                                                    .into_any_element()
-                                            }
+                                            None => crate::views::cover_placeholder(
+                                                theme::ICON_2XL,
+                                            )
+                                            .into_any_element(),
                                         })
                                         .context_menu(self.game_menu(index, cx)),
                                 )
@@ -2683,12 +2758,8 @@ impl WhiskyApp {
                                             .min_w_0()
                                             .justify_center()
                                             .h_full()
-                                            .gap(px(theme::SPACE_MD))
-                                            .rounded(px(theme::RADIUS_SM))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.open_detail_from(index, window, cx)
-                                            })),
+                                            .gap(px(theme::SPACE_SM))
+                                            .rounded(px(theme::RADIUS_SM)),
                                         ("timeline-body", index),
                                         0,
                                         ACCENT,
@@ -2697,31 +2768,27 @@ impl WhiskyApp {
                                     )
                                         .child(
                                             div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .truncate()
                                                 .typ_leading(theme::TypeRole::HeadlineLarge)
                                                 .font_weight(FontWeight::BOLD)
                                                 .flex_shrink_0()
                                                 .child(g.title.clone()),
                                         )
-                                        .when(self.demo || g.studio.is_some(), |d| {
-                                            d.child(
-                                                muted(g.studio())
-                                                    .flex_shrink_0()
-                                                    .truncate(),
-                                            )
-                                        })
                                         .child(meta)
                                         .when(g.description.is_some(), |d| {
                                             d.child(
                                                 div()
-                                                    .mt(px(theme::SPACE_SM))
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .mt(px(theme::SPACE_XS))
                                                     .typ(theme::TypeRole::BodyLarge)
                                                     .text_color(rgb(subtext()))
-                                                    .line_height(relative(1.55))
-                                                    .flex_1()
-                                                    .min_h_0()
-                                                    .max_h(px(13. * 1.55 * 3.))
+                                                    .line_height(relative(1.5))
+                                                    .max_h(px(13. * 1.5 * 2.))
                                                     .overflow_hidden()
-                                                    .line_clamp(3)
+                                                    .line_clamp(2)
                                                     // Metadata contains paragraph breaks; a card uses one
                                                     // bounded preview, while details retain the full text.
                                                     .child(
@@ -2735,13 +2802,23 @@ impl WhiskyApp {
                                             )
                                         }),
                                 )
+                                // The row stays quiet until the cursor is on
+                                // it: the actions fade in with the hover and
+                                // stay while the card owns the pane.
                                 .child(
                                     col()
+                                        .id(("timeline-actions", index))
                                         .justify_center()
                                         .items_end()
                                         .gap(px(theme::SPACE_XL))
                                         .w(px(106.))
                                         .flex_shrink_0()
+                                        .opacity(hot)
+                                        // Launching or opening the menu must not
+                                        // also toggle the card's pane.
+                                        .on_click(cx.listener(|_, _, _, cx| {
+                                            cx.stop_propagation();
+                                        }))
                                         .child(self.play_button_toned(
                                             ("timeline-play", index),
                                             index,
@@ -2771,7 +2848,30 @@ impl WhiskyApp {
         if let Some((_, _, overscan)) = virt {
             content = content.child(self.virtual_scroll_sentinel(1, overscan, cx));
         }
-        self.library_viewport(1, content, cx)
+        let list = self.library_viewport(1, content, cx);
+        let Some(index) = selected else {
+            return list;
+        };
+        row()
+            .size_full()
+            .min_h_0()
+            .items_start()
+            .gap(px(TIMELINE_DETAIL_GAP))
+            .child(div().w(px(list_width)).h_full().min_h_0().child(list))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .min_h_0()
+                    .child(self.bouncing_scroll(
+                        ("timeline-detail", index),
+                        &self.timeline_detail_scroll,
+                        self.timeline_detail(index, cx),
+                        cx,
+                    )),
+            )
+            .into_any_element()
     }
     pub(crate) fn classic(&self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let indices = self.ordered_arc(cx);
@@ -3350,7 +3450,6 @@ impl WhiskyApp {
         }
         let pw = (width - 100.).clamp(620., 920.).min(width - 36.);
         let ph = (height - 90.).clamp(480., 700.).min(height - 36.);
-        let (ph_start, ph_end) = placeholder_gradient();
         let panel_bg = surface_container();
         div()
             .absolute()
@@ -3434,8 +3533,8 @@ impl WhiskyApp {
                                             .flex_shrink_0()
                                             .items_start()
                                             .gap(px(theme::SPACE_4XL))
-                                            .child(match artwork {
-                                                Some(path) => div()
+                                            .child(
+                                                div()
                                                     .w(px(196.))
                                                     .h(px(286.))
                                                     .flex_shrink_0()
@@ -3443,30 +3542,28 @@ impl WhiskyApp {
                                                     .overflow_hidden()
                                                     .shadow_2xl()
                                                     .border_1()
-                                                    .border_color(rgba(art_control_border()))
-                                                    .child(
-                                                        self.cover_image(path, cx)
+                                                    .border_color(rgba(if artwork.is_some() {
+                                                        art_control_border()
+                                                    } else {
+                                                        card_border()
+                                                    }))
+                                                    .child(match artwork {
+                                                        Some(path) => self.cover_image(path, cx)
                                                             .size_full()
-                                                            .object_fit(ObjectFit::Cover),
-                                                    )
+                                                            .object_fit(ObjectFit::Cover)
+                                                            .with_fallback(
+                                                                crate::views::cover_placeholder(
+                                                                    theme::ICON_3XL,
+                                                                ),
+                                                            )
+                                                            .into_any_element(),
+                                                        None => crate::views::cover_placeholder(
+                                                            theme::ICON_3XL,
+                                                        )
+                                                        .into_any_element(),
+                                                    })
                                                     .into_any_element(),
-                                                None => div()
-                                                    .w(px(196.))
-                                                    .h(px(286.))
-                                                    .flex_shrink_0()
-                                                    .rounded(px(RADIUS_MD))
-                                                    .border_1()
-                                                    .border_color(rgba(card_border()))
-                                                    .bg(gradient(ph_start, ph_end))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .child(
-                                                        icon("package", theme::ICON_3XL)
-                                                            .text_color(rgb(muted_color())),
-                                                    )
-                                                    .into_any_element(),
-                                            })
+                                            )
                                             .child(
                                                 col()
                                                     .flex_1()

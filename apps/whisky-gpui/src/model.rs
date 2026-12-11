@@ -385,9 +385,15 @@ pub(crate) fn format_play_time(seconds: Option<u64>) -> Option<String> {
 
 /// Unix seconds to `YYYY-MM-DD` in UTC. The bridge sends no time zone.
 pub(crate) fn format_last_played(unix: Option<u64>) -> Option<String> {
+    let (day, month, year) = last_played_date(unix)?;
+    Some(format!("{year:04}-{month:02}-{day:02}"))
+}
+
+/// Unix seconds to `(day, month, year)` in UTC.
+pub(crate) fn last_played_date(unix: Option<u64>) -> Option<(u32, u32, i64)> {
     let days = (unix? / 86_400) as i64;
     let (year, month, day) = civil_from_days(days);
-    Some(format!("{year:04}-{month:02}-{day:02}"))
+    Some((day, month, year))
 }
 
 /// Howard Hinnant's days-to-civil conversion, valid for the whole `i64` range.

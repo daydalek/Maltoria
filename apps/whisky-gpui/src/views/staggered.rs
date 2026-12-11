@@ -128,7 +128,11 @@ impl WhiskyApp {
         let indices: Vec<usize> = layout.cards.iter().map(|c| c.index).collect();
         let selected = self.staggered_selected_index(&indices);
         let focus = self.timing(FOCUS_MS, cx);
-        let virt = self.virtual_window(5, layout.cards.len(), window);
+        let virt = self.virtual_window(
+            crate::preferences::STAGGERED_MODE,
+            layout.cards.len(),
+            window,
+        );
         // A click that lands between cards (not on one) clears the selection.
         let mut content = div()
             .id("staggered-content")
@@ -272,7 +276,11 @@ impl WhiskyApp {
             );
         }
         if let Some((_, _, overscan)) = virt {
-            content = content.child(self.virtual_scroll_sentinel(5, overscan, cx));
+            content = content.child(self.virtual_scroll_sentinel(
+                crate::preferences::STAGGERED_MODE,
+                overscan,
+                cx,
+            ));
         }
         self.library_viewport(crate::preferences::STAGGERED_MODE, content, cx)
     }
@@ -455,18 +463,10 @@ impl WhiskyApp {
                             .artwork_image(path)
                             .size_full()
                             .object_fit(ObjectFit::Cover)
+                            .with_fallback(crate::views::cover_placeholder(theme::ICON_2XL))
                             .into_any_element(),
-                        None => {
-                            let (ph_start, ph_end) = placeholder_gradient();
-                            div()
-                                .size_full()
-                                .bg(gradient(ph_start, ph_end))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(icon("package", theme::ICON_2XL).text_color(rgb(muted_color())))
-                                .into_any_element()
-                        }
+                        None => crate::views::cover_placeholder(theme::ICON_2XL)
+                            .into_any_element(),
                     }),
             )
             .child(

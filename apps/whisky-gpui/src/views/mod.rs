@@ -3,13 +3,13 @@
 pub(crate) mod bottle;
 pub(crate) mod capture;
 pub(crate) mod dialogs;
-pub(crate) mod gallery;
 pub(crate) mod immersive;
 pub(crate) mod import_bottles;
 pub(crate) mod launchers;
 pub(crate) mod library;
 pub(crate) mod settings;
 pub(crate) mod staggered;
+pub(crate) mod timeline_detail;
 pub(crate) mod statistics;
 pub(crate) mod translation;
 pub(crate) mod onboarding;
@@ -144,6 +144,20 @@ impl MenuEntry {
                 let _ = view.update(cx, |this, cx| this.command(command, cx));
             })
     }
+}
+
+/// The fill a cover box shows before its artwork decodes — and for good when
+/// the file cannot be decoded. Pass it to `Artwork::with_fallback` to keep it
+/// painted underneath the image.
+pub(crate) fn cover_placeholder(icon_size: f32) -> Div {
+    let (start, end) = theme::placeholder_gradient();
+    div()
+        .size_full()
+        .bg(gradient(start, end))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(icon("package", icon_size).text_color(rgb(theme::muted_color())))
 }
 
 /// Interpolates two `0xRRGGBB` colours.

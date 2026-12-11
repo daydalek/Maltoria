@@ -377,6 +377,9 @@ reason = "tag loanword in de/fr"
 [identical."library.tags_section"]
 reason = "tag loanword in de/fr"
 
+[identical."library.timeline_month_year"]
+reason = "parameter-only template; same word order in de/es/fr/it/ru"
+
 [identical."library.title_studio"]
 reason = "Studio/Tag loanwords kept in de/it"
 
@@ -508,6 +511,9 @@ reason = "POSIX PATH environment variable name"
 
 [identical."settings.section_general"]
 reason = "identical cognate in es"
+
+[identical."theme.tone_warm_dark"]
+reason = "colour name identical in de/fr"
 
 [identical."state.fallback_bottle"]
 reason = "'Bottle' product term kept in English"

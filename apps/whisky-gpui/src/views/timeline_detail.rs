@@ -1,9 +1,8 @@
-use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{prelude::*, *};
 
 use crate::controls::*;
-use crate::gallery::GalleryLayout;
+use crate::library_layout::TIMELINE_PADDING;
 use crate::runtime::RuntimeState;
 use crate::state::{PreviewSheet, WhiskyApp};
 use crate::theme::*;
@@ -48,349 +47,46 @@ fn detail_pane(content: AnyElement) -> AnyElement {
 }
 
 impl WhiskyApp {
-    pub(crate) fn gallery(
-        &self,
-        width: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let games = self.games();
-        let indices = self.ordered_arc(cx);
-        let Some(selected) =
-            crate::gallery::selected_index(games, &indices, self.gallery_selection.as_ref())
-        else {
-            return self.library_viewport(4, self.library_empty_surface(cx), cx);
-        };
-        let layout = GalleryLayout::new(width);
-        let wall = self.gallery_wall(&indices, selected, layout, window, cx);
-        let summary =
-            detail_pane(self.gallery_summary(selected, layout.detail_width, !layout.stacked, cx));
-        if layout.stacked {
-            self.library_viewport(
-                4,
-                col()
-                    .w_full()
-                    .flex_shrink_0()
-                    .p(px(theme::SPACE_3XL))
-                    .gap(px(theme::SPACE_3XL))
-                    .child(summary)
-                    .child(wall), cx,
-            )
-        } else {
-            row()
-                .size_full()
-                .min_h_0()
-                .items_start()
-                .p(px(theme::SPACE_3XL))
-                .gap(px(theme::SPACE_3XL))
-                .child(
-                    div()
-                        .w(px(layout.wall_width))
-                        .h_full()
-                        .min_h_0()
-                        .child(self.library_viewport(4, wall, cx)),
-                )
-                .child(div().w(px(layout.detail_width)).h_full().min_h_0().child(
-                    self.bouncing_scroll("gallery-detail", &self.gallery_detail_scroll, summary, cx),
-                ))
-                .into_any_element()
-        }
-    }
-
-    fn gallery_wall(
-        &self,
-        indices: &[usize],
-        selected: usize,
-        layout: GalleryLayout,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let mut parts: Vec<String> = Vec::new();
-        if self.selected_bottle.is_some() {
-            parts.push(self.bottle_name().to_owned());
-        }
-        if self.studio_filter.is_active() {
-            parts.push(crate::i18n::s().library.title_studio(&self.studio_filter.display_label()));
-        }
-        if self.tag_filter.is_active() {
-            parts.push(self.tag_filter.display_label());
-        }
-        let strings = crate::i18n::s();
-        let heading: SharedString = if parts.is_empty() {
-            if self.group_by_studio {
-                strings.library.group_by_studio.into()
-            } else {
-                strings.library.all_games.into()
-            }
-        } else {
-            parts.join(" · ").into()
-        };
-        let mut grid = col().relative().w_full().flex_shrink_0().gap(px(if self.group_by_studio { 18. } else { 12. }));
-        if self.group_by_studio {
-            let clusters = self.cached_studio_clusters(cx);
-            for (ci, cluster) in clusters.iter().enumerate()
-            {
-                let mut cluster_col = col().w_full().flex_shrink_0().gap(px(theme::SPACE_LG));
-                let is_filtered = if cluster.is_unknown {
-                    self.studio_filter == crate::library_view::StudioFilter::Unknown
-                } else {
-                    self.studio_filter.is_studio(&cluster.label)
-                };
-                let filter_label = if is_filtered {
-                    strings.library.all_studios
-                } else {
-                    strings.library.only_this_studio
-                };
-                let cluster_label = cluster.label.clone();
-                let is_unknown = cluster.is_unknown;
-                cluster_col = cluster_col.child(
-                    row()
-                        .items_center()
-                        .gap(px(theme::SPACE_MD))
-                        .px(px(theme::SPACE_XL))
-                        .py(px(theme::SPACE_SM))
-                        .rounded_full()
-                        .bg(rgb(surface_container_low()))
-                        .border_1()
-                        .border_color(rgba(card_border()))
-                        .child(icon("building-2", theme::ICON_MD).text_color(rgb(accent_fg())))
-                        .child(
-                            div()
-                                .typ(theme::TypeRole::BodyLarge)
-                                .font_weight(FontWeight::BOLD)
-                                .child(cluster.label.clone()),
-                        )
-                        .child(muted(crate::i18n::s().library.studio_count(cluster.indices.len())).typ(theme::TypeRole::LabelLarge))
-                        .child(div().flex_1())
-                        .child(crate::controls::selectable_pill(
-                            ("gallery-studio-filter", ci),
-                            filter_label,
-                            is_filtered,
-                            false,
-                            cx.listener(move |this, _, _, cx| {
-                                if is_unknown {
-                                    this.toggle_unknown_studio_filter(cx);
-                                } else {
-                                    this.click_studio_filter(&cluster_label, cx);
-                                }
-                            }),
-                        )),
-                );
-                for strip_indices in cluster.indices.chunks(layout.columns) {
-                    let mut strip = row().items_start().gap(px(theme::SPACE_XL));
-                    for &index in strip_indices {
-                        strip = strip.child(self.gallery_card(
-                            index,
-                            index == selected,
-                            layout.card_width,
-                            layout.card_height,
-                            window,
-                            cx,
-                        ));
-                    }
-                    cluster_col = cluster_col.child(strip);
-                }
-                grid = grid.child(cluster_col);
-            }
-        } else {
-            let row_pitch = layout.card_height + 12.0;
-            let total_rows = indices.len().div_ceil(layout.columns);
-            let virt = self.virtual_window(4, indices.len(), window);
-            // In stacked narrow layout, the summary card sits above the wall in the same scroller.
-            let stacked_top_pad = if layout.stacked { 720.0 } else { 0.0 };
-            let (first_row, last_row_excl) = if let Some((vt, vb, _)) = virt {
-                let adj_vt = (vt - stacked_top_pad).max(0.0);
-                let start = ((adj_vt / row_pitch).floor() as usize).min(total_rows);
-                let end = (((vb / row_pitch).ceil() as usize) + 1).min(total_rows);
-                (start, end.max(start))
-            } else {
-                (0, total_rows)
-            };
-            if first_row > 0 {
-                let top_h = (first_row as f32 * row_pitch - 12.0).max(0.0);
-                grid = grid.child(div().w_full().h(px(top_h)).flex_shrink_0());
-            }
-            for row_idx in first_row..last_row_excl {
-                let start = row_idx * layout.columns;
-                let end = (start + layout.columns).min(indices.len());
-                let mut strip = row().items_start().gap(px(theme::SPACE_XL));
-                for &index in &indices[start..end] {
-                    strip = strip.child(self.gallery_card(
-                        index,
-                        index == selected,
-                        layout.card_width,
-                        layout.card_height,
-                        window,
-                        cx,
-                    ));
-                }
-                grid = grid.child(strip);
-            }
-            if last_row_excl < total_rows {
-                let remaining = total_rows - last_row_excl;
-                let bottom_h = (remaining as f32 * row_pitch - 12.0).max(0.0);
-                grid = grid.child(div().w_full().h(px(bottom_h)).flex_shrink_0());
-            }
-            if let Some((_, _, overscan)) = virt {
-                grid = grid.child(self.virtual_scroll_sentinel(4, overscan, cx));
-            }
-        }
-        col()
+    /// The pane the timeline opens beside its list: the selected game's
+    /// summary card, with the control that closes it on the card's corner.
+    pub(crate) fn timeline_detail(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        div()
             .w_full()
             .flex_shrink_0()
-            .gap(px(theme::SPACE_2XL))
+            // The list's first card sits one timeline gutter below the top of
+            // the viewport, and the pane's left edge already stands a gap away
+            // from the list column.
+            .pt(px(TIMELINE_PADDING))
+            .pr(px(TIMELINE_PADDING))
+            .pb(px(TIMELINE_PADDING))
             .child(
-                row()
-                    .items_baseline()
-                    .gap(px(theme::SPACE_MD))
+                div()
+                    .relative()
+                    .w_full()
+                    .child(detail_pane(self.timeline_summary(index, cx)))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .typ(theme::TypeRole::HeadlineMedium)
-                            .font_weight(FontWeight::BOLD)
-                            .child(heading),
-                    )
-                    .child(muted(indices.len().to_string()).typ(theme::TypeRole::LabelLarge)),
+                            .absolute()
+                            .top(px(theme::SPACE_MD))
+                            .right(px(theme::SPACE_MD))
+                            .child(detail_icon_btn(
+                                ("timeline-detail-close", index),
+                                "x",
+                                crate::i18n::s().common.close,
+                                false,
+                                cx.listener(|this, _, _, cx| this.clear_timeline_selection(cx)),
+                            )),
+                    ),
             )
-            .child(grid)
             .into_any_element()
     }
 
-    fn gallery_card(
-        &self,
-        index: usize,
-        selected: bool,
-        width: f32,
-        height: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(game) = self.game(index) else {
-            return div().into_any_element();
-        };
-        let title = game.title.clone();
-        let artwork = self.artwork(index);
-        let (ph_start, ph_end) = placeholder_gradient();
-        let is_hovered = self.hovered == Some(index);
-        track_key_focus(
-            div()
-                .id(("gallery-card", index))
-                .relative()
-                .w(px(width))
-                .h(px(height))
-                .flex_shrink_0()
-                .rounded(px(RADIUS_MD))
-                .overflow_hidden()
-                .border_2()
-                .border_color(if selected {
-                    rgba((ACCENT << 8) | 0xd8)
-                } else if is_hovered {
-                    rgba(energy_surface_border())
-                } else {
-                    rgba(card_border())
-                })
-                .when(selected, |d| d.shadow_md())
-                .cursor_pointer()
-                .on_hover(cx.listener(move |this, active, _, cx| {
-                    let changed = if *active {
-                        let prev = this.hovered;
-                        this.hovered = Some(index);
-                        prev != this.hovered
-                    } else if this.hovered == Some(index) {
-                        this.hovered = None;
-                        true
-                    } else {
-                        false
-                    };
-                    if changed {
-                        cx.notify();
-                    }
-                }))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.select_gallery_game(index, cx);
-                })),
-            ("gallery-card", index),
-            0,
-            ACCENT,
-            window,
-            cx,
-        )
-            .child(match artwork {
-                Some(path) => self.cover_image(path, cx)
-                    .absolute()
-                    .size_full()
-                    .object_fit(ObjectFit::Cover)
-                    .into_any_element(),
-                None => div()
-                    .absolute()
-                    .size_full()
-                    .bg(gradient(ph_start, ph_end))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon("package", theme::ICON_2XL).text_color(rgb(muted_color())))
-                    .into_any_element(),
-            })
-            .child(
-                div()
-                    .absolute()
-                    .bottom_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(48.))
-                    .bg(gradient(0x00000000, 0x000000cc)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .bottom(px(6.))
-                    .left(px(8.))
-                    .right(px(8.))
-                    .typ(theme::TypeRole::LabelLarge)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xf5f5f7))
-                    .truncate()
-                    .child(title.clone()),
-            )
-            .child(match self.runtime_state(index) {
-                Some(RuntimeState::Running) => {
-                    live_badge(self.runtime_badge_label(index, crate::i18n::s().runtime.running))
-                        .absolute()
-                        .top(px(7.))
-                        .right(px(7.))
-                        .into_any_element()
-                }
-                Some(state) if state.is_active() => {
-                    phase_badge(self.runtime_badge_label(index, state.phase_label()))
-                        .absolute()
-                        .top(px(7.))
-                        .right(px(7.))
-                        .into_any_element()
-                }
-                _ => div().into_any_element(),
-            })
-            .tooltip(move |_, cx| cx.new(|_| Tooltip::new(title.clone())).into())
-            .context_menu(self.game_menu(index, cx))
-            .into_any_element()
-    }
-
-    /// `fill` stretches the column to the pane's full height so the action
-    /// block pins to the bottom; the stacked layout keeps natural height.
-    fn gallery_summary(
-        &self,
-        index: usize,
-        _width: f32,
-        fill: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn timeline_summary(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(game) = self.game(index) else {
             return div().into_any_element();
         };
         let strings = crate::i18n::s();
         let artwork = self.artwork(index);
-        let (ph_start, ph_end) = placeholder_gradient();
         let bottle = if game.bottle > 0 {
             let name = self.bottle_name_at(game.bottle);
             if name.is_empty() {
@@ -453,7 +149,7 @@ impl WhiskyApp {
                     let studio_click = studio_name.clone();
                     meta_row = meta_row.child(
                         row()
-                            .id(("gallery-studio-link", index))
+                            .id(("timeline-detail-studio", index))
                             .items_center()
                             .gap(px(theme::SPACE_XS))
                             .px(px(theme::SPACE_MD))
@@ -550,14 +246,9 @@ impl WhiskyApp {
                                 Some(path) => self.cover_image(path, cx)
                                     .size_full()
                                     .object_fit(ObjectFit::Cover)
+                                    .with_fallback(crate::views::cover_placeholder(theme::ICON_2XL))
                                     .into_any_element(),
-                                None => div()
-                                    .size_full()
-                                    .bg(gradient(ph_start, ph_end))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(icon("package", theme::ICON_2XL).text_color(rgb(muted_color())))
+                                None => crate::views::cover_placeholder(theme::ICON_2XL)
                                     .into_any_element(),
                             }),
                     )
@@ -569,12 +260,12 @@ impl WhiskyApp {
             .items_center()
             .gap(px(theme::SPACE_SM))
             .child(
-                self.play_button(("gallery-play", index), index, strings.library.launch_game, cx)
+                self.play_button(("timeline-detail-play", index), index, strings.library.launch_game, cx)
                     .flex_1()
                     .h(px(40.)),
             )
-            .child(gallery_icon_btn(
-                ("gallery-settings", index),
+            .child(detail_icon_btn(
+                ("timeline-detail-settings", index),
                 "sliders-horizontal",
                 strings.library.game_settings,
                 false,
@@ -582,8 +273,8 @@ impl WhiskyApp {
                     this.open_preview_sheet(PreviewSheet::RunSettings(index), cx);
                 }),
             ))
-            .child(gallery_icon_btn(
-                ("gallery-translation", index),
+            .child(detail_icon_btn(
+                ("timeline-detail-translation", index),
                 "sparkles",
                 strings.library.game_translation_capture,
                 true,
@@ -591,8 +282,8 @@ impl WhiskyApp {
                     this.open_translation_for_game(index, cx);
                 }),
             ))
-            .child(gallery_icon_btn(
-                ("gallery-details-link", index),
+            .child(detail_icon_btn(
+                ("timeline-detail-details", index),
                 "info",
                 strings.library.view_full_details,
                 false,
@@ -602,8 +293,7 @@ impl WhiskyApp {
             ));
         col()
             .w_full()
-            .when(fill, |d| d.h_full())
-            .when(!fill, |d| d.flex_shrink_0())
+            .flex_shrink_0()
             .p(px(theme::SPACE_XL))
             .gap(px(theme::SPACE_LG))
             .child(atmospheric_header)
@@ -614,7 +304,7 @@ impl WhiskyApp {
                     let tag_click = tag.clone();
                     let active = self.tag_filter.contains(&tag_click);
                     tag_row = tag_row.child(crate::controls::tag_chip(
-                        ("gallery-summary-tag", index * 64 + ti),
+                        ("timeline-detail-tag", index * 64 + ti),
                         tag.clone(),
                         active,
                         None,
@@ -628,7 +318,7 @@ impl WhiskyApp {
                     ));
                 }
                 tag_row = tag_row.child(crate::controls::selectable_pill(
-                    ("gallery-edit-tags", index),
+                    ("timeline-detail-edit-tags", index),
                     if game.tags.is_empty() {
                         strings.library.add_tag_chip
                     } else {
@@ -646,12 +336,16 @@ impl WhiskyApp {
                 d.child(
                     div()
                         .w_full()
+                        .min_w_0()
                         .flex_shrink_0()
                         .typ(theme::TypeRole::BodyMedium)
                         .line_height(px(18.))
                         .text_color(rgb(subtext()))
                         .line_clamp(3)
-                        .child(description),
+                        // Metadata carries paragraph breaks, and a clamp only
+                        // bounds wrapped lines; the pane previews the opening
+                        // lines and the details view keeps the full text.
+                        .child(description.split_whitespace().collect::<Vec<_>>().join(" ")),
                 )
             })
             .child({
@@ -696,7 +390,7 @@ impl WhiskyApp {
                 if let Some(dir) = install_dir {
                     info_rows.push(
                         row()
-                            .id(("gallery-install-dir", index))
+                            .id(("timeline-detail-install-dir", index))
                             .h(px(30.))
                             .gap(px(theme::SPACE_MD))
                             .flex_shrink_0()
@@ -748,7 +442,7 @@ impl WhiskyApp {
     }
 }
 
-fn gallery_icon_btn(
+fn detail_icon_btn(
     id: impl Into<ElementId>,
     icon_name: &str,
     tip: &'static str,

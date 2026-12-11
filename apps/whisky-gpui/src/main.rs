@@ -22,7 +22,6 @@ mod i18n;
 mod controls;
 mod create_bottle;
 mod container_import;
-mod gallery;
 mod immersive;
 mod library_layout;
 mod library_view;
@@ -517,12 +516,16 @@ fn capture_preview(handle: AnyWindowHandle, view: Entity<WhiskyApp>, cx: &mut Ap
             "staggered",
             "staggered-compact",
             "timeline-hover",
+            "timeline-detail",
             "sidebar-rail",
         ];
         for (stage, name) in names.into_iter().enumerate() {
             if std::env::var_os("WHISKY_STATISTICS_CAPTURE").is_some() && stage < 16 {
                 continue;
             }
+            // Captures must show settled geometry: springs frozen on their first
+            // frame would leave every retargeted card mid-flight.
+            let mut stage_mode = 0usize;
             handle
                 .update(cx, |_, window, cx| {
                     view.update(cx, |this, cx| {
@@ -533,7 +536,10 @@ fn capture_preview(handle: AnyWindowHandle, view: Entity<WhiskyApp>, cx: &mut Ap
                         this.onboarding = None;
                         this.preview.page = PreviewPage::Library;
                         this.mode = 0;
+                        this.hovered = None;
+                        this.timeline_selection = None;
                         this.selected_bottle = None;
+                        this.motion = false;
                         match stage {
                             0 => window.resize(size(px(1280.), px(820.))),
                             1 => this.mode = 1,
@@ -631,7 +637,7 @@ fn capture_preview(handle: AnyWindowHandle, view: Entity<WhiskyApp>, cx: &mut Ap
                                 } else {
                                     size(px(900.), px(650.))
                                 });
-                                this.mode = 5;
+                                this.mode = crate::preferences::STAGGERED_MODE;
                                 // Focus one card per side so the rail shows
                                 // the accent node, connector and dimmed
                                 // siblings in both directions.
@@ -650,9 +656,19 @@ fn capture_preview(handle: AnyWindowHandle, view: Entity<WhiskyApp>, cx: &mut Ap
                                     this.hovered = Some(index);
                                 }
                             }
+                            // A selected card hands the right of the window to
+                            // its detail pane.
+                            23 => {
+                                window.resize(size(px(1280.), px(820.)));
+                                this.mode = 1;
+                                let ordered = this.timeline_ordered(cx);
+                                if let Some(&index) = ordered.get(1) {
+                                    this.select_timeline_game(index, cx);
+                                }
+                            }
                             // Last: the icon rail — the stage reset above does
                             // not restore the sidebar mode.
-                            23 => {
+                            24 => {
                                 window.resize(size(px(1280.), px(820.)));
                                 this.set_sidebar(crate::state::SidebarMode::Icons, cx);
                             }
@@ -662,6 +678,7 @@ fn capture_preview(handle: AnyWindowHandle, view: Entity<WhiskyApp>, cx: &mut Ap
                                 this.preview.page = PreviewPage::ConfigureBottle;
                             }
                         }
+                        stage_mode = this.mode;
                         cx.notify();
                     });
                 })
@@ -671,6 +688,16 @@ fn capture_preview(handle: AnyWindowHandle, view: Entity<WhiskyApp>, cx: &mut Ap
                 .await;
             handle
                 .update(cx, |_, window, cx| {
+                    // A startup task can still be applying the stored display
+                    // mode, and the real cursor can rest anywhere over the
+                    // window: pin both so the stage shows its own state only.
+                    view.update(cx, |this, cx| {
+                        this.mode = stage_mode;
+                        if stage != 22 {
+                            this.hovered = None;
+                        }
+                        cx.notify();
+                    });
                     // `render_to_image` snapshots the last painted scene; an
                     // unchanged size (stage 23 resizes to the current extent)
                     // leaves the stage's update unpainted. Draw explicitly.
@@ -947,6 +974,8 @@ fn main() {
             bind_shortcuts(cx);
             install_menus(cx);
             let appearance = ui_state::load_appearance();
+            let (light_tone, dark_tone) = ui_state::load_base_tones();
+            theme::set_base_tones(light_tone, dark_tone);
             cx.set_window_appearance(appearance.window_override());
             theme::sync_theme(appearance, None, cx);
             let _ = app_icon::init_on_startup();

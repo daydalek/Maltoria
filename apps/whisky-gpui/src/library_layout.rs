@@ -81,19 +81,80 @@ pub const STAGGERED_MIN_COLUMN: f32 = 190.;
 /// Column width below which the card hides its description row.
 pub const STAGGERED_COMPACT: f32 = 330.;
 
+// Timeline (mode index 1) geometry, shared by the layout and the row renderer
+// so the two can never drift.
+pub const TIMELINE_PADDING: f32 = 24.;
+pub const TIMELINE_ROW_GAP: f32 = 12.;
+/// Width of the date rail that precedes every card.
+pub const TIMELINE_RAIL: f32 = 132.;
+pub const TIMELINE_RAIL_COMPACT: f32 = 72.;
+/// Cover column width; the cover keeps the library's 2:3 portrait ratio.
+pub const TIMELINE_COVER_WIDTH: f32 = 152.;
+pub const TIMELINE_COVER_WIDTH_COMPACT: f32 = 128.;
+/// Card padding around the cover.
+pub const TIMELINE_CARD_PADDING: f32 = 14.;
+/// Widest a card may grow before the leftover width stays empty.
+pub const TIMELINE_CARD_MAX_WIDTH: f32 = 940.;
+/// Detail pane shown beside the list while a card is selected.
+pub const TIMELINE_DETAIL_MIN: f32 = 340.;
+pub const TIMELINE_DETAIL_MAX: f32 = 460.;
+pub const TIMELINE_DETAIL_GAP: f32 = 20.;
+
+pub fn timeline_rail(width: f32) -> f32 {
+    if width > 1000. {
+        TIMELINE_RAIL
+    } else {
+        TIMELINE_RAIL_COMPACT
+    }
+}
+
+pub fn timeline_cover_width(width: f32) -> f32 {
+    if width > 1000. {
+        TIMELINE_COVER_WIDTH
+    } else {
+        TIMELINE_COVER_WIDTH_COMPACT
+    }
+}
+
+pub fn timeline_card_height(width: f32) -> f32 {
+    timeline_cover_width(width) * 1.5 + TIMELINE_CARD_PADDING * 2.
+}
+
+/// Width of the selected game's detail pane.
+pub fn timeline_detail_width(width: f32) -> f32 {
+    (width * 0.36).clamp(TIMELINE_DETAIL_MIN, TIMELINE_DETAIL_MAX)
+}
+
+/// Width the list keeps; the detail pane takes the rest while one is open.
+pub fn timeline_list_width(width: f32, detail: bool) -> f32 {
+    if detail {
+        (width - timeline_detail_width(width) - TIMELINE_DETAIL_GAP).max(320.)
+    } else {
+        width
+    }
+}
+
 /// Narrowest and widest cover the size control can ask for.
 pub const MIN_COVER_WIDTH: f32 = 110.;
 pub const MAX_COVER_WIDTH: f32 = 320.;
-/// The width the column count has always been derived from.
+/// The cover width the size readout parks at before the first layout runs.
 pub const DEFAULT_COVER_WIDTH: f32 = 140.;
+/// The cover width the automatic shelf aims for before snapping to the flush
+/// level nearest it, so an untouched window lands on a readable column count.
+pub const TARGET_COVER_WIDTH: f32 = 176.;
 /// No chosen width: covers divide the row between them.
 pub const AUTOMATIC_COVER_WIDTH: f32 = 0.;
+/// Cover art width : height. A 2:3 sheet is the source art's ratio, but the
+/// shelf crops to 3:4 so rows read tighter and every cover keeps its subject.
+pub const SHELF_COVER_RATIO: f32 = 4. / 3.;
 /// Outer margin, horizontal gutter, vertical row gap, and external caption band
-/// for the bookshelf-aligned grid presentation.
-pub const SHELF_MARGIN: f32 = 24.;
-const SHELF_GAP: f32 = 18.;
-const SHELF_ROW_GAP: f32 = 24.;
-pub const SHELF_CAPTION_HEIGHT: f32 = 34.;
+/// for the bookshelf-aligned grid presentation. Gutter and row gap are equal so
+/// the grid keeps one rhythm in both directions.
+pub const SHELF_MARGIN: f32 = 32.;
+const SHELF_GAP: f32 = 20.;
+const SHELF_ROW_GAP: f32 = 20.;
+/// Room for the two caption lines (title plus studio/year meta) under a cover.
+pub const SHELF_CAPTION_HEIGHT: f32 = 48.;
 
 /// `None` means the row is filled, `Some` is the desired cover width.
 ///
@@ -115,16 +176,24 @@ pub fn shelf_available(width: f32) -> f32 {
     (width - SHELF_MARGIN * 2.).max(1.)
 }
 
-/// Flush cover widths the shelf can draw for `available` points of row,
-/// narrowest first — the steps of the size control. Every entry divides the
-/// row exactly, so picking one never leaves a gap at the edges.
-pub fn cover_levels(available: f32) -> Vec<f32> {
-    let available = available.max(1.);
-    let span = available + SHELF_GAP;
+/// Column counts the shelf may use for `available` points of row, widest
+/// first, restricted to counts that keep covers inside
+/// `[MIN_COVER_WIDTH, MAX_COVER_WIDTH]`.
+fn column_range(available: f32) -> (usize, usize) {
+    let span = available.max(1.) + SHELF_GAP;
     let widest = (span / (MAX_COVER_WIDTH + SHELF_GAP)).ceil().max(1.) as usize;
     let narrowest = (span / (MIN_COVER_WIDTH + SHELF_GAP))
         .floor()
         .max(widest as f32) as usize;
+    (widest, narrowest)
+}
+
+/// Flush cover widths the shelf can draw for `available` points of row,
+/// narrowest first — the steps of the size control. Every entry divides the
+/// row exactly, so picking one never leaves a gap at the edges.
+pub fn cover_levels(available: f32) -> Vec<f32> {
+    let span = available.max(1.) + SHELF_GAP;
+    let (widest, narrowest) = column_range(available);
     (widest..=narrowest)
         .rev()
         .map(|columns| span / columns as f32 - SHELF_GAP)
@@ -134,12 +203,8 @@ pub fn cover_levels(available: f32) -> Vec<f32> {
 /// Column count whose flush cover width is nearest `desired`, restricted to
 /// counts that keep covers inside `[MIN_COVER_WIDTH, MAX_COVER_WIDTH]`.
 fn cover_columns(available: f32, desired: f32) -> usize {
-    let available = available.max(1.);
-    let span = available + SHELF_GAP;
-    let widest = (span / (MAX_COVER_WIDTH + SHELF_GAP)).ceil().max(1.) as usize;
-    let narrowest = (span / (MIN_COVER_WIDTH + SHELF_GAP))
-        .floor()
-        .max(widest as f32) as usize;
+    let span = available.max(1.) + SHELF_GAP;
+    let (widest, narrowest) = column_range(available);
     (widest..=narrowest)
         .min_by(|&a, &b| {
             let left = (span / a as f32 - SHELF_GAP - desired).abs();
@@ -149,10 +214,18 @@ fn cover_columns(available: f32, desired: f32) -> usize {
         .unwrap_or(1)
 }
 
+/// Column count for the untouched size control: the nearest flush level to
+/// [`TARGET_COVER_WIDTH`], so the default grid keeps one readable cover size
+/// instead of cramming in as many columns as the row allows.
+fn automatic_columns(available: f32) -> usize {
+    cover_columns(available, TARGET_COVER_WIDTH)
+}
+
 impl LibraryLayout {
     /// `cover_width` is the size control's value; [`AUTOMATIC_COVER_WIDTH`]
-    /// divides the row at the default column count. Either way the layout
-    /// snaps to a flush level, so every full row reaches both edges.
+    /// picks the flush column count nearest [`TARGET_COVER_WIDTH`]. Either way
+    /// the layout snaps to a flush level, so every full row reaches both edges
+    /// and the reading order stays the caller's index order.
     pub fn shelf_with_width(
         indices: &[usize],
         width: f32,
@@ -162,12 +235,10 @@ impl LibraryLayout {
         let available = shelf_available(width);
         let columns = match chosen_cover_width(cover_width) {
             Some(desired) => cover_columns(available, desired),
-            None => ((available + SHELF_GAP) / (DEFAULT_COVER_WIDTH + SHELF_GAP))
-                .floor()
-                .max(1.) as usize,
+            None => automatic_columns(available),
         };
         let unit = (available - (columns - 1) as f32 * SHELF_GAP) / columns as f32;
-        let card_height = unit * 1.5 + SHELF_CAPTION_HEIGHT;
+        let card_height = unit * SHELF_COVER_RATIO + SHELF_CAPTION_HEIGHT;
         let spans: Vec<u32> = indices
             .iter()
             .map(|&index| if landscape(index) { columns.min(2) as u32 } else { 1 })
@@ -201,8 +272,37 @@ impl LibraryLayout {
     }
 
     pub fn timeline(indices: &[usize], width: f32) -> Self {
-        let cover_width = if width > 1000. { 145. } else { 125. };
-        Self::grid(indices, width, 1, 24., 12., cover_width * 1.5 + 26.)
+        let height = timeline_card_height(width);
+        // One column, capped and centred: a row stretched across a wide window
+        // strands its text in empty space, and a capped column pinned left
+        // strands the same space on one side only.
+        let card_width = (width - TIMELINE_PADDING * 2.)
+            .min(TIMELINE_CARD_MAX_WIDTH)
+            .max(1.);
+        let x = ((width - card_width) / 2.).max(TIMELINE_PADDING);
+        let rows = indices.len();
+        Self {
+            cards: indices
+                .iter()
+                .enumerate()
+                .map(|(position, &index)| {
+                    (
+                        index,
+                        CardRect {
+                            x,
+                            y: TIMELINE_PADDING
+                                + position as f32 * (height + TIMELINE_ROW_GAP),
+                            width: card_width,
+                            height,
+                        },
+                    )
+                })
+                .collect(),
+            height: TIMELINE_PADDING * 2.
+                + rows as f32 * (height + TIMELINE_ROW_GAP)
+                - if rows > 0 { TIMELINE_ROW_GAP } else { 0. },
+            cover_width: card_width,
+        }
     }
 
     /// The staggered two-column timeline: cards alternate left/right of a
@@ -814,8 +914,8 @@ mod tests {
 
     #[test]
     fn mixed_shelf_preserves_baseline_packing_and_padding() {
-        let layout = shelf(&[0, 1, 2, 3, 4], 520., |i| i == 1 || i == 2);
-        // Three columns: portrait + landscape, landscape + portrait, portrait.
+        let layout = shelf(&[0, 1, 2, 3, 4], 700., |i| i == 1 || i == 2);
+        // Three columns: portrait + landscape, landscape, portrait + portrait.
         assert_eq!(
             layout.cards.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
             [0, 1, 2, 3, 4]
@@ -856,7 +956,10 @@ mod tests {
         assert_eq!(layout.cards.len(), 5);
         // Flush on both edges: first card at the margin, last card at the far margin.
         assert!((layout.cards[0].1.x - SHELF_MARGIN).abs() < 0.01);
-        assert!((layout.cards[0].1.height - (unit * 1.5 + SHELF_CAPTION_HEIGHT)).abs() < 0.01);
+        assert!(
+            (layout.cards[0].1.height - (unit * SHELF_COVER_RATIO + SHELF_CAPTION_HEIGHT)).abs()
+                < 0.01
+        );
         assert!(
             (layout.cards[4].1.x + layout.cards[4].1.width - (1000. - SHELF_MARGIN)).abs() < 0.01
         );
@@ -883,11 +986,46 @@ mod tests {
 
     #[test]
     fn automatic_width_still_fills_the_row() {
-        let layout = shelf(&[0, 1, 2], 520., |_| false);
-        let expected = (shelf_available(520.) - 2. * SHELF_GAP) / 3.;
-        assert!((layout.cover_width - expected).abs() < 0.01);
+        let width = 520.;
+        let indices: Vec<usize> = (0..8).collect();
+        let layout = shelf(&indices, width, |_| false);
+        let available = shelf_available(width);
+        let columns = automatic_columns(available);
+        let unit = (available + SHELF_GAP) / columns as f32 - SHELF_GAP;
+        assert!((layout.cover_width - unit).abs() < 0.01);
         assert!((layout.cards[0].1.x - SHELF_MARGIN).abs() < 0.01);
-        assert!((layout.cards[2].1.x + layout.cards[2].1.width - (520. - SHELF_MARGIN)).abs() < 0.01);
+        let last_in_first_row = layout.cards[columns - 1].1;
+        assert!(
+            (last_in_first_row.x + last_in_first_row.width - (width - SHELF_MARGIN)).abs() < 0.01
+        );
+    }
+
+    /// The uniform shelf never reorders: cards flow strictly by position,
+    /// row-major, so the grid's reading order always matches the sort order.
+    #[test]
+    fn uniform_shelf_keeps_strict_reading_order() {
+        let indices: Vec<usize> = (0..40).collect();
+        let width = 900.;
+        let layout =
+            LibraryLayout::shelf_with_width(&indices, width, AUTOMATIC_COVER_WIDTH, |_| false);
+        assert_eq!(
+            layout.cards.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            indices
+        );
+        let columns = automatic_columns(shelf_available(width));
+        let step = layout.cover_width + SHELF_GAP;
+        for (position, (_, rect)) in layout.cards.iter().enumerate() {
+            assert!(
+                (rect.x - (SHELF_MARGIN + (position % columns) as f32 * step)).abs() < 0.01
+            );
+            assert!(
+                (rect.y
+                    - (SHELF_MARGIN
+                        + (position / columns) as f32 * (rect.height + SHELF_ROW_GAP)))
+                .abs()
+                    < 0.01
+            );
+        }
     }
 
     #[test]

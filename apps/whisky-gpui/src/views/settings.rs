@@ -539,6 +539,18 @@ impl WhiskyApp {
                     cx,
                 ),
                 self.choice_pairs(
+                    "base-tone-light",
+                    s.base_tone_light_label,
+                    &crate::theme::BaseTone::options(false),
+                    cx,
+                ),
+                self.choice_pairs(
+                    "base-tone-dark",
+                    s.base_tone_dark_label,
+                    &crate::theme::BaseTone::options(true),
+                    cx,
+                ),
+                self.choice_pairs(
                     "language",
                     s.language_label,
                     &crate::i18n::LanguageMode::options(),

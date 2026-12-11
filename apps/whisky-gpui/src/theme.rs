@@ -15,8 +15,6 @@ use serde::{Deserialize, Serialize};
 
 // MARK: - Core brand & M3 tonal baseline constants
 
-/// Deep cosmic slate-violet base surface (M3 dark `surface`).
-pub(crate) const BG: u32 = 0x16151a;
 /// Muted lavender-gray secondary label tone (M3 dark `onSurfaceVariant`).
 pub(crate) const MUTED: u32 = 0x9b96a6;
 /// Crisp off-white primary text (M3 dark `onSurface`).
@@ -28,12 +26,17 @@ pub(crate) const ACCENT_HOVER: u32 = 0xffa03d;
 pub(crate) const SUCCESS: u32 = 0x3ecf8e;
 pub(crate) const DANGER: u32 = 0xff5f57;
 
-// Material Design 3 unified shape scale (expressive contours).
-pub(crate) const RADIUS_XS: f32 = 8.;
-pub(crate) const RADIUS_SM: f32 = 12.;
-pub(crate) const RADIUS_MD: f32 = 16.;
-pub(crate) const RADIUS_LG: f32 = 24.;
-pub(crate) const RADIUS_XL: f32 = 28.;
+// Material Design 3 unified shape scale (expressive contours), tuned toward a
+// rectangular language: every step stays inside 4–12 pt so a surface reads as
+// a crisp rectangle and only its hierarchy changes.
+/// Cover card curvature: tighter than the 10 pt macOS window corner so a cover
+/// reads as a rectangle first and a rounded tile second.
+pub(crate) const RADIUS_CARD: f32 = 6.;
+pub(crate) const RADIUS_XS: f32 = 4.;
+pub(crate) const RADIUS_SM: f32 = 6.;
+pub(crate) const RADIUS_MD: f32 = 8.;
+pub(crate) const RADIUS_LG: f32 = 10.;
+pub(crate) const RADIUS_XL: f32 = 12.;
 
 // MARK: - Material Design 3 Spacing Scale
 //
@@ -155,7 +158,6 @@ pub(crate) const ICON_3XL: f32 = 32.;
 
 // Surfaces for the status pill and its dialog (M3 dark `surfaceContainer`).
 pub(crate) const HOVER: u32 = 0xffffff12;
-pub(crate) const SURFACE: u32 = 0x1f1d26;
 pub(crate) const SURFACE_BORDER: u32 = 0xffffff1c;
 pub(crate) const OVERLAY: u32 = 0x0a090e99;
 
@@ -240,7 +242,17 @@ fn bezier(x1: f32, y1: f32, x2: f32, y2: f32) -> Easing {
 }
 
 static DARK_MODE: AtomicBool = AtomicBool::new(true);
-/// `0` = uninitialized, `1` = Light, `2` = Dark.
+/// Appearance mode the app currently resolves to, before the base tone has
+/// its say: a black page in Light mode still renders with dark tokens.
+static ACTIVE_MODE_DARK: AtomicBool = AtomicBool::new(true);
+/// Base tone of the active appearance mode.
+static ACTIVE_TONE: AtomicU8 = AtomicU8::new(0);
+/// Tone chosen for Light appearance.
+static LIGHT_TONE: AtomicU8 = AtomicU8::new(0);
+/// Tone chosen for Dark appearance.
+static DARK_TONE: AtomicU8 = AtomicU8::new(0);
+/// `0` = uninitialized, `1` = Light, `2` = Dark, plus the active tone in the
+/// high bits so a tone switch re-applies the palette.
 /// `gpui_kit::init` defaults to `ThemeMode::Light`, so checking `Theme::global(cx).mode`
 /// alone would skip applying our palette when the app launches in Light mode.
 static SYNCED_THEME_STATE: AtomicU8 = AtomicU8::new(0);
@@ -322,12 +334,159 @@ impl AppearanceMode {
     }
 }
 
+/// Page background the tonal surface ramp is derived from. Light and dark
+/// appearance keep independent choices, so the two modes never fight over a
+/// single shared value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum BaseTone {
+    #[default]
+    Warm,
+    White,
+    Gray,
+    Black,
+}
+
+impl BaseTone {
+    const ALL: [BaseTone; 4] = [
+        BaseTone::Warm,
+        BaseTone::White,
+        BaseTone::Gray,
+        BaseTone::Black,
+    ];
+
+    fn to_index(self) -> u8 {
+        self as u8
+    }
+
+    fn from_index(raw: u8) -> Self {
+        Self::ALL.get(raw as usize).copied().unwrap_or(BaseTone::Warm)
+    }
+
+    pub(crate) fn from_wire(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "white" => Self::White,
+            "gray" => Self::Gray,
+            "black" => Self::Black,
+            _ => Self::Warm,
+        }
+    }
+
+    pub(crate) fn wire(self) -> &'static str {
+        match self {
+            Self::Warm => "warm",
+            Self::White => "white",
+            Self::Gray => "gray",
+            Self::Black => "black",
+        }
+    }
+
+    pub(crate) fn label(self, dark: bool) -> &'static str {
+        let t = &crate::i18n::s().theme;
+        match (self, dark) {
+            (Self::Warm, false) => t.tone_warm,
+            (Self::Warm, true) => t.tone_warm_dark,
+            (Self::White, _) => t.tone_white,
+            (Self::Gray, false) => t.tone_gray,
+            (Self::Gray, true) => t.tone_gray_dark,
+            (Self::Black, _) => t.tone_black,
+        }
+    }
+
+    pub(crate) fn options(dark: bool) -> [(&'static str, &'static str); 4] {
+        Self::ALL.map(|tone| (tone.label(dark), tone.wire()))
+    }
+
+    /// Page background plus the anchor the ramp moves toward: a darker warm
+    /// neutral for a light page, a lighter one for a dark page. The anchor
+    /// keeps each tone's character instead of greying every preset out.
+    fn colors(self, dark: bool) -> (u32, u32) {
+        match (self, dark) {
+            (Self::Warm, false) => (0xf4f1ea, 0x2b2620),
+            (Self::Warm, true) => (0x16151a, 0xcfcbf0),
+            (Self::White, _) => (0xffffff, 0x000000),
+            (Self::Gray, false) => (0xf2f2f4, 0x000000),
+            (Self::Gray, true) => (0x1c1c1f, 0xffffff),
+            (Self::Black, _) => (0x000000, 0xffffff),
+        }
+    }
+}
+
+pub(crate) fn base_tone(dark: bool) -> BaseTone {
+    BaseTone::from_index(if dark {
+        DARK_TONE.load(Ordering::Relaxed)
+    } else {
+        LIGHT_TONE.load(Ordering::Relaxed)
+    })
+}
+
+pub(crate) fn set_base_tones(light: BaseTone, dark: BaseTone) {
+    LIGHT_TONE.store(light.to_index(), Ordering::Relaxed);
+    DARK_TONE.store(dark.to_index(), Ordering::Relaxed);
+}
+
 pub(crate) fn is_dark() -> bool {
     DARK_MODE.load(Ordering::Relaxed)
 }
 
 pub(crate) fn set_dark(dark: bool) {
     DARK_MODE.store(dark, Ordering::Relaxed);
+    ACTIVE_MODE_DARK.store(dark, Ordering::Relaxed);
+    ACTIVE_TONE.store(base_tone(dark).to_index(), Ordering::Relaxed);
+}
+
+/// Make `tone` of the `mode_dark` appearance the active palette and return the
+/// polarity the tokens must use: a black page renders dark whatever the OS
+/// appearance says.
+fn activate(mode_dark: bool, tone: BaseTone) -> bool {
+    let (base, _) = tone.colors(mode_dark);
+    let polarity = is_dark_color(base);
+    DARK_MODE.store(polarity, Ordering::Relaxed);
+    ACTIVE_MODE_DARK.store(mode_dark, Ordering::Relaxed);
+    ACTIVE_TONE.store(tone.to_index(), Ordering::Relaxed);
+    polarity
+}
+
+fn is_dark_color(color: u32) -> bool {
+    let channel = |shift: u32| ((color >> shift) & 0xff) as f32;
+    let luminance =
+        0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0);
+    luminance < 128.
+}
+
+fn active_colors() -> (u32, u32) {
+    BaseTone::from_index(ACTIVE_TONE.load(Ordering::Relaxed))
+        .colors(ACTIVE_MODE_DARK.load(Ordering::Relaxed))
+}
+
+/// Ramp amounts per tonal role, as `(light, dark)`. The dark palette climbs
+/// further per step because its anchor sits much brighter than the light
+/// palette's.
+const RAMP_LOWEST: (f32, f32) = (-0.025, -0.016);
+const RAMP_SURFACE: (f32, f32) = (0.03, 0.049);
+const RAMP_LOW: (f32, f32) = (0.03, 0.032);
+const RAMP_CONTAINER: (f32, f32) = (0.06, 0.065);
+const RAMP_HIGH: (f32, f32) = (0.095, 0.113);
+const RAMP_HIGHEST: (f32, f32) = (0.14, 0.168);
+
+/// One rung of the tonal ramp: `amount` of the way from the page background
+/// toward the tone's anchor. Negative amounts recede instead of elevate.
+fn mix(base: u32, anchor: u32, amount: f32) -> u32 {
+    let channel = |shift: u32| -> u32 {
+        let from = ((base >> shift) & 0xff) as f32;
+        let to = ((anchor >> shift) & 0xff) as f32;
+        (from + (to - from) * amount).round().clamp(0., 255.) as u32
+    };
+    channel(16) << 16 | channel(8) << 8 | channel(0)
+}
+
+fn ramp(amount: f32) -> u32 {
+    let (base, anchor) = active_colors();
+    mix(base, anchor, amount)
+}
+
+fn step(role: (f32, f32)) -> f32 {
+    if is_dark() { role.1 } else { role.0 }
 }
 
 /// Synchronize the global `gpui-kit` component theme and local M3 tonal surface
@@ -341,130 +500,110 @@ pub(crate) fn sync_theme(
         .map(Window::appearance)
         .unwrap_or_else(|| cx.window_appearance());
     let resolved = mode.resolve(system);
-    let dark = resolved.is_dark();
-    set_dark(dark);
+    let mode_dark = resolved.is_dark();
+    let tone = base_tone(mode_dark);
+    let dark = activate(mode_dark, tone);
     crate::app_icon::sync_appearance(dark);
-    let target_tag = if dark { 2 } else { 1 };
+    let kit_mode = if dark { ThemeMode::Dark } else { ThemeMode::Light };
+    let target_tag = (if dark { 2 } else { 1 }) | (tone.to_index() << 2);
     // `SYNCED_THEME_STATE` is process-wide while `Theme::global` is per-App:
     // a second `App` (tests, extra windows) whose tag already matches still
     // holds gpui-kit's default colors, so the brand tokens must be applied
     // whenever this app's theme doesn't already carry them.
     let expected_primary: gpui_kit::Hsla =
         gpui_kit::rgb(if dark { ACCENT } else { 0xe8770f }).into();
-    if Theme::global(cx).mode != resolved
+    if Theme::global(cx).mode != kit_mode
         || SYNCED_THEME_STATE.load(Ordering::Relaxed) != target_tag
         || Theme::global(cx).colors.primary != expected_primary
     {
-        Theme::change(resolved, None, cx);
+        Theme::change(kit_mode, None, cx);
         Theme::update(cx, |theme| {
             let white: gpui_kit::Hsla = gpui_kit::rgb(0xffffff).into();
+            let (primary, primary_hover, primary_active) = if dark {
+                (ACCENT, ACCENT_HOVER, 0xe0740e)
+            } else {
+                (0xe8770f, 0xf4841b, 0xd16808)
+            };
+            let primary: gpui_kit::Hsla = gpui_kit::rgb(primary).into();
+            let primary_hover: gpui_kit::Hsla = gpui_kit::rgb(primary_hover).into();
+            let primary_active: gpui_kit::Hsla = gpui_kit::rgb(primary_active).into();
+            let popover: gpui_kit::Hsla = gpui_kit::rgb(ramp(step((-0.015, 0.055)))).into();
+            let tonal_container: gpui_kit::Hsla = gpui_kit::rgb(ramp(step((0.045, 0.11)))).into();
+            let tonal_border: gpui_kit::Hsla = gpui_kit::rgb(ramp(step((0.09, 0.2)))).into();
+            let border: gpui_kit::Hsla = gpui_kit::rgb(ramp(step((0.07, 0.1)))).into();
+            theme.colors.background = gpui_kit::rgb(bg()).into();
+            theme.colors.popover = popover;
+            theme.colors.secondary = gpui_kit::rgb(ramp(step((0.03, 0.06)))).into();
+            theme.colors.secondary_hover = gpui_kit::rgb(ramp(step((0.05, 0.08)))).into();
+            theme.colors.secondary_active = gpui_kit::rgb(ramp(step((0.07, 0.1)))).into();
+            theme.colors.muted = gpui_kit::rgb(ramp(step((0.03, 0.06)))).into();
+            theme.colors.border = border;
+            theme.colors.input = border;
+            theme.colors.list = popover;
+            theme.colors.list_hover = gpui_kit::rgb(ramp(step((0.03, 0.075)))).into();
+            theme.colors.primary = primary;
+            theme.colors.primary_hover = primary_hover;
+            theme.colors.primary_active = primary_active;
+            theme.colors.primary_foreground = white;
+            theme.colors.button_primary = primary;
+            theme.colors.button_primary_hover = primary_hover;
+            theme.colors.button_primary_active = primary_active;
+            theme.colors.button_primary_foreground = white;
+            theme.colors.progress_bar = primary;
+            theme.colors.slider_bar = primary;
+            theme.colors.caret = primary;
+            theme.colors.accent = tonal_container;
+            theme.tokens.accent = tonal_container.into();
+            theme.colors.list_active = tonal_container;
+            theme.colors.list_active_border = tonal_border;
+            theme.colors.table_active = tonal_container;
+            theme.colors.table_active_border = tonal_border;
             if dark {
-                let primary: gpui_kit::Hsla = gpui_kit::rgb(ACCENT).into();
-                let primary_hover: gpui_kit::Hsla = gpui_kit::rgb(ACCENT_HOVER).into();
-                let primary_active: gpui_kit::Hsla = gpui_kit::rgb(0xe0740e).into();
-                let tonal_container: gpui_kit::Hsla = gpui_kit::rgb(0x2b2835).into();
-                let tonal_border: gpui_kit::Hsla = gpui_kit::rgb(0x3b3748).into();
-                theme.colors.primary = primary;
-                theme.colors.primary_hover = primary_hover;
-                theme.colors.primary_active = primary_active;
-                theme.colors.primary_foreground = white;
-                theme.colors.button_primary = primary;
-                theme.colors.button_primary_hover = primary_hover;
-                theme.colors.button_primary_active = primary_active;
-                theme.colors.button_primary_foreground = white;
-                theme.colors.progress_bar = primary;
-                theme.colors.slider_bar = primary;
-                theme.colors.caret = primary;
-                theme.colors.accent = tonal_container;
-                theme.tokens.accent = tonal_container.into();
-                theme.colors.list_active = tonal_container;
-                theme.colors.list_active_border = tonal_border;
                 theme.colors.ring = gpui_kit::rgba(0xa78bfa99).into();
                 theme.colors.selection = gpui_kit::rgba(0xff891b38).into();
-                theme.colors.popover = gpui_kit::rgb(0x23212d).into();
             } else {
-                // Soft Solarized-inspired warm alabaster/linen light palette
-                // (low-glare neutral warmth without a heavy yellow cast).
-                let primary: gpui_kit::Hsla = gpui_kit::rgb(0xe8770f).into();
-                let primary_hover: gpui_kit::Hsla = gpui_kit::rgb(0xf4841b).into();
-                let primary_active: gpui_kit::Hsla = gpui_kit::rgb(0xd16808).into();
-                let tonal_container: gpui_kit::Hsla = gpui_kit::rgb(0xe6e1d7).into();
-                let tonal_border: gpui_kit::Hsla = gpui_kit::rgb(0xd4cec2).into();
-                let soft_bg: gpui_kit::Hsla = gpui_kit::rgb(0xf4f1ea).into();
-                let soft_popover: gpui_kit::Hsla = gpui_kit::rgb(0xf8f6f0).into();
-                let soft_secondary: gpui_kit::Hsla = gpui_kit::rgb(0xebe6dc).into();
-                let soft_secondary_hover: gpui_kit::Hsla = gpui_kit::rgb(0xe3ddd1).into();
-                let soft_secondary_active: gpui_kit::Hsla = gpui_kit::rgb(0xdad3c6).into();
-                let soft_border: gpui_kit::Hsla = gpui_kit::rgb(0xdcd6ca).into();
-                theme.colors.background = soft_bg;
-                theme.colors.popover = soft_popover;
-                theme.colors.secondary = soft_secondary;
-                theme.colors.secondary_hover = soft_secondary_hover;
-                theme.colors.secondary_active = soft_secondary_active;
-                theme.colors.muted = soft_secondary;
-                theme.colors.border = soft_border;
-                theme.colors.input = soft_border;
-                theme.colors.list = soft_popover;
-                theme.colors.list_hover = gpui_kit::rgb(0xede8df).into();
-                theme.colors.primary = primary;
-                theme.colors.primary_hover = primary_hover;
-                theme.colors.primary_active = primary_active;
-                theme.colors.primary_foreground = white;
-                theme.colors.button_primary = primary;
-                theme.colors.button_primary_hover = primary_hover;
-                theme.colors.button_primary_active = primary_active;
-                theme.colors.button_primary_foreground = white;
-                theme.colors.progress_bar = primary;
-                theme.colors.slider_bar = primary;
-                theme.colors.caret = primary;
-                theme.colors.accent = tonal_container;
-                theme.tokens.accent = tonal_container.into();
-                theme.colors.list_active = tonal_container;
-                theme.colors.list_active_border = tonal_border;
-                theme.colors.table_active = tonal_container;
-                theme.colors.table_active_border = tonal_border;
-                theme.colors.selection = gpui_kit::rgba(0xff891b2e).into();
                 theme.colors.ring = gpui_kit::rgba(0x7c3aed70).into();
+                theme.colors.selection = gpui_kit::rgba(0xff891b2e).into();
             }
         });
         SYNCED_THEME_STATE.store(target_tag, Ordering::Relaxed);
     }
-    resolved
+    kit_mode
 }
 
 // MARK: - Material Design 3 Tonal Surface Hierarchy
 
 pub(crate) fn bg() -> u32 {
-    if is_dark() { BG } else { 0xf4f1ea }
+    active_colors().0
 }
 
 pub(crate) fn surface() -> u32 {
-    if is_dark() { SURFACE } else { 0xeeeae1 }
+    ramp(step(RAMP_SURFACE))
 }
 
 /// M3 `surfaceContainerLowest` — deepest recessed container.
 pub(crate) fn surface_container_lowest() -> u32 {
-    if is_dark() { 0x131218 } else { 0xf9f7f2 }
+    ramp(step(RAMP_LOWEST))
 }
 
 /// M3 `surfaceContainerLow` — primary section & card surface (replaces heavy borders).
 pub(crate) fn surface_container_low() -> u32 {
-    if is_dark() { 0x1c1a24 } else { 0xeeeae0 }
+    ramp(step(RAMP_LOW))
 }
 
 /// M3 `surfaceContainer` — default elevated panel surface.
 pub(crate) fn surface_container() -> u32 {
-    if is_dark() { 0x22202c } else { 0xe8e3d8 }
+    ramp(step(RAMP_CONTAINER))
 }
 
 /// M3 `surfaceContainerHigh` — interactive chips, cards on hover, dialogs.
 pub(crate) fn surface_container_high() -> u32 {
-    if is_dark() { 0x2b2837 } else { 0xe1dbd0 }
+    ramp(step(RAMP_HIGH))
 }
 
 /// M3 `surfaceContainerHighest` — prominent switches, active pills, snackbars.
 pub(crate) fn surface_container_highest() -> u32 {
-    if is_dark() { 0x353244 } else { 0xd8d1c4 }
+    ramp(step(RAMP_HIGHEST))
 }
 
 // MARK: - Material Design 3 Elevation
@@ -564,15 +703,14 @@ pub(crate) fn section_border() -> u32 {
 }
 
 pub(crate) fn toolbar_bg() -> u32 {
-    if is_dark() { 0x1b1922f5 } else { 0xf3f0e8f2 }
+    ramp(step((0.005, 0.035))) << 8 | 0xf2
 }
 
 pub(crate) fn sidebar_gradient() -> (u32, u32) {
-    if is_dark() {
-        (0x1f1d28ff, 0x181620ff)
-    } else {
-        (0xede9e0ff, 0xe6e1d6ff)
-    }
+    (
+        ramp(step((0.035, 0.049))) << 8 | 0xff,
+        ramp(step((0.07, 0.02))) << 8 | 0xff,
+    )
 }
 
 pub(crate) fn placeholder_gradient() -> (u32, u32) {
@@ -608,7 +746,7 @@ pub(crate) fn round_btn_hover() -> u32 {
 }
 
 pub(crate) fn toast_bg() -> u32 {
-    if is_dark() { 0x2e2b38 } else { 0xede9e0 }
+    ramp(step((0.035, 0.13)))
 }
 
 pub(crate) fn toast_border() -> u32 {
@@ -846,6 +984,15 @@ pub(crate) fn cat_api_border() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// The palette globals are process-wide, so the tests that flip them must
+    /// not run concurrently.
+    static PALETTE: Mutex<()> = Mutex::new(());
+
+    fn lock_palette() -> MutexGuard<'static, ()> {
+        PALETTE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     #[test]
     fn appearance_mode_wire_and_cycle_round_trip() {
@@ -888,14 +1035,14 @@ mod tests {
 
     #[test]
     fn dynamic_tokens_switch_between_dark_and_light() {
+        let _guard = lock_palette();
+        set_base_tones(BaseTone::Warm, BaseTone::Warm);
         set_dark(true);
-        assert_eq!(bg(), BG);
-        assert_eq!(surface(), SURFACE);
+        let dark_bg = bg();
         assert_eq!(text(), TEXT);
 
         set_dark(false);
-        assert_ne!(bg(), BG);
-        assert_ne!(surface(), SURFACE);
+        assert_ne!(bg(), dark_bg);
         assert_ne!(text(), TEXT);
         for rgba_token in [
             surface_border(),
@@ -929,7 +1076,51 @@ mod tests {
     }
 
     #[test]
+    fn base_tone_moves_the_page_and_keeps_the_ramp_ordered() {
+        let luminance = |color: u32| {
+            let channel = |shift: u32| ((color >> shift) & 0xff) as f32;
+            0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+        };
+        // A black page renders dark whatever the OS appearance says, and a
+        // white page renders light.
+        assert!(is_dark_color(BaseTone::Black.colors(false).0));
+        assert!(!is_dark_color(BaseTone::White.colors(true).0));
+        for tone in BaseTone::ALL {
+            for mode_dark in [false, true] {
+                let (base, anchor) = tone.colors(mode_dark);
+                let polarity = is_dark_color(base);
+                assert_eq!(polarity, luminance(base) < 128.);
+                let amount = |role: (f32, f32)| if polarity { role.1 } else { role.0 };
+                let ladder = [
+                    mix(base, anchor, amount(RAMP_LOWEST)),
+                    base,
+                    mix(base, anchor, amount(RAMP_LOW)),
+                    mix(base, anchor, amount(RAMP_CONTAINER)),
+                    mix(base, anchor, amount(RAMP_HIGH)),
+                    mix(base, anchor, amount(RAMP_HIGHEST)),
+                ];
+                for pair in ladder.windows(2) {
+                    let (lower, higher) = (luminance(pair[0]), luminance(pair[1]));
+                    assert!(
+                        if polarity { lower <= higher } else { lower >= higher },
+                        "ramp out of order for {tone:?} dark={mode_dark}: {pair:#x?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn base_tone_wire_round_trip() {
+        for tone in BaseTone::ALL {
+            assert_eq!(BaseTone::from_wire(tone.wire()), tone);
+        }
+        assert_eq!(BaseTone::from_wire("unknown"), BaseTone::Warm);
+    }
+
+    #[test]
     fn provider_category_tokens_differ_across_themes() {
+        let _guard = lock_palette();
         set_dark(true);
         let dark = [
             cat_local_fg(),

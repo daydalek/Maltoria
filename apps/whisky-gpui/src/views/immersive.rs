@@ -4,11 +4,12 @@
 
 use gpui_kit::base::transition;
 use gpui_kit::component::menu::ContextMenuExt;
+use gpui_kit::component::{Sizable, spinner::Spinner};
 use gpui_kit::{prelude::*, *};
 
 use crate::controls::*;
 use crate::immersive::{FEATURED_LIMIT, Row};
-use crate::runtime::RuntimeState;
+use crate::runtime::{RuntimeAction, RuntimeState};
 use crate::state::WhiskyApp;
 use crate::theme::*;
 use crate::theme;
@@ -76,7 +77,7 @@ impl WhiskyApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let hero_h = (width * 0.42).clamp(320., 560.);
+        let hero_h = (width * 0.5).clamp(360., 640.);
         let count = featured.len();
         let nav_opacity = transition(
             ElementId::from("immersive-nav"),
@@ -118,14 +119,28 @@ impl WhiskyApp {
             }
         }
         // Scrims are shared across slides, so a crossfade never doubles the
-        // darkening: a left-to-right gradient for the text block, and a fade
-        // to the page background so the hero blends into the rows.
+        // darkening. GPUI gradients take exactly two stops, so each falloff is
+        // stacked from two layers to approximate a smooth curve.
         hero = hero
+            .child(
+                div().absolute().size_full().bg(linear_gradient(
+                    180.,
+                    linear_color_stop(rgba(0x000000b0), 0.),
+                    linear_color_stop(rgba(0x00000000), 0.22),
+                )),
+            )
             .child(
                 div().absolute().size_full().bg(linear_gradient(
                     90.,
                     linear_color_stop(rgba(HERO_SCRIM), 0.),
-                    linear_color_stop(rgba(0x00000000), 0.6),
+                    linear_color_stop(rgba(0x00000000), 0.72),
+                )),
+            )
+            .child(
+                div().absolute().size_full().bg(linear_gradient(
+                    90.,
+                    linear_color_stop(rgba(0x00000066), 0.25),
+                    linear_color_stop(rgba(0x00000000), 0.95),
                 )),
             )
             .child(
@@ -134,10 +149,23 @@ impl WhiskyApp {
                     .bottom_0()
                     .left_0()
                     .w_full()
-                    .h(px(90.))
+                    .h(px(200.))
                     .bg(linear_gradient(
                         180.,
                         linear_color_stop(rgba(0x00000000), 0.),
+                        linear_color_stop(rgba(bg() << 8 | 0xff), 1.),
+                    )),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .w_full()
+                    .h(px(110.))
+                    .bg(linear_gradient(
+                        180.,
+                        linear_color_stop(rgba(0x00000000), 0.3),
                         linear_color_stop(rgba(bg() << 8 | 0xff), 1.),
                     )),
             );
@@ -153,13 +181,7 @@ impl WhiskyApp {
             }
         }
         if count > 1 {
-            let mut dots = row()
-                .absolute()
-                .bottom(px(24.))
-                .left_0()
-                .right_0()
-                .justify_center()
-                .gap(px(theme::SPACE_MD));
+            let mut dots = row().items_center().gap(px(theme::SPACE_MD));
             for position in 0..count {
                 let active = position == current;
                 dots = dots.child(
@@ -175,33 +197,42 @@ impl WhiskyApp {
                         })),
                 );
             }
-            hero = hero.child(dots);
-            if nav_opacity > 0.001 {
-                // Place prev/next controls at bottom-right aligned with the dots
-                // so they never overlap the hero title/metadata block on the left.
-                hero = hero.child(
-                    row()
-                        .absolute()
-                        .bottom(px(16.))
-                        .right(px(56.))
-                        .gap(px(theme::SPACE_SM))
-                        .opacity(nav_opacity)
-                        .child(self.immersive_hero_nav(
-                            "immersive-prev",
-                            "chevron-left",
-                            (current + count - 1) % count,
-                            true,
-                            cx,
-                        ))
-                        .child(self.immersive_hero_nav(
-                            "immersive-next",
-                            "chevron-right",
-                            (current + 1) % count,
-                            false,
-                            cx,
-                        )),
-                );
-            }
+            // The chevrons flank the dots rather than the corner, so they never
+            // sit on a portrait poster. An idle slot keeps the dots from
+            // shifting when the hero is hovered.
+            let mut slot = |left: bool| {
+                if nav_opacity > 0.001 {
+                    let slide = if left {
+                        (current + count - 1) % count
+                    } else {
+                        (current + 1) % count
+                    };
+                    self.immersive_hero_nav(
+                        if left { "immersive-prev" } else { "immersive-next" },
+                        if left { "chevron-left" } else { "chevron-right" },
+                        slide,
+                        left,
+                        cx,
+                    )
+                    .opacity(nav_opacity)
+                    .into_any_element()
+                } else {
+                    div().size(px(30.)).into_any_element()
+                }
+            };
+            hero = hero.child(
+                row()
+                    .absolute()
+                    .bottom(px(16.))
+                    .left_0()
+                    .right_0()
+                    .justify_center()
+                    .items_center()
+                    .gap(px(theme::SPACE_LG))
+                    .child(slot(true))
+                    .child(dots)
+                    .child(slot(false)),
+            );
         }
         hero.into_any_element()
     }
@@ -246,34 +277,32 @@ impl WhiskyApp {
         let Some(game) = self.game(index) else {
             return div().into_any_element();
         };
-        let (ph_start, ph_end) = placeholder_gradient();
         div()
             .absolute()
             .size_full()
             .opacity(alpha)
             .child(match self.artwork(index) {
-                Some(path) => self.cover_image(path, cx)
+                Some(path) => self
+                    .cover_image(path, cx)
                     .absolute()
                     .size_full()
                     .object_fit(ObjectFit::Cover)
-                    .opacity(if game.landscape { 1. } else { 0.35 })
+                    .with_fallback(crate::views::cover_placeholder(theme::ICON_3XL))
                     .into_any_element(),
-                None => div()
-                    .absolute()
-                    .size_full()
-                    .bg(gradient(ph_start, ph_end))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon("package", theme::ICON_3XL).text_color(rgb(muted_color())))
-                    .into_any_element(),
+                None => crate::views::cover_placeholder(theme::ICON_3XL).into_any_element(),
+            })
+            // Portrait art is dimmed by a scrim above it rather than by fading
+            // the image itself, so the placeholder underneath stays hidden once
+            // the cover decodes.
+            .when(!game.landscape, |d| {
+                d.child(div().absolute().size_full().bg(rgba(0x000000a6)))
             })
             .into_any_element()
     }
 
-    /// Lower-left content of one slide: title, meta line, description and the
-    /// Play/详情 pair. Portrait games also get a crisp poster pinned to the
-    /// right edge of the hero.
+    /// Lower-left content of one slide: eyebrow, title, meta line, description
+    /// and the action row, bottom-anchored like the TV app. Portrait games also
+    /// get a crisp poster centred vertically against the right edge of the hero.
     fn immersive_hero_content(
         &self,
         index: usize,
@@ -287,12 +316,12 @@ impl WhiskyApp {
         };
         let mut block = col()
             .absolute()
-            .left(px(48.))
-            .top(px(36.))
-            .bottom(px(56.))
-            .w(px((540_f32).min(width * 0.48)))
-            .justify_center()
-            .gap(px(theme::SPACE_MD))
+            .left(px(theme::SPACE_7XL))
+            .top(px(theme::SPACE_5XL))
+            .bottom(px(theme::SPACE_6XL + theme::SPACE_4XL))
+            .w(px(620_f32.min(width * 0.5)))
+            .justify_end()
+            .gap(px(theme::SPACE_LG))
             .opacity(alpha);
         if let Some(state) = self.runtime_state(index) {
             if state == RuntimeState::Running {
@@ -302,21 +331,33 @@ impl WhiskyApp {
                     block.child(phase_badge(self.runtime_badge_label(index, state.phase_label())));
             }
         }
+        let studio = game.studio();
+        if !studio.is_empty() {
+            block = block.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .typ(theme::TypeRole::LabelLarge)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgba(HERO_MUTED))
+                    .truncate()
+                    .child(studio.to_owned()),
+            );
+        }
         block = block.child(
             div()
+                .w_full()
+                .min_w_0()
                 .flex_shrink_0()
-                .text_size(px(if width < 1000. { 30. } else { 40. }))
-                .line_height(relative(1.15))
+                .text_size(px(if width < 1000. { 34. } else { 48. }))
+                .line_height(relative(1.1))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(HERO_TEXT))
                 .line_clamp(2)
                 .child(game.title.clone()),
         );
         let mut meta: Vec<String> = Vec::new();
-        let studio = game.studio();
-        if !studio.is_empty() {
-            meta.push(studio.to_owned());
-        }
         if let Some(year) = game.year() {
             meta.push(year.to_owned());
         }
@@ -332,6 +373,8 @@ impl WhiskyApp {
         if !meta.is_empty() {
             block = block.child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex_shrink_0()
                     .typ(theme::TypeRole::BodyLarge)
                     .text_color(rgba(HERO_MUTED))
@@ -342,7 +385,8 @@ impl WhiskyApp {
         if let Some(description) = &game.description {
             block = block.child(
                 div()
-                    .flex_shrink_0()
+                    .w_full()
+                    .min_w_0()
                     .typ(theme::TypeRole::BodyLarge)
                     .text_color(rgba(HERO_MUTED))
                     .line_height(relative(1.5))
@@ -359,9 +403,9 @@ impl WhiskyApp {
         block = block.child(
             row()
                 .flex_shrink_0()
-                .gap(px(theme::SPACE_LG))
-                .pt(px(theme::SPACE_XS))
-                .child(self.play_button(
+                .gap(px(theme::SPACE_XL))
+                .pt(px(theme::SPACE_SM))
+                .child(self.immersive_hero_play(
                     ("immersive-play", index),
                     index,
                     strings.library.resume_play,
@@ -388,19 +432,23 @@ impl WhiskyApp {
         if !game.landscape
             && let Some(path) = self.artwork(index)
         {
-            let poster_h = (hero_h - 88.).max(180.);
+            // The same gap above, below and to the right keeps the poster
+            // optically centred in the hero instead of sinking to its bottom
+            // edge.
+            let inset = theme::SPACE_7XL;
+            let poster_h = (hero_h - inset * 2.).max(200.);
             layer = layer.child(
                 div()
                     .absolute()
-                    .right(px(56.))
-                    .top(px(32.))
+                    .right(px(inset))
+                    .top(px((hero_h - poster_h) / 2.))
                     .w(px(poster_h * 2. / 3.))
                     .h(px(poster_h))
                     .rounded(px(RADIUS_LG))
                     .overflow_hidden()
                     .border_1()
-                    .border_color(rgba(0xffffff28))
-                    .shadow_xl()
+                    .border_color(rgba(0xffffff38))
+                    .shadow_2xl()
                     .opacity(alpha)
                     .child(
                         self.cover_image(path, cx)
@@ -410,6 +458,82 @@ impl WhiskyApp {
             );
         }
         layer.into_any_element()
+    }
+
+    /// The hero's primary action. Only "start" earns the solid accent pill;
+    /// cancel, stop and pending states fall back to glass so the accent pill
+    /// always means the same thing.
+    fn immersive_hero_play(
+        &self,
+        id: impl Into<ElementId>,
+        index: usize,
+        demo_label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> FocusableControl {
+        let id = id.into();
+        // The demo has no runtime; it keeps its own label and its notice.
+        let (label, enabled, busy, action) = if self.demo {
+            (demo_label, true, false, None)
+        } else {
+            let action = self.primary_action(index);
+            (action.label, action.enabled, action.busy, action.action)
+        };
+        let leading = match action {
+            Some(RuntimeAction::Cancel) => icon("x", theme::ICON_LG),
+            Some(RuntimeAction::Stop) => icon("square", theme::ICON_LG),
+            _ => icon("play", theme::ICON_LG),
+        };
+        let mut button = row()
+            .id(id.clone())
+            .flex_shrink_0()
+            .justify_center()
+            .gap(px(theme::SPACE_MD))
+            .px(px(theme::SPACE_4XL))
+            .h(px(44.))
+            .rounded_full()
+            .typ(theme::TypeRole::TitleMedium)
+            .font_weight(FontWeight::BOLD);
+        if busy {
+            button = button
+                .bg(rgba(HERO_CHIP))
+                .text_color(rgba(HERO_MUTED))
+                .child(Spinner::new().with_size(px(14.)))
+                .child(label);
+        } else if enabled && matches!(action, None | Some(RuntimeAction::Launch)) {
+            button = button
+                .bg(rgb(ACCENT))
+                .text_color(rgb(0xffffff))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(ACCENT_HOVER)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.demo {
+                        this.show_notice(crate::state::demo_notice(), cx);
+                    } else {
+                        this.perform_runtime_action(index, action, cx);
+                    }
+                }))
+                .child(leading.into_any_element())
+                .child(label);
+        } else if enabled {
+            button = button
+                .bg(rgba(HERO_CHIP))
+                .text_color(rgb(HERO_TEXT))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(HERO_CHIP_HOVER)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.perform_runtime_action(index, action, cx);
+                }))
+                .child(leading.into_any_element())
+                .child(label);
+        } else {
+            button = button
+                .bg(rgba(HERO_CHIP))
+                .text_color(rgba(HERO_MUTED))
+                .opacity(0.65)
+                .child(leading.into_any_element())
+                .child(label);
+        }
+        button.key_focus(id).tab_stop(enabled && !busy)
     }
 
     /// The section stack under the hero: headers plus horizontally scrolling
@@ -610,10 +734,9 @@ impl WhiskyApp {
             cx,
         );
         // Frame stays fixed; only the artwork grows.
-        let iw = card_w * (1. + amount * 0.04);
-        let ih = card_h * (1. + amount * 0.04);
+        let iw = card_w * (1. + amount * 0.06);
+        let ih = card_h * (1. + amount * 0.06);
         let artwork = self.artwork(index);
-        let (ph_start, ph_end) = placeholder_gradient();
         let card_id = ElementId::from(format!("immersive-card-{row_key}-{index}"));
         let card = track_key_focus(
             div()
@@ -634,6 +757,7 @@ impl WhiskyApp {
                 } else {
                     surface_border()
                 }))
+                .when(hovering, |d| d.shadow_lg())
                 .cursor_pointer()
                 .on_hover(cx.listener(move |this, active, _, cx| {
                     if *active {
@@ -659,16 +783,9 @@ impl WhiskyApp {
                     .w(px(iw))
                     .h(px(ih))
                     .object_fit(ObjectFit::Cover)
+                    .with_fallback(crate::views::cover_placeholder(theme::ICON_2XL))
                     .into_any_element(),
-                None => div()
-                    .absolute()
-                    .size_full()
-                    .bg(gradient(ph_start, ph_end))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon("package", theme::ICON_2XL).text_color(rgb(muted_color())))
-                    .into_any_element(),
+                None => crate::views::cover_placeholder(theme::ICON_2XL).into_any_element(),
             })
             // Running and pending states stay visible; the idle affordance
             // waits for hover, matching the shelf covers.
@@ -742,18 +859,20 @@ fn hero_chip_button(
         .id(id.clone())
         .flex_shrink_0()
         .justify_center()
-        .gap(px(theme::SPACE_SM))
-        .px(px(theme::SPACE_2XL))
-        .h(px(30.))
+        .gap(px(theme::SPACE_MD))
+        .px(px(theme::SPACE_3XL))
+        .h(px(44.))
         .rounded_full()
         .bg(rgba(HERO_CHIP))
-        .typ(theme::TypeRole::BodyMedium)
+        .border_1()
+        .border_color(rgba(0xffffff33))
+        .typ(theme::TypeRole::TitleMedium)
         .font_weight(FontWeight::BOLD)
         .text_color(rgb(0xffffff))
         .cursor_pointer()
         .hover(|s| s.bg(rgba(HERO_CHIP_HOVER)))
         .on_click(on_click)
-        .child(icon(icon_name, theme::ICON_SM))
+        .child(icon(icon_name, theme::ICON_LG))
         .child(label)
         .key_focus(id)
 }

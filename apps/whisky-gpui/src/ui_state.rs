@@ -7,7 +7,7 @@ use gpui_kit::{App, Bounds, Pixels, WindowBounds, point, px, size};
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::LanguageMode;
-use crate::theme::AppearanceMode;
+use crate::theme::{AppearanceMode, BaseTone};
 
 const MIN_WIDTH: f32 = 800.;
 const MIN_HEIGHT: f32 = 580.;
@@ -134,6 +134,10 @@ pub(crate) fn save_window(window_bounds: WindowBounds) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 struct StoredAppearance {
     mode: AppearanceMode,
+    #[serde(default)]
+    light_tone: BaseTone,
+    #[serde(default)]
+    dark_tone: BaseTone,
 }
 
 fn appearance_path() -> Option<PathBuf> {
@@ -162,15 +166,45 @@ pub(crate) fn load_appearance() -> AppearanceMode {
         .unwrap_or(AppearanceMode::System)
 }
 
-pub(crate) fn save_appearance(mode: AppearanceMode) {
+/// Saved base tone of each appearance mode; a file written before tones
+/// existed keeps the warm default.
+pub(crate) fn load_base_tones() -> (BaseTone, BaseTone) {
+    let default = (BaseTone::default(), BaseTone::default());
+    let Some(path) = appearance_path() else {
+        return default;
+    };
+    let Ok(data) = std::fs::read(path) else {
+        return default;
+    };
+    serde_json::from_slice::<StoredAppearance>(&data)
+        .map(|stored| (stored.light_tone, stored.dark_tone))
+        .unwrap_or(default)
+}
+
+fn write_appearance(stored: StoredAppearance) {
     let Some(path) = appearance_path() else { return };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let stored = StoredAppearance { mode };
     if let Ok(data) = serde_json::to_vec(&stored) {
         let _ = std::fs::write(path, data);
     }
+}
+
+pub(crate) fn save_appearance(mode: AppearanceMode) {
+    write_appearance(StoredAppearance {
+        mode,
+        light_tone: crate::theme::base_tone(false),
+        dark_tone: crate::theme::base_tone(true),
+    });
+}
+
+pub(crate) fn save_base_tones(light: BaseTone, dark: BaseTone) {
+    write_appearance(StoredAppearance {
+        mode: load_appearance(),
+        light_tone: light,
+        dark_tone: dark,
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -363,10 +397,25 @@ mod tests {
             AppearanceMode::Light,
             AppearanceMode::Dark,
         ] {
-            let data = serde_json::to_vec(&StoredAppearance { mode }).unwrap();
+            let stored = StoredAppearance {
+                mode,
+                light_tone: BaseTone::White,
+                dark_tone: BaseTone::Black,
+            };
+            let data = serde_json::to_vec(&stored).unwrap();
             let decoded: StoredAppearance = serde_json::from_slice(&data).unwrap();
             assert_eq!(decoded.mode, mode);
+            assert_eq!(decoded.light_tone, BaseTone::White);
+            assert_eq!(decoded.dark_tone, BaseTone::Black);
         }
+    }
+
+    #[test]
+    fn appearance_written_before_tones_decodes_to_the_warm_default() {
+        let decoded: StoredAppearance =
+            serde_json::from_slice(br#"{"mode":"dark"}"#).unwrap();
+        assert_eq!(decoded.light_tone, BaseTone::Warm);
+        assert_eq!(decoded.dark_tone, BaseTone::Warm);
     }
 
     #[test]

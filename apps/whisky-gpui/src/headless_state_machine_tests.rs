@@ -2919,7 +2919,7 @@ fn studio_filter_and_clustering_compose_with_tags(cx: &mut gpui_kit::TestAppCont
         .unwrap();
 
     // Render all affected presentations with studio clustering enabled.
-    for mode in [0usize, 1, 2, 3, 4, crate::preferences::STAGGERED_MODE] {
+    for mode in [0usize, 1, 2, 3, crate::preferences::STAGGERED_MODE] {
         app_handle
             .update(cx, |root, _, cx| {
                 let view = root

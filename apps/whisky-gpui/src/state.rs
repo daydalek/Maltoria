@@ -674,6 +674,8 @@ impl PreviewState {
             .into(),
             choices: [
                 ("appearance", crate::ui_state::load_appearance().wire().into()),
+                ("base-tone-light", crate::theme::base_tone(false).wire().into()),
+                ("base-tone-dark", crate::theme::base_tone(true).wire().into()),
                 ("language", crate::ui_state::load_language().wire().into()),
                 ("create-windows", "Windows 11".into()),
                 ("terminal", preferences::DEFAULT_PREFERRED_TERMINAL.into()),
@@ -887,11 +889,13 @@ pub(crate) struct WhiskyApp {
     pub(crate) preview: PreviewState,
     pub(crate) search: Entity<InputState>,
     pub(crate) mode: usize,
-    pub(crate) gallery_selection: Option<(String, String)>,
+    /// The card whose detail pane the timeline shows, keyed by `(container, id)`
+    /// so it survives re-sorts; cleared when the entry leaves the view.
+    pub(crate) timeline_selection: Option<(String, String)>,
     /// The focused card of the staggered timeline, keyed by `(container, id)`
     /// so it survives re-sorts; cleared when the entry leaves the view.
     pub(crate) staggered_selection: Option<(String, String)>,
-    pub(crate) gallery_detail_scroll: ScrollHandle,
+    pub(crate) timeline_detail_scroll: ScrollHandle,
     /// The bundled demo snapshot, enabled with `WHISKY_GPUI_DEMO_DATA=1`.
     pub(crate) demo: bool,
     pub(crate) bottles: Vec<BottleVm>,
@@ -1139,8 +1143,8 @@ pub(crate) struct WhiskyApp {
     pub(crate) motion: bool,
     pub(crate) lively: bool,
     pub(crate) reversed: bool,
-    pub(crate) library_scroll: [ScrollHandle; 6],
-    pub(crate) rendered_scroll_y: [std::cell::Cell<f32>; 6],
+    pub(crate) library_scroll: [ScrollHandle; 5],
+    pub(crate) rendered_scroll_y: [std::cell::Cell<f32>; 5],
     /// Active backdrop channels (hovered + currently fading out), avoiding O(N) per-frame transitions.
     pub(crate) ambient_active: RefCell<Vec<usize>>,
     pub(crate) detail_scroll: ScrollHandle,
@@ -1345,9 +1349,9 @@ impl WhiskyApp {
             preview,
             search,
             mode: 0,
-            gallery_selection: None,
+            timeline_selection: None,
             staggered_selection: None,
-            gallery_detail_scroll: ScrollHandle::new(),
+            timeline_detail_scroll: ScrollHandle::new(),
             demo,
             bottles: if demo { demo_bottles() } else { Vec::new() },
             entries: Vec::new(),
@@ -6244,6 +6248,25 @@ impl WhiskyApp {
         self.show_notice(crate::i18n::s().theme.appearance_toggled(next.label()), cx);
     }
 
+    /// Base tone of one appearance mode; the other mode keeps its own choice.
+    pub(crate) fn set_base_tone(
+        &mut self,
+        dark: bool,
+        tone: crate::theme::BaseTone,
+        cx: &mut Context<Self>,
+    ) {
+        let light = if dark { crate::theme::base_tone(false) } else { tone };
+        let dark_tone = if dark { tone } else { crate::theme::base_tone(true) };
+        crate::theme::set_base_tones(light, dark_tone);
+        crate::ui_state::save_base_tones(light, dark_tone);
+        self.preview.choices.insert(
+            if dark { "base-tone-dark" } else { "base-tone-light" },
+            tone.wire().into(),
+        );
+        crate::theme::sync_theme(self.appearance, None, cx);
+        cx.notify();
+    }
+
     fn localize_native_capture_popup(&mut self) {
         if !self.demo && self.service_available("translation.capture.hud/localize") {
             let _ = self.bridge.translation_request(
@@ -6485,6 +6508,14 @@ impl WhiskyApp {
         match key {
             "appearance" => {
                 self.set_appearance(crate::theme::AppearanceMode::from_wire(value), cx);
+                return;
+            }
+            "base-tone-light" => {
+                self.set_base_tone(false, crate::theme::BaseTone::from_wire(value), cx);
+                return;
+            }
+            "base-tone-dark" => {
+                self.set_base_tone(true, crate::theme::BaseTone::from_wire(value), cx);
                 return;
             }
             "language" => {
@@ -6837,13 +6868,37 @@ impl WhiskyApp {
         cx.notify();
     }
 
-    pub(crate) fn select_gallery_game(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(game) = self.game(index) {
-            self.gallery_selection = Some((game.container.clone(), game.id.clone()));
-            self.gallery_detail_scroll.set_offset(point(px(0.), px(0.)));
-            self.hovered = None;
+    /// Clicking a timeline card opens its detail pane; clicking the open card
+    /// again closes it.
+    pub(crate) fn select_timeline_game(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(game) = self.game(index) else {
+            return;
+        };
+        let identity = (game.container.clone(), game.id.clone());
+        if self.timeline_selection.as_ref() == Some(&identity) {
+            self.clear_timeline_selection(cx);
+            return;
+        }
+        self.timeline_selection = Some(identity);
+        self.timeline_detail_scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    pub(crate) fn clear_timeline_selection(&mut self, cx: &mut Context<Self>) {
+        if self.timeline_selection.take().is_some() {
             cx.notify();
         }
+    }
+
+    /// Resolves the stored timeline selection to a card of the current view;
+    /// `None` renders as "no pane", keeping the identity for a re-entry.
+    pub(crate) fn timeline_selected_index(&self, indices: &[usize]) -> Option<usize> {
+        let (container, id) = self.timeline_selection.as_ref()?;
+        indices.iter().copied().find(|&index| {
+            self.game(index).is_some_and(|game| {
+                game.container.as_str() == container.as_str() && game.id.as_str() == id.as_str()
+            })
+        })
     }
 
     /// The staggered timeline keeps exactly one focused card, remembered by
