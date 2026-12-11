@@ -210,7 +210,9 @@ def main():
             secondary = None
             report['steps'].append('real-gio-stable-shortcut-starts-a-second-native-wayland-window')
             session.focus(window)
-            session.click(80, 252)
+            # Sidebar "Portable Fixt..." (the renamed fixture bottle): ~(64, 219) in the
+            # 1024x720 snapshot -> ~(80, 274) logical. (252 selected "Other Prefix".)
+            session.click(80, 274)
             time.sleep(0.6)
             session.snapshot('wayland-before-terminal')
             # "Terminal" in the bottle footer: ~(726, 697) in the 1024x720 snapshot
