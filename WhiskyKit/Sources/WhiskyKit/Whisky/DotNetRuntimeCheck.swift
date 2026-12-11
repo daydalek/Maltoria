@@ -82,18 +82,20 @@ public enum DotNetRuntimeCheck {
     /// Returns `true` when the bottle at `bottleURL` has either Wine Mono or a
     /// native Microsoft .NET Framework runtime installed.
     public static func hasManagedRuntime(in bottleURL: URL) -> Bool {
-        let fm = FileManager.default
+        let fileManager = FileManager.default
         let windowsDir = bottleURL.appending(path: "drive_c/windows")
 
         // 1. Wine Mono installed in the prefix: drive_c/windows/mono/mono-*/bin/
         let monoDir = windowsDir.appending(path: "mono")
-        if let monoEntries = try? fm.contentsOfDirectory(
+        if let monoEntries = try? fileManager.contentsOfDirectory(
             at: monoDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
         ) {
             for entry in monoEntries where entry.lastPathComponent.lowercased().hasPrefix("mono-") {
                 let binDir = entry.appending(path: "bin")
                 var isDir: ObjCBool = false
-                if fm.fileExists(atPath: binDir.path(percentEncoded: false), isDirectory: &isDir), isDir.boolValue {
+                if fileManager.fileExists(
+                    atPath: binDir.path(percentEncoded: false), isDirectory: &isDir
+                ), isDir.boolValue {
                     return true
                 }
             }
@@ -108,7 +110,7 @@ public enum DotNetRuntimeCheck {
         ]
         for marker in dotNetMarkers {
             let path = windowsDir.appending(path: marker).path(percentEncoded: false)
-            if fm.fileExists(atPath: path) {
+            if fileManager.fileExists(atPath: path) {
                 return true
             }
         }

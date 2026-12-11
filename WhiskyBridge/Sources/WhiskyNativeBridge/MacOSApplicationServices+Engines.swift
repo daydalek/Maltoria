@@ -234,122 +234,15 @@ extension MacOSApplicationServices {
         engine: WineEngine?,
         overrides: [String: String]
     ) -> [String: JSONValue] {
-        func enabled(_ feature: WineEngineFeature) -> Bool {
-            engine?.isFeatureEnabled(feature, overrides: overrides) ?? false
+        var policy = FieldPolicyEvaluator(engine: engine, overrides: overrides).basePolicy()
+        applyManagedOnlyPolicy(engine: engine, to: &policy)
+        if !HostArchitecture.isAppleSilicon {
+            applyAppleSiliconOnlyPolicy(to: &policy)
         }
-        func status(of feature: WineEngineFeature) -> WineEngineFeatureStatus? {
-            engine?.status(of: feature)
-        }
-        func choiceState(_ features: WineEngineFeature..., reason: String? = nil) -> JSONValue {
-            // Only UNMET requirements block: an approved gdiUpscaling must
-            // not stay the blocker of a neural choice forever — the next
-            // confirmable prerequisite (gdiCoreML) takes its place. The
-            // requirement list walks each feature's parent chain first, so
-            // approving dxvkAsync surfaces its missing dxvk parent.
-            var unmet: [WineEngineFeature] = []
-            for feature in features {
-                for requirement in WineEngine.featureRequirements(of: feature)
-                    where !enabled(requirement) && !unmet.contains(requirement) {
-                    unmet.append(requirement)
-                }
-            }
-            if unmet.isEmpty {
-                return .object([
-                    "disabled": .bool(false),
-                    "reason": .null,
-                    "state": .string("supported"),
-                    "canOverride": .bool(false),
-                    "feature": .null
-                ])
-            }
-            // A hard-missing prerequisite anywhere in the chain makes the
-            // choice unavailable outright — nothing left to confirm.
-            if let blocker = unmet.first(where: {
-                status(of: $0)?.state == .unavailable
-            }) {
-                let blockerStatus = status(of: blocker)
-                return .object([
-                    "disabled": .bool(true),
-                    "reason": .string(
-                        reason ?? blockerStatus?.reason
-                            ?? "The selected engine does not support this option"
-                    ),
-                    "state": .string("unavailable"),
-                    "canOverride": .bool(false),
-                    "feature": .string(blocker.rawValue)
-                ])
-            }
-            // Every unmet prerequisite is unverified: the first one is the
-            // feature the next confirmation approves.
-            let blocker = unmet[0]
-            let blockerStatus = status(of: blocker)
-            return .object([
-                "disabled": .bool(true),
-                "reason": .string(
-                    reason ?? blockerStatus?.reason
-                        ?? "The selected engine does not support this option"
-                ),
-                "state": .string("unverified"),
-                "canOverride": .bool(blockerStatus?.canOverride ?? false),
-                "feature": .string(blocker.rawValue)
-            ])
-        }
-        func field(_ feature: WineEngineFeature) -> JSONValue {
-            choiceState(feature)
-        }
-        var policy: [String: JSONValue] = [
-            "graphicsBackend": .object([
-                "choices": .object([
-                    "d3dMetal": choiceState(.d3dMetal),
-                    "dxmt": choiceState(.dxmt),
-                    "dxvk": choiceState(.dxvk)
-                ])
-            ]),
-            "enhancedSync": .object([
-                "choices": .object([
-                    "esync": choiceState(.esync),
-                    "msync": choiceState(.msync)
-                ])
-            ]),
-            "dxvkAsync": field(.dxvkAsync),
-            "dxvkHud": field(.dxvk),
-            "avxEnabled": field(.avx),
-            "gdiUpscaler": .object([
-                "choices": .object([
-                    // Shader/MetalFX algorithms need the upscaler only; the
-                    // neural models additionally need the CoreML payload —
-                    // `gdiCoreML` is no schema field, these choice ids are.
-                    "metalfx": choiceState(.gdiUpscaling),
-                    "anime4k": choiceState(.gdiUpscaling),
-                    "realcugan": choiceState(.gdiUpscaling, .gdiCoreML),
-                    "adaptive": choiceState(.gdiUpscaling, .gdiCoreML),
-                    "realesrgan": choiceState(.gdiUpscaling, .gdiCoreML),
-                    "adaptive-realesrgan": choiceState(.gdiUpscaling, .gdiCoreML),
-                    "adaptive-anime4k": choiceState(.gdiUpscaling, .gdiCoreML),
-                    "adaptive-anime4k-realesrgan": choiceState(.gdiUpscaling, .gdiCoreML)
-                ])
-            ]),
-            "gdiUpscalerCache": .object([
-                // Like the neural algorithms the cache models share their
-                // weights with, caching needs the upscaler AND the CoreML
-                // payload — the non-`off` choices disable; `off` stays
-                // selectable so a saved value can always be reverted.
-                "choices": .object([
-                    "memory": choiceState(.gdiUpscaling, .gdiCoreML),
-                    "persistent": choiceState(.gdiUpscaling, .gdiCoreML)
-                ])
-            ]),
-            "gdiUpscalerExcludedRegions": field(.gdiUpscaling),
-            "metalHud": field(.metal),
-            "metal4Enabled": field(.metal),
-            "metalTrace": field(.metal),
-            "metalFX": field(.metalFX),
-            "frameGeneration": field(.frameGeneration),
-            "shadowImportedHostMemory": field(.shadowImportedHostMemory),
-            "shaderCacheEnabled": field(.dxvk),
-            "dxrEnabled": field(.metal),
-            "metalValidation": field(.metal)
-        ]
+        return policy
+    }
+
+    private static func applyManagedOnlyPolicy(engine: WineEngine?, to policy: inout [String: JSONValue]) {
         // Managed-runtime compatibility fixes do not apply to external
         // engines at all; they are never confirmable there. The launcher
         // section fields are the real schema ids — env fixes and spoofing
@@ -369,26 +262,26 @@ extension MacOSApplicationServices {
                 policy[fieldID] = managedOnly
             }
         }
-        if !HostArchitecture.isAppleSilicon {
-            let appleSiliconOnly = JSONValue.object([
-                "disabled": .bool(true),
-                "reason": .string("This option requires Apple Silicon"),
-                "state": .string("unavailable"),
-                "canOverride": .bool(false),
-                "feature": .null
-            ])
-            policy["metal4Enabled"] = appleSiliconOnly
-            policy["dxrEnabled"] = appleSiliconOnly
-            if case var .object(gdi) = policy["gdiUpscaler"],
-               case var .object(choices) = gdi["choices"] {
-                for choiceID in ["metalfx", "adaptive", "adaptive-realesrgan"] {
-                    choices[choiceID] = appleSiliconOnly
-                }
-                gdi["choices"] = .object(choices)
-                policy["gdiUpscaler"] = .object(gdi)
+    }
+
+    private static func applyAppleSiliconOnlyPolicy(to policy: inout [String: JSONValue]) {
+        let appleSiliconOnly = JSONValue.object([
+            "disabled": .bool(true),
+            "reason": .string("This option requires Apple Silicon"),
+            "state": .string("unavailable"),
+            "canOverride": .bool(false),
+            "feature": .null
+        ])
+        policy["metal4Enabled"] = appleSiliconOnly
+        policy["dxrEnabled"] = appleSiliconOnly
+        if case var .object(gdi) = policy["gdiUpscaler"],
+           case var .object(choices) = gdi["choices"] {
+            for choiceID in ["metalfx", "adaptive", "adaptive-realesrgan"] {
+                choices[choiceID] = appleSiliconOnly
             }
+            gdi["choices"] = .object(choices)
+            policy["gdiUpscaler"] = .object(gdi)
         }
-        return policy
     }
 
     /// `wine.engines.select`. Holds the prefix's exclusive engine lease from
@@ -581,5 +474,134 @@ extension MacOSApplicationServices {
         case .operationBusy: "container_busy"
         default: "engine_unavailable"
         }
+    }
+}
+
+/// Builds the per-field disabled-state policy for one engine and its overrides.
+private struct FieldPolicyEvaluator {
+    let engine: WineEngine?
+    let overrides: [String: String]
+
+    func enabled(_ feature: WineEngineFeature) -> Bool {
+        engine?.isFeatureEnabled(feature, overrides: overrides) ?? false
+    }
+
+    func status(of feature: WineEngineFeature) -> WineEngineFeatureStatus? {
+        engine?.status(of: feature)
+    }
+
+    func choiceState(_ features: WineEngineFeature..., reason: String? = nil) -> JSONValue {
+        // Only UNMET requirements block: an approved gdiUpscaling must
+        // not stay the blocker of a neural choice forever — the next
+        // confirmable prerequisite (gdiCoreML) takes its place. The
+        // requirement list walks each feature's parent chain first, so
+        // approving dxvkAsync surfaces its missing dxvk parent.
+        var unmet: [WineEngineFeature] = []
+        for feature in features {
+            for requirement in WineEngine.featureRequirements(of: feature)
+                where !enabled(requirement) && !unmet.contains(requirement) {
+                unmet.append(requirement)
+            }
+        }
+        if unmet.isEmpty {
+            return .object([
+                "disabled": .bool(false),
+                "reason": .null,
+                "state": .string("supported"),
+                "canOverride": .bool(false),
+                "feature": .null
+            ])
+        }
+        // A hard-missing prerequisite anywhere in the chain makes the
+        // choice unavailable outright — nothing left to confirm.
+        if let blocker = unmet.first(where: {
+            status(of: $0)?.state == .unavailable
+        }) {
+            let blockerStatus = status(of: blocker)
+            return .object([
+                "disabled": .bool(true),
+                "reason": .string(
+                    reason ?? blockerStatus?.reason
+                        ?? "The selected engine does not support this option"
+                ),
+                "state": .string("unavailable"),
+                "canOverride": .bool(false),
+                "feature": .string(blocker.rawValue)
+            ])
+        }
+        // Every unmet prerequisite is unverified: the first one is the
+        // feature the next confirmation approves.
+        let blocker = unmet[0]
+        let blockerStatus = status(of: blocker)
+        return .object([
+            "disabled": .bool(true),
+            "reason": .string(
+                reason ?? blockerStatus?.reason
+                    ?? "The selected engine does not support this option"
+            ),
+            "state": .string("unverified"),
+            "canOverride": .bool(blockerStatus?.canOverride ?? false),
+            "feature": .string(blocker.rawValue)
+        ])
+    }
+
+    func field(_ feature: WineEngineFeature) -> JSONValue {
+        choiceState(feature)
+    }
+
+    func basePolicy() -> [String: JSONValue] {
+        [
+            "graphicsBackend": .object([
+                "choices": .object([
+                    "d3dMetal": choiceState(.d3dMetal),
+                    "dxmt": choiceState(.dxmt),
+                    "dxvk": choiceState(.dxvk)
+                ])
+            ]),
+            "enhancedSync": .object([
+                "choices": .object([
+                    "esync": choiceState(.esync),
+                    "msync": choiceState(.msync)
+                ])
+            ]),
+            "dxvkAsync": field(.dxvkAsync),
+            "dxvkHud": field(.dxvk),
+            "avxEnabled": field(.avx),
+            "gdiUpscaler": .object([
+                "choices": .object([
+                    // Shader/MetalFX algorithms need the upscaler only; the
+                    // neural models additionally need the CoreML payload —
+                    // `gdiCoreML` is no schema field, these choice ids are.
+                    "metalfx": choiceState(.gdiUpscaling),
+                    "anime4k": choiceState(.gdiUpscaling),
+                    "realcugan": choiceState(.gdiUpscaling, .gdiCoreML),
+                    "adaptive": choiceState(.gdiUpscaling, .gdiCoreML),
+                    "realesrgan": choiceState(.gdiUpscaling, .gdiCoreML),
+                    "adaptive-realesrgan": choiceState(.gdiUpscaling, .gdiCoreML),
+                    "adaptive-anime4k": choiceState(.gdiUpscaling, .gdiCoreML),
+                    "adaptive-anime4k-realesrgan": choiceState(.gdiUpscaling, .gdiCoreML)
+                ])
+            ]),
+            "gdiUpscalerCache": .object([
+                // Like the neural algorithms the cache models share their
+                // weights with, caching needs the upscaler AND the CoreML
+                // payload — the non-`off` choices disable; `off` stays
+                // selectable so a saved value can always be reverted.
+                "choices": .object([
+                    "memory": choiceState(.gdiUpscaling, .gdiCoreML),
+                    "persistent": choiceState(.gdiUpscaling, .gdiCoreML)
+                ])
+            ]),
+            "gdiUpscalerExcludedRegions": field(.gdiUpscaling),
+            "metalHud": field(.metal),
+            "metal4Enabled": field(.metal),
+            "metalTrace": field(.metal),
+            "metalFX": field(.metalFX),
+            "frameGeneration": field(.frameGeneration),
+            "shadowImportedHostMemory": field(.shadowImportedHostMemory),
+            "shaderCacheEnabled": field(.dxvk),
+            "dxrEnabled": field(.metal),
+            "metalValidation": field(.metal)
+        ]
     }
 }

@@ -497,7 +497,8 @@ extension LibraryMetadataService {
             if let cover = details.coverURL {
                 try? await candidateItem.store.cacheCover(from: cover, session: session)
             }
-            let currentVisibility = (try? LibraryVisibility.load(bottleURL: candidateItem.entry.bottleURL)) ?? visibility
+            let currentVisibility = (try? LibraryVisibility.load(bottleURL: candidateItem.entry.bottleURL)) ??
+                visibility
             let record = currentVisibility.flatMap { try? EntryRecord(candidateItem.entry, visibility: $0) }
             return MatchResult(
                 entry: candidateItem.entry,

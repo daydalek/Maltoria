@@ -29,14 +29,12 @@ public enum ShortcutCommand: Equatable, Sendable {
 public enum ShortcutRunner {
     public static func parse(arguments: [String]) -> ShortcutCommand? {
         if let index = arguments.firstIndex(of: "--shortcut-run"),
-           index + 2 < arguments.count
-        {
+           index + 2 < arguments.count {
             return .run(bottleName: arguments[index + 1], path: arguments[index + 2])
         }
         if let index = arguments.firstIndex(of: "--shortcut-launch"),
            index + 1 < arguments.count,
-           let appId = Int(arguments[index + 1])
-        {
+           let appId = Int(arguments[index + 1]) {
             return .launch(appId: appId)
         }
         return nil
@@ -62,7 +60,8 @@ public enum ShortcutRunner {
                 guard let bottle = bottles.first(where: {
                     $0.settings.name == bottleName ||
                         $0.url.standardizedFileURL.path == URL(fileURLWithPath: bottleName).standardizedFileURL.path
-                }) else {
+                })
+                else {
                     throw ShortcutRunnerError.bottleNotFound(bottleName)
                 }
                 let executableURL = resolveExecutablePath(rawPath, bottleURL: bottle.url)

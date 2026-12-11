@@ -59,10 +59,10 @@ extension LibraryMetadataService {
                     try await bangumiCredentials.remove(reference: BangumiAccessCredentials.reference)
                 }
                 bangumiAccessToken = nil
-                return .object([
+                return await .object([
                     "deleted": .bool(hasToken),
                     "hasToken": .bool(false),
-                    "storage": .string(await bangumiCredentials.availability().rawValue)
+                    "storage": .string(bangumiCredentials.availability().rawValue)
                 ])
             default:
                 throw BridgeFailure("method_unavailable", "Native method is unavailable")
@@ -77,9 +77,9 @@ extension LibraryMetadataService {
     }
 
     private func tokenStatus(_ hasToken: Bool, store: any CredentialStore) async throws -> JSONValue {
-        .object([
+        await .object([
             "hasToken": .bool(hasToken),
-            "storage": .string(await store.availability().rawValue)
+            "storage": .string(store.availability().rawValue)
         ])
     }
 }

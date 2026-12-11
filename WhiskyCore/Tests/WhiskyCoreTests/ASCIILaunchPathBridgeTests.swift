@@ -2,6 +2,19 @@
 //  ASCIILaunchPathBridgeTests.swift
 //  WhiskyCoreTests
 //
+//  This file is part of Whisky.
+//
+//  Whisky is free software: you can redistribute it and/or modify it under the terms
+//  of the GNU General Public License as published by the Free Software Foundation,
+//  either version 3 of the License, or (at your option) any later version.
+//
+//  Whisky is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+//  without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//  See the GNU General Public License for more details.
+//
+//  You should have received a copy of the GNU General Public License along with Whisky.
+//  If not, see https://www.gnu.org/licenses/.
+//
 
 import Foundation
 import Testing
@@ -16,23 +29,23 @@ struct ASCIILaunchPathBridgeTests {
     }
 
     #if canImport(CoreFoundation)
-        @Test func simplifiedChineseCharactersUnderJapaneseLocaleNeedBridge() {
-            // `圣` and `处` do not exist in CP932 (Shift-JIS).
-            #expect(ASCIILaunchPathBridge.needsBridge(
-                directoryPath: "/Users/test/game/堕落皇家圣处女",
-                locale: "ja_JP.UTF-8"
-            ))
-            // Japanese CP932-compatible characters do not need bridging.
-            #expect(!ASCIILaunchPathBridge.needsBridge(
-                directoryPath: "/Users/test/game/堕落ロイヤル聖処女",
-                locale: "ja_JP.UTF-8"
-            ))
-            // Simplified Chinese path under zh_CN (CP936) does not need bridging.
-            #expect(!ASCIILaunchPathBridge.needsBridge(
-                directoryPath: "/Users/test/game/堕落皇家圣处女",
-                locale: "zh_CN.UTF-8"
-            ))
-        }
+    @Test func simplifiedChineseCharactersUnderJapaneseLocaleNeedBridge() {
+        // `圣` and `处` do not exist in CP932 (Shift-JIS).
+        #expect(ASCIILaunchPathBridge.needsBridge(
+            directoryPath: "/Users/test/game/堕落皇家圣处女",
+            locale: "ja_JP.UTF-8"
+        ))
+        // Japanese CP932-compatible characters do not need bridging.
+        #expect(!ASCIILaunchPathBridge.needsBridge(
+            directoryPath: "/Users/test/game/堕落ロイヤル聖処女",
+            locale: "ja_JP.UTF-8"
+        ))
+        // Simplified Chinese path under zh_CN (CP936) does not need bridging.
+        #expect(!ASCIILaunchPathBridge.needsBridge(
+            directoryPath: "/Users/test/game/堕落皇家圣处女",
+            locale: "zh_CN.UTF-8"
+        ))
+    }
     #endif
 
     @Test func resolveCreatesAndReusesStableASCIISymlinkWhenEnabled() throws {

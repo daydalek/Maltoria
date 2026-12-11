@@ -90,44 +90,44 @@ public enum NativeEngineCommandBuilder {
         var quote: Character?
         var escaping = false
 
-        for ch in input {
+        for character in input {
             if escaping {
-                current.append(ch)
+                current.append(character)
                 inToken = true
                 escaping = false
                 continue
             }
             if let activeQuote = quote {
-                if activeQuote == "'", ch == "'" {
+                if activeQuote == "'", character == "'" {
                     quote = nil
                 } else if activeQuote == "\"" {
-                    if ch == "\\" {
+                    if character == "\\" {
                         escaping = true
-                    } else if ch == "\"" {
+                    } else if character == "\"" {
                         quote = nil
                     } else {
-                        current.append(ch)
+                        current.append(character)
                     }
                 } else {
-                    current.append(ch)
+                    current.append(character)
                 }
                 inToken = true
                 continue
             }
-            if ch == "\\" {
+            if character == "\\" {
                 escaping = true
                 inToken = true
-            } else if ch == "'" || ch == "\"" {
-                quote = ch
+            } else if character == "'" || character == "\"" {
+                quote = character
                 inToken = true
-            } else if ch.isWhitespace {
+            } else if character.isWhitespace {
                 if inToken {
                     tokens.append(current)
                     current.removeAll(keepingCapacity: true)
                     inToken = false
                 }
             } else {
-                current.append(ch)
+                current.append(character)
                 inToken = true
             }
         }

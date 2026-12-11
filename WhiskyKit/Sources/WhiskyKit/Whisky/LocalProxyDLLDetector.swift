@@ -55,12 +55,13 @@ public enum LocalProxyDLLDetector {
             return []
         }
 
-        let fm = FileManager.default
-        guard let entries = try? fm.contentsOfDirectory(
+        let fileManager = FileManager.default
+        guard let entries = try? fileManager.contentsOfDirectory(
             at: directory,
             includingPropertiesForKeys: [.isRegularFileKey],
             options: [.skipsHiddenFiles]
-        ) else {
+        )
+        else {
             return []
         }
 

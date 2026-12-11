@@ -49,14 +49,16 @@ public enum StartupLogFailureDetector {
         // 1. Missing Wine Mono / .NET CLR runtime
         if text.contains("Wine Mono is not installed") {
             return "Wine Mono / .NET runtime is not installed in this bottle. "
-                + "Install dotnet48 via Winetricks, or launch the main game executable directly if this is a .NET launcher."
+                + "Install dotnet48 via Winetricks, "
+                + "or launch the main game executable directly if this is a .NET launcher."
         }
 
         // 2. Missing required DLL import (e.g. err:module:import_dll Library foo.dll ... not found)
         if text.contains("import_dll") {
             for line in text.split(whereSeparator: \.isNewline) where line.contains("err:module:import_dll") {
                 if let dll = extractMissingImportDLL(from: String(line)) {
-                    return "Missing required DLL: \(dll). Check DLL overrides or install the required runtime via Winetricks."
+                    return "Missing required DLL: \(dll). "
+                        + "Check DLL overrides or install the required runtime via Winetricks."
                 }
             }
         }

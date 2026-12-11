@@ -197,26 +197,40 @@ public enum BangumiRatingMerger {
         synced: Int?,
         remote: Int?
     ) -> BangumiRatingMergeDecision {
-        let l = local.flatMap { (1 ... 10).contains($0) ? $0 : nil }
-        let s = synced.flatMap { (1 ... 10).contains($0) ? $0 : nil }
-        let r = remote.flatMap { (1 ... 10).contains($0) ? $0 : nil }
-        switch (l, r) {
+        let localValue = local.flatMap { (1 ... 10).contains($0) ? $0 : nil }
+        let syncedValue = synced.flatMap { (1 ... 10).contains($0) ? $0 : nil }
+        let remoteValue = remote.flatMap { (1 ... 10).contains($0) ? $0 : nil }
+        switch (localValue, remoteValue) {
         case (nil, nil):
             return .noChange
-        case let (l?, nil):
-            if s == nil { return .pushLocal(l) }
-            if s == l { return .pullRemote(nil) }
-            return .conflict(local: l, remote: nil)
-        case let (nil, r?):
-            if s == nil { return .pullRemote(r) }
-            if s == r { return .pushLocal(nil) }
-            return .conflict(local: nil, remote: r)
-        case let (l?, r?):
-            if l == r { return .inSync(r) }
-            if s == l { return .pullRemote(r) }
-            if s == r { return .pushLocal(l) }
-            return .conflict(local: l, remote: r)
+        case let (value?, nil):
+            return localOnly(value, synced: syncedValue)
+        case let (nil, value?):
+            return remoteOnly(value, synced: syncedValue)
+        case let (value?, other?):
+            return bothPresent(local: value, remote: other, synced: syncedValue)
         }
+    }
+
+    private static func localOnly(_ value: Int, synced: Int?) -> BangumiRatingMergeDecision {
+        if synced == nil { return .pushLocal(value) }
+        if synced == value { return .pullRemote(nil) }
+        return .conflict(local: value, remote: nil)
+    }
+
+    private static func remoteOnly(_ value: Int, synced: Int?) -> BangumiRatingMergeDecision {
+        if synced == nil { return .pullRemote(value) }
+        if synced == value { return .pushLocal(nil) }
+        return .conflict(local: nil, remote: value)
+    }
+
+    private static func bothPresent(
+        local: Int, remote: Int, synced: Int?
+    ) -> BangumiRatingMergeDecision {
+        if local == remote { return .inSync(remote) }
+        if synced == local { return .pullRemote(remote) }
+        if synced == remote { return .pushLocal(local) }
+        return .conflict(local: local, remote: remote)
     }
 }
 
@@ -244,26 +258,40 @@ public enum BangumiCommentMerger {
         synced: String?,
         remote: String?
     ) -> BangumiCommentMergeDecision {
-        let l = normalize(local)
-        let s = normalize(synced)
-        let r = normalize(remote)
-        switch (l, r) {
+        let localValue = normalize(local)
+        let syncedValue = normalize(synced)
+        let remoteValue = normalize(remote)
+        switch (localValue, remoteValue) {
         case (nil, nil):
             return .noChange
-        case let (l?, nil):
-            if s == nil { return .pushLocal(l) }
-            if s == l { return .pullRemote(nil) }
-            return .conflict(local: l, remote: nil)
-        case let (nil, r?):
-            if s == nil { return .pullRemote(r) }
-            if s == r { return .pushLocal(nil) }
-            return .conflict(local: nil, remote: r)
-        case let (l?, r?):
-            if l == r { return .inSync(r) }
-            if s == l { return .pullRemote(r) }
-            if s == r { return .pushLocal(l) }
-            return .conflict(local: l, remote: r)
+        case let (value?, nil):
+            return localOnly(value, synced: syncedValue)
+        case let (nil, value?):
+            return remoteOnly(value, synced: syncedValue)
+        case let (value?, other?):
+            return bothPresent(local: value, remote: other, synced: syncedValue)
         }
+    }
+
+    private static func localOnly(_ value: String, synced: String?) -> BangumiCommentMergeDecision {
+        if synced == nil { return .pushLocal(value) }
+        if synced == value { return .pullRemote(nil) }
+        return .conflict(local: value, remote: nil)
+    }
+
+    private static func remoteOnly(_ value: String, synced: String?) -> BangumiCommentMergeDecision {
+        if synced == nil { return .pullRemote(value) }
+        if synced == value { return .pushLocal(nil) }
+        return .conflict(local: nil, remote: value)
+    }
+
+    private static func bothPresent(
+        local: String, remote: String, synced: String?
+    ) -> BangumiCommentMergeDecision {
+        if local == remote { return .inSync(remote) }
+        if synced == local { return .pullRemote(remote) }
+        if synced == remote { return .pushLocal(local) }
+        return .conflict(local: local, remote: remote)
     }
 }
 
@@ -389,30 +417,11 @@ public struct BangumiCollectionClient: Sendable {
         var offset = 0
         for _ in 0 ..< Self.maxPages {
             try Task.checkCancellation()
-            guard var components = URLComponents(
-                url: baseURL.appendingPathComponent("v0/users/\(encodedUser)/collections"),
-                resolvingAgainstBaseURL: false
-            ) else {
-                throw BangumiSyncError.networkError("Could not build collections URL")
-            }
-            components.queryItems = [
-                URLQueryItem(name: "subject_type", value: String(Self.gameSubjectType)),
-                URLQueryItem(name: "limit", value: String(Self.pageLimit)),
-                URLQueryItem(name: "offset", value: String(offset))
-            ]
-            guard let url = components.url else {
-                throw BangumiSyncError.networkError("Could not build collections URL")
-            }
-            let (data, response) = try await perform(request(url: url, method: "GET", token: accessToken))
-            guard response.statusCode == 200 else {
-                throw classifyError(
-                    status: response.statusCode,
-                    data: data,
-                    response: response,
-                    expectedScope: "read:collection"
-                )
-            }
-            let page = try decodeJSON(BangumiCollectionPageResponse.self, from: data)
+            let page = try await fetchCollectionPage(
+                encodedUser: encodedUser,
+                offset: offset,
+                accessToken: accessToken
+            )
             for item in page.data {
                 guard let status = GamePlayStatus(bangumiCollectionType: item.type) else { continue }
                 results.append(BangumiSubjectCollection(
@@ -430,6 +439,38 @@ public struct BangumiCollectionClient: Sendable {
             }
         }
         return results
+    }
+
+    private func fetchCollectionPage(
+        encodedUser: String,
+        offset: Int,
+        accessToken: String
+    ) async throws -> BangumiCollectionPageResponse {
+        guard var components = URLComponents(
+            url: baseURL.appendingPathComponent("v0/users/\(encodedUser)/collections"),
+            resolvingAgainstBaseURL: false
+        )
+        else {
+            throw BangumiSyncError.networkError("Could not build collections URL")
+        }
+        components.queryItems = [
+            URLQueryItem(name: "subject_type", value: String(Self.gameSubjectType)),
+            URLQueryItem(name: "limit", value: String(Self.pageLimit)),
+            URLQueryItem(name: "offset", value: String(offset))
+        ]
+        guard let url = components.url else {
+            throw BangumiSyncError.networkError("Could not build collections URL")
+        }
+        let (data, response) = try await perform(request(url: url, method: "GET", token: accessToken))
+        guard response.statusCode == 200 else {
+            throw classifyError(
+                status: response.statusCode,
+                data: data,
+                response: response,
+                expectedScope: "read:collection"
+            )
+        }
+        return try decodeJSON(BangumiCollectionPageResponse.self, from: data)
     }
 
     /// Upserts ONLY the collection `type` (play status) so existing Bangumi
@@ -478,7 +519,7 @@ public struct BangumiCollectionClient: Sendable {
         if response.statusCode == 200 || response.statusCode == 202 || response.statusCode == 204 {
             return true
         }
-        if method == "PATCH" && response.statusCode == 404 {
+        if method == "PATCH", response.statusCode == 404 {
             return false
         }
         throw classifyError(
@@ -588,8 +629,10 @@ public struct BangumiCollectionClient: Sendable {
                 return parts.joined(separator: ": ")
             }
         }
-        let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (raw?.isEmpty == false) ? String(raw!.prefix(200)) : nil
+        guard let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty
+        else { return nil }
+        return String(raw.prefix(200))
     }
 }
 
@@ -599,6 +642,7 @@ private struct BangumiMeResponse: Decodable {
         let medium: String?
         let small: String?
     }
+
     let id: Int
     let username: String
     let nickname: String

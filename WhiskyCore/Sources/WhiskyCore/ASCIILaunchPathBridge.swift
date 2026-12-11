@@ -18,7 +18,7 @@
 
 import Foundation
 #if canImport(CoreFoundation)
-    import CoreFoundation
+import CoreFoundation
 #endif
 
 /// Bridges non-ASCII game directories through a stable, pure-ASCII symlink when
@@ -77,15 +77,15 @@ public enum ASCIILaunchPathBridge {
         guard !isPureASCII(directoryPath) else { return false }
         let effectiveLocale = normalizedLocale(locale)
         #if canImport(CoreFoundation)
-            guard let encoding = windowsANSIEncoding(for: effectiveLocale) else {
-                return false
-            }
-            return directoryPath.data(using: encoding, allowLossyConversion: false) == nil
+        guard let encoding = windowsANSIEncoding(for: effectiveLocale) else {
+            return false
+        }
+        return directoryPath.data(using: encoding, allowLossyConversion: false) == nil
         #else
-            // On Linux, Foundation lacks CoreFoundation's DOS/Windows codepage
-            // tables. Bridge whenever a locale override is explicitly set on a
-            // non-ASCII path so cross-locale launches stay safe.
-            return !effectiveLocale.isEmpty
+        // On Linux, Foundation lacks CoreFoundation's DOS/Windows codepage
+        // tables. Bridge whenever a locale override is explicitly set on a
+        // non-ASCII path so cross-locale launches stay safe.
+        return !effectiveLocale.isEmpty
         #endif
     }
 
@@ -113,34 +113,33 @@ public enum ASCIILaunchPathBridge {
     }
 
     #if canImport(CoreFoundation)
-        private static func windowsANSIEncoding(for locale: String) -> String.Encoding? {
-            let lowered = locale
-                .replacingOccurrences(of: "-", with: "_")
-                .lowercased()
-            if lowered.hasPrefix("ru") || lowered.hasPrefix("uk") || lowered.hasPrefix("be") {
-                return .windowsCP1251
-            }
-            if lowered.hasPrefix("en") || lowered.hasPrefix("de") || lowered.hasPrefix("fr")
-                || lowered.hasPrefix("es") || lowered.hasPrefix("it") || lowered == "c"
-                || lowered.hasPrefix("c.") || lowered == "posix" {
-                return .windowsCP1252
-            }
-            let cfEncoding: CFStringEncoding?
-            if lowered.hasPrefix("ja") {
-                cfEncoding = CFStringEncoding(CFStringEncodings.dosJapanese.rawValue)
-            } else if lowered.hasPrefix("zh_tw") || lowered.hasPrefix("zh_hk") || lowered.hasPrefix("zh_hant") {
-                cfEncoding = CFStringEncoding(CFStringEncodings.dosChineseTrad.rawValue)
-            } else if lowered.hasPrefix("zh") {
-                cfEncoding = CFStringEncoding(CFStringEncodings.dosChineseSimplif.rawValue)
-            } else if lowered.hasPrefix("ko") {
-                cfEncoding = CFStringEncoding(CFStringEncodings.dosKorean.rawValue)
-            } else {
-                cfEncoding = nil
-            }
-            guard let cfEncoding else { return nil }
-            let nsEncoding = CFStringConvertEncodingToNSStringEncoding(cfEncoding)
-            guard nsEncoding != UInt(kCFStringEncodingInvalidId) else { return nil }
-            return String.Encoding(rawValue: nsEncoding)
+    private static func windowsANSIEncoding(for locale: String) -> String.Encoding? {
+        let lowered = locale
+            .replacingOccurrences(of: "-", with: "_")
+            .lowercased()
+        if lowered.hasPrefix("ru") || lowered.hasPrefix("uk") || lowered.hasPrefix("be") {
+            return .windowsCP1251
         }
+        if lowered.hasPrefix("en") || lowered.hasPrefix("de") || lowered.hasPrefix("fr")
+            || lowered.hasPrefix("es") || lowered.hasPrefix("it") || lowered == "c"
+            || lowered.hasPrefix("c.") || lowered == "posix" {
+            return .windowsCP1252
+        }
+        let cfEncoding: CFStringEncoding? = if lowered.hasPrefix("ja") {
+            CFStringEncoding(CFStringEncodings.dosJapanese.rawValue)
+        } else if lowered.hasPrefix("zh_tw") || lowered.hasPrefix("zh_hk") || lowered.hasPrefix("zh_hant") {
+            CFStringEncoding(CFStringEncodings.dosChineseTrad.rawValue)
+        } else if lowered.hasPrefix("zh") {
+            CFStringEncoding(CFStringEncodings.dosChineseSimplif.rawValue)
+        } else if lowered.hasPrefix("ko") {
+            CFStringEncoding(CFStringEncodings.dosKorean.rawValue)
+        } else {
+            nil
+        }
+        guard let cfEncoding else { return nil }
+        let nsEncoding = CFStringConvertEncodingToNSStringEncoding(cfEncoding)
+        guard nsEncoding != UInt(kCFStringEncodingInvalidId) else { return nil }
+        return String.Encoding(rawValue: nsEncoding)
+    }
     #endif
 }

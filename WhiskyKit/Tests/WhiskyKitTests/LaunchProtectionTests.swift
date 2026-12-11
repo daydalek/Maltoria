@@ -56,9 +56,9 @@ struct LaunchProtectionTests {
         return data
     }
 
-    private func writeLE<T: FixedWidthInteger>(_ value: T, into data: inout Data, at offset: Int) {
-        var le = value.littleEndian
-        withUnsafeBytes(of: &le) { bytes in
+    private func writeLE(_ value: some FixedWidthInteger, into data: inout Data, at offset: Int) {
+        var littleEndianValue = value.littleEndian
+        withUnsafeBytes(of: &littleEndianValue) { bytes in
             data.replaceSubrange(offset ..< (offset + bytes.count), with: bytes)
         }
     }

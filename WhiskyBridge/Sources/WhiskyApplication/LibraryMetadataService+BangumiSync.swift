@@ -196,91 +196,23 @@ extension LibraryMetadataService {
         let syncComment = params["syncComment"]?.bool ?? false
         let presentation = try LibraryPresentation.load(for: entry)
         guard let subjectID = presentation.bangumiSubjectID else {
-            return try .object([
-                "ok": .bool(false),
-                "status": .string("not_bound"),
-                "errorCode": .string("not_bound"),
-                "authFailure": .bool(false),
-                "activity": .encoded(presentation.activity)
-            ])
+            return try notBoundResponse(activity: presentation.activity)
         }
         let localStatus = presentation.activity.playStatus
         let localRating = presentation.activity.rating.flatMap { (1 ... 10).contains($0) ? $0 : nil }
         let localComment: String? = syncComment ? await loadLocalNotes(for: entry) : nil
-        let hasRemoteCollection = presentation.activity.bangumiSync?.remoteStatus != nil
-            || presentation.activity.bangumiSync?.syncedStatus != nil
 
         if localStatus == nil {
-            if (syncRating || syncComment) && hasRemoteCollection {
-                do {
-                    let applied = try await client.upsertCollection(
-                        subjectID: subjectID,
-                        status: nil,
-                        rating: localRating,
-                        includeRating: syncRating,
-                        comment: localComment,
-                        includeComment: syncComment
-                    )
-                    let updated = try workspace.mutateActivity(for: entry) { activity in
-                        var sync = activity.bangumiSync ?? BangumiSyncState(subjectID: subjectID)
-                        sync.subjectID = subjectID
-                        if applied {
-                            if syncRating {
-                                sync.syncedRating = localRating
-                                sync.remoteRating = localRating
-                            }
-                            if syncComment {
-                                sync.syncedComment = localComment
-                                sync.remoteComment = localComment
-                            }
-                            sync.lastSyncedAt = Date()
-                        }
-                        sync.pendingPush = false
-                        sync.conflict = false
-                        sync.lastErrorCode = nil
-                        sync.lastErrorMessage = nil
-                        activity.bangumiSync = sync
-                    }
-                    return try .object([
-                        "ok": .bool(true),
-                        "status": .string(applied ? "pushed" : "not_collected"),
-                        "activity": .encoded(updated)
-                    ])
-                } catch let error as BangumiSyncError {
-                    let updated = try workspace.mutateActivity(for: entry) { activity in
-                        var sync = activity.bangumiSync ?? BangumiSyncState(subjectID: subjectID)
-                        sync.subjectID = subjectID
-                        sync.pendingPush = true
-                        sync.lastErrorCode = error.code
-                        sync.lastErrorMessage = error.localizedDescription
-                        activity.bangumiSync = sync
-                    }
-                    return try .object([
-                        "ok": .bool(false),
-                        "status": .string("error"),
-                        "authFailure": .bool(error.isAuthFailure),
-                        "errorCode": .string(error.code),
-                        "errorMessage": .string(error.localizedDescription),
-                        "activity": .encoded(updated)
-                    ])
-                }
-            }
-            let updated = try workspace.mutateActivity(for: entry) { activity in
-                var sync = activity.bangumiSync ?? BangumiSyncState(subjectID: subjectID)
-                sync.subjectID = subjectID
-                sync.pendingPush = false
-                sync.conflict = false
-                sync.lastErrorCode = nil
-                sync.lastErrorMessage = nil
-                activity.bangumiSync = sync
-            }
-            return try .object([
-                "ok": .bool(true),
-                "status": .string("cleared_local_only"),
-                "errorCode": .string("delete_unsupported"),
-                "authFailure": .bool(false),
-                "activity": .encoded(updated)
-            ])
+            return try await pushClearedStatusEntry(
+                entry: entry,
+                subjectID: subjectID,
+                presentation: presentation,
+                localComment: localComment,
+                syncRating: syncRating,
+                syncComment: syncComment,
+                client: client,
+                workspace: workspace
+            )
         }
 
         do {
@@ -318,23 +250,112 @@ extension LibraryMetadataService {
                 "activity": .encoded(updated)
             ])
         } catch let error as BangumiSyncError {
-            let updated = try workspace.mutateActivity(for: entry) { activity in
-                var sync = activity.bangumiSync ?? BangumiSyncState(subjectID: subjectID)
-                sync.subjectID = subjectID
-                sync.pendingPush = true
-                sync.lastErrorCode = error.code
-                sync.lastErrorMessage = error.localizedDescription
-                activity.bangumiSync = sync
-            }
-            return try .object([
-                "ok": .bool(false),
-                "status": .string("error"),
-                "authFailure": .bool(error.isAuthFailure),
-                "errorCode": .string(error.code),
-                "errorMessage": .string(error.localizedDescription),
-                "activity": .encoded(updated)
-            ])
+            return try recordPushError(error, entry: entry, subjectID: subjectID, workspace: workspace)
         }
+    }
+
+    private func pushClearedStatusEntry(
+        entry: LibraryEntry,
+        subjectID: String,
+        presentation: LibraryPresentation,
+        localComment: String?,
+        syncRating: Bool,
+        syncComment: Bool,
+        client: BangumiCollectionClient,
+        workspace: ApplicationWorkspace
+    ) async throws -> JSONValue {
+        let localRating = presentation.activity.rating.flatMap { (1 ... 10).contains($0) ? $0 : nil }
+        let hasRemoteCollection = presentation.activity.bangumiSync?.remoteStatus != nil
+            || presentation.activity.bangumiSync?.syncedStatus != nil
+        if syncRating || syncComment, hasRemoteCollection {
+            do {
+                let applied = try await client.upsertCollection(
+                    subjectID: subjectID,
+                    status: nil,
+                    rating: localRating,
+                    includeRating: syncRating,
+                    comment: localComment,
+                    includeComment: syncComment
+                )
+                let updated = try workspace.mutateActivity(for: entry) { activity in
+                    var sync = activity.bangumiSync ?? BangumiSyncState(subjectID: subjectID)
+                    sync.subjectID = subjectID
+                    if applied {
+                        if syncRating {
+                            sync.syncedRating = localRating
+                            sync.remoteRating = localRating
+                        }
+                        if syncComment {
+                            sync.syncedComment = localComment
+                            sync.remoteComment = localComment
+                        }
+                        sync.lastSyncedAt = Date()
+                    }
+                    sync.pendingPush = false
+                    sync.conflict = false
+                    sync.lastErrorCode = nil
+                    sync.lastErrorMessage = nil
+                    activity.bangumiSync = sync
+                }
+                return try .object([
+                    "ok": .bool(true),
+                    "status": .string(applied ? "pushed" : "not_collected"),
+                    "activity": .encoded(updated)
+                ])
+            } catch let error as BangumiSyncError {
+                return try recordPushError(error, entry: entry, subjectID: subjectID, workspace: workspace)
+            }
+        }
+        let updated = try workspace.mutateActivity(for: entry) { activity in
+            var sync = activity.bangumiSync ?? BangumiSyncState(subjectID: subjectID)
+            sync.subjectID = subjectID
+            sync.pendingPush = false
+            sync.conflict = false
+            sync.lastErrorCode = nil
+            sync.lastErrorMessage = nil
+            activity.bangumiSync = sync
+        }
+        return try .object([
+            "ok": .bool(true),
+            "status": .string("cleared_local_only"),
+            "errorCode": .string("delete_unsupported"),
+            "authFailure": .bool(false),
+            "activity": .encoded(updated)
+        ])
+    }
+
+    private func notBoundResponse(activity: GameActivity) throws -> JSONValue {
+        try .object([
+            "ok": .bool(false),
+            "status": .string("not_bound"),
+            "errorCode": .string("not_bound"),
+            "authFailure": .bool(false),
+            "activity": .encoded(activity)
+        ])
+    }
+
+    private func recordPushError(
+        _ error: BangumiSyncError,
+        entry: LibraryEntry,
+        subjectID: String,
+        workspace: ApplicationWorkspace
+    ) throws -> JSONValue {
+        let updated = try workspace.mutateActivity(for: entry) { activity in
+            var sync = activity.bangumiSync ?? BangumiSyncState(subjectID: subjectID)
+            sync.subjectID = subjectID
+            sync.pendingPush = true
+            sync.lastErrorCode = error.code
+            sync.lastErrorMessage = error.localizedDescription
+            activity.bangumiSync = sync
+        }
+        return try .object([
+            "ok": .bool(false),
+            "status": .string("error"),
+            "authFailure": .bool(error.isAuthFailure),
+            "errorCode": .string(error.code),
+            "errorMessage": .string(error.localizedDescription),
+            "activity": .encoded(updated)
+        ])
     }
 
     private func pullBangumiEntry(
@@ -367,13 +388,13 @@ extension LibraryMetadataService {
                 client: client,
                 workspace: workspace
             )
-            var response: [String: JSONValue] = [
+            var response: [String: JSONValue] = try [
                 "ok": .bool(true),
                 "status": .string(result.status),
                 "remoteStatus": remote.map { JSONValue.string($0.status.rawValue) } ?? .null,
                 "remoteRate": remote.map { JSONValue.integer(Int64($0.rate)) } ?? .null,
                 "remoteUpdatedAt": remote?.updatedAt.map(JSONValue.string) ?? .null,
-                "activity": try .encoded(result.activity)
+                "activity": .encoded(result.activity)
             ]
             if result.notesUpdated {
                 response["notesUpdated"] = .bool(true)
@@ -413,66 +434,96 @@ extension LibraryMetadataService {
         }
         let presentation = try LibraryPresentation.load(for: entry)
         guard let subjectID = presentation.bangumiSubjectID else {
-            return try .object([
-                "ok": .bool(false),
-                "status": .string("not_bound"),
-                "errorCode": .string("not_bound"),
-                "authFailure": .bool(false),
-                "activity": .encoded(presentation.activity)
-            ])
+            return try notBoundResponse(activity: presentation.activity)
         }
         if resolution == "use_remote" {
-            let remoteStatus = presentation.activity.bangumiSync?.remoteStatus
-            let remoteRating = presentation.activity.bangumiSync?.remoteRating
-            let remoteComment = presentation.activity.bangumiSync?.remoteComment
-            guard remoteStatus != nil || syncRating || syncComment else {
-                throw BridgeFailure("invalid_params", "No remote Bangumi data recorded for conflict resolution")
-            }
-            if syncComment {
-                try await savePulledNotes(remoteComment, for: entry)
-            }
-            let updated = try workspace.mutateActivity(for: entry) { activity in
-                if let remoteStatus {
-                    activity.playStatus = remoteStatus
-                    activity.playStatusUpdatedAt = Date()
-                }
-                if syncRating {
-                    activity.rating = remoteRating
-                }
-                var sync = activity.bangumiSync ?? BangumiSyncState(subjectID: subjectID)
-                sync.subjectID = subjectID
-                if let remoteStatus {
-                    sync.syncedStatus = remoteStatus
-                    sync.remoteStatus = remoteStatus
-                }
-                if syncRating {
-                    sync.syncedRating = remoteRating
-                    sync.remoteRating = remoteRating
-                }
-                if syncComment {
-                    sync.syncedComment = remoteComment
-                    sync.remoteComment = remoteComment
-                }
-                sync.lastSyncedAt = Date()
-                sync.pendingPush = false
-                sync.conflict = false
-                sync.lastErrorCode = nil
-                sync.lastErrorMessage = nil
-                activity.bangumiSync = sync
-            }
-            var response: [String: JSONValue] = [
-                "ok": .bool(true),
-                "status": .string("resolved_remote"),
-                "activity": try .encoded(updated)
-            ]
-            if syncComment {
-                response["notesUpdated"] = .bool(true)
-                response["notes"] = remoteComment.map(JSONValue.string) ?? .null
-            }
-            return .object(response)
+            return try await resolveConflictUsingRemote(
+                entry: entry,
+                subjectID: subjectID,
+                presentation: presentation,
+                syncRating: syncRating,
+                syncComment: syncComment,
+                workspace: workspace
+            )
         }
+        return try await resolveConflictKeepingLocal(
+            entry: entry,
+            subjectID: subjectID,
+            presentation: presentation,
+            syncRating: syncRating,
+            syncComment: syncComment,
+            client: client,
+            workspace: workspace
+        )
+    }
 
-        // keep_local -> push local status, rating, and/or comment to Bangumi
+    private func resolveConflictUsingRemote(
+        entry: LibraryEntry,
+        subjectID: String,
+        presentation: LibraryPresentation,
+        syncRating: Bool,
+        syncComment: Bool,
+        workspace: ApplicationWorkspace
+    ) async throws -> JSONValue {
+        let remoteStatus = presentation.activity.bangumiSync?.remoteStatus
+        let remoteRating = presentation.activity.bangumiSync?.remoteRating
+        let remoteComment = presentation.activity.bangumiSync?.remoteComment
+        guard remoteStatus != nil || syncRating || syncComment else {
+            throw BridgeFailure("invalid_params", "No remote Bangumi data recorded for conflict resolution")
+        }
+        if syncComment {
+            try await savePulledNotes(remoteComment, for: entry)
+        }
+        let updated = try workspace.mutateActivity(for: entry) { activity in
+            if let remoteStatus {
+                activity.playStatus = remoteStatus
+                activity.playStatusUpdatedAt = Date()
+            }
+            if syncRating {
+                activity.rating = remoteRating
+            }
+            var sync = activity.bangumiSync ?? BangumiSyncState(subjectID: subjectID)
+            sync.subjectID = subjectID
+            if let remoteStatus {
+                sync.syncedStatus = remoteStatus
+                sync.remoteStatus = remoteStatus
+            }
+            if syncRating {
+                sync.syncedRating = remoteRating
+                sync.remoteRating = remoteRating
+            }
+            if syncComment {
+                sync.syncedComment = remoteComment
+                sync.remoteComment = remoteComment
+            }
+            sync.lastSyncedAt = Date()
+            sync.pendingPush = false
+            sync.conflict = false
+            sync.lastErrorCode = nil
+            sync.lastErrorMessage = nil
+            activity.bangumiSync = sync
+        }
+        var response: [String: JSONValue] = try [
+            "ok": .bool(true),
+            "status": .string("resolved_remote"),
+            "activity": .encoded(updated)
+        ]
+        if syncComment {
+            response["notesUpdated"] = .bool(true)
+            response["notes"] = remoteComment.map(JSONValue.string) ?? .null
+        }
+        return .object(response)
+    }
+
+    private func resolveConflictKeepingLocal(
+        entry: LibraryEntry,
+        subjectID: String,
+        presentation: LibraryPresentation,
+        syncRating: Bool,
+        syncComment: Bool,
+        client: BangumiCollectionClient,
+        workspace: ApplicationWorkspace
+    ) async throws -> JSONValue {
         let localStatus = presentation.activity.playStatus
         let localRating = presentation.activity.rating.flatMap { (1 ... 10).contains($0) ? $0 : nil }
         let localComment: String? = syncComment ? await loadLocalNotes(for: entry) : nil
@@ -516,22 +567,7 @@ extension LibraryMetadataService {
                 "activity": .encoded(updated)
             ])
         } catch let error as BangumiSyncError {
-            let updated = try workspace.mutateActivity(for: entry) { activity in
-                var sync = activity.bangumiSync ?? BangumiSyncState(subjectID: subjectID)
-                sync.subjectID = subjectID
-                sync.pendingPush = true
-                sync.lastErrorCode = error.code
-                sync.lastErrorMessage = error.localizedDescription
-                activity.bangumiSync = sync
-            }
-            return try .object([
-                "ok": .bool(false),
-                "status": .string("error"),
-                "authFailure": .bool(error.isAuthFailure),
-                "errorCode": .string(error.code),
-                "errorMessage": .string(error.localizedDescription),
-                "activity": .encoded(updated)
-            ])
+            return try recordPushError(error, entry: entry, subjectID: subjectID, workspace: workspace)
         }
     }
 
@@ -567,11 +603,10 @@ extension LibraryMetadataService {
             ])
         }
 
-        let containers: [URL]
-        if params["container"] != nil {
-            containers = try [workspace.resolve(params)]
+        let containers: [URL] = if params["container"] != nil {
+            try [workspace.resolve(params)]
         } else {
-            containers = try workspace.containers().filter {
+            try workspace.containers().filter {
                 (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
             }
         }
@@ -585,7 +620,7 @@ extension LibraryMetadataService {
         var fatalAuthError: BangumiSyncError?
 
         for container in containers {
-            let entries = (try? await workspace.entries(in: container)) ?? []
+            let entries = await (try? workspace.entries(in: container)) ?? []
             for entry in entries where entry.launcher == nil {
                 guard let presentation = try? LibraryPresentation.load(for: entry) else { continue }
                 guard let subjectID = presentation.bangumiSubjectID else {
@@ -594,86 +629,19 @@ extension LibraryMetadataService {
                 }
                 let remote = remoteCollections[subjectID]
                 if let authError = fatalAuthError {
-                    let statusDecision = BangumiStatusMerger.merge(
-                        local: presentation.activity.playStatus,
-                        synced: presentation.activity.bangumiSync?.syncedStatus,
-                        remote: remote?.status
+                    let outcome = await handleEntryAfterAuthFailure(
+                        entry: entry,
+                        subjectID: subjectID,
+                        presentation: presentation,
+                        remote: remote,
+                        syncRating: syncRating,
+                        syncComment: syncComment,
+                        authError: authError,
+                        workspace: workspace
                     )
-                    let ratingDecision: BangumiRatingMergeDecision = syncRating
-                        ? BangumiRatingMerger.merge(
-                            local: presentation.activity.rating,
-                            synced: presentation.activity.bangumiSync?.syncedRating,
-                            remote: remote?.normalizedRating
-                        )
-                        : .noChange
-                    let localComment: String? = syncComment ? await loadLocalNotes(for: entry) : nil
-                    let commentDecision: BangumiCommentMergeDecision = syncComment
-                        ? BangumiCommentMerger.merge(
-                            local: localComment,
-                            synced: presentation.activity.bangumiSync?.syncedComment,
-                            remote: remote?.normalizedComment
-                        )
-                        : .noChange
-                    let needsPush = {
-                        if case .pushLocal = statusDecision { return true }
-                        if case .pushLocal = ratingDecision { return true }
-                        if case .pushLocal = commentDecision { return true }
-                        return false
-                    }()
-                    let canPullStatus: GamePlayStatus? = {
-                        if case let .pullRemote(s) = statusDecision { return s }
-                        return nil
-                    }()
-                    let canPullRating: (Bool, Int?) = {
-                        if case let .pullRemote(r) = ratingDecision { return (true, r) }
-                        return (false, nil)
-                    }()
-                    let canPullComment: (Bool, String?) = {
-                        if case let .pullRemote(c) = commentDecision { return (true, c) }
-                        return (false, nil)
-                    }()
-                    if !needsPush && (canPullStatus != nil || canPullRating.0 || canPullComment.0), let remote {
-                        if canPullComment.0 {
-                            try? await savePulledNotes(canPullComment.1, for: entry)
-                        }
-                        _ = try? workspace.mutateActivity(for: entry) { activity in
-                            if let s = canPullStatus {
-                                activity.playStatus = s
-                                activity.playStatusUpdatedAt = Date()
-                            }
-                            if canPullRating.0 {
-                                activity.rating = canPullRating.1
-                            }
-                            var sync = activity.bangumiSync ?? BangumiSyncState(subjectID: subjectID)
-                            sync.subjectID = subjectID
-                            sync.syncedStatus = remote.status
-                            sync.remoteStatus = remote.status
-                            if syncRating {
-                                sync.syncedRating = remote.normalizedRating
-                                sync.remoteRating = remote.normalizedRating
-                            }
-                            if syncComment {
-                                sync.syncedComment = remote.normalizedComment
-                                sync.remoteComment = remote.normalizedComment
-                            }
-                            sync.remoteUpdatedAt = remote.updatedAt
-                            sync.lastSyncedAt = Date()
-                            sync.pendingPush = false
-                            sync.conflict = false
-                            sync.lastErrorCode = nil
-                            sync.lastErrorMessage = nil
-                            activity.bangumiSync = sync
-                        }
+                    if outcome == .pulled {
                         pulled += 1
-                    } else if needsPush {
-                        _ = try? workspace.mutateActivity(for: entry) { activity in
-                            var sync = activity.bangumiSync ?? BangumiSyncState(subjectID: subjectID)
-                            sync.subjectID = subjectID
-                            sync.pendingPush = true
-                            sync.lastErrorCode = authError.code
-                            sync.lastErrorMessage = authError.localizedDescription
-                            activity.bangumiSync = sync
-                        }
+                    } else if outcome == .failed {
                         failed += 1
                     }
                     continue
@@ -722,6 +690,80 @@ extension LibraryMetadataService {
         ])
     }
 
+    private enum PostAuthFallbackOutcome {
+        case pulled
+        case failed
+        case skipped
+    }
+
+    private func handleEntryAfterAuthFailure(
+        entry: LibraryEntry,
+        subjectID: String,
+        presentation: LibraryPresentation,
+        remote: BangumiSubjectCollection?,
+        syncRating: Bool,
+        syncComment: Bool,
+        authError: BangumiSyncError,
+        workspace: ApplicationWorkspace
+    ) async -> PostAuthFallbackOutcome {
+        let localComment: String? = syncComment ? await loadLocalNotes(for: entry) : nil
+        let plan = buildMergePlan(
+            current: presentation.activity,
+            localComment: localComment,
+            remote: remote,
+            syncRating: syncRating,
+            syncComment: syncComment
+        )
+        let needsPush = plan.pushedStatus != nil || plan.didPushRating || plan.didPushComment
+        let canPull = plan.pulledStatus != nil || plan.didPullRating || plan.didPullComment
+        if !needsPush, !plan.hasConflict, canPull, let remote {
+            if plan.didPullComment {
+                try? await savePulledNotes(plan.pulledComment, for: entry)
+            }
+            _ = try? workspace.mutateActivity(for: entry) { activity in
+                if let remoteStatus = plan.pulledStatus {
+                    activity.playStatus = remoteStatus
+                    activity.playStatusUpdatedAt = Date()
+                }
+                if plan.didPullRating {
+                    activity.rating = plan.pulledRating
+                }
+                var sync = activity.bangumiSync ?? BangumiSyncState(subjectID: subjectID)
+                sync.subjectID = subjectID
+                sync.syncedStatus = remote.status
+                sync.remoteStatus = remote.status
+                if syncRating {
+                    sync.syncedRating = remote.normalizedRating
+                    sync.remoteRating = remote.normalizedRating
+                }
+                if syncComment {
+                    sync.syncedComment = remote.normalizedComment
+                    sync.remoteComment = remote.normalizedComment
+                }
+                sync.remoteUpdatedAt = remote.updatedAt
+                sync.lastSyncedAt = Date()
+                sync.pendingPush = false
+                sync.conflict = false
+                sync.lastErrorCode = nil
+                sync.lastErrorMessage = nil
+                activity.bangumiSync = sync
+            }
+            return .pulled
+        }
+        if needsPush {
+            _ = try? workspace.mutateActivity(for: entry) { activity in
+                var sync = activity.bangumiSync ?? BangumiSyncState(subjectID: subjectID)
+                sync.subjectID = subjectID
+                sync.pendingPush = true
+                sync.lastErrorCode = authError.code
+                sync.lastErrorMessage = authError.localizedDescription
+                activity.bangumiSync = sync
+            }
+            return .failed
+        }
+        return .skipped
+    }
+
     private func resolveUsername(
         client: BangumiCollectionClient,
         params: [String: JSONValue]
@@ -758,16 +800,30 @@ extension LibraryMetadataService {
         let notes: String?
     }
 
-    private func applyRemoteMerge(
-        entry: LibraryEntry,
-        subjectID: String,
+    private struct ResolvedMergePlan {
+        let hasConflict: Bool
+        let pulledStatus: GamePlayStatus?
+        let pushedStatus: GamePlayStatus?
+        let finalStatus: GamePlayStatus?
+        let didPullRating: Bool
+        let pulledRating: Int?
+        let didPushRating: Bool
+        let pushedRating: Int?
+        let finalRating: Int?
+        let didPullComment: Bool
+        let pulledComment: String?
+        let didPushComment: Bool
+        let pushedComment: String?
+        let finalComment: String?
+    }
+
+    private func buildMergePlan(
+        current: GameActivity,
+        localComment: String?,
         remote: BangumiSubjectCollection?,
         syncRating: Bool,
-        syncComment: Bool,
-        client: BangumiCollectionClient,
-        workspace: ApplicationWorkspace
-    ) async throws -> RemoteMergeOutcome {
-        let current = try LibraryPresentation.load(for: entry).activity
+        syncComment: Bool
+    ) -> ResolvedMergePlan {
         let statusDecision = BangumiStatusMerger.merge(
             local: current.playStatus,
             synced: current.bangumiSync?.syncedStatus,
@@ -780,7 +836,6 @@ extension LibraryMetadataService {
                 remote: remote?.normalizedRating
             )
             : .noChange
-        let localComment: String? = syncComment ? await loadLocalNotes(for: entry) : nil
         let commentDecision: BangumiCommentMergeDecision = syncComment
             ? BangumiCommentMerger.merge(
                 local: localComment,
@@ -789,48 +844,20 @@ extension LibraryMetadataService {
             )
             : .noChange
 
-        let hasConflict = {
-            if case .conflict = statusDecision { return true }
-            if case .conflict = ratingDecision { return true }
-            if case .conflict = commentDecision { return true }
-            return false
-        }()
-        if hasConflict {
-            let updated = try workspace.mutateActivity(for: entry) { activity in
-                var sync = activity.bangumiSync ?? BangumiSyncState(subjectID: subjectID)
-                sync.subjectID = subjectID
-                sync.remoteStatus = remote?.status
-                if syncRating {
-                    sync.remoteRating = remote?.normalizedRating
-                }
-                if syncComment {
-                    sync.remoteComment = remote?.normalizedComment
-                }
-                sync.remoteUpdatedAt = remote?.updatedAt
-                sync.conflict = true
-                sync.lastErrorCode = nil
-                sync.lastErrorMessage = nil
-                activity.bangumiSync = sync
-            }
-            return RemoteMergeOutcome(status: "conflict", activity: updated, notesUpdated: false, notes: nil)
-        }
-
+        var hasConflict = false
         var pulledStatus: GamePlayStatus?
         var pushedStatus: GamePlayStatus?
         var finalStatus: GamePlayStatus? = current.playStatus
         switch statusDecision {
-        case .noChange:
-            finalStatus = nil
-        case let .inSync(s):
-            finalStatus = s
-        case let .pullRemote(s):
-            pulledStatus = s
-            finalStatus = s
-        case let .pushLocal(s):
-            pushedStatus = s
-            finalStatus = s
-        case .conflict:
-            break
+        case .noChange: finalStatus = nil
+        case let .inSync(remoteStatus): finalStatus = remoteStatus
+        case let .pullRemote(remoteStatus):
+            pulledStatus = remoteStatus
+            finalStatus = remoteStatus
+        case let .pushLocal(remoteStatus):
+            pushedStatus = remoteStatus
+            finalStatus = remoteStatus
+        case .conflict: hasConflict = true
         }
 
         var didPullRating = false
@@ -839,20 +866,17 @@ extension LibraryMetadataService {
         var pushedRating: Int?
         var finalRating: Int? = current.rating.flatMap { (1 ... 10).contains($0) ? $0 : nil }
         switch ratingDecision {
-        case .noChange:
-            break
-        case let .inSync(r):
-            finalRating = r
-        case let .pullRemote(r):
+        case .noChange: break
+        case let .inSync(remoteRating): finalRating = remoteRating
+        case let .pullRemote(remoteRating):
             didPullRating = true
-            pulledRating = r
-            finalRating = r
-        case let .pushLocal(r):
+            pulledRating = remoteRating
+            finalRating = remoteRating
+        case let .pushLocal(remoteRating):
             didPushRating = true
-            pushedRating = r
-            finalRating = r
-        case .conflict:
-            break
+            pushedRating = remoteRating
+            finalRating = remoteRating
+        case .conflict: hasConflict = true
         }
 
         var didPullComment = false
@@ -861,122 +885,179 @@ extension LibraryMetadataService {
         var pushedComment: String?
         var finalComment: String? = localComment
         switch commentDecision {
-        case .noChange:
-            break
-        case let .inSync(c):
-            finalComment = c
-        case let .pullRemote(c):
+        case .noChange: break
+        case let .inSync(remoteComment): finalComment = remoteComment
+        case let .pullRemote(remoteComment):
             didPullComment = true
-            pulledComment = c
-            finalComment = c
-        case let .pushLocal(c):
+            pulledComment = remoteComment
+            finalComment = remoteComment
+        case let .pushLocal(remoteComment):
             didPushComment = true
-            pushedComment = c
-            finalComment = c
-        case .conflict:
-            break
+            pushedComment = remoteComment
+            finalComment = remoteComment
+        case .conflict: hasConflict = true
         }
 
+        return ResolvedMergePlan(
+            hasConflict: hasConflict,
+            pulledStatus: pulledStatus,
+            pushedStatus: pushedStatus,
+            finalStatus: finalStatus,
+            didPullRating: didPullRating,
+            pulledRating: pulledRating,
+            didPushRating: didPushRating,
+            pushedRating: pushedRating,
+            finalRating: finalRating,
+            didPullComment: didPullComment,
+            pulledComment: pulledComment,
+            didPushComment: didPushComment,
+            pushedComment: pushedComment,
+            finalComment: finalComment
+        )
+    }
+
+    private func applyRemoteMerge(
+        entry: LibraryEntry,
+        subjectID: String,
+        remote: BangumiSubjectCollection?,
+        syncRating: Bool,
+        syncComment: Bool,
+        client: BangumiCollectionClient,
+        workspace: ApplicationWorkspace
+    ) async throws -> RemoteMergeOutcome {
+        let current = try LibraryPresentation.load(for: entry).activity
+        let localComment: String? = syncComment ? await loadLocalNotes(for: entry) : nil
+        let plan = buildMergePlan(
+            current: current,
+            localComment: localComment,
+            remote: remote,
+            syncRating: syncRating,
+            syncComment: syncComment
+        )
+        if plan.hasConflict {
+            return try recordMergeConflict(
+                entry: entry,
+                subjectID: subjectID,
+                remote: remote,
+                syncRating: syncRating,
+                syncComment: syncComment,
+                workspace: workspace
+            )
+        }
         // Bangumi requires a collection status (`type`) to exist before a rating/comment can be stored.
-        if finalStatus == nil {
+        if plan.finalStatus == nil {
             return RemoteMergeOutcome(status: "not_collected", activity: current, notesUpdated: false, notes: nil)
         }
-
-        if pushedStatus != nil || didPushRating || didPushComment {
-            let includeRatingInPush = didPushRating || (pushedStatus != nil && syncRating && finalRating != nil)
-            let ratingForPush = didPushRating ? pushedRating : finalRating
-            let includeCommentInPush = didPushComment || (pushedStatus != nil && syncComment && finalComment != nil)
-            let commentForPush = didPushComment ? pushedComment : finalComment
-            do {
-                try await client.upsertCollection(
-                    subjectID: subjectID,
-                    status: pushedStatus,
-                    rating: ratingForPush,
-                    includeRating: includeRatingInPush,
-                    comment: commentForPush,
-                    includeComment: includeCommentInPush
-                )
-                if didPullComment {
-                    try await savePulledNotes(pulledComment, for: entry)
-                }
-                let updated = try workspace.mutateActivity(for: entry) { activity in
-                    if let s = pulledStatus {
-                        activity.playStatus = s
-                        activity.playStatusUpdatedAt = Date()
-                    }
-                    if didPullRating {
-                        activity.rating = pulledRating
-                    }
-                    var sync = activity.bangumiSync ?? BangumiSyncState(subjectID: subjectID)
-                    sync.subjectID = subjectID
-                    sync.syncedStatus = finalStatus
-                    sync.remoteStatus = finalStatus
-                    if syncRating {
-                        sync.syncedRating = finalRating
-                        sync.remoteRating = finalRating
-                    }
-                    if syncComment {
-                        sync.syncedComment = finalComment
-                        sync.remoteComment = finalComment
-                    }
-                    sync.remoteUpdatedAt = remote?.updatedAt ?? sync.remoteUpdatedAt
-                    sync.lastSyncedAt = Date()
-                    sync.pendingPush = false
-                    sync.conflict = false
-                    sync.lastErrorCode = nil
-                    sync.lastErrorMessage = nil
-                    activity.bangumiSync = sync
-                }
-                return RemoteMergeOutcome(
-                    status: "pushed",
-                    activity: updated,
-                    notesUpdated: didPullComment,
-                    notes: didPullComment ? pulledComment : nil
-                )
-            } catch let error as BangumiSyncError {
-                _ = try? workspace.mutateActivity(for: entry) { activity in
-                    var sync = activity.bangumiSync ?? BangumiSyncState(subjectID: subjectID)
-                    sync.subjectID = subjectID
-                    if let remote {
-                        sync.remoteStatus = remote.status
-                        if syncRating { sync.remoteRating = remote.normalizedRating }
-                        if syncComment { sync.remoteComment = remote.normalizedComment }
-                        sync.remoteUpdatedAt = remote.updatedAt
-                    }
-                    sync.pendingPush = true
-                    sync.lastErrorCode = error.code
-                    sync.lastErrorMessage = error.localizedDescription
-                    activity.bangumiSync = sync
-                }
-                throw error
-            }
+        if plan.pushedStatus != nil || plan.didPushRating || plan.didPushComment {
+            return try await applyMergePush(
+                entry: entry,
+                subjectID: subjectID,
+                remote: remote,
+                plan: plan,
+                syncRating: syncRating,
+                syncComment: syncComment,
+                client: client,
+                workspace: workspace
+            )
         }
+        if plan.pulledStatus != nil || plan.didPullRating || plan.didPullComment {
+            return try await applyMergePull(
+                entry: entry,
+                subjectID: subjectID,
+                remote: remote,
+                plan: plan,
+                syncRating: syncRating,
+                syncComment: syncComment,
+                workspace: workspace
+            )
+        }
+        return try applyMergeInSync(
+            entry: entry,
+            subjectID: subjectID,
+            remote: remote,
+            plan: plan,
+            syncRating: syncRating,
+            syncComment: syncComment,
+            workspace: workspace
+        )
+    }
 
-        if pulledStatus != nil || didPullRating || didPullComment {
-            if didPullComment {
-                try await savePulledNotes(pulledComment, for: entry)
+    private func recordMergeConflict(
+        entry: LibraryEntry,
+        subjectID: String,
+        remote: BangumiSubjectCollection?,
+        syncRating: Bool,
+        syncComment: Bool,
+        workspace: ApplicationWorkspace
+    ) throws -> RemoteMergeOutcome {
+        let updated = try workspace.mutateActivity(for: entry) { activity in
+            var sync = activity.bangumiSync ?? BangumiSyncState(subjectID: subjectID)
+            sync.subjectID = subjectID
+            sync.remoteStatus = remote?.status
+            if syncRating {
+                sync.remoteRating = remote?.normalizedRating
+            }
+            if syncComment {
+                sync.remoteComment = remote?.normalizedComment
+            }
+            sync.remoteUpdatedAt = remote?.updatedAt
+            sync.conflict = true
+            sync.lastErrorCode = nil
+            sync.lastErrorMessage = nil
+            activity.bangumiSync = sync
+        }
+        return RemoteMergeOutcome(status: "conflict", activity: updated, notesUpdated: false, notes: nil)
+    }
+
+    private func applyMergePush(
+        entry: LibraryEntry,
+        subjectID: String,
+        remote: BangumiSubjectCollection?,
+        plan: ResolvedMergePlan,
+        syncRating: Bool,
+        syncComment: Bool,
+        client: BangumiCollectionClient,
+        workspace: ApplicationWorkspace
+    ) async throws -> RemoteMergeOutcome {
+        let includeRatingInPush = plan.didPushRating
+            || (plan.pushedStatus != nil && syncRating && plan.finalRating != nil)
+        let ratingForPush = plan.didPushRating ? plan.pushedRating : plan.finalRating
+        let includeCommentInPush = plan.didPushComment
+            || (plan.pushedStatus != nil && syncComment && plan.finalComment != nil)
+        let commentForPush = plan.didPushComment ? plan.pushedComment : plan.finalComment
+        do {
+            try await client.upsertCollection(
+                subjectID: subjectID,
+                status: plan.pushedStatus,
+                rating: ratingForPush,
+                includeRating: includeRatingInPush,
+                comment: commentForPush,
+                includeComment: includeCommentInPush
+            )
+            if plan.didPullComment {
+                try await savePulledNotes(plan.pulledComment, for: entry)
             }
             let updated = try workspace.mutateActivity(for: entry) { activity in
-                if let s = pulledStatus {
-                    activity.playStatus = s
+                if let remoteStatus = plan.pulledStatus {
+                    activity.playStatus = remoteStatus
                     activity.playStatusUpdatedAt = Date()
                 }
-                if didPullRating {
-                    activity.rating = pulledRating
+                if plan.didPullRating {
+                    activity.rating = plan.pulledRating
                 }
                 var sync = activity.bangumiSync ?? BangumiSyncState(subjectID: subjectID)
                 sync.subjectID = subjectID
-                sync.syncedStatus = finalStatus
-                sync.remoteStatus = finalStatus
+                sync.syncedStatus = plan.finalStatus
+                sync.remoteStatus = plan.finalStatus
                 if syncRating {
-                    sync.syncedRating = finalRating
-                    sync.remoteRating = finalRating
+                    sync.syncedRating = plan.finalRating
+                    sync.remoteRating = plan.finalRating
                 }
                 if syncComment {
-                    sync.syncedComment = finalComment
-                    sync.remoteComment = finalComment
+                    sync.syncedComment = plan.finalComment
+                    sync.remoteComment = plan.finalComment
                 }
-                sync.remoteUpdatedAt = remote?.updatedAt
+                sync.remoteUpdatedAt = remote?.updatedAt ?? sync.remoteUpdatedAt
                 sync.lastSyncedAt = Date()
                 sync.pendingPush = false
                 sync.conflict = false
@@ -985,25 +1066,99 @@ extension LibraryMetadataService {
                 activity.bangumiSync = sync
             }
             return RemoteMergeOutcome(
-                status: "pulled",
+                status: "pushed",
                 activity: updated,
-                notesUpdated: didPullComment,
-                notes: didPullComment ? pulledComment : nil
+                notesUpdated: plan.didPullComment,
+                notes: plan.didPullComment ? plan.pulledComment : nil
             )
+        } catch let error as BangumiSyncError {
+            _ = try? workspace.mutateActivity(for: entry) { activity in
+                var sync = activity.bangumiSync ?? BangumiSyncState(subjectID: subjectID)
+                sync.subjectID = subjectID
+                if let remote {
+                    sync.remoteStatus = remote.status
+                    if syncRating { sync.remoteRating = remote.normalizedRating }
+                    if syncComment { sync.remoteComment = remote.normalizedComment }
+                    sync.remoteUpdatedAt = remote.updatedAt
+                }
+                sync.pendingPush = true
+                sync.lastErrorCode = error.code
+                sync.lastErrorMessage = error.localizedDescription
+                activity.bangumiSync = sync
+            }
+            throw error
         }
+    }
 
+    private func applyMergePull(
+        entry: LibraryEntry,
+        subjectID: String,
+        remote: BangumiSubjectCollection?,
+        plan: ResolvedMergePlan,
+        syncRating: Bool,
+        syncComment: Bool,
+        workspace: ApplicationWorkspace
+    ) async throws -> RemoteMergeOutcome {
+        if plan.didPullComment {
+            try await savePulledNotes(plan.pulledComment, for: entry)
+        }
+        let updated = try workspace.mutateActivity(for: entry) { activity in
+            if let remoteStatus = plan.pulledStatus {
+                activity.playStatus = remoteStatus
+                activity.playStatusUpdatedAt = Date()
+            }
+            if plan.didPullRating {
+                activity.rating = plan.pulledRating
+            }
+            var sync = activity.bangumiSync ?? BangumiSyncState(subjectID: subjectID)
+            sync.subjectID = subjectID
+            sync.syncedStatus = plan.finalStatus
+            sync.remoteStatus = plan.finalStatus
+            if syncRating {
+                sync.syncedRating = plan.finalRating
+                sync.remoteRating = plan.finalRating
+            }
+            if syncComment {
+                sync.syncedComment = plan.finalComment
+                sync.remoteComment = plan.finalComment
+            }
+            sync.remoteUpdatedAt = remote?.updatedAt
+            sync.lastSyncedAt = Date()
+            sync.pendingPush = false
+            sync.conflict = false
+            sync.lastErrorCode = nil
+            sync.lastErrorMessage = nil
+            activity.bangumiSync = sync
+        }
+        return RemoteMergeOutcome(
+            status: "pulled",
+            activity: updated,
+            notesUpdated: plan.didPullComment,
+            notes: plan.didPullComment ? plan.pulledComment : nil
+        )
+    }
+
+    private func applyMergeInSync(
+        entry: LibraryEntry,
+        subjectID: String,
+        remote: BangumiSubjectCollection?,
+        plan: ResolvedMergePlan,
+        syncRating: Bool,
+        syncComment: Bool,
+        workspace: ApplicationWorkspace
+    ) throws -> RemoteMergeOutcome {
         let updated = try workspace.mutateActivity(for: entry) { activity in
             var sync = activity.bangumiSync ?? BangumiSyncState(subjectID: subjectID)
             sync.subjectID = subjectID
-            sync.syncedStatus = finalStatus
-            sync.remoteStatus = finalStatus
+            sync.syncedStatus = plan.finalStatus
+            sync.remoteStatus = plan.finalStatus
             if syncRating {
-                sync.syncedRating = finalRating
-                sync.remoteRating = finalRating
+                sync.syncedRating = plan.finalRating
+                sync.remoteRating = plan.finalRating
             }
             if syncComment {
-                sync.syncedComment = finalComment
-                sync.remoteComment = finalComment
+                sync.syncedComment = plan.finalComment
+                sync.remoteComment = plan.finalComment
             }
             sync.remoteUpdatedAt = remote?.updatedAt
             sync.lastSyncedAt = Date()

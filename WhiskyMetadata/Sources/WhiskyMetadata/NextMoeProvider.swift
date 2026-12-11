@@ -105,18 +105,19 @@ private struct Page<T: Decodable & Sendable>: Decodable, Sendable {
     }
 }
 
+private enum ImageKeys: String, CodingKey { case url }
+
 private struct Work: Decodable, Sendable {
     struct Text: Decodable, Sendable { let value: String }
     struct Image: Decodable, Sendable {
         let url: URL?
 
-        private enum CodingKeys: String, CodingKey { case url }
-
         init(from decoder: Decoder) throws {
-            let container = try decoder.container(keyedBy: CodingKeys.self)
+            let container = try decoder.container(keyedBy: ImageKeys.self)
             url = decodeLossyURL(container, forKey: .url)
         }
     }
+
     struct Intro: Decodable, Sendable { let lang: String
         let value: String
     }

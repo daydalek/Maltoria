@@ -99,7 +99,7 @@ enum NativeD3DX9Detector {
               sectionBytes.count == numSections * 40
         else { return [] }
 
-        var sections: [(va: UInt32, size: UInt32, rawPtr: UInt32)] = []
+        var sections: [PESection] = []
         sections.reserveCapacity(numSections)
         for index in 0 ..< numSections {
             let base = index * 40
@@ -107,14 +107,14 @@ enum NativeD3DX9Detector {
             let virtualAddress = readUInt32LE(sectionBytes, at: base + 12)
             let rawSize = readUInt32LE(sectionBytes, at: base + 16)
             let rawPtr = readUInt32LE(sectionBytes, at: base + 20)
-            sections.append((virtualAddress, max(virtualSize, rawSize), rawPtr))
+            sections.append(PESection(virtualAddress: virtualAddress, size: max(virtualSize, rawSize), rawPtr: rawPtr))
         }
 
         func rvaToOffset(_ rva: UInt32) -> UInt64? {
             for section in sections {
-                let end = UInt64(section.va) + UInt64(section.size)
-                if UInt64(rva) >= UInt64(section.va), UInt64(rva) < end {
-                    return UInt64(section.rawPtr) + UInt64(rva - section.va)
+                let end = UInt64(section.virtualAddress) + UInt64(section.size)
+                if UInt64(rva) >= UInt64(section.virtualAddress), UInt64(rva) < end {
+                    return UInt64(section.rawPtr) + UInt64(rva - section.virtualAddress)
                 }
             }
             return nil
@@ -249,4 +249,10 @@ enum NativeD3DX9Detector {
             | (UInt32(bytes[index + 2]) << 16)
             | (UInt32(bytes[index + 3]) << 24)
     }
+}
+
+private struct PESection {
+    let virtualAddress: UInt32
+    let size: UInt32
+    let rawPtr: UInt32
 }

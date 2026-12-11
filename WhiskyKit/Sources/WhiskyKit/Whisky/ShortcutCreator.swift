@@ -159,7 +159,8 @@ public extension ShortcutCreator {
         return """
         MALTORIA_APP=""
         for candidate in "/Applications/Maltoria.app" "$HOME/Applications/Maltoria.app"; do
-            if [ -x "$candidate/Contents/Resources/whisky-bridge" ] || [ -x "$candidate/Contents/Resources/WhiskyCmd" ]; then
+            if [ -x "$candidate/Contents/Resources/whisky-bridge" ] ||
+               [ -x "$candidate/Contents/Resources/WhiskyCmd" ]; then
                 MALTORIA_APP="$candidate"
                 break
             fi

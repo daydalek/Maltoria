@@ -131,7 +131,7 @@ enum ProgramSettingsCodec {
         }
         if let engineID = (raw["nativeEngineID"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines),
-           !engineID.isEmpty {
+            !engineID.isEmpty {
             return .native
         }
         return .wine
@@ -156,30 +156,7 @@ enum ProgramSettingsCodec {
         }
         let previousBackend = resolvedExecutionBackend(from: raw)
         if let value = patch["executionBackend"] {
-            if case .null = value {
-                raw.removeValue(forKey: "executionBackend")
-            } else {
-                guard let rawBackend = value.string,
-                      let backend = ExecutionBackend(rawValue: rawBackend)
-                else {
-                    throw BridgeFailure("invalid_params", "Expected executionBackend: wine, adv-run, or native")
-                }
-                if backend == .advRun, !AdvRunPlatform.isSupported, previousBackend != .advRun {
-                    throw BridgeFailure(
-                        "capability_unavailable",
-                        "Hitode (adv-run) is only available on Apple Silicon macOS"
-                    )
-                }
-                if backend == .wine {
-                    raw.removeValue(forKey: "executionBackend")
-                    raw.removeValue(forKey: "nativeEngineID")
-                } else {
-                    raw["executionBackend"] = backend.rawValue
-                    if backend == .advRun {
-                        raw.removeValue(forKey: "nativeEngineID")
-                    }
-                }
-            }
+            try applyExecutionBackend(value, previousBackend: previousBackend, into: &raw)
         }
         if let value = patch["advRunSettings"] {
             if case .null = value {
@@ -193,48 +170,13 @@ enum ProgramSettingsCodec {
             }
         }
         if let value = patch["nativeEngineID"] {
-            if case .null = value {
-                raw.removeValue(forKey: "nativeEngineID")
-                if raw["executionBackend"] as? String == ExecutionBackend.native.rawValue {
-                    raw.removeValue(forKey: "executionBackend")
-                }
-            } else {
-                guard let id = value.string, !id.contains("\0"), id.utf8.count <= 128 else {
-                    throw BridgeFailure("invalid_params", "Expected nativeEngineID string or null")
-                }
-                let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.isEmpty {
-                    raw.removeValue(forKey: "nativeEngineID")
-                    if raw["executionBackend"] as? String == ExecutionBackend.native.rawValue {
-                        raw.removeValue(forKey: "executionBackend")
-                    }
-                } else {
-                    raw["nativeEngineID"] = trimmed
-                    raw["executionBackend"] = ExecutionBackend.native.rawValue
-                }
-            }
+            try applyNativeEngineID(value, into: &raw)
         }
         if let value = patch["legacyFullscreenDismissed"] {
-            if case .null = value {
-                raw.removeValue(forKey: "legacyFullscreenDismissed")
-            } else {
-                guard let dismissed = value.bool else { throw BridgeFailure(
-                    "invalid_params",
-                    "Expected legacyFullscreenDismissed boolean"
-                ) }
-                raw["legacyFullscreenDismissed"] = dismissed
-            }
+            try applyDismissedFlag("legacyFullscreenDismissed", value, into: &raw)
         }
         if let value = patch["nativeD3dx9Dismissed"] {
-            if case .null = value {
-                raw.removeValue(forKey: "nativeD3dx9Dismissed")
-            } else {
-                guard let dismissed = value.bool else { throw BridgeFailure(
-                    "invalid_params",
-                    "Expected nativeD3dx9Dismissed boolean"
-                ) }
-                raw["nativeD3dx9Dismissed"] = dismissed
-            }
+            try applyDismissedFlag("nativeD3dx9Dismissed", value, into: &raw)
         }
         if let value = patch["locale"] {
             guard let locale = value.string, ContainerConfiguration.locales.contains(where: { $0.0 == locale }) else {
@@ -256,6 +198,71 @@ enum ProgramSettingsCodec {
         }
         if let value = patch["overrides"] {
             try patchOverrides(value, into: &raw)
+        }
+    }
+
+    private static func applyExecutionBackend(
+        _ value: JSONValue,
+        previousBackend: ExecutionBackend,
+        into raw: inout [String: Any]
+    ) throws {
+        if case .null = value {
+            raw.removeValue(forKey: "executionBackend")
+        } else {
+            guard let rawBackend = value.string,
+                  let backend = ExecutionBackend(rawValue: rawBackend)
+            else {
+                throw BridgeFailure("invalid_params", "Expected executionBackend: wine, adv-run, or native")
+            }
+            if backend == .advRun, !AdvRunPlatform.isSupported, previousBackend != .advRun {
+                throw BridgeFailure(
+                    "capability_unavailable",
+                    "Hitode (adv-run) is only available on Apple Silicon macOS"
+                )
+            }
+            if backend == .wine {
+                raw.removeValue(forKey: "executionBackend")
+                raw.removeValue(forKey: "nativeEngineID")
+            } else {
+                raw["executionBackend"] = backend.rawValue
+                if backend == .advRun {
+                    raw.removeValue(forKey: "nativeEngineID")
+                }
+            }
+        }
+    }
+
+    private static func applyNativeEngineID(_ value: JSONValue, into raw: inout [String: Any]) throws {
+        if case .null = value {
+            raw.removeValue(forKey: "nativeEngineID")
+            if raw["executionBackend"] as? String == ExecutionBackend.native.rawValue {
+                raw.removeValue(forKey: "executionBackend")
+            }
+        } else {
+            guard let id = value.string, !id.contains("\0"), id.utf8.count <= 128 else {
+                throw BridgeFailure("invalid_params", "Expected nativeEngineID string or null")
+            }
+            let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                raw.removeValue(forKey: "nativeEngineID")
+                if raw["executionBackend"] as? String == ExecutionBackend.native.rawValue {
+                    raw.removeValue(forKey: "executionBackend")
+                }
+            } else {
+                raw["nativeEngineID"] = trimmed
+                raw["executionBackend"] = ExecutionBackend.native.rawValue
+            }
+        }
+    }
+
+    private static func applyDismissedFlag(_ key: String, _ value: JSONValue, into raw: inout [String: Any]) throws {
+        if case .null = value {
+            raw.removeValue(forKey: key)
+        } else {
+            guard let dismissed = value.bool else {
+                throw BridgeFailure("invalid_params", "Expected \(key) boolean")
+            }
+            raw[key] = dismissed
         }
     }
 

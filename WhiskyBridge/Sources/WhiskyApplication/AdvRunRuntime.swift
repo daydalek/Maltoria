@@ -620,7 +620,7 @@ public enum AdvRunInstaller {
         if left.patch != right.patch {
             return left.patch < right.patch ? .orderedAscending : .orderedDescending
         }
-        if left.prerelease.isEmpty && right.prerelease.isEmpty {
+        if left.prerelease.isEmpty, right.prerelease.isEmpty {
             return .orderedSame
         }
         if left.prerelease.isEmpty {

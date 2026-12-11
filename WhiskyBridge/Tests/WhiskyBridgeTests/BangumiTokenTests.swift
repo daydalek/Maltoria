@@ -180,7 +180,7 @@ struct BangumiTokenTests {
     }
 }
 
-private final class BangumiTokenSyncProtocol: URLProtocol, @unchecked Sendable {
+private class BangumiTokenSyncProtocol: URLProtocol, @unchecked Sendable {
     private static let lock = NSLock()
     private nonisolated(unsafe) static var recordedCharacterAuth: [String?] = []
     static var characterAuthHeaders: [String?] { lock.withLock { recordedCharacterAuth } }
@@ -201,7 +201,8 @@ private final class BangumiTokenSyncProtocol: URLProtocol, @unchecked Sendable {
             guard let response = HTTPURLResponse(
                 url: url, statusCode: status, httpVersion: nil,
                 headerFields: ["Content-Type": "application/json"]
-            ) else { return }
+            )
+            else { return }
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: Data(body.utf8))
             client?.urlProtocolDidFinishLoading(self)
@@ -213,7 +214,8 @@ private final class BangumiTokenSyncProtocol: URLProtocol, @unchecked Sendable {
         guard let response = HTTPURLResponse(
             url: url, statusCode: 200, httpVersion: nil,
             headerFields: ["Content-Type": "application/json"]
-        ) else { return }
+        )
+        else { return }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(body.utf8))
         client?.urlProtocolDidFinishLoading(self)
@@ -223,7 +225,7 @@ private final class BangumiTokenSyncProtocol: URLProtocol, @unchecked Sendable {
 }
 
 private func encoded(_ value: JSONValue) throws -> String {
-    String(decoding: try JSONEncoder().encode(value), as: UTF8.self)
+    try String(decoding: JSONEncoder().encode(value), as: UTF8.self)
 }
 
 private struct RecordedBangumiSearch: Equatable {
@@ -231,7 +233,7 @@ private struct RecordedBangumiSearch: Equatable {
     var includesRestricted: Bool
 }
 
-private final class BangumiTokenSearchProtocol: URLProtocol, @unchecked Sendable {
+private class BangumiTokenSearchProtocol: URLProtocol, @unchecked Sendable {
     private static let lock = NSLock()
     private nonisolated(unsafe) static var recorded: [RecordedBangumiSearch] = []
     static var calls: [RecordedBangumiSearch] { lock.withLock { recorded } }
@@ -262,8 +264,8 @@ private final class BangumiTokenSearchProtocol: URLProtocol, @unchecked Sendable
         """
         guard let url,
               let response = HTTPURLResponse(
-                url: url, statusCode: 200, httpVersion: nil,
-                headerFields: ["Content-Type": "application/json"]
+                  url: url, statusCode: 200, httpVersion: nil,
+                  headerFields: ["Content-Type": "application/json"]
               )
         else { return }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)

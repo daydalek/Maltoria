@@ -39,7 +39,8 @@ struct ShortcutLiveScriptTests {
         )
 
         #expect(script.contains(
-            #"exec "$MALTORIA_APP/Contents/Resources/whisky-bridge" --shortcut-run 'Steam dx11' 'C:\Games\Some Game\game.exe'"#
+            #"exec "$MALTORIA_APP/Contents/Resources/whisky-bridge" --shortcut-run 'Steam dx11' "#
+                + #"'C:\Games\Some Game\game.exe'"#
         ))
         #expect(script.contains(
             #"exec "$MALTORIA_APP/Contents/Resources/WhiskyCmd" run 'Steam dx11' 'C:\Games\Some Game\game.exe'"#

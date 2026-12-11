@@ -112,7 +112,7 @@ struct BangumiAccessTokenTests {
     }
 }
 
-private final class BangumiEmptyImageURLProtocol: URLProtocol, @unchecked Sendable {
+private class BangumiEmptyImageURLProtocol: URLProtocol, @unchecked Sendable {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
@@ -143,7 +143,8 @@ private final class BangumiEmptyImageURLProtocol: URLProtocol, @unchecked Sendab
         guard let response = HTTPURLResponse(
             url: url, statusCode: 200, httpVersion: nil,
             headerFields: ["Content-Type": "application/json"]
-        ) else { return }
+        )
+        else { return }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(body.utf8))
         client?.urlProtocolDidFinishLoading(self)
@@ -157,7 +158,7 @@ private struct RecordedBangumiRequest: Equatable {
     var includesRestricted: Bool
 }
 
-private final class BangumiTokenProtocol: URLProtocol, @unchecked Sendable {
+private class BangumiTokenProtocol: URLProtocol, @unchecked Sendable {
     private static let lock = NSLock()
     private nonisolated(unsafe) static var recorded: [RecordedBangumiRequest] = []
     static var calls: [RecordedBangumiRequest] { lock.withLock { recorded } }
@@ -186,24 +187,23 @@ private final class BangumiTokenProtocol: URLProtocol, @unchecked Sendable {
             )
             Self.lock.withLock { Self.recorded.append(call) }
         }
-        let responseBody: String
-        if host == "api.vndb.org" {
-            responseBody = #"{"results":[]}"#
+        let responseBody = if host == "api.vndb.org" {
+            #"{"results":[]}"#
         } else if path.hasSuffix("/characters") {
-            responseBody = "[]"
+            "[]"
         } else if path.contains("/search/") {
-            responseBody = """
+            """
             {"data":[{"id":1,"name":"Original","name_cn":"作品","summary":"简介"}]}
             """
         } else if host == "api.bgm.tv" {
-            responseBody = #"{"id":1,"name":"Original","name_cn":"作品","summary":"简介"}"#
+            #"{"id":1,"name":"Original","name_cn":"作品","summary":"简介"}"#
         } else {
-            responseBody = "{}"
+            "{}"
         }
         guard let url,
               let response = HTTPURLResponse(
-                url: url, statusCode: 200, httpVersion: nil,
-                headerFields: ["Content-Type": "application/json"]
+                  url: url, statusCode: 200, httpVersion: nil,
+                  headerFields: ["Content-Type": "application/json"]
               )
         else { return }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)

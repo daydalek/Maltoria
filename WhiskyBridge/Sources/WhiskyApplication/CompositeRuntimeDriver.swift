@@ -200,7 +200,8 @@ public final class CompositeRuntimeDriver: LibraryRuntimeDriver {
     ) -> LaunchResult {
         let programName = request.entry.name
         guard let engineID = launchSettings.nativeEngineID,
-              let engine = nativeEngines.resolve(id: engineID) else {
+              let engine = nativeEngines.resolve(id: engineID)
+        else {
             return .launchFailed(
                 programName: programName,
                 errorDescription: "The configured native engine is no longer registered. Choose another backend in Run Settings."
@@ -410,7 +411,7 @@ public final class CompositeRuntimeDriver: LibraryRuntimeDriver {
         }
         if let options = try? LibraryLaunchOptions.load(bottleURL: entry.bottleURL),
            let executable = options.resolvedLastExecutable(for: entry)
-               ?? options.resolvedExecutables(for: entry).first {
+           ?? options.resolvedExecutables(for: entry).first {
             return executable
         }
         return nil
@@ -418,9 +419,11 @@ public final class CompositeRuntimeDriver: LibraryRuntimeDriver {
 
     private static func nativeDataDirectory(containerURL: URL, engineID: String, entryID: String) -> URL {
         let sanitize: (String) -> String = { raw in
-            let cleaned = raw.map { ch -> Character in
-                if ch.isASCII && (ch.isLetter || ch.isNumber || ch == "-" || ch == "_" || ch == ".") {
-                    return ch
+            let cleaned = raw.map { character -> Character in
+                if character.isASCII,
+                   character.isLetter || character
+                   .isNumber || character == "-" || character == "_" || character == "." {
+                    return character
                 }
                 return "_"
             }

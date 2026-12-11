@@ -130,30 +130,38 @@ public struct LibraryPresentation: Sendable {
 
     /// Reads the same atomic JSON snapshots as the native app, without creating files.
     public static func load(for entry: LibraryEntry) throws -> LibraryPresentation {
-        let metadataURL = LibraryStorageLayout.metadata(for: entry)
-        let metadata: GameMetadata?
-        let bangumiSubjectID: String?
-        if FileManager.default.fileExists(atPath: metadataURL.path) {
-            let size = try metadataURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-            guard size <= 16 * 1_024 * 1_024 else { throw CocoaError(.fileReadTooLarge) }
-            let record = try GameMetadataRecord.decode(Data(contentsOf: metadataURL))
-            let resolved = record.resolved().metadata
-            metadata = resolved
-            let bound = record.bindings[GameMetadataSource.bangumi.rawValue]?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if let bound, !bound.isEmpty {
-                bangumiSubjectID = bound
-            } else if resolved?.source == .bangumi {
-                let id = resolved?.sourceID.trimmingCharacters(in: .whitespacesAndNewlines)
-                bangumiSubjectID = (id?.isEmpty == false) ? id : nil
-            } else {
-                bangumiSubjectID = nil
-            }
-        } else {
-            metadata = nil
-            bangumiSubjectID = nil
-        }
+        let (metadata, bangumiSubjectID) = try loadMetadata(for: entry)
         let activity: GameActivity = try read(LibraryStorageLayout.activity(for: entry)) ?? GameActivity()
+        let selected = try selectCover(metadata: metadata, entry: entry)
+        return try LibraryPresentation(
+            metadata: metadata,
+            bangumiSubjectID: bangumiSubjectID,
+            activity: activity,
+            coverURL: selected,
+            coverAspectRatio: aspectRatio(of: selected)
+        )
+    }
+
+    private static func loadMetadata(for entry: LibraryEntry) throws -> (GameMetadata?, String?) {
+        let metadataURL = LibraryStorageLayout.metadata(for: entry)
+        guard FileManager.default.fileExists(atPath: metadataURL.path) else { return (nil, nil) }
+        let size = try metadataURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        guard size <= 16 * 1_024 * 1_024 else { throw CocoaError(.fileReadTooLarge) }
+        let record = try GameMetadataRecord.decode(Data(contentsOf: metadataURL))
+        let resolved = record.resolved().metadata
+        let bound = record.bindings[GameMetadataSource.bangumi.rawValue]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let bound, !bound.isEmpty {
+            return (resolved, bound)
+        }
+        if resolved?.source == .bangumi {
+            let id = resolved?.sourceID.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (resolved, (id?.isEmpty == false) ? id : nil)
+        }
+        return (resolved, nil)
+    }
+
+    private static func selectCover(metadata: GameMetadata?, entry: LibraryEntry) throws -> URL? {
         let settings: CoverSelection? = try read(
             LibraryStorageLayout.metadata(for: entry).appendingPathExtension("cover-settings")
         )
@@ -170,22 +178,17 @@ public struct LibraryPresentation: Sendable {
         if let candidate = cover, !FileManager.default.fileExists(atPath: candidate.path) {
             cover = nil
         }
-        let selected = cover ?? entry.artworkURL
-        var aspect: Double?
-        if let selected, let file = try? FileHandle(forReadingFrom: selected) {
-            defer { try? file.close() }
-            if let bytes = try file.read(upToCount: 256 * 1_024), let dimensions = ArtworkHeader.dimensions(bytes),
-               dimensions.height > 0 {
-                aspect = Double(dimensions.width) / Double(dimensions.height)
-            }
+        return cover ?? entry.artworkURL
+    }
+
+    private static func aspectRatio(of selected: URL?) throws -> Double? {
+        guard let selected, let file = try? FileHandle(forReadingFrom: selected) else { return nil }
+        defer { try? file.close() }
+        if let bytes = try file.read(upToCount: 256 * 1_024), let dimensions = ArtworkHeader.dimensions(bytes),
+           dimensions.height > 0 {
+            return Double(dimensions.width) / Double(dimensions.height)
         }
-        return LibraryPresentation(
-            metadata: metadata,
-            bangumiSubjectID: bangumiSubjectID,
-            activity: activity,
-            coverURL: selected,
-            coverAspectRatio: aspect
-        )
+        return nil
     }
 
     private struct CoverSelection: Decodable {
