@@ -168,8 +168,9 @@ def main():
             time.sleep(0.4)
             open_run_settings()
             session.snapshot('wayland-program-settings')
-            # Program Configuration follows the Launch Entries section.
-            session.click(500, 545)
+            # Arguments field in the Run Settings dialog: ~(510, 507) in the 1024x720
+            # snapshot of the 1280x900 output -> ~(638, 634) logical.
+            session.click(638, 634)
             session.key('a', ('ctrl',))
             arguments = "wayland 中文 $HOME 'literal' %f"
             session.text(arguments)
