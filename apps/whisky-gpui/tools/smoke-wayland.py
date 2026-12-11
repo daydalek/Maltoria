@@ -134,14 +134,17 @@ def main():
             time.sleep(0.4)
             session.snapshot('wayland-settings')
             report['steps'].append('native-keyboard-shortcut-and-pointer-preference-write')
-            session.click(1200, 350)
+            # "Add..." next to Desktop Entry & File Handlers: ~(962, 363) in the 1024x720
+            # snapshot of the 1280x900 output, i.e. ~(1202, 454) logical.
+            session.click(1202, 454)
             desktop = fixture / 'data/applications/com.daydalek.Maltoria.desktop'
             wait(desktop.exists, 'Wayland desktop installation failed')
             assert desktop.stem == window['app_id']
             report['steps'].append('desktop-entry-identity-matches-native-wayland-app-id')
             selected = fixture / 'Selected 容器目录 %f'
             selected.mkdir()
-            session.click(1200, 421)
+            # "Change..." for Default Bottle Location: ~(952, 424) in the snapshot -> ~(1190, 530).
+            session.click(1190, 530)
             chooser_base = runpy.run_path(str(TOOLS / 'smoke-pickers.py'))['GtkChooser']
             class WaylandChooser(chooser_base):
                 def window(self):
