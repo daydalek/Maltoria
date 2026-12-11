@@ -65,7 +65,7 @@ const GUIDE_DATA = {
             items: [
               ['扫描文件夹（推荐）', '在游戏库打开「管理扫描文件夹…」，添加存放多部作品的根目录，其直接子目录会自动识别为独立游戏条目（记录于 Folder Games.json）；若目录本身即单款作品，选「添加单个游戏文件夹…」。'],
               ['多 .exe 入口模式', '首次启动文件夹游戏会弹出 .exe 选择器并记住选择。若作品含配置工具、外传或多个启动器，可在「运行设置」开启「多 exe 入口」，之后启动时用 ↑↓ 切换、Enter 启动、→ 调整该入口专属设置。'],
-              ['五种视图与筛选', '右上角可切换沉浸、画廊、网格、列表与双列五种视图；支持按厂商聚类、顶部二次下滑抽出标签与厂商栏、隐藏游戏（Library Visibility.json，不删文件）以及 26 周游玩足迹热力日历。']
+              ['三种视图与筛选', '右上角可切换网格、时间线（单列 / 双列）与沉浸三种视图；点击时间线条目会在右侧打开详情。支持按厂商聚类、顶部二次下滑抽出标签与厂商栏、隐藏游戏（Library Visibility.json，不删文件）以及 26 周游玩足迹热力日历。']
             ]
           }
         ]
@@ -296,7 +296,7 @@ const GUIDE_DATA = {
             items: [
               ['Scan Folders (Recommended)', 'Open Manage Scan Folders… to add parent game directories—each direct subfolder becomes a library entry (stored in Folder Games.json). Use Add Single Game Folder… when the folder itself is one game.'],
               ['Multi-EXE Entry Mode', 'First launch prompts for the target .exe and remembers it. For titles with config tools or extra executables, enable Multi-EXE Entry Mode in Run Settings (↑↓ switch, Enter launch, → per-EXE settings).'],
-              ['5 Views, Tags & Play Calendar', 'Switch between Immersive, Gallery, Grid, List, and Dual views; group by Studio, pull down the Tag & Studio bar, hide entries non-destructively (Library Visibility.json), and review your 26-week Play Calendar.']
+              ['3 Views, Tags & Play Calendar', 'Switch between Grid, Timeline (single or staggered), and Immersive; clicking a timeline card opens its detail pane. Group by Studio, pull down the Tag & Studio bar, hide entries non-destructively (Library Visibility.json), and review your 26-week Play Calendar.']
             ]
           }
         ]
@@ -523,11 +523,11 @@ const GUIDE_DATA = {
             ]
           },
           {
-            type: 'list', heading: 'ゲーム追加と5種類の本棚ビュー',
+            type: 'list', heading: 'ゲーム追加と3種類の本棚ビュー',
             items: [
               ['フォルダスキャン（推奨）', '「スキャンフォルダを管理…」に親フォルダを追加すると直下サブフォルダが作品として登録されます（Folder Games.json）。単体作品フォルダも直接追加可能です。'],
               ['マルチ .exe 入口モード', '設定ツールや複数実行ファイルがある作品は「実行設定」でマルチ .exe を有効化すると、起動時に ↑↓ 選択・Enter 起動・→ 個別設定が使えます。'],
-              ['5ビューとプレイ記録', '没入・ギャラリー・グリッド・リスト・2カラムの5ビュー、ブランド別グループ化、タグ/ブランド抽出バー、非破壊非表示、26週プレイカレンダーに対応。']
+              ['3ビューとプレイ記録', 'グリッド・タイムライン（1列 / 2列）・没入の3ビュー。タイムラインのカードをクリックすると右側に詳細が開きます。ブランド別グループ化、タグ/ブランド抽出バー、非破壊非表示、26週プレイカレンダーに対応。']
             ]
           }
         ]
@@ -757,7 +757,7 @@ const GUIDE_DATA = {
             items: [
               ['스캔 폴더(권장)', '「스캔 폴더 관리…」에 게임 상위 폴더를 등록하면 직속 하위 폴더가 자동 등록됩니다(Folder Games.json). 단일 게임 폴더 추가도 지원합니다.'],
               ['멀티 .exe 진입점 모드', '설정 툴이나 여러 실행 파일이 있는 작품은 「실행 설정」에서 멀티 .exe를 켜면 실행 시 ↑↓ 이동, Enter 실행, → 개별 설정이 가능합니다.'],
-              ['5가지 뷰 및 플레이 달력', '몰입·갤러리·그리드·목록·2열 뷰, 제작사별 그룹화, 상단 풀다운 태그/제작사 필터, 비파괴 숨기기(Library Visibility.json), 26주 플레이 달력을 제공합니다.']
+              ['3가지 뷰 및 플레이 달력', '그리드·타임라인(1열/2열)·몰입 뷰. 타임라인 카드를 클릭하면 오른쪽에 상세가 열립니다. 제작사별 그룹화, 상단 풀다운 태그/제작사 필터, 비파괴 숨기기(Library Visibility.json), 26주 플레이 달력을 제공합니다.']
             ]
           }
         ]
@@ -987,7 +987,7 @@ const GUIDE_DATA = {
             items: [
               ['Dossiers d’analyse (recommandé)', 'Ajoutez vos dossiers racines dans Gérer les dossiers d’analyse… : chaque sous-dossier direct devient un jeu (Folder Games.json). L’ajout d’un dossier de jeu unique est aussi disponible.'],
               ['Mode multi-EXE', 'Si un titre possède un outil de configuration ou plusieurs exécutables, activez le mode multi-EXE dans les paramètres du jeu (↑↓ choisir, Entrée lancer, → réglages).'],
-              ['5 vues et calendrier', 'Immersif, Galerie, Grille, Liste et Double ; regroupement par studio, barre de tags déroulante, masquage non destructif et calendrier de jeu sur 26 semaines.']
+              ['3 vues et calendrier', 'Grille, Chronologie (simple ou décalée) et Immersif ; un clic sur une carte ouvre le panneau de détail. Regroupement par studio, barre de tags déroulante, masquage non destructif et calendrier de jeu sur 26 semaines.']
             ]
           }
         ]
@@ -1217,7 +1217,7 @@ const GUIDE_DATA = {
             items: [
               ['Carpetas de escaneo (recomendado)', 'Añade carpetas raíz en Gestionar carpetas de escaneo…: cada subcarpeta directa se registra como juego (Folder Games.json). También puedes añadir una carpeta de juego individual.'],
               ['Modo multi-EXE', 'Actívalo en Ajustes de ejecución si un juego tiene configurador o varios .exe (↑↓ elegir, Enter iniciar, → ajustes).'],
-              ['5 vistas y calendario', 'Inmersiva, Galería, Cuadrícula, Lista y Doble; agrupación por estudio, barra desplegable de etiquetas, ocultado no destructivo y calendario de 26 semanas.']
+              ['3 vistas y calendario', 'Cuadrícula, Línea de tiempo (simple o intercalada) e Inmersiva; al pulsar una tarjeta se abre el panel de detalle. Agrupación por estudio, barra desplegable de etiquetas, ocultado no destructivo y calendario de 26 semanas.']
             ]
           }
         ]
@@ -1447,7 +1447,7 @@ const GUIDE_DATA = {
             items: [
               ['Cartelle di scansione (consigliato)', 'Aggiungi directory radice in Gestisci cartelle di scansione…: ogni sottocartella diretta diventa un gioco (Folder Games.json). Supporta anche cartella singolo gioco.'],
               ['Modalità multi-EXE', 'Attivala in Impostazioni avvio per titoli con più eseguibili (↑↓ scegli, Invio avvia, → impostazioni).'],
-              ['5 viste e calendario', 'Immersiva, Galleria, Griglia, Elenco e Doppia; raggruppamento per studio, barra tag a discesa, occultamento sicuro e calendario di 26 settimane.']
+              ['3 viste e calendario', 'Griglia, Timeline (singola o sfalsata) e Immersiva; un clic sulla scheda apre il riquadro dei dettagli. Raggruppamento per studio, barra tag a discesa, occultamento sicuro e calendario di 26 settimane.']
             ]
           }
         ]
@@ -1677,7 +1677,7 @@ const GUIDE_DATA = {
             items: [
               ['Scan-Ordner (empfohlen)', 'Stammordner unter Scan-Ordner verwalten… hinzufügen – jeder direkte Unterordner wird ein Eintrag (Folder Games.json). Einzelspiel-Ordner sind ebenfalls möglich.'],
               ['Multi-EXE-Modus', 'In den Starteinstellungen aktivierbar für Titel mit Konfigurator oder mehreren .exe (↑↓ wählen, Enter starten, → Einstellungen).'],
-              ['5 Ansichten & Spielkalender', 'Immersiv, Galerie, Raster, Liste und Doppelt; Studio-Gruppierung, ausziehbare Tag-Leiste, zerstörungsfreies Ausblenden und 26-Wochen-Kalender.']
+              ['3 Ansichten & Spielkalender', 'Raster, Zeitachse (einspaltig oder versetzt) und Immersiv; ein Klick auf eine Karte öffnet die Detailleiste. Studio-Gruppierung, ausziehbare Tag-Leiste, zerstörungsfreies Ausblenden und 26-Wochen-Kalender.']
             ]
           }
         ]
@@ -1907,7 +1907,7 @@ const GUIDE_DATA = {
             items: [
               ['Папки сканирования (рекомендуется)', 'Добавьте корневые каталоги в «Управление папками сканирования…»: каждая подпапка первого уровня станет игрой (Folder Games.json). Можно добавить и папку одной игры.'],
               ['Режим нескольких .exe', 'Включите в настройках запуска, если у игры есть конфигуратор или доп. модули (↑↓ выбор, Enter запуск, → настройки).'],
-              ['5 видов и календарь', 'Погружение, Галерея, Сетка, Список и Две колонки; группировка по студиям, выдвижная панель тегов, безопасное скрытие и календарь на 26 недель.']
+              ['3 вида и календарь', 'Сетка, лента (одна или две колонки) и погружение; щелчок по карточке открывает панель сведений. Группировка по студиям, выдвижная панель тегов, безопасное скрытие и календарь на 26 недель.']
             ]
           }
         ]
@@ -2072,7 +2072,6 @@ const GUIDE_DATA = {
     ]
   }
 };
-
 const CHAPTER_FIGURES = {
   install: ['assets/guide-welcome.jpg', 'assets/guide-settings.jpg'],
   bottles: ['assets/guide-scan.jpg', 'assets/guide-bottle.jpg'],
