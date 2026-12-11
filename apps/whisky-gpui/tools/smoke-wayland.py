@@ -126,7 +126,9 @@ def main():
             time.sleep(0.4)
             session.snapshot('wayland-settings-scrolled')
             # Mixed cover layout follows the studio grouping and tag-bar rows.
-            session.click(1215, 400)
+            # Toggle sits at ~(973, 426) in the 1024x720 snapshot of a 1280x900 output
+            # (scale 1.25), i.e. ~(1216, 532) in logical coordinates after the scroll.
+            session.click(1215, 532)
             wait(lambda: preferences().get('libraryMixedCoverLayout') is False, 'Wayland pointer toggle did not persist')
             session.scroll(1215, 600, -10)
             time.sleep(0.4)
