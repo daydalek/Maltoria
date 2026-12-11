@@ -213,7 +213,9 @@ def main():
             session.click(80, 252)
             time.sleep(0.6)
             session.snapshot('wayland-before-terminal')
-            session.click(980, 870)
+            # "Terminal" in the bottle footer: ~(726, 697) in the 1024x720 snapshot
+            # of the 1280x900 output -> ~(907, 871) logical.
+            session.click(907, 871)
             probe = fixture / 'probe.json'
             wait(probe.exists, 'Native Foot terminal did not start the interactive shell')
             value = json.loads(probe.read_text())
