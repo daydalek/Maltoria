@@ -111,6 +111,10 @@ tone_white = "Pure White"
 tone_gray = "Light Gray"
 tone_gray_dark = "Dark Gray"
 tone_black = "Pure Black"
+tone_washi = "Washi Paper"
+tone_linen = "Fine Linen"
+tone_plaster = "Micro-Cement"
+tone_frosted = "Frosted Matte"
 
 [settings]
 section_general = "General"

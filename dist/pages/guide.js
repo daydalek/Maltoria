@@ -80,26 +80,15 @@
     return box;
   }
 
-  function figureCaption(ch, index) {
-    const captions = (typeof FIGURE_CAPTIONS !== 'undefined' && FIGURE_CAPTIONS[ch.id]) || {};
-    const localized = captions[currentLang] || captions.en || [];
-    return localized[index] || ch.title;
-  }
-
-  function makePlateFigure(src, caption, lazy) {
+  function makeReplicaFigure(scene, caption) {
     const fig = document.createElement('figure');
     const frame = el('div', 'plate-frame');
     const mat = el('div', 'plate-mat');
-    const link = el('a');
-    link.href = src;
-    link.target = '_blank';
-    link.rel = 'noopener';
-    const img = el('img');
-    img.src = src;
-    img.alt = caption;
-    if (lazy) img.loading = 'lazy';
-    link.appendChild(img);
-    mat.appendChild(link);
+    const stage = el('div', 'mock-stage');
+    if (typeof MaltoriaReplicas !== 'undefined') {
+      stage.innerHTML = MaltoriaReplicas.renderScene(scene, currentLang);
+    }
+    mat.appendChild(stage);
     frame.appendChild(mat);
     fig.append(frame, el('figcaption', 'plate-cap', caption));
     return fig;
@@ -242,25 +231,24 @@
         }
       });
 
-      // Keep existing chapter screenshots inside double-mat plate frames
-      const figs = (typeof CHAPTER_FIGURES !== 'undefined' && CHAPTER_FIGURES[ch.id]) || [];
+      const R = typeof MaltoriaReplicas !== 'undefined' ? MaltoriaReplicas : null;
+      const figs = (R && R.CHAPTER_SCENES[ch.id]) || [];
       if (figs.length === 1) {
         const wrap = el('div', 'figure-single');
-        wrap.appendChild(makePlateFigure(figs[0], figureCaption(ch, 0), true));
+        wrap.appendChild(makeReplicaFigure(figs[0], R.captionFor(figs[0], currentLang)));
         sec.appendChild(wrap);
       } else if (figs.length > 1) {
         const grid = el('div', 'figure-grid');
-        figs.forEach((src, i) => {
-          grid.appendChild(makePlateFigure(src, figureCaption(ch, i), i > 0));
+        figs.forEach((scene) => {
+          grid.appendChild(makeReplicaFigure(scene, R.captionFor(scene, currentLang)));
         });
         sec.appendChild(grid);
       }
 
-      if (ch.id === 'troubleshooting' && typeof TROUBLESHOOTING_FIGURES !== 'undefined') {
+      if (ch.id === 'troubleshooting' && R) {
         const grid = el('div', 'figure-grid');
-        TROUBLESHOOTING_FIGURES.forEach((item) => {
-          const cap = item[currentLang] || item.en;
-          grid.appendChild(makePlateFigure(item.src, cap, true));
+        R.TROUBLE_SCENES.forEach((item) => {
+          grid.appendChild(makeReplicaFigure(item.scene, R.t(currentLang, item.cap)));
         });
         sec.appendChild(grid);
       }

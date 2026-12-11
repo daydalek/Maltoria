@@ -7,11 +7,21 @@
 //! Maltoria's indigo-violet and warm malt-gold identity.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use gpui_kit::base::motion::Easing;
 use gpui_kit::component::theme::{Theme, ThemeMode};
-use gpui_kit::{App, Window, WindowAppearance};
+use gpui_kit::{App, RenderImage, Window, WindowAppearance};
 use serde::{Deserialize, Serialize};
+
+const WASHI_TEXTURE_JPG: &[u8] = include_bytes!("../resources/backgrounds/washi.jpg");
+const WASHI_DARK_TEXTURE_JPG: &[u8] = include_bytes!("../resources/backgrounds/washi-dark.jpg");
+const LINEN_TEXTURE_JPG: &[u8] = include_bytes!("../resources/backgrounds/linen.jpg");
+const LINEN_DARK_TEXTURE_JPG: &[u8] = include_bytes!("../resources/backgrounds/linen-dark.jpg");
+const PLASTER_TEXTURE_JPG: &[u8] = include_bytes!("../resources/backgrounds/plaster.jpg");
+const PLASTER_DARK_TEXTURE_JPG: &[u8] = include_bytes!("../resources/backgrounds/plaster-dark.jpg");
+const FROSTED_TEXTURE_JPG: &[u8] = include_bytes!("../resources/backgrounds/frosted.jpg");
+const FROSTED_DARK_TEXTURE_JPG: &[u8] = include_bytes!("../resources/backgrounds/frosted-dark.jpg");
 
 // MARK: - Core brand & M3 tonal baseline constants
 
@@ -345,14 +355,22 @@ pub(crate) enum BaseTone {
     White,
     Gray,
     Black,
+    Washi,
+    Linen,
+    Plaster,
+    Frosted,
 }
 
 impl BaseTone {
-    const ALL: [BaseTone; 4] = [
+    const ALL: [BaseTone; 8] = [
         BaseTone::Warm,
         BaseTone::White,
         BaseTone::Gray,
         BaseTone::Black,
+        BaseTone::Washi,
+        BaseTone::Linen,
+        BaseTone::Plaster,
+        BaseTone::Frosted,
     ];
 
     fn to_index(self) -> u8 {
@@ -368,6 +386,10 @@ impl BaseTone {
             "white" => Self::White,
             "gray" => Self::Gray,
             "black" => Self::Black,
+            "washi" => Self::Washi,
+            "linen" => Self::Linen,
+            "plaster" => Self::Plaster,
+            "frosted" => Self::Frosted,
             _ => Self::Warm,
         }
     }
@@ -378,6 +400,10 @@ impl BaseTone {
             Self::White => "white",
             Self::Gray => "gray",
             Self::Black => "black",
+            Self::Washi => "washi",
+            Self::Linen => "linen",
+            Self::Plaster => "plaster",
+            Self::Frosted => "frosted",
         }
     }
 
@@ -390,10 +416,14 @@ impl BaseTone {
             (Self::Gray, false) => t.tone_gray,
             (Self::Gray, true) => t.tone_gray_dark,
             (Self::Black, _) => t.tone_black,
+            (Self::Washi, _) => t.tone_washi,
+            (Self::Linen, _) => t.tone_linen,
+            (Self::Plaster, _) => t.tone_plaster,
+            (Self::Frosted, _) => t.tone_frosted,
         }
     }
 
-    pub(crate) fn options(dark: bool) -> [(&'static str, &'static str); 4] {
+    pub(crate) fn options(dark: bool) -> [(&'static str, &'static str); 8] {
         Self::ALL.map(|tone| (tone.label(dark), tone.wire()))
     }
 
@@ -408,8 +438,46 @@ impl BaseTone {
             (Self::Gray, false) => (0xf2f2f4, 0x000000),
             (Self::Gray, true) => (0x1c1c1f, 0xffffff),
             (Self::Black, _) => (0x000000, 0xffffff),
+            (Self::Washi, false) => (0xf9f7f4, 0x2b2620),
+            (Self::Washi, true) => (0x222224, 0xe8e4dc),
+            (Self::Linen, false) => (0xf5f4f1, 0x2a2824),
+            (Self::Linen, true) => (0x202123, 0xe6e8ec),
+            (Self::Plaster, false) => (0xf4f3f0, 0x282725),
+            (Self::Plaster, true) => (0x2d2d2f, 0xe4e4e8),
+            (Self::Frosted, false) => (0xf6f7f9, 0x1e222a),
+            (Self::Frosted, true) => (0x1f1f27, 0xcfcbf0),
         }
     }
+
+    fn texture_image(self, dark: bool) -> Option<Arc<RenderImage>> {
+        static WASHI_LIGHT: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
+        static WASHI_DARK: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
+        static LINEN_LIGHT: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
+        static LINEN_DARK: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
+        static PLASTER_LIGHT: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
+        static PLASTER_DARK: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
+        static FROSTED_LIGHT: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
+        static FROSTED_DARK: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
+        match (self, dark) {
+            (Self::Washi, false) => WASHI_LIGHT.get_or_init(|| decode_texture(WASHI_TEXTURE_JPG)).clone(),
+            (Self::Washi, true) => WASHI_DARK.get_or_init(|| decode_texture(WASHI_DARK_TEXTURE_JPG)).clone(),
+            (Self::Linen, false) => LINEN_LIGHT.get_or_init(|| decode_texture(LINEN_TEXTURE_JPG)).clone(),
+            (Self::Linen, true) => LINEN_DARK.get_or_init(|| decode_texture(LINEN_DARK_TEXTURE_JPG)).clone(),
+            (Self::Plaster, false) => PLASTER_LIGHT.get_or_init(|| decode_texture(PLASTER_TEXTURE_JPG)).clone(),
+            (Self::Plaster, true) => PLASTER_DARK.get_or_init(|| decode_texture(PLASTER_DARK_TEXTURE_JPG)).clone(),
+            (Self::Frosted, false) => FROSTED_LIGHT.get_or_init(|| decode_texture(FROSTED_TEXTURE_JPG)).clone(),
+            (Self::Frosted, true) => FROSTED_DARK.get_or_init(|| decode_texture(FROSTED_DARK_TEXTURE_JPG)).clone(),
+            (Self::Warm | Self::White | Self::Gray | Self::Black, _) => None,
+        }
+    }
+}
+
+fn decode_texture(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let mut rgba = image::load_from_memory(bytes).ok()?.to_rgba8();
+    for pixel in rgba.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
 }
 
 pub(crate) fn base_tone(dark: bool) -> BaseTone {
@@ -575,6 +643,11 @@ pub(crate) fn sync_theme(
 
 pub(crate) fn bg() -> u32 {
     active_colors().0
+}
+
+pub(crate) fn bg_texture() -> Option<Arc<RenderImage>> {
+    BaseTone::from_index(ACTIVE_TONE.load(Ordering::Relaxed))
+        .texture_image(ACTIVE_MODE_DARK.load(Ordering::Relaxed))
 }
 
 pub(crate) fn surface() -> u32 {
@@ -1116,6 +1189,22 @@ mod tests {
             assert_eq!(BaseTone::from_wire(tone.wire()), tone);
         }
         assert_eq!(BaseTone::from_wire("unknown"), BaseTone::Warm);
+    }
+
+    #[test]
+    fn textured_base_tones_decode_cleanly() {
+        for dark in [false, true] {
+            for tone in [BaseTone::Warm, BaseTone::White, BaseTone::Gray, BaseTone::Black] {
+                assert!(tone.texture_image(dark).is_none());
+            }
+            for tone in [BaseTone::Washi, BaseTone::Linen, BaseTone::Plaster, BaseTone::Frosted] {
+                let image = tone
+                    .texture_image(dark)
+                    .unwrap_or_else(|| panic!("texture {:?} (dark={dark}) must decode", tone));
+                let size = image.size(0);
+                assert!(size.width.0 > 0 && size.height.0 > 0);
+            }
+        }
     }
 
     #[test]

@@ -111,6 +111,10 @@ tone_white = "纯白"
 tone_gray = "浅灰"
 tone_gray_dark = "深灰"
 tone_black = "纯黑"
+tone_washi = "和纸"
+tone_linen = "亚麻"
+tone_plaster = "微水泥"
+tone_frosted = "磨砂"
 
 [settings]
 section_general = "通用"

@@ -111,6 +111,10 @@ tone_white = "Blanco puro"
 tone_gray = "Gris claro"
 tone_gray_dark = "Gris oscuro"
 tone_black = "Negro puro"
+tone_washi = "Papel washi"
+tone_linen = "Lino fino"
+tone_plaster = "Microcemento"
+tone_frosted = "Mate esmerilado"
 
 [settings]
 section_general = "General"

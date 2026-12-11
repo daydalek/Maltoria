@@ -26,6 +26,7 @@
 
   --max-w: 1160px;
   --radius-plate: 4px;
+  --radius-win: 12px;
 }
 
 *, *::before, *::after {
@@ -639,11 +640,11 @@ kbd {
   color: var(--ink);
 }
 
-/* Double-Mat Plate Figures — Keeping Existing Screenshots */
+/* Double-Mat frames wrapping HTML window replicas */
 .figure-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 20px;
+  grid-template-columns: 1fr;
+  gap: 22px;
   margin: 22px 0 26px;
 }
 
@@ -663,13 +664,6 @@ kbd {
   padding: 6px;
   background: var(--mat-inner);
   border: 1px solid var(--rule);
-  border-radius: 2px;
-}
-
-.plate-mat img {
-  width: 100%;
-  height: auto;
-  display: block;
   border-radius: 2px;
 }
 
@@ -764,8 +758,7 @@ kbd {
   }
 
   .rule-grid-2,
-  .rule-grid-3,
-  .figure-grid {
+  .rule-grid-3 {
     grid-template-columns: 1fr;
   }
 

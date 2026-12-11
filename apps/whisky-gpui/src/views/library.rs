@@ -1602,6 +1602,14 @@ impl WhiskyApp {
         // Track only hovered + currently fading-out channels (typically 0-3 instead of all N games),
         // preserving identical continuous A → B → C cross-fading with O(1) per-frame cost and RAM.
         let mut layers = div().absolute().size_full().overflow_hidden().bg(rgb(bg()));
+        if let Some(texture) = bg_texture() {
+            layers = layers.child(
+                img(texture)
+                    .absolute()
+                    .size_full()
+                    .object_fit(ObjectFit::Cover),
+            );
+        }
         if !self.flag("backdrop-fill") {
             return layers.into_any_element();
         }
@@ -1669,8 +1677,8 @@ impl WhiskyApp {
             cx,
         );
         // Frame stays fixed; only artwork expands, avoiding shelf reflow.
-        let iw = width * (1. + amount * 0.025);
-        let ih = height * (1. + amount * 0.025);
+        let iw = width * (1. + amount * 0.045);
+        let ih = height * (1. + amount * 0.045);
         let artwork = self.artwork(index);
         let title = if title_overlay {
             self.game(index)
@@ -1694,7 +1702,7 @@ impl WhiskyApp {
                 } else {
                     surface_border()
                 }))
-                .when(hovering, |d| d.shadow_md())
+                .when(hovering, |d| d.shadow_lg())
                 .cursor_pointer()
                 .on_hover(cx.listener(move |this, active, _, cx| {
                     let changed = if *active {
@@ -1733,6 +1741,14 @@ impl WhiskyApp {
                     .into_any_element(),
                 // Same frame, same gradient language as the demo covers.
                 None => crate::views::cover_placeholder(theme::ICON_2XL).into_any_element(),
+            })
+            .when(amount > 0.001, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(fade_rgb(0x000000, 0.28 * amount))),
+                )
             })
             // Overlay title is used by the classic card; the shelf draws its
             // label below the artwork instead.
@@ -1833,6 +1849,9 @@ impl WhiskyApp {
             .unwrap_or_default();
         let center_wide = self.flag("center-cover-text")
             && self.game(index).is_some_and(|game| game.landscape);
+        // Frame stays fixed; artwork zooms inside overflow so the grid never reflows.
+        let iw = width * (1. + amount * 0.045);
+        let ih = art_h * (1. + amount * 0.045);
         let stage = div()
             .relative()
             .w(px(width))
@@ -1840,6 +1859,7 @@ impl WhiskyApp {
             .flex_shrink_0()
             .child(
                 div()
+                    .relative()
                     .w(px(width))
                     .h(px(art_h))
                     .rounded(px(RADIUS_CARD))
@@ -1850,16 +1870,28 @@ impl WhiskyApp {
                     } else {
                         surface_border()
                     }))
-                    .when(hovering, |d| d.shadow_md())
+                    .when(hovering, |d| d.shadow_lg())
                     .child(match artwork {
                         Some(path) => self
                             .cover_image(path, cx)
-                            .size_full()
+                            .absolute()
+                            .left(px((width - iw) / 2.))
+                            .top(px((art_h - ih) / 2.))
+                            .w(px(iw))
+                            .h(px(ih))
                             .object_fit(ObjectFit::Cover)
                             .with_fallback(crate::views::cover_placeholder(theme::ICON_2XL))
                             .into_any_element(),
                         None => crate::views::cover_placeholder(theme::ICON_2XL)
                             .into_any_element(),
+                    })
+                    .when(amount > 0.001, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .bg(rgba(fade_rgb(0x000000, 0.28 * amount))),
+                        )
                     }),
             )
             .child(match self.runtime_state(index) {
@@ -1919,18 +1951,18 @@ impl WhiskyApp {
                     .w_full()
                     .h(px(caption_h))
                     .flex_shrink_0()
-                    .pt(px(SPACE_MD))
+                    .pt(px(SPACE_LG))
                     .child(
                         div()
                             .w_full()
-                            .h(px(18.))
-                            .typ(theme::TypeRole::BodyMedium)
+                            .h(px(20.))
+                            .typ(theme::TypeRole::BodyLarge)
                             .font_weight(if hovering {
-                                FontWeight::SEMIBOLD
+                                FontWeight::BOLD
                             } else {
-                                FontWeight::MEDIUM
+                                FontWeight::SEMIBOLD
                             })
-                            .text_color(rgb(if hovering { text() } else { subtext() }))
+                            .text_color(rgb(text()))
                             .truncate()
                             .when(center_wide, |d| d.text_center())
                             .child(title),
@@ -1941,7 +1973,7 @@ impl WhiskyApp {
                             .h(px(16.))
                             .mt(px(SPACE_XXS))
                             .typ(theme::TypeRole::BodySmall)
-                            .text_color(rgb(muted_color()))
+                            .text_color(rgb(if hovering { subtext() } else { muted_color() }))
                             .truncate()
                             .when(center_wide, |d| d.text_center())
                             .child(subtitle),

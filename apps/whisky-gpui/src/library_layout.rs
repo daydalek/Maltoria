@@ -151,10 +151,10 @@ pub const SHELF_COVER_RATIO: f32 = 4. / 3.;
 /// for the bookshelf-aligned grid presentation. Gutter and row gap are equal so
 /// the grid keeps one rhythm in both directions.
 pub const SHELF_MARGIN: f32 = 32.;
-const SHELF_GAP: f32 = 20.;
-const SHELF_ROW_GAP: f32 = 20.;
+const SHELF_GAP: f32 = 28.;
+const SHELF_ROW_GAP: f32 = 28.;
 /// Room for the two caption lines (title plus studio/year meta) under a cover.
-pub const SHELF_CAPTION_HEIGHT: f32 = 48.;
+pub const SHELF_CAPTION_HEIGHT: f32 = 52.;
 
 /// `None` means the row is filled, `Some` is the desired cover width.
 ///
@@ -1183,7 +1183,7 @@ mod tests {
 
     #[test]
     fn wide_shelf_covers_include_the_gutter_and_share_height() {
-        let layout = shelf(&[0, 1, 2], 520., |index| index == 0 || index == 2);
+        let layout = shelf(&[0, 1, 2], 700., |index| index == 0 || index == 2);
         let (_, portrait) = layout.cards[1];
         let (_, landscape) = layout.cards[0];
         let (_, second_row) = layout.cards[2];

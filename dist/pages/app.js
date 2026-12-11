@@ -170,22 +170,58 @@
     }
   ];
 
-  const VIEW_ORDER = ['immersive', 'gallery', 'grid', 'list-single', 'list-dual'];
-  const VIEW_LABELS = {
-    immersive: '沉浸',
-    gallery: '画廊',
-    grid: '网格',
-    'list-single': '列表',
-    'list-dual': '列表'
+  const VIEW_ORDER = ['immersive', 'grid', 'list-single'];
+  const VIEW_LABEL_KEYS = {
+    immersive: 'immersive',
+    grid: 'grid',
+    'list-single': 'list',
+    'list-dual': 'list'
   };
+
+  function currentLang() {
+    const html = document.documentElement.lang;
+    const langs = (window.MaltoriaReplicas && window.MaltoriaReplicas.langs) || [
+      'zh-Hans', 'en', 'ja', 'ko', 'fr', 'es', 'it', 'de', 'ru'
+    ];
+    if (html && langs.includes(html)) return html;
+    try {
+      return localStorage.getItem('maltoria-lang') || 'zh-Hans';
+    } catch {
+      return 'zh-Hans';
+    }
+  }
+
+  function tx(key) {
+    return (window.MaltoriaReplicas && window.MaltoriaReplicas.t(currentLang(), key)) || key;
+  }
 
   const state = {
     view: 'immersive',
     container: 'all',
     search: '',
     selectedId: 'demo001',
-    gridCols: 5
+    gridCols: 5,
+    detailOpen: true
   };
+
+  function pickerView(view) {
+    return view === 'list-dual' ? 'list-single' : view;
+  }
+
+  function playDate(iso) {
+    const [year, month, day] = iso.split('-').map(Number);
+    const loc = currentLang() === 'zh-Hans' ? 'zh-CN' : currentLang();
+    let label;
+    try {
+      label = new Date(Date.UTC(year, month - 1, 1)).toLocaleString(loc, {
+        month: 'short',
+        timeZone: 'UTC'
+      });
+    } catch {
+      label = String(month);
+    }
+    return { day: String(day), month: label, year: String(year) };
+  }
 
   const gpuiWindow = document.getElementById('gpuiWindow');
   const canvas = document.getElementById('gpuiCanvas');
@@ -222,7 +258,7 @@
   }
 
   function syncControls() {
-    viewLabel.textContent = VIEW_LABELS[state.view];
+    viewLabel.textContent = tx(VIEW_LABEL_KEYS[state.view]);
     listSubmode.classList.toggle('visible', state.view === 'list-single' || state.view === 'list-dual');
     gridSliderWrap.classList.toggle('visible', state.view === 'grid');
     document.querySelectorAll('.gpui-submode-btn').forEach(b => {
@@ -230,10 +266,58 @@
     });
   }
 
+  function selectTimelineGame(id) {
+    if (state.view === 'list-single' && state.selectedId === id && state.detailOpen) {
+      state.detailOpen = false;
+    } else {
+      state.selectedId = id;
+      if (state.view === 'list-single') state.detailOpen = true;
+    }
+    render();
+  }
+
+  function timelineDetailPane(game) {
+    const date = playDate(game.lastPlayed);
+    return `
+      <aside class="tl-detail">
+        <div class="tl-detail-card">
+          <div class="tl-detail-hero">
+            <div class="tl-detail-hero-bg" style="background-image:url('${game.land}')"></div>
+            <div class="tl-detail-hero-scrim"></div>
+            <button class="tl-detail-close" data-close-detail="1" aria-label="${tx('close')}">×</button>
+            <div class="tl-detail-hero-row">
+              <img class="tl-detail-poster" src="${game.port}" alt="${game.title}" />
+              <div class="tl-detail-lockup">
+                <h3 class="tl-detail-title">${game.title}</h3>
+                <div class="tl-detail-chips">
+                  <span class="tl-studio-chip">${game.studio}</span>
+                  <span class="insp-runtime-pill">${game.runtime}</span>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="tl-detail-actions">
+            <button class="gpui-btn-launch" data-open-detail="${game.id}">▶ ${tx('launch')}</button>
+            <button class="insp-icon-btn" data-open-detail="${game.id}" title="${tx('details')}">ⓘ</button>
+          </div>
+          <p class="tl-detail-desc">${game.desc}</p>
+          <div class="insp-kv">
+            <div class="insp-kv-row"><span>${tx('studio')}</span><span>${game.studio}</span></div>
+            <div class="insp-kv-row"><span>${tx('runtime')}</span><span>${game.runtime}</span></div>
+            <div class="insp-kv-row"><span>${tx('last_played')}</span><span>${date.year}-${String(game.lastPlayed.split('-')[1]).padStart(2, '0')}-${String(date.day).padStart(2, '0')}</span></div>
+            <div class="insp-kv-row"><span>${tx('playtime')}</span><span>${game.playtime}</span></div>
+            <div class="insp-kv-row"><span>${tx('last7')}</span><span>${game.recent}</span></div>
+            <div class="insp-kv-row"><span>${tx('install_loc')}</span><span>${game.path}</span></div>
+          </div>
+        </div>
+      </aside>
+    `;
+  }
+
   function openDetail(game) {
     detailCard.innerHTML = `
       <div class="gpui-detail-banner" style="background-image:url('${game.land}')">
-        <button class="gpui-detail-close" id="closeDetailBtn" aria-label="关闭">×</button>
+        <button class="gpui-detail-close" id="closeDetailBtn" aria-label="${tx('close')}">×</button>
       </div>
       <div class="gpui-detail-body">
         <div class="gpui-detail-top">
@@ -245,14 +329,14 @@
         </div>
         <p style="font-size:12.5px;line-height:1.7;color:var(--gw-text-2);margin-bottom:14px;">${game.desc}</p>
         <div style="display:flex;gap:8px;">
-          <button class="gpui-btn-launch" type="button">▶ 启动</button>
-          <button class="gpui-btn-pill" type="button">文 游戏翻译</button>
-          <button class="gpui-btn-pill" type="button">打开目录</button>
+          <button class="gpui-btn-launch" type="button">▶ ${tx('launch')}</button>
+          <button class="gpui-btn-pill" type="button">${tx('translation')}</button>
+          <button class="gpui-btn-pill" type="button">${tx('install_loc')}</button>
         </div>
         <div class="gpui-detail-meta-grid">
-          <div><span>运行环境</span><strong>${game.runtime}</strong></div>
-          <div><span>累计游玩</span><strong>${game.playtime}</strong></div>
-          <div><span>上次游玩</span><strong>${game.lastPlayed}</strong></div>
+          <div><span>${tx('runtime')}</span><strong>${game.runtime}</strong></div>
+          <div><span>${tx('playtime')}</span><strong>${game.playtime}</strong></div>
+          <div><span>${tx('last_played')}</span><strong>${game.lastPlayed}</strong></div>
         </div>
       </div>
     `;
@@ -272,7 +356,7 @@
     const active = ensureSelected(list);
 
     if (!list.length) {
-      canvas.innerHTML = `<div style="display:flex;align-items:center;justify-content:center;height:100%;color:var(--gw-text-muted);font-size:13px;">没有匹配的作品</div>`;
+      canvas.innerHTML = `<div style="display:flex;align-items:center;justify-content:center;height:100%;color:var(--gw-text-muted);font-size:13px;">${tx('empty')}</div>`;
       return;
     }
 
@@ -288,9 +372,9 @@
               <div class="imm-meta">${active.container} · ${active.runtime} · ${active.playtime}</div>
               <p class="imm-desc">${active.desc}</p>
               <div class="imm-actions">
-                <button class="gpui-btn-launch" data-open-detail="${active.id}">▶ 启动</button>
-                <button class="gpui-btn-pill" data-open-detail="${active.id}">ⓘ 详情</button>
-                <button class="gpui-btn-pill" id="jumpLunaBtn">文 游戏翻译</button>
+                <button class="gpui-btn-launch" data-open-detail="${active.id}">▶ ${tx('launch')}</button>
+                <button class="gpui-btn-pill" data-open-detail="${active.id}">ⓘ ${tx('details')}</button>
+                <button class="gpui-btn-pill" id="jumpLunaBtn">${tx('translation')}</button>
               </div>
             </div>
             <div class="imm-poster-wrap">
@@ -302,7 +386,7 @@
           </div>
           <div class="imm-shelf">
             <div class="imm-shelf-head">
-              <div class="imm-shelf-title">继续游玩<span>${list.length}</span></div>
+              <div class="imm-shelf-title">${tx('continue_playing')}<span>${list.length}</span></div>
             </div>
             <div class="imm-row">
               ${featuredList.map(g => `
@@ -314,44 +398,6 @@
           </div>
         </div>
       `;
-    } else if (state.view === 'gallery') {
-      canvas.innerHTML = `
-        <div class="view-gallery">
-          <div class="gal-left">
-            <div class="gal-head">全部游戏<span>${list.length}</span></div>
-            <div class="gal-grid">
-              ${list.map(g => `
-                <div class="gal-card ${g.id === active.id ? 'active' : ''}" data-select="${g.id}">
-                  <img src="${g.port}" alt="${g.title}" />
-                  <div class="gal-card-label">${g.title}</div>
-                </div>
-              `).join('')}
-            </div>
-          </div>
-          <aside class="gal-inspector">
-            <div class="insp-banner">
-              <img class="insp-thumb" src="${active.port}" alt="${active.title}" />
-              <div>
-                <div class="insp-title">${active.title}</div>
-                <span class="insp-runtime-pill">⬡ ${active.runtime}</span>
-              </div>
-            </div>
-            <div class="insp-cta-row">
-              <button class="gpui-btn-launch" data-open-detail="${active.id}">▶ 启动</button>
-              <button class="insp-icon-btn" data-open-detail="${active.id}" title="详情">ⓘ</button>
-            </div>
-            <p class="insp-desc">${active.desc}</p>
-            <div class="insp-kv">
-              <div class="insp-kv-row"><span>制作社</span><span>${active.studio}</span></div>
-              <div class="insp-kv-row"><span>运行容器</span><span>${active.container}</span></div>
-              <div class="insp-kv-row"><span>上次游玩</span><span>${active.lastPlayed}</span></div>
-              <div class="insp-kv-row"><span>累计游玩</span><span>${active.playtime}</span></div>
-              <div class="insp-kv-row"><span>近 7 天</span><span>${active.recent}</span></div>
-              <div class="insp-kv-row"><span>安装位置</span><span>${active.path}</span></div>
-            </div>
-          </aside>
-        </div>
-      `;
     } else if (state.view === 'grid') {
       canvas.innerHTML = `
         <div class="view-grid">
@@ -360,40 +406,45 @@
               <div class="grid-item" data-open-detail="${g.id}">
                 <div class="grid-cover">
                   <img src="${g.port}" alt="${g.title}" />
-                  <span class="grid-play-badge">▶</span>
                 </div>
                 <div class="grid-name">${g.title}</div>
+                <div class="grid-meta">${g.studio}</div>
               </div>
             `).join('')}
           </div>
         </div>
       `;
     } else if (state.view === 'list-single') {
+      const showDetail = state.detailOpen && active;
       canvas.innerHTML = `
-        <div class="view-list">
-          <div class="timeline-single">
-            ${list.map(g => `
-              <div class="tl-row ${g.id === active.id ? 'active' : ''}" data-select="${g.id}">
-                <span class="tl-node"></span>
-                <img class="tl-poster" src="${g.port}" alt="${g.title}" />
-                <div class="tl-content">
-                  <div class="tl-head">
-                    <div>
+        <div class="view-timeline${showDetail ? ' has-detail' : ''}">
+          <div class="tl-list">
+            ${list.map(g => {
+              const date = playDate(g.lastPlayed);
+              const selected = g.id === active.id;
+              return `
+                <div class="tl-item">
+                  <div class="tl-rail">
+                    <div class="tl-day">${date.day}</div>
+                    <div class="tl-month">${date.month} ${date.year}</div>
+                    <span class="tl-dot${selected ? ' active' : ''}"></span>
+                  </div>
+                  <div class="tl-card${selected ? ' active' : ''}" data-select="${g.id}">
+                    <img class="tl-poster" src="${g.port}" alt="${g.title}" />
+                    <div class="tl-body">
                       <div class="tl-title">${g.title}</div>
-                      <div class="tl-studio">${g.studio}</div>
+                      <div class="tl-meta">${g.studio} · ${g.playtime}</div>
+                      <p class="tl-desc">${g.desc}</p>
                     </div>
-                    <button class="gpui-btn-launch" data-open-detail="${g.id}">▶ 启动</button>
+                    <div class="tl-actions">
+                      <button class="gpui-btn-launch" data-open-detail="${g.id}">▶ ${tx('launch')}</button>
+                    </div>
                   </div>
-                  <div class="tl-chips">
-                    <span>◷ ${g.lastPlayed}</span>
-                    <span>⬡ ${g.container}</span>
-                    <span>◔ ${g.playtime}</span>
-                  </div>
-                  <p class="tl-desc">${g.desc}</p>
                 </div>
-              </div>
-            `).join('')}
+              `;
+            }).join('')}
           </div>
+          ${showDetail ? timelineDetailPane(active) : ''}
         </div>
       `;
     } else if (state.view === 'list-dual') {
@@ -405,7 +456,7 @@
           <div class="tl-content">
             <div class="tl-head">
               <div class="tl-title" style="font-size:14px;">${g.title}</div>
-              <button class="gpui-btn-pill" style="padding:4px 10px;font-size:11px;" data-open-detail="${g.id}">▶ 启动</button>
+              <button class="gpui-btn-pill" style="padding:4px 10px;font-size:11px;" data-open-detail="${g.id}">▶ ${tx('launch')}</button>
             </div>
             <div class="tl-chips" style="margin-bottom:6px;">
               <span>${g.lastPlayed}</span>
@@ -429,6 +480,10 @@
     canvas.querySelectorAll('[data-select]').forEach(el => {
       el.addEventListener('click', (e) => {
         if (e.target.closest('[data-open-detail]')) return;
+        if (state.view === 'list-single') {
+          selectTimelineGame(el.dataset.select);
+          return;
+        }
         state.selectedId = el.dataset.select;
         render();
       });
@@ -442,6 +497,14 @@
       });
     });
 
+    canvas.querySelectorAll('[data-close-detail]').forEach(el => {
+      el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        state.detailOpen = false;
+        render();
+      });
+    });
+
     const jumpLuna = document.getElementById('jumpLunaBtn');
     if (jumpLuna) {
       jumpLuna.addEventListener('click', () => {
@@ -451,7 +514,7 @@
   }
 
   document.getElementById('gpuiViewCycle').addEventListener('click', () => {
-    const idx = VIEW_ORDER.indexOf(state.view);
+    const idx = VIEW_ORDER.indexOf(pickerView(state.view));
     state.view = VIEW_ORDER[(idx + 1) % VIEW_ORDER.length];
     render();
   });
@@ -489,6 +552,8 @@
     state.search = e.target.value;
     render();
   });
+
+  window.addEventListener('maltoria-lang', () => render());
 
   render();
 

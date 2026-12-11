@@ -177,9 +177,23 @@
       const key = node.dataset.i18n;
       if (key in dict) node.textContent = dict[key];
     });
+    if (window.MaltoriaReplicas) {
+      document.querySelectorAll('[data-mock]').forEach((node) => {
+        node.textContent = window.MaltoriaReplicas.t(next, node.dataset.mock);
+      });
+      document.querySelectorAll('[data-mock-placeholder]').forEach((node) => {
+        node.placeholder = window.MaltoriaReplicas.t(next, node.dataset.mockPlaceholder);
+      });
+      document.querySelectorAll('[data-mock-title]').forEach((node) => {
+        const label = window.MaltoriaReplicas.t(next, node.dataset.mockTitle);
+        node.title = label;
+        if (node.hasAttribute('aria-label')) node.setAttribute('aria-label', label);
+      });
+    }
     if (persist) {
       try { localStorage.setItem(LANG_STORAGE_KEY, next); } catch {}
     }
+    window.dispatchEvent(new CustomEvent('maltoria-lang', { detail: next }));
   }
 
   const select = document.getElementById('lang-select');
