@@ -431,7 +431,9 @@ impl WhiskyApp {
         let is_wine_backend = settings.is_wine();
         let is_adv_run_backend = settings.is_adv_run();
         sections.push(self.program_config_section(index, &settings, window, cx));
-        if let Some(translation_section) = self.program_translation_section(index, cx) {
+        if let Some(translation_section) =
+            self.program_translation_section(index, is_wine_backend, cx)
+        {
             sections.push(translation_section);
         }
         if cfg!(target_os = "macos") && is_wine_backend {
@@ -474,11 +476,27 @@ impl WhiskyApp {
     fn program_translation_section(
         &self,
         index: usize,
+        is_wine_backend: bool,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let game = self.game(index)?;
         if game.container.is_empty() {
             return None;
+        }
+        let p = &crate::i18n::s().program_settings;
+        if !is_wine_backend {
+            return Some(self.section(
+                "program-translation",
+                p.live_translation_section,
+                vec![
+                    col()
+                        .gap(px(theme::SPACE_SM))
+                        .py(px(theme::SPACE_SM))
+                        .child(muted(p.live_translation_non_wine_notice).line_height(relative(1.4)))
+                        .into_any_element(),
+                ],
+                cx,
+            ));
         }
         let container = game.container.clone();
         let entry_id = game.id.clone();

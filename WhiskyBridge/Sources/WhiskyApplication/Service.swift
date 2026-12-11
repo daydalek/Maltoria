@@ -51,7 +51,12 @@ public protocol NativeApplicationServices: AnyObject {
         translation: ApplicationTranslationService,
         workspace: ApplicationWorkspace
     )
-    func noteLaunchedEntry(container: URL, entry: EntryRecord, preset: CapturePreset)
+    func noteLaunchedEntry(
+        container: URL,
+        entry: EntryRecord,
+        preset: CapturePreset,
+        incompatibleBackendName: String?
+    )
     func presentCaptureHUDOnLaunch(container: URL, entry: EntryRecord, preset: CapturePreset)
     func handleRuntimeEntriesEnded(_ entryIDs: Set<String>, stoppedCapture: Bool)
 }
@@ -74,7 +79,12 @@ public extension NativeApplicationServices {
         translation: ApplicationTranslationService,
         workspace: ApplicationWorkspace
     ) {}
-    func noteLaunchedEntry(container: URL, entry: EntryRecord, preset: CapturePreset) {}
+    func noteLaunchedEntry(
+        container: URL,
+        entry: EntryRecord,
+        preset: CapturePreset,
+        incompatibleBackendName: String?
+    ) {}
     func presentCaptureHUDOnLaunch(container: URL, entry: EntryRecord, preset: CapturePreset) {}
     func handleRuntimeEntriesEnded(_ entryIDs: Set<String>, stoppedCapture: Bool) {}
 }
@@ -351,11 +361,18 @@ extension ApplicationService {
         let preset = await capture.preset(container: containerURL, entryID: entry.id) ?? CapturePreset()
         let visibility = (try? LibraryVisibility.load(bottleURL: containerURL)) ?? LibraryVisibility()
         guard let record = try? EntryRecord(entry, visibility: visibility) else { return }
+        let overrideURL = params["executable"]?.string.map { URL(fileURLWithPath: $0) }
+        let incompatibleBackend = runtime?.nativeBackendName(for: entry, executableURL: overrideURL)
         // Always record the launched game context so the global translation HUD
         // hotkey (Option+Shift+T) can summon and enable translation on the fly
-        // even for games that did not have translation enabled beforehand.
-        native.noteLaunchedEntry(container: containerURL, entry: record, preset: preset)
-        if preset.translationEnabled, preset.promptAttachOnLaunch {
+        // for Wine games, or display an incompatibility notice for non-Wine backends.
+        native.noteLaunchedEntry(
+            container: containerURL,
+            entry: record,
+            preset: preset,
+            incompatibleBackendName: incompatibleBackend
+        )
+        if incompatibleBackend == nil, preset.translationEnabled, preset.promptAttachOnLaunch {
             native.presentCaptureHUDOnLaunch(container: containerURL, entry: record, preset: preset)
         }
     }

@@ -108,6 +108,7 @@ final class MacOSCaptureHUD: NSObject, NSWindowDelegate {
     private var activeContainer: URL?
     private var activeEntry: EntryRecord?
     private var activePreset = CapturePreset()
+    private var incompatibleBackendName: String?
     private var providers: [ProviderOption] = []
     private var selectedProviderID: UUID?
     private var selectedArchitecture = "x64"
@@ -217,10 +218,16 @@ final class MacOSCaptureHUD: NSObject, NSWindowDelegate {
         return false
     }
 
-    func rememberLaunchedEntry(container: URL, entry: EntryRecord, preset: CapturePreset) {
+    func rememberLaunchedEntry(
+        container: URL,
+        entry: EntryRecord,
+        preset: CapturePreset,
+        incompatibleBackendName: String? = nil
+    ) {
         activeContainer = container
         activeEntry = entry
         activePreset = preset
+        self.incompatibleBackendName = incompatibleBackendName
         selectedArchitecture = ["x86", "x64"].contains(preset.architecture) ? preset.architecture : "x64"
         selectedProviderID = preset.providerID
     }
@@ -254,6 +261,12 @@ final class MacOSCaptureHUD: NSObject, NSWindowDelegate {
         errorMessage = nil
         isCollapsed = false
         isWaitingForLaunch = false
+        if let backendName = incompatibleBackendName {
+            rawErrorMessage = strings.text("non_wine_backend_incompatible")
+                .replacingOccurrences(of: "{backend}", with: backendName)
+            showPanel()
+            return
+        }
         FullscreenOverlaySupport.releaseWineMouseCapture(container: activeContainer, resyncWindow: false)
         await loadProviders()
         if let capture {
@@ -296,6 +309,7 @@ final class MacOSCaptureHUD: NSObject, NSWindowDelegate {
         activeContainer = container
         activeEntry = entry
         activePreset = preset
+        incompatibleBackendName = nil
         selectedArchitecture = ["x86", "x64"].contains(preset.architecture) ? preset.architecture : "x64"
         selectedProviderID = preset.providerID
         isCollapsed = false
@@ -333,6 +347,7 @@ final class MacOSCaptureHUD: NSObject, NSWindowDelegate {
             activeContainer = containerURL
             activeEntry = record
             activePreset = preset
+            incompatibleBackendName = nil
             selectedArchitecture = ["x86", "x64"].contains(preset.architecture) ? preset.architecture : "x64"
             selectedProviderID = preset.providerID
         }
@@ -442,6 +457,13 @@ final class MacOSCaptureHUD: NSObject, NSWindowDelegate {
     }
 
     private func triggerManualStart(autoAttach: Bool) {
+        if let backendName = incompatibleBackendName {
+            errorMessage = nil
+            rawErrorMessage = strings.text("non_wine_backend_incompatible")
+                .replacingOccurrences(of: "{backend}", with: backendName)
+            rebuildUI(preservingScroll: false)
+            return
+        }
         guard let capture, let workspace, let container = activeContainer, let entry = activeEntry else {
             errorMessageID = "pick_game"
             rebuildUI(preservingScroll: false)

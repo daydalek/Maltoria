@@ -207,9 +207,19 @@ public final class MacOSApplicationServices: NativeApplicationServices {
         }
     }
 
-    public func noteLaunchedEntry(container: URL, entry: EntryRecord, preset: CapturePreset) {
-        guard wineEnabled else { return }
-        captureHUD.rememberLaunchedEntry(container: container, entry: entry, preset: preset)
+    public func noteLaunchedEntry(
+        container: URL,
+        entry: EntryRecord,
+        preset: CapturePreset,
+        incompatibleBackendName: String?
+    ) {
+        guard wineEnabled || incompatibleBackendName != nil else { return }
+        captureHUD.rememberLaunchedEntry(
+            container: container,
+            entry: entry,
+            preset: preset,
+            incompatibleBackendName: incompatibleBackendName
+        )
     }
 
     public func presentCaptureHUDOnLaunch(container: URL, entry: EntryRecord, preset: CapturePreset) {

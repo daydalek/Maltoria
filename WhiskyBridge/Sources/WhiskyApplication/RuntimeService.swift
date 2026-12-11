@@ -79,6 +79,12 @@ public final class RuntimeService {
         }
     }
 
+    /// Returns the display name of the configured non-Wine backend for `entry`,
+    /// or `nil` for standard Wine launches.
+    public func nativeBackendName(for entry: LibraryEntry, executableURL: URL? = nil) -> String? {
+        nativeBackendResolver?(entry, executableURL)
+    }
+
     public var onEntriesEnded: (@MainActor (_ entries: [(id: String, bottleURL: URL)]) -> Void)?
 
     private var sequence: UInt64 = 0

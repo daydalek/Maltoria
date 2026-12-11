@@ -24,6 +24,10 @@ pub(crate) fn native_popup_strings() -> serde_json::Value {
         ("pick_provider", strings.linux_hud.pick_provider_then_scan.to_string()),
         ("pick_game", strings.capture.err_select_game_first.to_string()),
         ("preset_target_missing", strings.linux_hud.preset_target_missing.to_string()),
+        (
+            "non_wine_backend_incompatible",
+            strings.linux_hud.non_wine_backend_incompatible("{backend}").to_string(),
+        ),
         ("attached", strings.linux_hud.attached.to_string()),
         ("standby", strings.linux_hud.standby.to_string()),
         ("expand", strings.common.expand.to_string()),

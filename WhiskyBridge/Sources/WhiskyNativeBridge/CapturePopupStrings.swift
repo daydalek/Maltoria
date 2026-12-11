@@ -30,6 +30,7 @@ final class CapturePopupStrings {
         "pick_provider": "Select a translation provider above before scanning",
         "pick_game": "Select a game from the menu before starting capture.",
         "preset_target_missing": "No game process matches the preset; attach manually or refresh",
+        "non_wine_backend_incompatible": "Live translation (LunaHook) is only supported on the native Wine backend and is incompatible with {backend}.",
         "attached": "Attached",
         "standby": "Standby",
         "expand": "Expand",
