@@ -130,9 +130,59 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  linux-release-tarball:
+    name: Linux release tarball (almalinux:9, glibc 2.34 baseline)
+    runs-on: ubuntu-24.04
+    container: almalinux:9
+    timeout-minutes: 90
+    env:
+      CC: /usr/bin/clang
+      CXX: /usr/bin/clang++
+      CARGO_HOME: /root/.cargo
+      # Container runs as root over a host-owned checkout (see LinuxDistribution.yml).
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: safe.directory
+      GIT_CONFIG_VALUE_0: '*'
+    steps:
+      - name: Install git for checkout
+        run: dnf -y install git tar gzip
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install the fixed build toolchain
+        run: |
+          bash apps/whisky-gpui/tools/install-linux-deps.sh
+          curl --proto '=https' --tlsv1.2 -sSfL \
+            https://download.swift.org/swift-6.4.0-release/ubi9/swift-6.4.0-RELEASE/swift-6.4.0-RELEASE-ubi9.tar.gz \
+            -o /tmp/swift.tar.gz
+          mkdir -p /opt/swift
+          tar xzf /tmp/swift.tar.gz --strip-components=1 -C /opt/swift
+          rm /tmp/swift.tar.gz
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup.sh
+          sh /tmp/rustup.sh -y --profile minimal --default-toolchain 1.99.1
+          echo /opt/swift/usr/bin >> "$GITHUB_PATH"
+          echo /root/.cargo/bin >> "$GITHUB_PATH"
+
+      - name: Build release tarball via unified build entry
+        run: |
+          set -euo pipefail
+          ./build.sh run whisky-linux-amd64 --version 0.1.0 --formats tar --jobs 4 \
+            --without-lunahook --output build/reliability/linux-release
+
+      - name: Upload release tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-release-tarball
+          path: build/reliability/linux-release/artifacts/maltoria-linux-x86_64.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
   linux-release-acceptance:
     name: Ubuntu 24.04 - Foundation, X11/Wayland Acceptance
     runs-on: ubuntu-24.04
+    needs: linux-release-tarball
     timeout-minutes: 120
     steps:
       - name: Checkout
@@ -182,11 +232,11 @@ jobs:
             cargo test --locked --manifest-path apps/whisky-gpui/Cargo.toml 2>&1 | \
             tee build/reliability/xvfb-cargo-test.log
 
-      - name: Build release tarball via unified build entry
-        run: |
-          set -euo pipefail
-          ./build.sh run whisky-linux-amd64 --version 0.1.0 --formats tar --jobs 4 \
-            --without-lunahook --output build/reliability/linux-release
+      - name: Download release tarball
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-release-tarball
+          path: build/reliability/linux-release/artifacts
 
       - name: Extract and validate the produced bundle
         run: |
