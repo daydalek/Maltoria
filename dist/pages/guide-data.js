@@ -5,13 +5,13 @@ const GUIDE_DATA = {
     meta_desc: 'Maltoria 完整使用说明：涵盖安装与首次启动、容器管理、五大数据源刮削、LunaHook 与本地模型实时翻译、画面超分、快捷键与故障排查。',
     ui: {
       nav_home: '首页', nav_start: '快速上手', nav_trans: '实时翻译', nav_runtime: '运行调校', nav_trouble: '排障',
-      nav_cta: '下载 v0.8.0', kicker: 'MANUAL · v0.8.0 · macOS & Linux',
+      nav_cta: '下载 v0.9.0', kicker: 'MANUAL · v0.9.0 · macOS & Linux',
       title: 'Maltoria 使用说明',
       lead: '结合 Maltoria 实际功能整理的完整操作手册：涵盖首次安装、容器与游戏入库、五大数据源刮削、LunaHook 与本地模型实时翻译、画面超分、快捷键以及常见故障排查。',
-      plat_all: '全部平台', meta_scope: '适用版本 v0.8.0 · Apple Silicon & Linux x86_64', meta_dl: '获取安装包 ↗',
+      plat_all: '全部平台', meta_scope: '适用版本 v0.9.0 · Apple Silicon & Linux x86_64', meta_dl: '获取安装包 ↗',
       toc_label: '章节目录', back_home: '返回产品主页',
       copy: '复制命令', copied: '已复制 ✓',
-      ft_note: 'GPL-3.0 开源视觉小说管理器与 Wine 运行环境', ft_home: '返回首页', ft_dl: '下载 v0.8.0', ft_repo: 'GitHub 仓库', ft_issues: '问题反馈'
+      ft_note: 'GPL-3.0 开源视觉小说管理器与 Wine 运行环境', ft_home: '返回首页', ft_dl: '下载 v0.9.0', ft_repo: 'GitHub 仓库', ft_issues: '问题反馈'
     },
     chapters: [
       {
@@ -24,7 +24,7 @@ const GUIDE_DATA = {
               {
                 plat: 'mac', title: 'macOS (Apple Silicon)', meta: 'M1 及以上 · .zip',
                 bullets: [
-                  '下载 Maltoria-0.8.0-arm64.zip 解压，将 Maltoria.app 拖入「应用程序」。',
+                  '下载 Maltoria-0.9.0-arm64.zip 解压，将 Maltoria.app 拖入「应用程序」。',
                   '当前采用 ad-hoc 签名，首次打开若弹出 Gatekeeper 提示，请前往「系统设置 → 隐私与安全性」点击「仍要打开」，或执行下方命令解除隔离属性。',
                   '启动后在「设置 → 运行时与引擎」安装 Rosetta 2（运行 x86_64 游戏必需）与托管 Wine 运行时（自动校验 SHA-256）。'
                 ],
@@ -33,11 +33,11 @@ const GUIDE_DATA = {
               {
                 plat: 'linux', title: 'Linux (x86_64)', meta: '.deb / .rpm / AppImage',
                 bullets: [
-                  'Ubuntu 24.04+ 直接安装 whisky_0.8.0_amd64.deb；Fedora 44+ 安装 whisky-0.8.0-1.x86_64.rpm；其余发行版使用免安装 Maltoria-0.8.0-x86_64.AppImage。',
+                  'Ubuntu 24.04+ 直接安装 whisky_0.9.0_amd64.deb；Fedora 44+ 安装 whisky-0.9.0-1.x86_64.rpm；其余发行版使用免安装 Maltoria-0.9.0-x86_64.AppImage。',
                   'AppImage 模式下，可在「设置 → 通用 → 桌面入口与打开方式」创建持久化桌面快捷方式。',
                   '启动后自动引导下载托管 Wine 运行时至 ~/.local/share/whisky/runtime/wine/ 并校验 SHA-256。'
                 ],
-                cmd: 'chmod +x Maltoria-0.8.0-x86_64.AppImage && ./Maltoria-0.8.0-x86_64.AppImage'
+                cmd: 'chmod +x Maltoria-0.9.0-x86_64.AppImage && ./Maltoria-0.9.0-x86_64.AppImage'
               }
             ]
           },
@@ -236,13 +236,13 @@ const GUIDE_DATA = {
     meta_desc: 'Complete Maltoria User Guide covering macOS Apple Silicon and Linux x86_64 installation, Bottles, 5-source metadata scraping, LunaHook live translation, upscaling, shortcuts, and troubleshooting.',
     ui: {
       nav_home: 'Home', nav_start: 'Quick Start', nav_trans: 'Translation', nav_runtime: 'Runtime', nav_trouble: 'Troubleshooting',
-      nav_cta: 'Download v0.8.0', kicker: 'MANUAL · v0.8.0 · macOS & Linux',
+      nav_cta: 'Download v0.9.0', kicker: 'MANUAL · v0.9.0 · macOS & Linux',
       title: 'Maltoria User Guide',
       lead: 'A complete, codebase-verified handbook covering installation, Bottle management, 5-source metadata scraping, LunaHook & local-model live subtitles, upscaling, shortcuts, and troubleshooting.',
-      plat_all: 'All Platforms', meta_scope: 'For v0.8.0 · Apple Silicon & Linux x86_64', meta_dl: 'Get Downloads ↗',
+      plat_all: 'All Platforms', meta_scope: 'For v0.9.0 · Apple Silicon & Linux x86_64', meta_dl: 'Get Downloads ↗',
       toc_label: 'Contents', back_home: 'Back to Home',
       copy: 'Copy', copied: 'Copied ✓',
-      ft_note: 'GPL-3.0 open-source visual novel manager & Wine runtime', ft_home: 'Home', ft_dl: 'Download v0.8.0', ft_repo: 'GitHub Repo', ft_issues: 'Issues'
+      ft_note: 'GPL-3.0 open-source visual novel manager & Wine runtime', ft_home: 'Home', ft_dl: 'Download v0.9.0', ft_repo: 'GitHub Repo', ft_issues: 'Issues'
     },
     chapters: [
       {
@@ -255,7 +255,7 @@ const GUIDE_DATA = {
               {
                 plat: 'mac', title: 'macOS (Apple Silicon)', meta: 'M1 or later · .zip',
                 bullets: [
-                  'Download Maltoria-0.8.0-arm64.zip, unzip, and move Maltoria.app into Applications.',
+                  'Download Maltoria-0.9.0-arm64.zip, unzip, and move Maltoria.app into Applications.',
                   'Because builds are ad-hoc signed, if Gatekeeper blocks first launch, go to System Settings → Privacy & Security → Open Anyway, or clear the quarantine flag below.',
                   'Open Settings → Runtime & Engine to install Rosetta 2 (required for x86_64 games) and the SHA-256-verified managed Wine runtime.'
                 ],
@@ -264,11 +264,11 @@ const GUIDE_DATA = {
               {
                 plat: 'linux', title: 'Linux (x86_64)', meta: '.deb / .rpm / AppImage',
                 bullets: [
-                  'Install whisky_0.8.0_amd64.deb on Ubuntu 24.04+, whisky-0.8.0-1.x86_64.rpm on Fedora 44+, or run the portable Maltoria-0.8.0-x86_64.AppImage on other distros.',
+                  'Install whisky_0.9.0_amd64.deb on Ubuntu 24.04+, whisky-0.9.0-1.x86_64.rpm on Fedora 44+, or run the portable Maltoria-0.9.0-x86_64.AppImage on other distros.',
                   'For AppImage, use Settings → General → Desktop Entry to register a persistent desktop launcher.',
                   'Managed Wine downloads automatically to ~/.local/share/whisky/runtime/wine/ with SHA-256 verification.'
                 ],
-                cmd: 'chmod +x Maltoria-0.8.0-x86_64.AppImage && ./Maltoria-0.8.0-x86_64.AppImage'
+                cmd: 'chmod +x Maltoria-0.9.0-x86_64.AppImage && ./Maltoria-0.9.0-x86_64.AppImage'
               }
             ]
           },
@@ -467,13 +467,13 @@ const GUIDE_DATA = {
     meta_desc: 'Maltoria 完全ガイド：macOS Apple Silicon / Linux x86_64 への導入、Bottle 管理、5ソース自動取得、LunaHook リアルタイム翻訳、超解像、ショートカットとトラブル対処。',
     ui: {
       nav_home: 'ホーム', nav_start: '導入', nav_trans: 'リアルタイム翻訳', nav_runtime: '実行設定', nav_trouble: '対処法',
-      nav_cta: 'v0.8.0 を入手', kicker: 'MANUAL · v0.8.0 · macOS & Linux',
+      nav_cta: 'v0.9.0 を入手', kicker: 'MANUAL · v0.9.0 · macOS & Linux',
       title: 'Maltoria 使い方ガイド',
       lead: '実装仕様に基づく操作マニュアルです。インストール、Bottle とゲーム登録、5データソース取得、LunaHook・ローカルモデル翻訳、超解像、ショートカット、障害対応をまとめています。',
-      plat_all: '全プラットフォーム', meta_scope: '対象 v0.8.0 · Apple Silicon & Linux x86_64', meta_dl: 'ダウンロードへ ↗',
+      plat_all: '全プラットフォーム', meta_scope: '対象 v0.9.0 · Apple Silicon & Linux x86_64', meta_dl: 'ダウンロードへ ↗',
       toc_label: '目次', back_home: 'トップページへ戻る',
       copy: 'コピー', copied: 'コピー済み ✓',
-      ft_note: 'GPL-3.0 オープンソース・ビジュアルノベル管理＆Wine 実行環境', ft_home: 'ホーム', ft_dl: 'v0.8.0 入手', ft_repo: 'GitHub', ft_issues: '問題報告'
+      ft_note: 'GPL-3.0 オープンソース・ビジュアルノベル管理＆Wine 実行環境', ft_home: 'ホーム', ft_dl: 'v0.9.0 入手', ft_repo: 'GitHub', ft_issues: '問題報告'
     },
     chapters: [
       {
@@ -486,7 +486,7 @@ const GUIDE_DATA = {
               {
                 plat: 'mac', title: 'macOS (Apple Silicon)', meta: 'M1 以降 · .zip',
                 bullets: [
-                  'Maltoria-0.8.0-arm64.zip を展開し、Maltoria.app をアプリケーションフォルダへ移動します。',
+                  'Maltoria-0.9.0-arm64.zip を展開し、Maltoria.app をアプリケーションフォルダへ移動します。',
                   'ad-hoc 署名のため初回起動で Gatekeeper 警告が出た場合は、「システム設定 → プライバシーとセキュリティ → このまま開く」または下記コマンドを実行します。',
                   '「設定 → ランタイムとエンジン」から Rosetta 2 と管理 Wine ランタイム（SHA-256 検証付き）をインストールします。'
                 ],
@@ -499,7 +499,7 @@ const GUIDE_DATA = {
                   'AppImage は「設定 → 一般 → デスクトップエントリ」から永続的なランチャーを登録できます。',
                   'Wine ランタイムは ~/.local/share/whisky/runtime/wine/ に SHA-256 検証付きで導入されます。'
                 ],
-                cmd: 'chmod +x Maltoria-0.8.0-x86_64.AppImage && ./Maltoria-0.8.0-x86_64.AppImage'
+                cmd: 'chmod +x Maltoria-0.9.0-x86_64.AppImage && ./Maltoria-0.9.0-x86_64.AppImage'
               }
             ]
           },
@@ -697,13 +697,13 @@ const GUIDE_DATA = {
     meta_desc: 'Maltoria 완전 사용 설명서: macOS/Linux 설치, Bottle 관리, 5개 소스 메타데이터 수집, LunaHook 실시간 번역, 업스케일링, 단축키 및 문제 해결.',
     ui: {
       nav_home: '홈', nav_start: '시작하기', nav_trans: '실시간 번역', nav_runtime: '런타임', nav_trouble: '문제 해결',
-      nav_cta: 'v0.8.0 다운로드', kicker: 'MANUAL · v0.8.0 · macOS & Linux',
+      nav_cta: 'v0.9.0 다운로드', kicker: 'MANUAL · v0.9.0 · macOS & Linux',
       title: 'Maltoria 사용 설명서',
       lead: '실제 구현 코드를 바탕으로 정리한 안내서입니다. 설치, 컨테이너 및 게임 등록, 5대 소스 스크래핑, LunaHook·로컬 모델 실시간 번역, 업스케일링, 단축키와 문제 해결을 다룹니다.',
-      plat_all: '전체 플랫폼', meta_scope: '대상 버전 v0.8.0 · Apple Silicon & Linux x86_64', meta_dl: '다운로드 바로가기 ↗',
+      plat_all: '전체 플랫폼', meta_scope: '대상 버전 v0.9.0 · Apple Silicon & Linux x86_64', meta_dl: '다운로드 바로가기 ↗',
       toc_label: '목차', back_home: '메인 페이지로 돌아가기',
       copy: '복사', copied: '복사됨 ✓',
-      ft_note: 'GPL-3.0 오픈소스 비주얼 노벨 라이브러리 및 Wine 실행 환경', ft_home: '홈', ft_dl: 'v0.8.0 다운로드', ft_repo: 'GitHub 저장소', ft_issues: '이슈 제보'
+      ft_note: 'GPL-3.0 오픈소스 비주얼 노벨 라이브러리 및 Wine 실행 환경', ft_home: '홈', ft_dl: 'v0.9.0 다운로드', ft_repo: 'GitHub 저장소', ft_issues: '이슈 제보'
     },
     chapters: [
       {
@@ -716,7 +716,7 @@ const GUIDE_DATA = {
               {
                 plat: 'mac', title: 'macOS (Apple Silicon)', meta: 'M1 이상 · .zip',
                 bullets: [
-                  'Maltoria-0.8.0-arm64.zip 압축을 풀고 Maltoria.app을 응용 프로그램 폴더로 옮깁니다.',
+                  'Maltoria-0.9.0-arm64.zip 압축을 풀고 Maltoria.app을 응용 프로그램 폴더로 옮깁니다.',
                   'ad-hoc 서명 빌드이므로 Gatekeeper 경고가 뜨면 「시스템 설정 → 개인정보 보호 및 보안 → 확인 없이 열기」를 누르거나 아래 명령을 실행하세요.',
                   '「설정 → 런타임 및 엔진」에서 Rosetta 2와 관리형 Wine 런타임(SHA-256 검증)을 설치합니다.'
                 ],
@@ -729,7 +729,7 @@ const GUIDE_DATA = {
                   'AppImage는 「설정 → 일반 → 데스크톱 엔트리」에서 영구 런처를 등록할 수 있습니다.',
                   '관리형 Wine 런타임은 ~/.local/share/whisky/runtime/wine/에 SHA-256 검증 후 설치됩니다.'
                 ],
-                cmd: 'chmod +x Maltoria-0.8.0-x86_64.AppImage && ./Maltoria-0.8.0-x86_64.AppImage'
+                cmd: 'chmod +x Maltoria-0.9.0-x86_64.AppImage && ./Maltoria-0.9.0-x86_64.AppImage'
               }
             ]
           },
@@ -927,13 +927,13 @@ const GUIDE_DATA = {
     meta_desc: 'Guide complet de Maltoria : installation macOS Apple Silicon et Linux x86_64, Bottles, métadonnées 5 sources, traduction LunaHook, upscaling, raccourcis et dépannage.',
     ui: {
       nav_home: 'Accueil', nav_start: 'Démarrage', nav_trans: 'Traduction', nav_runtime: 'Exécution', nav_trouble: 'Dépannage',
-      nav_cta: 'Télécharger v0.8.0', kicker: 'MANUEL · v0.8.0 · macOS & Linux',
+      nav_cta: 'Télécharger v0.9.0', kicker: 'MANUEL · v0.9.0 · macOS & Linux',
       title: 'Guide d’utilisation Maltoria',
       lead: 'Manuel complet basé sur le code source : installation, gestion des Bottles, métadonnées sur 5 sources, traduction en direct LunaHook et modèles locaux, upscaling, raccourcis et dépannage.',
-      plat_all: 'Toutes plateformes', meta_scope: 'Pour v0.8.0 · Apple Silicon & Linux x86_64', meta_dl: 'Téléchargements ↗',
+      plat_all: 'Toutes plateformes', meta_scope: 'Pour v0.9.0 · Apple Silicon & Linux x86_64', meta_dl: 'Téléchargements ↗',
       toc_label: 'Sommaire', back_home: 'Retour à l’accueil',
       copy: 'Copier', copied: 'Copié ✓',
-      ft_note: 'Gestionnaire de visual novels et environnement Wine open source GPL-3.0', ft_home: 'Accueil', ft_dl: 'Télécharger v0.8.0', ft_repo: 'Dépôt GitHub', ft_issues: 'Signaler un bug'
+      ft_note: 'Gestionnaire de visual novels et environnement Wine open source GPL-3.0', ft_home: 'Accueil', ft_dl: 'Télécharger v0.9.0', ft_repo: 'Dépôt GitHub', ft_issues: 'Signaler un bug'
     },
     chapters: [
       {
@@ -946,7 +946,7 @@ const GUIDE_DATA = {
               {
                 plat: 'mac', title: 'macOS (Apple Silicon)', meta: 'M1 ou ultérieur · .zip',
                 bullets: [
-                  'Décompressez Maltoria-0.8.0-arm64.zip et déplacez Maltoria.app dans Applications.',
+                  'Décompressez Maltoria-0.9.0-arm64.zip et déplacez Maltoria.app dans Applications.',
                   'Les builds étant signés ad-hoc, si Gatekeeper bloque l’ouverture, passez par Réglages Système → Confidentialité et sécurité → Ouvrir quand même, ou exécutez la commande ci-dessous.',
                   'Installez Rosetta 2 (requis pour x86_64) et le runtime Wine vérifié SHA-256 dans Réglages → Exécution.'
                 ],
@@ -959,7 +959,7 @@ const GUIDE_DATA = {
                   'Pour l’AppImage, créez un lanceur persistant via Réglages → Général → Entrée de bureau.',
                   'Le runtime Wine géré est installé dans ~/.local/share/whisky/runtime/wine/ avec vérification SHA-256.'
                 ],
-                cmd: 'chmod +x Maltoria-0.8.0-x86_64.AppImage && ./Maltoria-0.8.0-x86_64.AppImage'
+                cmd: 'chmod +x Maltoria-0.9.0-x86_64.AppImage && ./Maltoria-0.9.0-x86_64.AppImage'
               }
             ]
           },
@@ -1157,13 +1157,13 @@ const GUIDE_DATA = {
     meta_desc: 'Guía completa de Maltoria: instalación en macOS Apple Silicon y Linux x86_64, Bottles, metadatos de 5 fuentes, traducción LunaHook, reescalado, atajos y solución de problemas.',
     ui: {
       nav_home: 'Inicio', nav_start: 'Primeros pasos', nav_trans: 'Traducción', nav_runtime: 'Entorno', nav_trouble: 'Solución',
-      nav_cta: 'Descargar v0.8.0', kicker: 'MANUAL · v0.8.0 · macOS & Linux',
+      nav_cta: 'Descargar v0.9.0', kicker: 'MANUAL · v0.9.0 · macOS & Linux',
       title: 'Guía de uso de Maltoria',
       lead: 'Manual completo basado en el código fuente: instalación, gestión de Bottles, metadatos en 5 fuentes, subtítulos en vivo LunaHook y modelos locales, reescalado, atajos y diagnóstico.',
-      plat_all: 'Todas las plataformas', meta_scope: 'Para v0.8.0 · Apple Silicon y Linux x86_64', meta_dl: 'Ir a descargas ↗',
+      plat_all: 'Todas las plataformas', meta_scope: 'Para v0.9.0 · Apple Silicon y Linux x86_64', meta_dl: 'Ir a descargas ↗',
       toc_label: 'Índice', back_home: 'Volver al inicio',
       copy: 'Copiar', copied: 'Copiado ✓',
-      ft_note: 'Gestor de novelas visuales y entorno Wine open source GPL-3.0', ft_home: 'Inicio', ft_dl: 'Descargar v0.8.0', ft_repo: 'Repositorio GitHub', ft_issues: 'Incidencias'
+      ft_note: 'Gestor de novelas visuales y entorno Wine open source GPL-3.0', ft_home: 'Inicio', ft_dl: 'Descargar v0.9.0', ft_repo: 'Repositorio GitHub', ft_issues: 'Incidencias'
     },
     chapters: [
       {
@@ -1176,7 +1176,7 @@ const GUIDE_DATA = {
               {
                 plat: 'mac', title: 'macOS (Apple Silicon)', meta: 'M1 o superior · .zip',
                 bullets: [
-                  'Descomprime Maltoria-0.8.0-arm64.zip y mueve Maltoria.app a Aplicaciones.',
+                  'Descomprime Maltoria-0.9.0-arm64.zip y mueve Maltoria.app a Aplicaciones.',
                   'Al usar firma ad-hoc, si Gatekeeper bloquea la apertura ve a Ajustes del Sistema → Privacidad y seguridad → Abrir de todos modos, o ejecuta el comando inferior.',
                   'Instala Rosetta 2 (requerido para juegos x86_64) y el entorno Wine verificado por SHA-256 en Ajustes → Entorno.'
                 ],
@@ -1189,7 +1189,7 @@ const GUIDE_DATA = {
                   'En AppImage puedes registrar un acceso persistente desde Ajustes → General → Entrada de escritorio.',
                   'El runtime Wine gestionado se instala en ~/.local/share/whisky/runtime/wine/ con verificación SHA-256.'
                 ],
-                cmd: 'chmod +x Maltoria-0.8.0-x86_64.AppImage && ./Maltoria-0.8.0-x86_64.AppImage'
+                cmd: 'chmod +x Maltoria-0.9.0-x86_64.AppImage && ./Maltoria-0.9.0-x86_64.AppImage'
               }
             ]
           },
@@ -1387,13 +1387,13 @@ const GUIDE_DATA = {
     meta_desc: 'Guida completa a Maltoria: installazione su macOS Apple Silicon e Linux x86_64, Bottle, metadati da 5 fonti, traduzione LunaHook, upscaling, scorciatoie e risoluzione problemi.',
     ui: {
       nav_home: 'Home', nav_start: 'Avvio rapido', nav_trans: 'Traduzione', nav_runtime: 'Runtime', nav_trouble: 'Problemi',
-      nav_cta: 'Scarica v0.8.0', kicker: 'MANUALE · v0.8.0 · macOS & Linux',
+      nav_cta: 'Scarica v0.9.0', kicker: 'MANUALE · v0.9.0 · macOS & Linux',
       title: 'Guida utente di Maltoria',
       lead: 'Manuale completo verificato sul codice: installazione, Bottle, scraping da 5 fonti, sottotitoli live LunaHook e modelli locali, upscaling, scorciatoie e diagnostica.',
-      plat_all: 'Tutte le piattaforme', meta_scope: 'Per v0.8.0 · Apple Silicon & Linux x86_64', meta_dl: 'Vai ai download ↗',
+      plat_all: 'Tutte le piattaforme', meta_scope: 'Per v0.9.0 · Apple Silicon & Linux x86_64', meta_dl: 'Vai ai download ↗',
       toc_label: 'Indice', back_home: 'Torna alla home',
       copy: 'Copia', copied: 'Copiato ✓',
-      ft_note: 'Libreria visual novel e runtime Wine open source GPL-3.0', ft_home: 'Home', ft_dl: 'Scarica v0.8.0', ft_repo: 'Repo GitHub', ft_issues: 'Segnalazioni'
+      ft_note: 'Libreria visual novel e runtime Wine open source GPL-3.0', ft_home: 'Home', ft_dl: 'Scarica v0.9.0', ft_repo: 'Repo GitHub', ft_issues: 'Segnalazioni'
     },
     chapters: [
       {
@@ -1406,7 +1406,7 @@ const GUIDE_DATA = {
               {
                 plat: 'mac', title: 'macOS (Apple Silicon)', meta: 'M1 o successivo · .zip',
                 bullets: [
-                  'Estrai Maltoria-0.8.0-arm64.zip e sposta Maltoria.app in Applicazioni.',
+                  'Estrai Maltoria-0.9.0-arm64.zip e sposta Maltoria.app in Applicazioni.',
                   'Con firma ad-hoc, se Gatekeeper blocca l’avvio apri Impostazioni di Sistema → Privacy e sicurezza → Apri comunque, oppure esegui il comando sotto.',
                   'Installa Rosetta 2 (necessario per x86_64) e il runtime Wine verificato SHA-256 in Impostazioni → Runtime.'
                 ],
@@ -1419,7 +1419,7 @@ const GUIDE_DATA = {
                   'Per AppImage puoi creare un lanciatore persistente in Impostazioni → Generali → Voce desktop.',
                   'Il runtime Wine gestito viene installato in ~/.local/share/whisky/runtime/wine/ con verifica SHA-256.'
                 ],
-                cmd: 'chmod +x Maltoria-0.8.0-x86_64.AppImage && ./Maltoria-0.8.0-x86_64.AppImage'
+                cmd: 'chmod +x Maltoria-0.9.0-x86_64.AppImage && ./Maltoria-0.9.0-x86_64.AppImage'
               }
             ]
           },
@@ -1617,13 +1617,13 @@ const GUIDE_DATA = {
     meta_desc: 'Vollständiges Maltoria-Handbuch: Installation unter macOS Apple Silicon & Linux x86_64, Bottles, 5 Metadatenquellen, LunaHook-Übersetzung, Upscaling, Tastenkürzel & Fehlerbehebung.',
     ui: {
       nav_home: 'Start', nav_start: 'Einstieg', nav_trans: 'Übersetzung', nav_runtime: 'Laufzeit', nav_trouble: 'Hilfe',
-      nav_cta: 'Download v0.8.0', kicker: 'HANDBUCH · v0.8.0 · macOS & Linux',
+      nav_cta: 'Download v0.9.0', kicker: 'HANDBUCH · v0.9.0 · macOS & Linux',
       title: 'Maltoria Benutzerhandbuch',
       lead: 'Aus dem Quellcode verifiziertes Handbuch: Installation, Bottle-Verwaltung, 5 Metadatenquellen, LunaHook- & Lokalmodell-Untertitel, Upscaling, Tastenkürzel und Fehlerbehebung.',
-      plat_all: 'Alle Plattformen', meta_scope: 'Für v0.8.0 · Apple Silicon & Linux x86_64', meta_dl: 'Zu den Downloads ↗',
+      plat_all: 'Alle Plattformen', meta_scope: 'Für v0.9.0 · Apple Silicon & Linux x86_64', meta_dl: 'Zu den Downloads ↗',
       toc_label: 'Inhalt', back_home: 'Zur Startseite',
       copy: 'Kopieren', copied: 'Kopiert ✓',
-      ft_note: 'GPL-3.0 Open-Source Visual-Novel-Manager & Wine-Laufzeit', ft_home: 'Start', ft_dl: 'Download v0.8.0', ft_repo: 'GitHub-Repo', ft_issues: 'Fehler melden'
+      ft_note: 'GPL-3.0 Open-Source Visual-Novel-Manager & Wine-Laufzeit', ft_home: 'Start', ft_dl: 'Download v0.9.0', ft_repo: 'GitHub-Repo', ft_issues: 'Fehler melden'
     },
     chapters: [
       {
@@ -1636,7 +1636,7 @@ const GUIDE_DATA = {
               {
                 plat: 'mac', title: 'macOS (Apple Silicon)', meta: 'M1 oder neuer · .zip',
                 bullets: [
-                  'Entpacke Maltoria-0.8.0-arm64.zip und ziehe Maltoria.app in Programme.',
+                  'Entpacke Maltoria-0.9.0-arm64.zip und ziehe Maltoria.app in Programme.',
                   'Da Builds ad-hoc signiert sind, öffne bei Gatekeeper-Warnung Systemeinstellungen → Datenschutz & Sicherheit → Dennoch öffnen oder nutze den Befehl unten.',
                   'Installiere Rosetta 2 (für x86_64 erforderlich) und die SHA-256-geprüfte Wine-Laufzeit unter Einstellungen → Laufzeit.'
                 ],
@@ -1649,7 +1649,7 @@ const GUIDE_DATA = {
                   'Für AppImage lässt sich unter Einstellungen → Allgemein → Desktop-Eintrag ein dauerhafter Starter anlegen.',
                   'Die verwaltete Wine-Laufzeit wird SHA-256-geprüft nach ~/.local/share/whisky/runtime/wine/ geladen.'
                 ],
-                cmd: 'chmod +x Maltoria-0.8.0-x86_64.AppImage && ./Maltoria-0.8.0-x86_64.AppImage'
+                cmd: 'chmod +x Maltoria-0.9.0-x86_64.AppImage && ./Maltoria-0.9.0-x86_64.AppImage'
               }
             ]
           },
@@ -1847,13 +1847,13 @@ const GUIDE_DATA = {
     meta_desc: 'Полное руководство по Maltoria: установка на macOS Apple Silicon и Linux x86_64, Bottle, метаданные из 5 источников, перевод LunaHook, апскейлинг, горячие клавиши и диагностика.',
     ui: {
       nav_home: 'Главная', nav_start: 'Старт', nav_trans: 'Перевод', nav_runtime: 'Среда', nav_trouble: 'Решение',
-      nav_cta: 'Скачать v0.8.0', kicker: 'РУКОВОДСТВО · v0.8.0 · macOS & Linux',
+      nav_cta: 'Скачать v0.9.0', kicker: 'РУКОВОДСТВО · v0.9.0 · macOS & Linux',
       title: 'Руководство пользователя Maltoria',
       lead: 'Подробная инструкция по реальным возможностям кода: установка, контейнеры Bottle, сбор метаданных из 5 источников, перевод LunaHook и локальные модели, апскейлинг, клавиши и диагностика.',
-      plat_all: 'Все платформы', meta_scope: 'Для v0.8.0 · Apple Silicon и Linux x86_64', meta_dl: 'К загрузкам ↗',
+      plat_all: 'Все платформы', meta_scope: 'Для v0.9.0 · Apple Silicon и Linux x86_64', meta_dl: 'К загрузкам ↗',
       toc_label: 'Содержание', back_home: 'На главную',
       copy: 'Копировать', copied: 'Скопировано ✓',
-      ft_note: 'Менеджер визуальных новелл и среда Wine под GPL-3.0', ft_home: 'Главная', ft_dl: 'Скачать v0.8.0', ft_repo: 'GitHub', ft_issues: 'Обратная связь'
+      ft_note: 'Менеджер визуальных новелл и среда Wine под GPL-3.0', ft_home: 'Главная', ft_dl: 'Скачать v0.9.0', ft_repo: 'GitHub', ft_issues: 'Обратная связь'
     },
     chapters: [
       {
@@ -1866,7 +1866,7 @@ const GUIDE_DATA = {
               {
                 plat: 'mac', title: 'macOS (Apple Silicon)', meta: 'M1 и новее · .zip',
                 bullets: [
-                  'Распакуйте Maltoria-0.8.0-arm64.zip и перенесите Maltoria.app в «Программы».',
+                  'Распакуйте Maltoria-0.9.0-arm64.zip и перенесите Maltoria.app в «Программы».',
                   'Из-за ad-hoc подписи при блокировке Gatekeeper откройте «Системные настройки → Конфиденциальность и безопасность → Всё равно открыть» или выполните команду ниже.',
                   'В «Настройки → Среда и движок» установите Rosetta 2 (нужна для x86_64) и управляемую среду Wine с проверкой SHA-256.'
                 ],
@@ -1879,7 +1879,7 @@ const GUIDE_DATA = {
                   'Для AppImage постоянный ярлык создаётся в «Настройки → Общие → Ярлык рабочего стола».',
                   'Среда Wine загружается в ~/.local/share/whisky/runtime/wine/ с проверкой SHA-256.'
                 ],
-                cmd: 'chmod +x Maltoria-0.8.0-x86_64.AppImage && ./Maltoria-0.8.0-x86_64.AppImage'
+                cmd: 'chmod +x Maltoria-0.9.0-x86_64.AppImage && ./Maltoria-0.9.0-x86_64.AppImage'
               }
             ]
           },

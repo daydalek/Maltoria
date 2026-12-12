@@ -3,8 +3,8 @@
 
   const HOME_I18N = {
     'zh-Hans': {
-      nav_showcase: '界面', nav_runtimes: '执行引擎', nav_translate: '翻译', nav_metadata: '元数据', nav_download: '下载', nav_guide: '使用说明', nav_cta: '获取 v0.8.0',
-      hero_dl: '下载 v0.8.0', hero_notes: '发行说明',
+      nav_showcase: '界面', nav_runtimes: '执行引擎', nav_translate: '翻译', nav_metadata: '元数据', nav_download: '下载', nav_guide: '使用说明', nav_cta: '获取 v0.9.0',
+      hero_dl: '下载 v0.9.0', hero_notes: '发行说明',
       sec_rt_title: '三种执行后端，一个统一书架。',
       rt_wine_body: '开箱即用的视觉小说定制 Wine 运行时。',
       rt_hitode_body: '绕过 Rosetta 2 的单进程 ARM64 即时翻译引擎。',
@@ -18,8 +18,8 @@
       sec_credits: '致谢'
     },
     en: {
-      nav_showcase: 'Interface', nav_runtimes: 'Runtimes', nav_translate: 'Translation', nav_metadata: 'Metadata', nav_download: 'Download', nav_guide: 'User Guide', nav_cta: 'Get v0.8.0',
-      hero_dl: 'Download v0.8.0', hero_notes: 'Release Notes',
+      nav_showcase: 'Interface', nav_runtimes: 'Runtimes', nav_translate: 'Translation', nav_metadata: 'Metadata', nav_download: 'Download', nav_guide: 'User Guide', nav_cta: 'Get v0.9.0',
+      hero_dl: 'Download v0.9.0', hero_notes: 'Release Notes',
       sec_rt_title: 'Three execution backends, one unified shelf.',
       rt_wine_body: 'Custom Wine runtime tailored for visual novels out of the box.',
       rt_hitode_body: 'Single-process ARM64 JIT engine bypassing Rosetta 2.',
@@ -33,8 +33,8 @@
       sec_credits: 'Credits'
     },
     ja: {
-      nav_showcase: '画面', nav_runtimes: '実行エンジン', nav_translate: '翻訳', nav_metadata: 'メタデータ', nav_download: '入手', nav_guide: '使い方ガイド', nav_cta: 'v0.8.0 を入手',
-      hero_dl: 'v0.8.0 をダウンロード', hero_notes: 'リリースノート',
+      nav_showcase: '画面', nav_runtimes: '実行エンジン', nav_translate: '翻訳', nav_metadata: 'メタデータ', nav_download: '入手', nav_guide: '使い方ガイド', nav_cta: 'v0.9.0 を入手',
+      hero_dl: 'v0.9.0 をダウンロード', hero_notes: 'リリースノート',
       sec_rt_title: '3つの実行バックエンド、ひとつの本棚。',
       rt_wine_body: 'ビジュアルノベル向けに調整された専用 Wine ランタイム。',
       rt_hitode_body: 'Rosetta 2 を介さない単一プロセス ARM64 JIT エンジン。',
@@ -48,8 +48,8 @@
       sec_credits: '謝辞'
     },
     ko: {
-      nav_showcase: '인터페이스', nav_runtimes: '실행 엔진', nav_translate: '번역', nav_metadata: '메타데이터', nav_download: '다운로드', nav_guide: '사용 설명서', nav_cta: 'v0.8.0 받기',
-      hero_dl: 'v0.8.0 다운로드', hero_notes: '릴리스 노트',
+      nav_showcase: '인터페이스', nav_runtimes: '실행 엔진', nav_translate: '번역', nav_metadata: '메타데이터', nav_download: '다운로드', nav_guide: '사용 설명서', nav_cta: 'v0.9.0 받기',
+      hero_dl: 'v0.9.0 다운로드', hero_notes: '릴리스 노트',
       sec_rt_title: '세 가지 실행 백엔드, 하나의 서재.',
       rt_wine_body: '비주얼 노벨에 맞춘 전용 Wine 런타임.',
       rt_hitode_body: 'Rosetta 2를 우회하는 단일 프로세스 ARM64 JIT 엔진.',
@@ -63,8 +63,8 @@
       sec_credits: '크레딧'
     },
     fr: {
-      nav_showcase: 'Interface', nav_runtimes: 'Moteurs', nav_translate: 'Traduction', nav_metadata: 'Métadonnées', nav_download: 'Télécharger', nav_guide: 'Guide', nav_cta: 'Obtenir v0.8.0',
-      hero_dl: 'Télécharger v0.8.0', hero_notes: 'Notes de version',
+      nav_showcase: 'Interface', nav_runtimes: 'Moteurs', nav_translate: 'Traduction', nav_metadata: 'Métadonnées', nav_download: 'Télécharger', nav_guide: 'Guide', nav_cta: 'Obtenir v0.9.0',
+      hero_dl: 'Télécharger v0.9.0', hero_notes: 'Notes de version',
       sec_rt_title: 'Trois moteurs d’exécution, une bibliothèque unifiée.',
       rt_wine_body: 'Runtime Wine dédié aux visual novels, prêt à l’emploi.',
       rt_hitode_body: 'Moteur JIT ARM64 monoprocessus contournant Rosetta 2.',
@@ -78,8 +78,8 @@
       sec_credits: 'Crédits'
     },
     es: {
-      nav_showcase: 'Interfaz', nav_runtimes: 'Motores', nav_translate: 'Traducción', nav_metadata: 'Metadatos', nav_download: 'Descargar', nav_guide: 'Guía', nav_cta: 'Obtener v0.8.0',
-      hero_dl: 'Descargar v0.8.0', hero_notes: 'Notas de versión',
+      nav_showcase: 'Interfaz', nav_runtimes: 'Motores', nav_translate: 'Traducción', nav_metadata: 'Metadatos', nav_download: 'Descargar', nav_guide: 'Guía', nav_cta: 'Obtener v0.9.0',
+      hero_dl: 'Descargar v0.9.0', hero_notes: 'Notas de versión',
       sec_rt_title: 'Tres motores de ejecución, una biblioteca unificada.',
       rt_wine_body: 'Runtime Wine personalizado para novelas visuales listo para usar.',
       rt_hitode_body: 'Motor JIT ARM64 de un proceso sin Rosetta 2.',
@@ -93,8 +93,8 @@
       sec_credits: 'Créditos'
     },
     it: {
-      nav_showcase: 'Interfaccia', nav_runtimes: 'Motori', nav_translate: 'Traduzione', nav_metadata: 'Metadati', nav_download: 'Scarica', nav_guide: 'Guida', nav_cta: 'Scarica v0.8.0',
-      hero_dl: 'Scarica v0.8.0', hero_notes: 'Note di rilascio',
+      nav_showcase: 'Interfaccia', nav_runtimes: 'Motori', nav_translate: 'Traduzione', nav_metadata: 'Metadati', nav_download: 'Scarica', nav_guide: 'Guida', nav_cta: 'Scarica v0.9.0',
+      hero_dl: 'Scarica v0.9.0', hero_notes: 'Note di rilascio',
       sec_rt_title: 'Tre backend di esecuzione, una libreria unificata.',
       rt_wine_body: 'Runtime Wine dedicato alle visual novel pronto all’uso.',
       rt_hitode_body: 'Motore JIT ARM64 a processo singolo senza Rosetta 2.',
@@ -108,8 +108,8 @@
       sec_credits: 'Crediti'
     },
     de: {
-      nav_showcase: 'Oberfläche', nav_runtimes: 'Engines', nav_translate: 'Übersetzung', nav_metadata: 'Metadaten', nav_download: 'Download', nav_guide: 'Handbuch', nav_cta: 'v0.8.0 laden',
-      hero_dl: 'v0.8.0 herunterladen', hero_notes: 'Release Notes',
+      nav_showcase: 'Oberfläche', nav_runtimes: 'Engines', nav_translate: 'Übersetzung', nav_metadata: 'Metadaten', nav_download: 'Download', nav_guide: 'Handbuch', nav_cta: 'v0.9.0 laden',
+      hero_dl: 'v0.9.0 herunterladen', hero_notes: 'Release Notes',
       sec_rt_title: 'Drei Backends, ein gemeinsames Regal.',
       rt_wine_body: 'Angepasste Wine-Laufzeit für Visual Novels.',
       rt_hitode_body: 'Einprozess-ARM64-JIT-Engine ohne Rosetta 2.',
@@ -123,8 +123,8 @@
       sec_credits: 'Danksagung'
     },
     ru: {
-      nav_showcase: 'Интерфейс', nav_runtimes: 'Движки', nav_translate: 'Перевод', nav_metadata: 'Метаданные', nav_download: 'Скачать', nav_guide: 'Руководство', nav_cta: 'Скачать v0.8.0',
-      hero_dl: 'Скачать v0.8.0', hero_notes: 'Список изменений',
+      nav_showcase: 'Интерфейс', nav_runtimes: 'Движки', nav_translate: 'Перевод', nav_metadata: 'Метаданные', nav_download: 'Скачать', nav_guide: 'Руководство', nav_cta: 'Скачать v0.9.0',
+      hero_dl: 'Скачать v0.9.0', hero_notes: 'Список изменений',
       sec_rt_title: 'Три бэкенда запуска, одна библиотека.',
       rt_wine_body: 'Специализированная среда Wine для визуальных новелл.',
       rt_hitode_body: 'Однопроцессный ARM64 JIT-движок в обход Rosetta 2.',
