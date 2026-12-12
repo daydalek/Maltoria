@@ -116,13 +116,12 @@ public final class CompositeRuntimeDriver: LibraryRuntimeDriver {
             metadataIdentity: request.entry.metadataIdentity
         )
 
-        let result: LaunchResult
-        switch launchSettings.executionBackend {
+        let result: LaunchResult = switch launchSettings.executionBackend {
         case .wine:
-            result = await wineDriver.launchProgram(request, onStarted: onStarted)
+            await wineDriver.launchProgram(request, onStarted: onStarted)
 
         case .advRun:
-            result = launchAdvRunProgram(
+            launchAdvRunProgram(
                 request: request,
                 executableURL: executableURL,
                 launchSettings: launchSettings,
@@ -130,7 +129,7 @@ public final class CompositeRuntimeDriver: LibraryRuntimeDriver {
             )
 
         case .native:
-            result = launchNativeEngineProgram(
+            launchNativeEngineProgram(
                 request: request,
                 executableURL: executableURL,
                 launchSettings: launchSettings,

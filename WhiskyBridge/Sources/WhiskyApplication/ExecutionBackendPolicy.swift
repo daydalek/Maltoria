@@ -81,7 +81,7 @@ public enum DefaultExecutionBackend: Equatable, Sendable {
     public static func load(fileAt url: URL) -> Self {
         guard let data = try? Data(contentsOf: url),
               let stored = try? PropertyListSerialization.propertyList(
-                from: data, options: [], format: nil
+                  from: data, options: [], format: nil
               ) as? [String: Any],
               let raw = stored[preferenceKey] as? String
         else { return .wine }
