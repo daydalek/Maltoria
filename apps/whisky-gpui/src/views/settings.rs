@@ -2,7 +2,6 @@
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
-#[cfg(target_os = "linux")]
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
@@ -462,6 +461,7 @@ impl WhiskyApp {
                 self.library_prefs_section(cx),
                 self.translation_entry_section(cx),
                 metadata,
+                self.default_backend_section(cx),
                 self.runtime_section(cx),
                 #[cfg(target_os = "macos")]
                 self.hitode_section(cx),
@@ -486,6 +486,7 @@ impl WhiskyApp {
             SettingsSection::Translation => vec![self.translation_entry_section(cx)],
             SettingsSection::Metadata => vec![self.metadata_section(window, cx)],
             SettingsSection::Runtime => vec![
+                self.default_backend_section(cx),
                 self.runtime_section(cx),
                 #[cfg(target_os = "macos")]
                 self.hitode_section(cx),
@@ -1258,6 +1259,94 @@ impl WhiskyApp {
         self.section("metadata-preferences", s.metadata_title, rows, cx)
     }
 
+    fn default_backend_section(&self, cx: &Context<Self>) -> AnyElement {
+        let strings = crate::i18n::s();
+        let s = &strings.settings;
+        let current = self.default_execution_backend.clone();
+        let label = default_backend_label(&current, &self.native_engines);
+        let can_persist = self.service_available("preferences.set");
+        let view = cx.entity().downgrade();
+        let mut choices: Vec<(String, String)> = vec![(
+            s.default_backend_wine.to_owned(),
+            "wine".to_owned(),
+        )];
+        let hitode_available = self.adv_run_backend_installed();
+        if hitode_available || current == "adv-run" {
+            let hitode_label = if hitode_available {
+                s.default_backend_hitode.to_owned()
+            } else {
+                format!("{} · {}", s.default_backend_hitode, s.default_backend_missing)
+            };
+            choices.push((hitode_label, "adv-run".to_owned()));
+        }
+        let known: std::collections::BTreeSet<String> = self
+            .native_engines
+            .iter()
+            .map(|engine| engine.id.clone())
+            .collect();
+        for engine in &self.native_engines {
+            let name = if engine.name.trim().is_empty() {
+                engine.id.clone()
+            } else {
+                engine.name.clone()
+            };
+            let engine_label = if engine.available {
+                name
+            } else {
+                format!("{name} · {}", s.default_backend_missing)
+            };
+            choices.push((engine_label, format!("native:{}", engine.id)));
+        }
+        if let Some(id) = current.strip_prefix("native:")
+            && !known.contains(id)
+        {
+            choices.push((
+                format!("{id} · {}", s.default_backend_missing),
+                current.clone(),
+            ));
+        }
+        let selected = current.clone();
+        let picker = row()
+            .py(px(theme::SPACE_LG))
+            .gap(px(theme::SPACE_2XL))
+            .child(div().flex_1().min_w_0().child(s.default_backend_title))
+            .child(
+                Button::new("default-backend")
+                    .label(format!("{label}  ⌄"))
+                    .small()
+                    .disabled(!can_persist)
+                    .dropdown_menu(move |mut menu, _, _| {
+                        menu = menu.scrollable(true);
+                        for (choice_label, value) in choices.clone() {
+                            let view = view.clone();
+                            let checked = selected == value;
+                            menu = menu.item(
+                                PopupMenuItem::new(choice_label).checked(checked).on_click(
+                                    move |_, _, cx| {
+                                        let _ = view.update(cx, |this, cx| {
+                                            this.set_default_execution_backend(&value, cx);
+                                        });
+                                    },
+                                ),
+                            );
+                        }
+                        menu
+                    }),
+            )
+            .into_any_element();
+        self.section(
+            "default-backend",
+            s.default_backend_title,
+            vec![
+                muted(s.default_backend_desc)
+                    .line_height(relative(1.45))
+                    .into_any_element(),
+                picker,
+            ],
+            cx,
+        )
+    }
+
     fn runtime_section(&self, cx: &Context<Self>) -> AnyElement {
         let strings = crate::i18n::s();
         let s = &strings.settings;
@@ -1964,4 +2053,26 @@ impl WhiskyApp {
 
         self.section("native-engines", s.native_engines_title, rows, cx)
     }
+}
+
+fn default_backend_label(value: &str, engines: &[crate::bridge::dto::NativeEngineDto]) -> String {
+    let strings = crate::i18n::s();
+    let s = &strings.settings;
+    if value == "adv-run" {
+        return s.default_backend_hitode.to_owned();
+    }
+    if let Some(id) = value.strip_prefix("native:") {
+        return engines
+            .iter()
+            .find(|engine| engine.id == id)
+            .map(|engine| {
+                if engine.name.trim().is_empty() {
+                    engine.id.clone()
+                } else {
+                    engine.name.clone()
+                }
+            })
+            .unwrap_or_else(|| id.to_owned());
+    }
+    s.default_backend_wine.to_owned()
 }

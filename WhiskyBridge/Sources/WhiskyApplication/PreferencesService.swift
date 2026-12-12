@@ -54,7 +54,8 @@ public final class PreferencesService {
         "libraryMetadataCharactersSource": "inherit",
         "librarySidebarMode": "expanded",
         "librarySidebarCollapsedStyle": "icons",
-        "telemetryConsent": "undecided"
+        "telemetryConsent": "undecided",
+        "defaultExecutionBackend": "wine"
     ]
     private static let pathKeys = ["defaultBottleLocation"]
     /// Numeric preferences. `libraryCoverWidth` is the cover size control: zero
@@ -195,6 +196,10 @@ public final class PreferencesService {
                 } else if key.hasPrefix("libraryMetadata"), key.hasSuffix("Source") {
                     guard sources.contains(text) || (key != "libraryMetadataDefaultSource" && text == "inherit") else {
                         throw BridgeFailure("invalid_params", "Unsupported metadata source")
+                    }
+                } else if key == DefaultExecutionBackend.preferenceKey {
+                    guard DefaultExecutionBackend.isValidPreference(text) else {
+                        throw BridgeFailure("invalid_params", "Unsupported default execution backend")
                     }
                 }
                 result[key] = text

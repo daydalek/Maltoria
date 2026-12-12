@@ -112,15 +112,17 @@ public final class CompositeRuntimeDriver: LibraryRuntimeDriver {
         }
         let launchSettings = ProgramSettingsService.nativeLaunchSettings(
             executable: executableURL,
-            containerURL: request.entry.bottleURL
+            containerURL: request.entry.bottleURL,
+            metadataIdentity: request.entry.metadataIdentity
         )
 
+        let result: LaunchResult
         switch launchSettings.executionBackend {
         case .wine:
-            return await wineDriver.launchProgram(request, onStarted: onStarted)
+            result = await wineDriver.launchProgram(request, onStarted: onStarted)
 
         case .advRun:
-            return launchAdvRunProgram(
+            result = launchAdvRunProgram(
                 request: request,
                 executableURL: executableURL,
                 launchSettings: launchSettings,
@@ -128,13 +130,30 @@ public final class CompositeRuntimeDriver: LibraryRuntimeDriver {
             )
 
         case .native:
-            return launchNativeEngineProgram(
+            result = launchNativeEngineProgram(
                 request: request,
                 executableURL: executableURL,
                 launchSettings: launchSettings,
                 onStarted: onStarted
             )
         }
+        if launchSettings.inheritedDefault, result.errorDescription == nil {
+            ProgramSettingsService.pinResolvedBackend(
+                executable: executableURL,
+                containerURL: request.entry.bottleURL,
+                backend: launchSettings.executionBackend,
+                nativeEngineID: launchSettings.nativeEngineID
+            )
+        }
+        return result
+    }
+
+    /// `hitode64` when the app default is Hitode and this executable is 64-bit.
+    public func executionNotice(for entry: LibraryEntry, executableURL: URL?) -> String? {
+        guard let settings = resolveLaunchSettings(for: entry, executableURL: executableURL),
+              settings.hitodeBitnessFallback
+        else { return nil }
+        return "hitode64"
     }
 
     private func launchAdvRunProgram(
@@ -394,7 +413,8 @@ public final class CompositeRuntimeDriver: LibraryRuntimeDriver {
         }
         return ProgramSettingsService.nativeLaunchSettings(
             executable: target,
-            containerURL: entry.bottleURL
+            containerURL: entry.bottleURL,
+            metadataIdentity: entry.metadataIdentity
         )
     }
 

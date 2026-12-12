@@ -73,6 +73,9 @@ public final class MacOSApplicationServices: NativeApplicationServices {
         },
         nativeBackendResolver: { [weak self] entry, executable in
             self?.driver.nativeBackendName(for: entry, executableURL: executable)
+        },
+        executionNotice: { [weak self] entry, executable in
+            self?.driver.executionNotice(for: entry, executableURL: executable)
         }
     )
 

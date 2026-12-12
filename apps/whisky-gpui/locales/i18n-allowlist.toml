@@ -128,6 +128,12 @@ reason = "placeholder path literal"
 [identical."metadata.ymgal_name"]
 reason = "proper noun (YMGal); zh-Hans uses 月幕"
 
+[identical."settings.default_backend_hitode"]
+reason = "product name"
+
+[identical."settings.default_backend_wine"]
+reason = "product name"
+
 [identical."settings.cover_engine_realcugan_cpu_linux"]
 reason = "product name"
 

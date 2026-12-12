@@ -52,6 +52,7 @@ public final class RuntimeService {
     /// Returns the display name of the user-configured native engine when an
     /// entry bypasses Wine, or `nil` for standard Wine launches.
     private let nativeBackendResolver: (@MainActor (LibraryEntry, URL?) -> String?)?
+    private let executionNotice: (@MainActor (LibraryEntry, URL?) -> String?)?
     private var configured: [String: LibraryEntry] = [:]
     public var containerURLs: Set<URL> {
         Set(configured.values.map(\.bottleURL))
@@ -100,7 +101,8 @@ public final class RuntimeService {
         beforeLaunch: (@MainActor (LibraryEntry) -> Void)? = nil,
         backendResolver:
         (@MainActor (LibraryEntry, URL?) -> (backend: String, fallbackFrom: String?)?)? = nil,
-        nativeBackendResolver: (@MainActor (LibraryEntry, URL?) -> String?)? = nil
+        nativeBackendResolver: (@MainActor (LibraryEntry, URL?) -> String?)? = nil,
+        executionNotice: (@MainActor (LibraryEntry, URL?) -> String?)? = nil
     ) {
         runtime = LibraryRuntimeController(driver: driver, launchTimeout: launchTimeout)
         self.clipboard = clipboard
@@ -108,6 +110,7 @@ public final class RuntimeService {
         self.beforeLaunch = beforeLaunch
         self.backendResolver = backendResolver
         self.nativeBackendResolver = nativeBackendResolver
+        self.executionNotice = executionNotice
     }
 
     public func stopTracking() {
@@ -276,6 +279,9 @@ public final class RuntimeService {
         if let executable {
             try? workspace.recordLastExecutable(executable, entry: entry)
         }
+        // Resolve before the launch task pins an inherited backend, so a
+        // Hitode 64-bit fallback is still visible on this reply.
+        let notice = executionNotice?(entry, executable)
         runtime.launch(.init(
             entry: entry,
             executableURL: executable,
@@ -292,6 +298,9 @@ public final class RuntimeService {
             if let fallbackFrom = resolved.fallbackFrom {
                 reply["backendFrom"] = .string(fallbackFrom)
             }
+        }
+        if let notice {
+            reply["executionNotice"] = .string(notice)
         }
         return .object(reply)
     }
