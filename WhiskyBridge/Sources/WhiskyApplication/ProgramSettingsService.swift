@@ -195,7 +195,11 @@ public enum ProgramSettingsService {
         let locations = ProgramStorageLayout.locations(for: executable, containerURL: containerURL)
         let url = locations.identity
         try? HostFileLock().withExclusiveLock(at: url.appendingPathExtension("lock")) {
-            var raw = (try? load(url)) ?? [:]
+            // A legacy `<exe>.plist` is still the settings document until the
+            // identity file exists. Seeding from it keeps arguments, locale,
+            // and overrides when the pin creates that file.
+            let source = FileManager.default.fileExists(atPath: url.path) ? url : locations.legacy
+            var raw = (try? load(source)) ?? [:]
             raw["executionBackendPinned"] = true
             switch backend {
             case .wine:

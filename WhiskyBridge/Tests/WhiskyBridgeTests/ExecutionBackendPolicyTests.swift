@@ -264,3 +264,57 @@ private func peImage(magic: UInt16, optionalHeaderSize: UInt16 = 2) -> Data {
     #expect(stored["executionBackendPinned"] as? Bool == true)
     #expect(stored["executionBackend"] as? String == "native")
 }
+
+@Test func pinningCopiesLegacyProgramSettingsIntoTheIdentityFile() throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("whisky-pin-legacy-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let container = root.appendingPathComponent("bottle")
+    let executable = container.appendingPathComponent("drive_c/Game/game.exe")
+    try FileManager.default.createDirectory(
+        at: executable.deletingLastPathComponent(),
+        withIntermediateDirectories: true
+    )
+    try Data([0x4D, 0x5A]).write(to: executable)
+    let locations = ProgramStorageLayout.locations(for: executable, containerURL: container)
+    try FileManager.default.createDirectory(
+        at: locations.legacy.deletingLastPathComponent(),
+        withIntermediateDirectories: true
+    )
+    try PropertyListSerialization.data(
+        fromPropertyList: [
+            "arguments": "--windowed",
+            "locale": "ja_JP.UTF-8",
+            "environment": ["CUSTOM": "kept"],
+            "future": ["keep": 1]
+        ],
+        format: .xml,
+        options: 0
+    ).write(to: locations.legacy)
+
+    ProgramSettingsService.pinResolvedBackend(
+        executable: executable,
+        containerURL: container,
+        backend: .wine,
+        nativeEngineID: nil
+    )
+
+    let stored = try #require(PropertyListSerialization.propertyList(
+        from: Data(contentsOf: locations.identity),
+        format: nil
+    ) as? [String: Any])
+    #expect(stored["arguments"] as? String == "--windowed")
+    #expect(stored["locale"] as? String == "ja_JP.UTF-8")
+    #expect((stored["environment"] as? [String: String])?["CUSTOM"] == "kept")
+    #expect((stored["future"] as? [String: Int])?["keep"] == 1)
+    #expect(stored["executionBackendPinned"] as? Bool == true)
+    #expect(stored["executionBackend"] == nil)
+    let launched = ProgramSettingsService.nativeLaunchSettings(
+        executable: executable,
+        containerURL: container,
+        defaultBackend: .advRun
+    )
+    #expect(launched.executionBackend == .wine)
+    #expect(launched.arguments == "--windowed")
+    #expect(!launched.inheritedDefault)
+}
