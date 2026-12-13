@@ -55,6 +55,12 @@ public enum LinuxLegacyDataImport {
         case config, data, state
     }
 
+    private struct MeasuredRoot {
+        let source: URL
+        let destination: URL
+        let kind: RootKind
+    }
+
     private struct DestinationExists: Error {}
 
     public static func roots(
@@ -746,15 +752,15 @@ extension LinuxLegacyDataImport {
     private static func measure(
         legacy: Roots, current: Roots, fileManager: FileManager, state: ImportState
     ) throws {
-        let pairs: [(URL, URL, RootKind)] = [
-            (legacy.data, current.data, .data),
-            (legacy.state, current.state, .state),
-            (legacy.config, current.config, .config)
+        let pairs = [
+            MeasuredRoot(source: legacy.data, destination: current.data, kind: .data),
+            MeasuredRoot(source: legacy.state, destination: current.state, kind: .state),
+            MeasuredRoot(source: legacy.config, destination: current.config, kind: .config)
         ]
-        for (sourceRoot, destinationRoot, kind) in pairs {
-            guard isDirectory(sourceRoot, fileManager: fileManager) else { continue }
+        for pair in pairs {
+            guard isDirectory(pair.source, fileManager: fileManager) else { continue }
             try measureChildren(
-                of: sourceRoot, to: destinationRoot, relative: "", kind: kind,
+                of: pair.source, to: pair.destination, relative: "", kind: pair.kind,
                 fileManager: fileManager, state: state
             )
         }
