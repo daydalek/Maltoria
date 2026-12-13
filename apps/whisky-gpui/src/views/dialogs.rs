@@ -5724,6 +5724,106 @@ impl WhiskyApp {
         .into_any_element()
     }
 
+    /// First launch on Linux when a `whisky` directory is still present.
+    /// The choice is explicit: Import starts the copy, Don't Import remembers
+    /// the decline. The scrim does not dismiss it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn legacy_import_prompt_dialog(
+        &self,
+        width: f32,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if !self.legacy_import_prompt {
+            return div().into_any_element();
+        }
+        let s = &crate::i18n::s().settings;
+        let pw = 520_f32.min(width - 48.);
+        let ph = 300_f32.min(height - 48.);
+        dialog_frame_pinned(
+            "legacy-import-prompt-card",
+            (pw, ph),
+            (width, height),
+            |card| {
+                card.child(dialog_header(s.import_prompt_title))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_h_0()
+                            .px(px(theme::SPACE_3XL))
+                            .py(px(theme::SPACE_2XL))
+                            .child(muted(s.import_prompt_body).line_height(relative(1.5))),
+                    )
+                    .child(
+                        dialog_footer()
+                            .child(
+                                Button::new("legacy-import-no")
+                                    .label(s.import_prompt_no)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.decline_legacy_import_prompt(cx);
+                                        this.focus_handle.focus(window, cx);
+                                    })),
+                            )
+                            .child(AutoFocusButton::new(
+                                "legacy-import-yes",
+                                Button::new("legacy-import-yes")
+                                    .label(s.import_prompt_yes)
+                                    .primary()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.accept_legacy_import_prompt(cx);
+                                        this.focus_handle.focus(window, cx);
+                                    })),
+                            )),
+                    )
+            },
+        )
+        .into_any_element()
+    }
+
+    /// A slim status that stays on screen while the original-directory copy
+    /// runs. It does not cover the window with a scrim.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn legacy_import_status_bar(&self, left: f32, bottom: f32) -> Option<AnyElement> {
+        let text = self.legacy_import_status_text()?;
+        let fraction = self.legacy_import_fraction();
+        let mut bar = col()
+            .absolute()
+            .bottom(px(bottom))
+            .left(px(left))
+            .right(px(16.))
+            .rounded(px(theme::RADIUS_MD))
+            .overflow_hidden()
+            .bg(rgb(theme::toast_bg()))
+            .border_1()
+            .border_color(rgba(theme::toast_border()))
+            .shadow_lg()
+            .child(
+                row()
+                    .gap(px(theme::SPACE_MD))
+                    .px(px(theme::SPACE_XL))
+                    .py(px(theme::SPACE_MD))
+                    .items_center()
+                    .child(Spinner::new().with_size(px(14.)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .typ(theme::TypeRole::BodyMedium)
+                            .child(text),
+                    ),
+            );
+        if let Some(fraction) = fraction {
+            bar = bar.child(
+                div()
+                    .h(px(3.))
+                    .w(relative(fraction))
+                    .bg(rgb(theme::accent_fg())),
+            );
+        }
+        Some(bar.into_any_element())
+    }
+
     /// Post-run suggestion: the latest log recorded a rejected display-mode
     /// change, so the dialog offers the program-scoped compatibility switch
     /// directly. "不再建议" writes the permanent dismissal.

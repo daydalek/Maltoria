@@ -158,6 +158,48 @@ struct LinuxLegacyDataImportTests {
         }
     }
 
+    @Test func progressReportsBytesThatWillBeCopiedAndSkipsExistingFiles() throws {
+        let parent = manager.temporaryDirectory.appendingPathComponent("maltoria-import-\(UUID().uuidString)")
+        defer { try? manager.removeItem(at: parent) }
+        let pair = roots(in: parent)
+        let payload = Data(repeating: 0x61, count: 4_096)
+        let source = pair.legacy.data.appendingPathComponent("Bottles/Game/save.dat")
+        try manager.createDirectory(at: source.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try payload.write(to: source)
+        let kept = pair.current.data.appendingPathComponent("Bottles/Kept/save.dat")
+        try manager.createDirectory(at: kept.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("newer".utf8).write(to: kept)
+        let box = ProgressBox()
+        let report = try LinuxLegacyDataImport.importData(legacy: pair.legacy, current: pair.current) { snapshot in
+            box.store(snapshot)
+        }
+        let last = box.latest()
+        #expect(report.copied > 0)
+        #expect(last?.bytesTotal == 4_096)
+        #expect(last?.bytesDone == 4_096)
+        #expect(last?.phase == "copying")
+        #expect(try Data(contentsOf: pair.current.data.appendingPathComponent("Bottles/Game/save.dat")) == payload)
+        #expect(try String(contentsOf: kept, encoding: .utf8) == "newer")
+    }
+
+    @Test func offerIsAskedOnlyWhileALegacyDirectoryExists() throws {
+        let parent = manager.temporaryDirectory.appendingPathComponent("maltoria-offer-\(UUID().uuidString)")
+        defer { try? manager.removeItem(at: parent) }
+        let home = parent.appendingPathComponent("home")
+        let config = parent.appendingPathComponent("config").path
+        let data = parent.appendingPathComponent("data").path
+        let state = parent.appendingPathComponent("state").path
+        let environment = ["XDG_CONFIG_HOME": config, "XDG_DATA_HOME": data, "XDG_STATE_HOME": state]
+        #expect(LinuxLegacyDataImport.shouldAsk(home: home, environment: environment) == false)
+        try manager.createDirectory(
+            at: URL(fileURLWithPath: data).appendingPathComponent("whisky/Bottles"),
+            withIntermediateDirectories: true
+        )
+        #expect(LinuxLegacyDataImport.shouldAsk(home: home, environment: environment))
+        try LinuxLegacyDataImport.recordOffer(declined: true, home: home, environment: environment)
+        #expect(LinuxLegacyDataImport.shouldAsk(home: home, environment: environment) == false)
+    }
+
     @Test func xdgRootsUseMaltoriaAndKeepWhiskyAsTheLegacyName() {
         let home = URL(fileURLWithPath: "/tmp/fixture-home")
         let environment = ["XDG_DATA_HOME": "/tmp/data", "XDG_CONFIG_HOME": "relative"]
@@ -166,5 +208,22 @@ struct LinuxLegacyDataImportTests {
         #expect(pair.legacy.data.path == "/tmp/data/whisky")
         #expect(pair.current.config.path == "/tmp/fixture-home/.config/maltoria")
         #expect(pair.legacy.state.path == "/tmp/fixture-home/.local/state/whisky")
+    }
+}
+
+private final class ProgressBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: LinuxLegacyDataImport.Progress?
+
+    func store(_ value: LinuxLegacyDataImport.Progress) {
+        lock.lock()
+        self.value = value
+        lock.unlock()
+    }
+
+    func latest() -> LinuxLegacyDataImport.Progress? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
     }
 }

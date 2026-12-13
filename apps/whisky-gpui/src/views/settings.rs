@@ -589,10 +589,11 @@ impl WhiskyApp {
     #[cfg(target_os = "linux")]
     fn legacy_data_import_row(&self, cx: &Context<Self>) -> AnyElement {
         let s = &crate::i18n::s().settings;
-        let message = self
-            .legacy_import_message
-            .clone()
-            .unwrap_or_else(|| s.import_original_desc.into());
+        let message = self.legacy_import_status_text().unwrap_or_else(|| {
+            self.legacy_import_message
+                .clone()
+                .unwrap_or_else(|| s.import_original_desc.into())
+        });
         crate::controls::col()
             .gap(px(theme::SPACE_SM))
             .child(

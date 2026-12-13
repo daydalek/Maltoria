@@ -138,7 +138,7 @@ public final class LinuxApplicationServices: NativeApplicationServices {
     public var methods: [String] {
         var values = [
             "system.reveal", "system.open", "system.resources", "system.terminals",
-            "system.importLegacyData",
+            "system.importLegacyData", "system.legacyImportOffer",
             "bottle.tools", "bottle.cleanCache"
         ] + LinuxFilePicker.methods + LinuxDesktopService.methods + LinuxSubtitleOverlay.methods
         if engineStore != nil {
@@ -549,13 +549,40 @@ public final class LinuxApplicationServices: NativeApplicationServices {
     ) throws -> JSONValue {
         switch method {
         case "system.terminals": return try terminals.describe(preferred: terminalPreference())
+        case "system.legacyImportOffer":
+            if params["decline"] == nil ? false : try params.flag("decline") {
+                try LinuxLegacyDataImport.recordOffer(declined: true)
+                return .object(["shouldAsk": .bool(false)])
+            }
+            return .object(["shouldAsk": .bool(LinuxLegacyDataImport.shouldAsk())])
         case "system.importLegacyData":
-            let report = try LinuxLegacyDataImport.importFromEnvironment()
-            return .object([
-                "sourcePresent": .bool(report.sourcePresent),
-                "copied": .integer(Int64(report.copied)),
-                "skipped": .integer(Int64(report.skipped))
-            ])
+            guard let jobs else {
+                let report = try LinuxLegacyDataImport.importFromEnvironment()
+                try LinuxLegacyDataImport.recordOffer(declined: false)
+                return Self.legacyImportResult(report)
+            }
+            return try jobs.start(name: "system.importLegacyData", acquiresRegistryLease: false) { progress in
+                let box = LegacyImportProgressBox()
+                let reader = Task { @MainActor in
+                    while !Task.isCancelled {
+                        if let snapshot = box.latest() {
+                            progress(Self.legacyImportProgress(snapshot))
+                        }
+                        try? await Task.sleep(nanoseconds: 200_000_000)
+                    }
+                }
+                defer { reader.cancel() }
+                let report = try await Task.detached {
+                    try LinuxLegacyDataImport.importFromEnvironment { snapshot in
+                        box.store(snapshot)
+                    }
+                }.value
+                if let snapshot = box.latest() {
+                    progress(Self.legacyImportProgress(snapshot))
+                }
+                try LinuxLegacyDataImport.recordOffer(declined: false)
+                return Self.legacyImportResult(report)
+            }
         case "system.resources":
             var tools = ["cabextract", "winetricks", "wine", "wineserver", "xdg-open"].map { name in
                 (name, locateTool(name).map { JSONValue.string($0.path) } ?? .null)
@@ -640,5 +667,41 @@ public final class LinuxApplicationServices: NativeApplicationServices {
         process.arguments = [url.path]
         process.terminationHandler = { _ in }
         try process.run()
+    }
+
+    private nonisolated static func legacyImportResult(_ report: LinuxLegacyDataImport.Report) -> JSONValue {
+        .object([
+            "sourcePresent": .bool(report.sourcePresent),
+            "copied": .integer(Int64(report.copied)),
+            "skipped": .integer(Int64(report.skipped))
+        ])
+    }
+
+    private nonisolated static func legacyImportProgress(_ progress: LinuxLegacyDataImport.Progress) -> JSONValue {
+        .object([
+            "phase": .string(progress.phase),
+            "copied": .integer(Int64(progress.copied)),
+            "skipped": .integer(Int64(progress.skipped)),
+            "bytesDone": .integer(progress.bytesDone),
+            "bytesTotal": .integer(progress.bytesTotal),
+            "current": .string(progress.current)
+        ])
+    }
+}
+
+private final class LegacyImportProgressBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: LinuxLegacyDataImport.Progress?
+
+    func store(_ value: LinuxLegacyDataImport.Progress) {
+        lock.lock()
+        self.value = value
+        lock.unlock()
+    }
+
+    func latest() -> LinuxLegacyDataImport.Progress? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
     }
 }

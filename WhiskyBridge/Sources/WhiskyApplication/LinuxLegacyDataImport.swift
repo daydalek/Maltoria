@@ -87,32 +87,43 @@ public enum LinuxLegacyDataImport {
     public static func importFromEnvironment(
         home: URL = FileManager.default.homeDirectoryForCurrentUser,
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        progress: (@Sendable (Progress) -> Void)? = nil
     ) throws -> Report {
         let pair = roots(home: home, environment: environment)
-        return try importData(legacy: pair.legacy, current: pair.current, fileManager: fileManager)
+        return try importData(
+            legacy: pair.legacy, current: pair.current, fileManager: fileManager, progress: progress
+        )
     }
 
-    public static func importData(legacy: Roots, current: Roots, fileManager: FileManager = .default) throws -> Report {
+    public static func importData(
+        legacy: Roots,
+        current: Roots,
+        fileManager: FileManager = .default,
+        progress: (@Sendable (Progress) -> Void)? = nil
+    ) throws -> Report {
         for pair in [(legacy.config, current.config), (legacy.data, current.data), (legacy.state, current.state)] {
             try assertDisjoint(pair.0, pair.1)
         }
-        var report = Report()
+        let state = ImportState(progress: progress)
+        try measure(legacy: legacy, current: current, fileManager: fileManager, state: state)
+        state.beginCopying()
         // Data is copied before config so BottleVM paths can point at bottles
         // that now exist under the Maltoria data directory.
         try importRoot(
             legacy.data, to: current.data, kind: .data, legacy: legacy, current: current,
-            fileManager: fileManager, report: &report
+            fileManager: fileManager, state: state
         )
         try importRoot(
             legacy.state, to: current.state, kind: .state, legacy: legacy, current: current,
-            fileManager: fileManager, report: &report
+            fileManager: fileManager, state: state
         )
         try importRoot(
             legacy.config, to: current.config, kind: .config, legacy: legacy, current: current,
-            fileManager: fileManager, report: &report
+            fileManager: fileManager, state: state
         )
-        return report
+        state.finish()
+        return state.report
     }
 }
 
@@ -124,10 +135,10 @@ extension LinuxLegacyDataImport {
         legacy: Roots,
         current: Roots,
         fileManager: FileManager,
-        report: inout Report
+        state: ImportState
     ) throws {
         guard isDirectory(legacyRoot, fileManager: fileManager) else { return }
-        report.sourcePresent = true
+        state.report.sourcePresent = true
         try fileManager.createDirectory(at: currentRoot, withIntermediateDirectories: true)
         removeStaging(under: currentRoot, fileManager: fileManager)
         let children = try fileManager.contentsOfDirectory(
@@ -142,7 +153,7 @@ extension LinuxLegacyDataImport {
                 current: current,
                 kind: kind,
                 fileManager: fileManager,
-                report: &report
+                state: state
             )
         }
     }
@@ -155,7 +166,7 @@ extension LinuxLegacyDataImport {
         current: Roots,
         kind: RootKind,
         fileManager: FileManager,
-        report: inout Report
+        state: ImportState
     ) throws {
         guard exists(source, fileManager: fileManager) else { return }
         if kind == .config, isConfigDocument(relative), !isSymlink(source), !isRealDirectory(
@@ -164,7 +175,7 @@ extension LinuxLegacyDataImport {
         ) {
             try mergeConfigDocument(
                 source, to: destination, name: relative, legacy: legacy, current: current,
-                fileManager: fileManager, report: &report
+                fileManager: fileManager, state: state
             )
             return
         }
@@ -172,7 +183,8 @@ extension LinuxLegacyDataImport {
         if exists(destination, fileManager: fileManager) {
             if atomic || isSymlink(source) || !isRealDirectory(source, fileManager: fileManager)
                 || !isRealDirectory(destination, fileManager: fileManager) {
-                report.skipped += nodeCount(source, fileManager: fileManager)
+                state.report.skipped += nodeCount(source, fileManager: fileManager)
+                state.publish()
                 return
             }
             let children = try fileManager.contentsOfDirectory(
@@ -187,16 +199,20 @@ extension LinuxLegacyDataImport {
                     current: current,
                     kind: kind,
                     fileManager: fileManager,
-                    report: &report
+                    state: state
                 )
             }
             return
         }
         do {
-            try copyAtomically(source, to: destination, fileManager: fileManager)
-            report.copied += nodeCount(source, fileManager: fileManager)
+            try copyAtomically(
+                source, to: destination, relative: relative, fileManager: fileManager, state: state
+            )
+            state.report.copied += nodeCount(source, fileManager: fileManager)
+            state.publish()
         } catch is DestinationExists {
-            report.skipped += nodeCount(source, fileManager: fileManager)
+            state.report.skipped += nodeCount(source, fileManager: fileManager)
+            state.publish()
         }
     }
 
@@ -219,16 +235,18 @@ extension LinuxLegacyDataImport {
         legacy: Roots,
         current: Roots,
         fileManager: FileManager,
-        report: inout Report
+        state: ImportState
     ) throws {
         // Same process-shared lock the live writers use, so a concurrent
         // preference, registry, or engine update is not overwritten.
         try HostFileLock().withExclusiveLock(at: destination.appendingPathExtension("lock")) {
             try mergeLockedConfigDocument(
                 source, to: destination, name: name, legacy: legacy, current: current,
-                fileManager: fileManager, report: &report
+                fileManager: fileManager, state: state
             )
         }
+        state.addBytes(fileSize(source))
+        state.publish()
     }
 
     private static func mergeLockedConfigDocument(
@@ -238,24 +256,24 @@ extension LinuxLegacyDataImport {
         legacy: Roots,
         current: Roots,
         fileManager: FileManager,
-        report: inout Report
+        state: ImportState
     ) throws {
         let sourceData = try Data(contentsOf: source)
         switch name {
         case "Wine Engines.json":
             try mergeEngines(
                 sourceData, destination: destination, legacy: legacy, current: current,
-                fileManager: fileManager, report: &report
+                fileManager: fileManager, state: state
             )
         case "BottleVM.plist":
             try mergePropertyList(
                 sourceData, destination: destination, legacy: legacy, current: current,
-                fileManager: fileManager, report: &report, merge: mergeBottleRegistry
+                fileManager: fileManager, state: state, merge: mergeBottleRegistry
             )
         default:
             try mergePropertyList(
                 sourceData, destination: destination, legacy: legacy, current: current,
-                fileManager: fileManager, report: &report, merge: mergePreferences
+                fileManager: fileManager, state: state, merge: mergePreferences
             )
         }
     }
@@ -266,7 +284,7 @@ extension LinuxLegacyDataImport {
         legacy: Roots,
         current: Roots,
         fileManager: FileManager,
-        report: inout Report,
+        state: ImportState,
         merge: ([String: Any], [String: Any], Roots, Roots, FileManager) -> [String: Any]?
     ) throws {
         var sourceFormat = PropertyListSerialization.PropertyListFormat.xml
@@ -274,7 +292,7 @@ extension LinuxLegacyDataImport {
             from: sourceData, options: [], format: &sourceFormat
         ) as? [String: Any]
         else {
-            try copyUnparsed(sourceData, to: destination, fileManager: fileManager, report: &report)
+            try copyUnparsed(sourceData, to: destination, fileManager: fileManager, state: state)
             return
         }
         let destinationObject: [String: Any]
@@ -285,18 +303,18 @@ extension LinuxLegacyDataImport {
            .propertyList(from: data, options: [], format: &format) as? [String: Any] {
             destinationObject = object
         } else if exists(destination, fileManager: fileManager) {
-            report.skipped += 1
+            state.report.skipped += 1
             return
         } else {
             destinationObject = [:]
         }
         guard let merged = merge(destinationObject, sourceObject, legacy, current, fileManager) else {
-            report.skipped += 1
+            state.report.skipped += 1
             return
         }
         let data = try PropertyListSerialization.data(fromPropertyList: merged, format: format, options: 0)
         try writeAtomically(data, to: destination, fileManager: fileManager)
-        report.copied += 1
+        state.report.copied += 1
     }
 
     private static func mergePreferences(
@@ -360,10 +378,10 @@ extension LinuxLegacyDataImport {
         legacy: Roots,
         current: Roots,
         fileManager: FileManager,
-        report: inout Report
+        state: ImportState
     ) throws {
         guard var sourceObject = (try? JSONSerialization.jsonObject(with: sourceData)) as? [String: Any] else {
-            try copyUnparsed(sourceData, to: destination, fileManager: fileManager, report: &report)
+            try copyUnparsed(sourceData, to: destination, fileManager: fileManager, state: state)
             return
         }
         var destinationObject: [String: Any] = [:]
@@ -372,7 +390,7 @@ extension LinuxLegacyDataImport {
            let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
             destinationObject = object
         } else if exists(destination, fileManager: fileManager) {
-            report.skipped += 1
+            state.report.skipped += 1
             return
         }
         var changed = destinationObject.isEmpty && !sourceObject.isEmpty
@@ -398,25 +416,25 @@ extension LinuxLegacyDataImport {
             changed = true
         }
         guard changed else {
-            report.skipped += 1
+            state.report.skipped += 1
             return
         }
         destinationObject["engines"] = engines
         sourceObject = destinationObject
         let data = try JSONSerialization.data(withJSONObject: sourceObject, options: [.prettyPrinted, .sortedKeys])
         try writeAtomically(data, to: destination, fileManager: fileManager)
-        report.copied += 1
+        state.report.copied += 1
     }
 
     private static func copyUnparsed(
-        _ data: Data, to destination: URL, fileManager: FileManager, report: inout Report
+        _ data: Data, to destination: URL, fileManager: FileManager, state: ImportState
     ) throws {
         if exists(destination, fileManager: fileManager) {
-            report.skipped += 1
+            state.report.skipped += 1
             return
         }
         try writeAtomically(data, to: destination, fileManager: fileManager)
-        report.copied += 1
+        state.report.copied += 1
     }
 
     /// Map a path that lives under a legacy XDG root onto the matching Maltoria root.
@@ -495,12 +513,18 @@ extension LinuxLegacyDataImport {
         return raw
     }
 
-    private static func copyAtomically(_ source: URL, to destination: URL, fileManager: FileManager) throws {
+    private static func copyAtomically(
+        _ source: URL,
+        to destination: URL,
+        relative: String,
+        fileManager: FileManager,
+        state: ImportState
+    ) throws {
         let parent = destination.deletingLastPathComponent()
         try fileManager.createDirectory(at: parent, withIntermediateDirectories: true)
         let staging = parent.appendingPathComponent(".maltoria-import-\(UUID().uuidString)")
         do {
-            try fileManager.copyItem(at: source, to: staging)
+            try copyTree(source, to: staging, relative: relative, fileManager: fileManager, state: state)
             if exists(destination, fileManager: fileManager) {
                 try? fileManager.removeItem(at: staging)
                 throw DestinationExists()
@@ -580,5 +604,317 @@ extension LinuxLegacyDataImport {
         if source == destination || source.hasPrefix(destination + "/") || destination.hasPrefix(source + "/") {
             throw CocoaError(.fileWriteInvalidFileName)
         }
+    }
+}
+
+extension LinuxLegacyDataImport {
+    /// Byte progress for one import. `phase` is `scanning` while the copy size
+    /// is measured, then `copying`.
+    public struct Progress: Equatable, Sendable {
+        public var phase: String
+        public var copied: Int
+        public var skipped: Int
+        public var bytesDone: Int64
+        public var bytesTotal: Int64
+        public var current: String
+
+        public init(
+            phase: String = "scanning",
+            copied: Int = 0,
+            skipped: Int = 0,
+            bytesDone: Int64 = 0,
+            bytesTotal: Int64 = 0,
+            current: String = ""
+        ) {
+            self.phase = phase
+            self.copied = copied
+            self.skipped = skipped
+            self.bytesDone = bytesDone
+            self.bytesTotal = bytesTotal
+            self.current = current
+        }
+    }
+
+    /// Remembers a yes/no answer so the first-launch question is not repeated.
+    public static let offerFileName = "legacy-import-offer"
+
+    public static func shouldAsk(
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        fileManager: FileManager = .default
+    ) -> Bool {
+        if fileManager.fileExists(atPath: offerURL(home: home, environment: environment).path) {
+            return false
+        }
+        let legacy = roots(home: home, environment: environment).legacy
+        return isDirectory(legacy.config, fileManager: fileManager)
+            || isDirectory(legacy.data, fileManager: fileManager)
+            || isDirectory(legacy.state, fileManager: fileManager)
+    }
+
+    public static func recordOffer(
+        declined: Bool,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        fileManager: FileManager = .default
+    ) throws {
+        let url = offerURL(home: home, environment: environment)
+        try fileManager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let text = declined ? "declined\n" : "done\n"
+        try Data(text.utf8).write(to: url, options: .atomic)
+    }
+
+    private static func offerURL(home: URL, environment: [String: String]) -> URL {
+        HostPaths.configDirectory(home: home, environment: environment).appendingPathComponent(offerFileName)
+    }
+}
+
+extension LinuxLegacyDataImport {
+    final class ImportState {
+        var report = Report()
+        let sink: ProgressSink
+
+        init(progress: (@Sendable (Progress) -> Void)?) {
+            sink = ProgressSink(progress)
+        }
+
+        func beginCopying() {
+            sink.update { $0.phase = "copying" }
+        }
+
+        func note(current: String) {
+            publish(current: current)
+        }
+
+        func publish(current: String? = nil) {
+            let copied = report.copied
+            let skipped = report.skipped
+            sink.update { snap in
+                if let current { snap.current = current }
+                snap.copied = copied
+                snap.skipped = skipped
+            }
+        }
+
+        func addTotal(_ count: Int64) {
+            guard count > 0 else { return }
+            sink.update { $0.bytesTotal += count }
+        }
+
+        func addBytes(_ count: Int64) {
+            guard count > 0 else { return }
+            sink.update { $0.bytesDone += count }
+        }
+
+        func finish() {
+            let copied = report.copied
+            let skipped = report.skipped
+            sink.update { snap in
+                snap.phase = "copying"
+                snap.copied = copied
+                snap.skipped = skipped
+                if snap.bytesDone < snap.bytesTotal { snap.bytesDone = snap.bytesTotal }
+                snap.current = ""
+            }
+        }
+    }
+
+    final class ProgressSink: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = Progress()
+        private let notify: (@Sendable (Progress) -> Void)?
+
+        init(_ notify: (@Sendable (Progress) -> Void)?) {
+            self.notify = notify
+        }
+
+        func update(_ body: (inout Progress) -> Void) {
+            lock.lock()
+            body(&value)
+            let snapshot = value
+            lock.unlock()
+            notify?(snapshot)
+        }
+
+        func latest() -> Progress {
+            lock.lock()
+            defer { lock.unlock() }
+            return value
+        }
+    }
+
+    private static func measure(
+        legacy: Roots, current: Roots, fileManager: FileManager, state: ImportState
+    ) throws {
+        let pairs: [(URL, URL, RootKind)] = [
+            (legacy.data, current.data, .data),
+            (legacy.state, current.state, .state),
+            (legacy.config, current.config, .config)
+        ]
+        for (sourceRoot, destinationRoot, kind) in pairs {
+            guard isDirectory(sourceRoot, fileManager: fileManager) else { continue }
+            try measureChildren(
+                of: sourceRoot, to: destinationRoot, relative: "", kind: kind,
+                fileManager: fileManager, state: state
+            )
+        }
+    }
+
+    private static func measureChildren(
+        of source: URL,
+        to destination: URL,
+        relative: String,
+        kind: RootKind,
+        fileManager: FileManager,
+        state: ImportState
+    ) throws {
+        let children = try fileManager.contentsOfDirectory(
+            at: source, includingPropertiesForKeys: [.isSymbolicLinkKey, .isDirectoryKey], options: []
+        )
+        for child in children where !child.lastPathComponent.hasPrefix(".maltoria-import-") {
+            let name = child.lastPathComponent
+            let childRelative = relative.isEmpty ? name : relative + "/" + name
+            try measureNode(
+                child,
+                to: destination.appendingPathComponent(name),
+                relative: childRelative,
+                kind: kind,
+                fileManager: fileManager,
+                state: state
+            )
+        }
+    }
+
+    private static func measureNode(
+        _ source: URL,
+        to destination: URL,
+        relative: String,
+        kind: RootKind,
+        fileManager: FileManager,
+        state: ImportState
+    ) throws {
+        guard exists(source, fileManager: fileManager) else { return }
+        state.note(current: relative)
+        if kind == .config, isConfigDocument(relative), !isSymlink(source),
+           !isRealDirectory(source, fileManager: fileManager) {
+            state.addTotal(fileSize(source))
+            return
+        }
+        let atomic = kind == .data && isAtomicDataPath(relative)
+        if exists(destination, fileManager: fileManager) {
+            if atomic || isSymlink(source) || !isRealDirectory(source, fileManager: fileManager)
+                || !isRealDirectory(destination, fileManager: fileManager) {
+                return
+            }
+            try measureChildren(
+                of: source, to: destination, relative: relative, kind: kind,
+                fileManager: fileManager, state: state
+            )
+            return
+        }
+        state.addTotal(payloadBytes(source, fileManager: fileManager))
+    }
+
+    private static func payloadBytes(_ url: URL, fileManager: FileManager) -> Int64 {
+        if isSymlink(url) { return 0 }
+        if isRealDirectory(url, fileManager: fileManager) {
+            let children = (try? fileManager.contentsOfDirectory(
+                at: url, includingPropertiesForKeys: [.isSymbolicLinkKey, .isDirectoryKey], options: []
+            )) ?? []
+            return children.reduce(Int64(0)) { total, child in
+                child.lastPathComponent.hasPrefix(".maltoria-import-")
+                    ? total : total + payloadBytes(child, fileManager: fileManager)
+            }
+        }
+        return fileSize(url)
+    }
+
+    private static func fileSize(_ url: URL) -> Int64 {
+        guard !isSymlink(url), isRegularFile(url) else { return 0 }
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        return Int64(size)
+    }
+
+    private static func isRegularFile(_ url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
+    }
+
+    private static func copyTree(
+        _ source: URL,
+        to destination: URL,
+        relative: String,
+        fileManager: FileManager,
+        state: ImportState
+    ) throws {
+        state.note(current: relative)
+        if isSymlink(source) {
+            let target = try fileManager.destinationOfSymbolicLink(atPath: source.path)
+            try fileManager.createSymbolicLink(atPath: destination.path, withDestinationPath: target)
+            return
+        }
+        if isRealDirectory(source, fileManager: fileManager) {
+            try fileManager.createDirectory(at: destination, withIntermediateDirectories: true)
+            applyPermissions(from: source, to: destination, fileManager: fileManager)
+            let children = try fileManager.contentsOfDirectory(
+                at: source, includingPropertiesForKeys: [.isSymbolicLinkKey, .isDirectoryKey], options: []
+            )
+            for child in children where !child.lastPathComponent.hasPrefix(".maltoria-import-") {
+                try copyTree(
+                    child,
+                    to: destination.appendingPathComponent(child.lastPathComponent),
+                    relative: relative + "/" + child.lastPathComponent,
+                    fileManager: fileManager,
+                    state: state
+                )
+            }
+            return
+        }
+        try streamFile(source, to: destination, state: state)
+        applyPermissions(from: source, to: destination, fileManager: fileManager)
+    }
+
+    private static func streamFile(_ source: URL, to destination: URL, state: ImportState) throws {
+        if !isRegularFile(source) {
+            try FileManager.default.copyItem(at: source, to: destination)
+            state.addBytes(fileSize(source))
+            return
+        }
+        guard let input = InputStream(url: source) else { throw CocoaError(.fileReadUnknown) }
+        guard let output = OutputStream(url: destination, append: false) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        input.open()
+        output.open()
+        defer {
+            input.close()
+            output.close()
+        }
+        let length = 256 * 1_024
+        var buffer = [UInt8](repeating: 0, count: length)
+        while true {
+            let count = input.read(&buffer, maxLength: length)
+            if count < 0 { throw input.streamError ?? CocoaError(.fileReadUnknown) }
+            if count == 0 { break }
+            try writeStream(output, buffer: &buffer, count: count)
+            state.addBytes(Int64(count))
+        }
+    }
+
+    private static func writeStream(_ output: OutputStream, buffer: inout [UInt8], count: Int) throws {
+        var sent = 0
+        while sent < count {
+            let wrote = buffer.withUnsafeBytes { raw -> Int in
+                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+                return output.write(base.advanced(by: sent), maxLength: count - sent)
+            }
+            if wrote < 0 { throw output.streamError ?? CocoaError(.fileWriteUnknown) }
+            if wrote == 0 { throw CocoaError(.fileWriteUnknown) }
+            sent += wrote
+        }
+    }
+
+    private static func applyPermissions(from source: URL, to destination: URL, fileManager: FileManager) {
+        guard let mode = try? fileManager.attributesOfItem(atPath: source.path)[.posixPermissions] else { return }
+        try? fileManager.setAttributes([.posixPermissions: mode], ofItemAtPath: destination.path)
     }
 }
