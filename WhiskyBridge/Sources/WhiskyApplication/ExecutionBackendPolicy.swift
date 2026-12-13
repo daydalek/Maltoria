@@ -121,7 +121,11 @@ public enum ExecutionBackendPolicy {
         if runHistoryExists(executable: executable, containerURL: containerURL) {
             return true
         }
-        return activityHasRun(containerURL: containerURL, metadataIdentity: metadataIdentity)
+        return activityHasRun(
+            executable: executable,
+            containerURL: containerURL,
+            metadataIdentity: metadataIdentity
+        )
     }
 
     /// PE32+ (64-bit) images. Unreadable files and PE32 images are not 64-bit.
@@ -228,9 +232,14 @@ public enum ExecutionBackendPolicy {
         return !entries.isEmpty
     }
 
-    private static func activityHasRun(containerURL: URL, metadataIdentity: String?) -> Bool {
+    private static func activityHasRun(
+        executable: URL,
+        containerURL: URL,
+        metadataIdentity: String?
+    ) -> Bool {
         guard let identity = metadataIdentity?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !identity.isEmpty
+              !identity.isEmpty,
+              isExecutableScopedIdentity(identity, executable: executable, containerURL: containerURL)
         else { return false }
         let url = containerURL
             .appendingPathComponent("Game Activity")
@@ -240,6 +249,24 @@ public enum ExecutionBackendPolicy {
               let activity = try? JSONDecoder().decode(GameActivity.self, from: data)
         else { return false }
         return activity.playTime > 0 || activity.lastPlayed != nil || activity.lastSessionEndedAt != nil
+    }
+
+    /// Folder games share one `program:<folder>` activity record across every
+    /// executable ever picked inside that folder. Only treat activity as proof
+    /// that *this* executable has been run when the identity belongs to this
+    /// executable itself (or a non-folder entry like Steam).
+    private static func isExecutableScopedIdentity(
+        _ identity: String,
+        executable: URL,
+        containerURL: URL
+    ) -> Bool {
+        guard identity.hasPrefix("program:") else {
+            return true
+        }
+        let root = containerURL.standardizedFileURL.path + "/"
+        let exePath = executable.standardizedFileURL.path
+        let exeIdentity = "program:" + (exePath.hasPrefix(root) ? String(exePath.dropFirst(root.count)) : exePath)
+        return identity.caseInsensitiveCompare(exeIdentity) == .orderedSame
     }
 
     private static func readUInt16(_ data: Data, _ offset: Int) -> UInt16 {

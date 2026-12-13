@@ -318,3 +318,56 @@ private func peImage(magic: UInt16, optionalHeaderSize: UInt16 = 2) -> Data {
     #expect(launched.arguments == "--windowed")
     #expect(!launched.inheritedDefault)
 }
+
+@Test func reselectingExecutableInPlayedFolderGameStillInheritsDefaultBackend() throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("whisky-reselect-exe-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let container = root.appendingPathComponent("bottle")
+    let gameDir = container.appendingPathComponent("drive_c/Games/MyGame")
+    try FileManager.default.createDirectory(at: gameDir, withIntermediateDirectories: true)
+    let firstExe = gameDir.appendingPathComponent("launcher.exe")
+    let secondExe = gameDir.appendingPathComponent("game.exe")
+    try peImage(magic: 0x010B).write(to: firstExe)
+    try peImage(magic: 0x010B).write(to: secondExe)
+
+    // Folder games store activity under the folder's `program:<folder>` identity.
+    let folderIdentity = "program:drive_c/Games/MyGame"
+    let activityURL = container
+        .appendingPathComponent("Game Activity")
+        .appendingPathComponent(LibraryStorageLayout.key(folderIdentity))
+        .appendingPathExtension("json")
+    try FileManager.default.createDirectory(
+        at: activityURL.deletingLastPathComponent(),
+        withIntermediateDirectories: true
+    )
+    var activity = GameActivity()
+    activity.playTime = 60
+    activity.lastPlayed = Date()
+    try JSONEncoder().encode(activity).write(to: activityURL)
+
+    // Simulate the first executable having been run and pinned to Hitode.
+    ProgramSettingsService.pinResolvedBackend(
+        executable: firstExe,
+        containerURL: container,
+        backend: .advRun,
+        nativeEngineID: nil
+    )
+
+    // Re-selecting a brand new executable inside the same folder must still
+    // inherit the configured default backend instead of falling back to Wine.
+    #expect(!ExecutionBackendPolicy.hasBeenRun(
+        executable: secondExe,
+        containerURL: container,
+        metadataIdentity: folderIdentity
+    ))
+    let resolved = ProgramSettingsService.nativeLaunchSettings(
+        executable: secondExe,
+        containerURL: container,
+        metadataIdentity: folderIdentity,
+        defaultBackend: .native("engine-1")
+    )
+    #expect(resolved.executionBackend == .native)
+    #expect(resolved.nativeEngineID == "engine-1")
+    #expect(resolved.inheritedDefault)
+}
