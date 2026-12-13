@@ -25,11 +25,22 @@ extension Wine {
 
     /// A `reg import` that ran but did not succeed.
     struct RegistryImportError: LocalizedError {
-        /// What the import exited with, or -1 when it never reported an exit.
+        /// What the import exited with, or the signal number when terminated by a signal.
         let exitCode: Int32
+        /// Whether the process exited normally or was terminated by an uncaught signal.
+        let terminationReason: Process.TerminationReason
+
+        init(exitCode: Int32, terminationReason: Process.TerminationReason = .exit) {
+            self.exitCode = exitCode
+            self.terminationReason = terminationReason
+        }
 
         var errorDescription: String? {
-            "reg import exited with code \(exitCode)"
+            if terminationReason == .uncaughtSignal {
+                "reg import terminated by signal \(exitCode)"
+            } else {
+                "reg import exited with code \(exitCode)"
+            }
         }
     }
 
@@ -79,9 +90,15 @@ extension Wine {
             )
             log.writeWineLog(line: result.output)
             log.writeWineLog(line: result.diagnostics)
-            log.writeWineLog(line: "Registry import exited with code \(result.exitCode)")
-            guard result.exitCode == 0 else {
-                throw RegistryImportError(exitCode: result.exitCode)
+            let summary = result.terminationReason == .uncaughtSignal
+                ? "Registry import terminated by signal \(result.exitCode)"
+                : "Registry import exited with code \(result.exitCode)"
+            log.writeWineLog(line: summary)
+            guard result.terminationReason == .exit, result.exitCode == 0 else {
+                throw RegistryImportError(
+                    exitCode: result.exitCode,
+                    terminationReason: result.terminationReason
+                )
             }
         }
     }

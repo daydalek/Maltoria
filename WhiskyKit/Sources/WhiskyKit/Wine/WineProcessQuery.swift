@@ -29,6 +29,19 @@ enum WineProcessQuery {
         let output: String
         let diagnostics: String
         let exitCode: Int32
+        let terminationReason: Process.TerminationReason
+
+        init(
+            output: String,
+            diagnostics: String,
+            exitCode: Int32,
+            terminationReason: Process.TerminationReason = .exit
+        ) {
+            self.output = output
+            self.diagnostics = diagnostics
+            self.exitCode = exitCode
+            self.terminationReason = terminationReason
+        }
     }
 
     enum Failure: LocalizedError {
@@ -100,6 +113,11 @@ enum WineProcessQuery {
         let diagnosticText = try String(bytes: Data(
             contentsOf: errorURL
         ), encoding: .utf8) ?? "Unrecognized diagnostic encoding"
-        return Result(output: text, diagnostics: diagnosticText, exitCode: process.terminationStatus)
+        return Result(
+            output: text,
+            diagnostics: diagnosticText,
+            exitCode: process.terminationStatus,
+            terminationReason: process.terminationReason
+        )
     }
 }

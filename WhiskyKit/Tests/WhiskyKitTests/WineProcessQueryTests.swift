@@ -61,6 +61,21 @@ struct WineProcessQueryTests {
         #expect(result.output == "確認,game.exe")
         #expect(result.diagnostics == "failure")
         #expect(result.exitCode == 7)
+        #expect(result.terminationReason == .exit)
+    }
+
+    @Test func signalTerminationIsReportedDistinctlyFromExitCode() async throws {
+        let result = try await WineProcessQuery.run(
+            executable: URL(filePath: "/bin/sh"),
+            arguments: ["-c", "kill -KILL $$"], environment: [:]
+        )
+        #expect(result.terminationReason == .uncaughtSignal)
+        #expect(result.exitCode == SIGKILL)
+        let error = Wine.RegistryImportError(
+            exitCode: result.exitCode,
+            terminationReason: result.terminationReason
+        )
+        #expect(error.errorDescription == "reg import terminated by signal \(SIGKILL)")
     }
 
     @Test func helperQueriesHaveBoundedLifetime() async throws {
