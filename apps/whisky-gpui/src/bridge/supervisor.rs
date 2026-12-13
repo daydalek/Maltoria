@@ -419,6 +419,9 @@ pub(crate) enum BridgeEvent {
         /// The backend resolved before availability applied — set only when
         /// the launch fell back onto `backend` because it cannot run.
         backend_from: Option<String>,
+        executable: Option<String>,
+        /// `hitode64` when Hitode cannot run this executable.
+        execution_notice: Option<String>,
     },
     /// A Windows program run job started with the resolved graphics backend.
     ProgramRunStarted {
@@ -1018,6 +1021,7 @@ enum Command {
     LoadProgramSettings {
         container: String,
         executable: String,
+        metadata_identity: Option<String>,
     },
     /// `programs.settings.read` after a run exits; only surfaces the legacy
     /// fullscreen prompt when the read proves the failure is actionable.
@@ -1736,10 +1740,16 @@ impl BridgeSupervisor {
     }
 
     /// `programs.settings.read` for one executable.
-    pub(crate) fn load_program_settings(&self, container: &str, executable: &str) {
+    pub(crate) fn load_program_settings(
+        &self,
+        container: &str,
+        executable: &str,
+        metadata_identity: Option<&str>,
+    ) {
         let _ = self.commands.send(Command::LoadProgramSettings {
             container: container.to_owned(),
             executable: executable.to_owned(),
+            metadata_identity: metadata_identity.map(str::to_owned),
         });
     }
 
@@ -4473,8 +4483,17 @@ fn run_with_spawner_and_backoff<F, B>(
                         None => eprintln!("whisky-bridge: no winetricks install to cancel"),
                     }
                 }
-                Some(Command::LoadProgramSettings { container, executable }) => {
-                    match read_program_settings(&mut client, &container, &executable) {
+                Some(Command::LoadProgramSettings {
+                    container,
+                    executable,
+                    metadata_identity,
+                }) => {
+                    match read_program_settings(
+                        &mut client,
+                        &container,
+                        &executable,
+                        metadata_identity.as_deref(),
+                    ) {
                         Ok(settings) => emit_event(
                             &events,
                             BridgeEvent::ProgramSettings { settings },
@@ -4496,7 +4515,7 @@ fn run_with_spawner_and_backoff<F, B>(
                     entry_id,
                     generation,
                 }) => {
-                    match read_program_settings(&mut client, &container, &executable) {
+                    match read_program_settings(&mut client, &container, &executable, None) {
                         // A probe that finds nothing actionable stays silent;
                         // failures never surface since this runs unattended.
                         Ok(settings) => {
@@ -7118,12 +7137,14 @@ fn read_program_settings(
     client: &mut Client,
     container: &str,
     executable: &str,
+    metadata_identity: Option<&str>,
 ) -> Result<ProgramSettingsDto, CallFailure> {
+    let mut params = json!({ "container": container, "executable": executable });
+    if let Some(identity) = metadata_identity.filter(|identity| !identity.is_empty()) {
+        params["metadataIdentity"] = json!(identity);
+    }
     let reply = client
-        .call(
-            "programs.settings.read",
-            json!({ "container": container, "executable": executable }),
-        )
+        .call("programs.settings.read", params)
         .map_err(classify)?;
     serde_json::from_value(reply)
         .map_err(|error| CallFailure::Remote(format!("invalid program settings: {error}")))
@@ -7508,6 +7529,7 @@ fn runtime_launch(
         .map_err(|error| CallFailure::Remote(format!("invalid launch payload: {error}")))?;
     let backend = reply.backend.clone();
     let backend_from = reply.backend_from.clone();
+    let execution_notice = reply.execution_notice.clone();
     match interpret_launch_reply(container, entry_id, executable, reply) {
         LaunchOutcome::Accepted => {
             emit_event(
@@ -7517,6 +7539,8 @@ fn runtime_launch(
                     entry_id: entry_id.to_owned(),
                     backend,
                     backend_from,
+                    executable: executable.map(str::to_owned),
+                    execution_notice,
                 },
             );
             Ok(())

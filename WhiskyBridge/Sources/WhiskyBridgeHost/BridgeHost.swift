@@ -190,6 +190,9 @@ struct BridgeHost {
                 driver: driver,
                 nativeBackendResolver: { entry, executable in
                     driver.nativeBackendName(for: entry, executableURL: executable)
+                },
+                executionNotice: { entry, executable in
+                    driver.executionNotice(for: entry, executableURL: executable)
                 }
             )
         }

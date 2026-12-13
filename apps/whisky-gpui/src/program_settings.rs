@@ -114,6 +114,12 @@ pub(crate) struct ProgramSettingsDto {
     /// First-class execution backend (`"wine"`, `"adv-run"`, or `"native"`).
     #[serde(default, rename = "executionBackend")]
     pub(crate) execution_backend: Option<String>,
+    /// The backend was filled in from the app default and is not stored yet.
+    #[serde(default, rename = "executionBackendInherited")]
+    pub(crate) execution_backend_inherited: bool,
+    /// Hitode was the default and this executable is 64-bit, so Wine is used.
+    #[serde(default, rename = "hitodeBitnessFallback")]
+    pub(crate) hitode_bitness_fallback: bool,
     /// Hitode (`adv-run`) per-program settings when `execution_backend == "adv-run"`.
     #[serde(default, rename = "advRunSettings")]
     pub(crate) adv_run_settings: Option<AdvRunSettingsDto>,
@@ -369,6 +375,7 @@ pub(crate) struct EnvRow {
 /// bridge read or save reply.
 #[derive(Default)]
 pub(crate) struct ProgramSettingsPage {
+    pub(crate) metadata_identity: Option<String>,
     pub(crate) container: Option<String>,
     pub(crate) executable: Option<String>,
     pub(crate) title: String,
@@ -407,7 +414,9 @@ impl ProgramSettingsPage {
         container: &str,
         executable: &str,
         title: &str,
+        metadata_identity: &str,
     ) {
+        self.metadata_identity = Some(metadata_identity.to_owned());
         self.container = Some(container.to_owned());
         self.executable = Some(executable.to_owned());
         self.title = title.to_owned();
@@ -704,14 +713,19 @@ pub(crate) fn settings_patch(
         "locale": settings.locale,
         "arguments": arguments,
         "environment": environment,
-        "executionBackend": effective_backend,
         "advRunSettings": adv_run_value,
-        "nativeEngineID": if effective_backend == "native" {
-            settings.native_engine_id.clone()
-        } else {
-            None
-        },
     });
+    // An inherited default stays out of the patch so saving another field
+    // does not freeze it. An explicit choice is pinned.
+    if !settings.execution_backend_inherited {
+        patch["executionBackend"] = json!(effective_backend);
+        patch["nativeEngineID"] = if effective_backend == "native" {
+            json!(settings.native_engine_id)
+        } else {
+            Value::Null
+        };
+        patch["executionBackendPinned"] = json!(true);
+    }
     patch["overrides"] = match &settings.overrides {
         None => Value::Null,
         Some(overrides) => json!({
@@ -1276,6 +1290,23 @@ mod tests {
         s.execution_backend = Some("adv-run".into());
         assert!(!s.legacy_fullscreen_suggested());
         assert!(!s.native_d3dx9_suggested());
+    }
+
+    #[test]
+    fn inherited_backend_stays_out_of_the_patch() {
+        let mut inherited = settings();
+        inherited.execution_backend = Some("wine".into());
+        inherited.execution_backend_inherited = true;
+        let patch = settings_patch(&inherited, &inherited.arguments, &inherited.environment);
+        assert!(patch.get("executionBackend").is_none());
+        assert!(patch.get("nativeEngineID").is_none());
+        assert!(patch.get("executionBackendPinned").is_none());
+
+        inherited.execution_backend_inherited = false;
+        let pinned = settings_patch(&inherited, &inherited.arguments, &inherited.environment);
+        assert_eq!(pinned["executionBackend"], json!("wine"));
+        assert_eq!(pinned["nativeEngineID"], serde_json::Value::Null);
+        assert_eq!(pinned["executionBackendPinned"], json!(true));
     }
 
     #[test]

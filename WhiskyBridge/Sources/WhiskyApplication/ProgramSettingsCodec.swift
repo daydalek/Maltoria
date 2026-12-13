@@ -145,6 +145,7 @@ enum ProgramSettingsCodec {
                 "environment",
                 "overrides",
                 "executionBackend",
+                "executionBackendPinned",
                 "advRunSettings",
                 "nativeEngineID",
                 "legacyFullscreenDismissed",
@@ -171,6 +172,18 @@ enum ProgramSettingsCodec {
         }
         if let value = patch["nativeEngineID"] {
             try applyNativeEngineID(value, into: &raw)
+        }
+        if patch["executionBackend"] != nil || patch["nativeEngineID"] != nil {
+            raw["executionBackendPinned"] = true
+        } else if let pinned = patch["executionBackendPinned"] {
+            guard let flag = pinned.bool else {
+                throw BridgeFailure("invalid_params", "Expected executionBackendPinned boolean")
+            }
+            if flag {
+                raw["executionBackendPinned"] = true
+            } else {
+                raw.removeValue(forKey: "executionBackendPinned")
+            }
         }
         if let value = patch["legacyFullscreenDismissed"] {
             try applyDismissedFlag("legacyFullscreenDismissed", value, into: &raw)

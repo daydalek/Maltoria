@@ -944,6 +944,14 @@ impl WhiskyApp {
                 .into_any_element();
             rows.push(self.program_choice_row(p.backend_label, backend_control));
         }
+        if settings.hitode_bitness_fallback {
+            rows.push(
+                muted(p.hitode_64_fallback)
+                    .typ_leading(theme::TypeRole::LabelLarge)
+                    .py(px(theme::SPACE_XS))
+                    .into_any_element(),
+            );
+        }
 
         if is_adv_run_backend {
             rows.push(

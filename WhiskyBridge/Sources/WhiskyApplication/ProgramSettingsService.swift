@@ -60,7 +60,18 @@ public enum ProgramSettingsService {
             }
             return raw
         }
-        let backend = ProgramSettingsCodec.resolvedExecutionBackend(from: raw)
+        let metadataIdentity = params["metadataIdentity"]?.string
+        let resolution = ExecutionBackendPolicy.resolve(
+            raw: raw,
+            defaultBackend: DefaultExecutionBackend.current(),
+            hasBeenRun: ExecutionBackendPolicy.hasBeenRun(
+                executable: executable,
+                containerURL: container,
+                metadataIdentity: metadataIdentity
+            ),
+            executableIs64Bit: ExecutionBackendPolicy.is64BitExecutable(at: executable)
+        )
+        let backend = resolution.backend
         let advRunSettings = (raw["advRunSettings"] as? [String: Any]).map(AdvRunSettings.from(plist:))
         var payload: [String: JSONValue] = try [
             "container": .string(container.path), "executable": .string(executable.path),
@@ -99,8 +110,9 @@ public enum ProgramSettingsService {
         } else {
             nativeD3dx9Dlls = []
         }
-        payload["nativeEngineID"] = (raw["nativeEngineID"] as? String)
-            .flatMap { $0.isEmpty ? nil : .string($0) } ?? .null
+        payload["nativeEngineID"] = resolution.nativeEngineID.map(JSONValue.string) ?? .null
+        payload["executionBackendInherited"] = .bool(resolution.inherited)
+        payload["hitodeBitnessFallback"] = .bool(resolution.hitodeBitnessFallback)
         payload["nativeD3dx9Dismissed"] = .bool(raw["nativeD3dx9Dismissed"] as? Bool ?? false)
         payload["nativeD3dx9Dlls"] = .array(nativeD3dx9Dlls.map(JSONValue.string))
         return .object(payload)
@@ -113,6 +125,10 @@ public enum ProgramSettingsService {
         public let arguments: String
         public let environment: [String: String]
         public let advRunSettings: AdvRunSettings
+        /// The backend was filled in from the app default and is not stored yet.
+        public let inheritedDefault: Bool
+        /// Hitode was the default and the executable is 64-bit, so Wine is used.
+        public let hitodeBitnessFallback: Bool
 
         public init(
             executionBackend: ExecutionBackend = .wine,
@@ -120,7 +136,9 @@ public enum ProgramSettingsService {
             locale: String = "",
             arguments: String,
             environment: [String: String],
-            advRunSettings: AdvRunSettings = AdvRunSettings()
+            advRunSettings: AdvRunSettings = AdvRunSettings(),
+            inheritedDefault: Bool = false,
+            hitodeBitnessFallback: Bool = false
         ) {
             self.executionBackend = executionBackend
             self.nativeEngineID = nativeEngineID
@@ -128,31 +146,81 @@ public enum ProgramSettingsService {
             self.arguments = arguments
             self.environment = environment
             self.advRunSettings = advRunSettings
+            self.inheritedDefault = inheritedDefault
+            self.hitodeBitnessFallback = hitodeBitnessFallback
         }
     }
 
     public nonisolated static func nativeLaunchSettings(
         executable: URL,
-        containerURL: URL
+        containerURL: URL,
+        metadataIdentity: String? = nil,
+        defaultBackend: DefaultExecutionBackend? = nil
     ) -> NativeLaunchSettings {
         let locations = ProgramStorageLayout.locations(for: executable, containerURL: containerURL)
         let source = FileManager.default.fileExists(atPath: locations.identity.path)
             ? locations.identity : locations.legacy
-        guard let raw = try? load(source) else {
-            return NativeLaunchSettings(nativeEngineID: nil, arguments: "", environment: [:])
-        }
-        let engineID = (raw["nativeEngineID"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let backend = ProgramSettingsCodec.resolvedExecutionBackend(from: raw)
+        let raw = (try? load(source)) ?? [:]
+        let resolution = ExecutionBackendPolicy.resolve(
+            raw: raw,
+            defaultBackend: defaultBackend ?? DefaultExecutionBackend.current(),
+            hasBeenRun: ExecutionBackendPolicy.hasBeenRun(
+                executable: executable,
+                containerURL: containerURL,
+                metadataIdentity: metadataIdentity
+            ),
+            executableIs64Bit: ExecutionBackendPolicy.is64BitExecutable(at: executable)
+        )
         let advRun = (raw["advRunSettings"] as? [String: Any]).map(AdvRunSettings.from(plist:)) ?? AdvRunSettings()
         return NativeLaunchSettings(
-            executionBackend: backend,
-            nativeEngineID: (engineID?.isEmpty == false) ? engineID : nil,
+            executionBackend: resolution.backend,
+            nativeEngineID: resolution.nativeEngineID,
             locale: raw["locale"] as? String ?? "",
             arguments: raw["arguments"] as? String ?? "",
             environment: raw["environment"] as? [String: String] ?? [:],
-            advRunSettings: advRun
+            advRunSettings: advRun,
+            inheritedDefault: resolution.inherited,
+            hitodeBitnessFallback: resolution.hitodeBitnessFallback
         )
+    }
+
+    /// Record the backend a first launch actually used so a later change to
+    /// the app default does not move a game that has already run.
+    public nonisolated static func pinResolvedBackend(
+        executable: URL,
+        containerURL: URL,
+        backend: ExecutionBackend,
+        nativeEngineID: String?
+    ) {
+        let locations = ProgramStorageLayout.locations(for: executable, containerURL: containerURL)
+        let url = locations.identity
+        try? HostFileLock().withExclusiveLock(at: url.appendingPathExtension("lock")) {
+            // A legacy `<exe>.plist` is still the settings document until the
+            // identity file exists. Seeding from it keeps arguments, locale,
+            // and overrides when the pin creates that file.
+            let source = FileManager.default.fileExists(atPath: url.path) ? url : locations.legacy
+            var raw = (try? load(source)) ?? [:]
+            raw["executionBackendPinned"] = true
+            switch backend {
+            case .wine:
+                raw.removeValue(forKey: "executionBackend")
+                raw.removeValue(forKey: "nativeEngineID")
+            case .advRun:
+                raw["executionBackend"] = ExecutionBackend.advRun.rawValue
+                raw.removeValue(forKey: "nativeEngineID")
+            case .native:
+                raw["executionBackend"] = ExecutionBackend.native.rawValue
+                if let id = nativeEngineID?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+                    raw["nativeEngineID"] = id
+                }
+            }
+            let data = try PropertyListSerialization.data(fromPropertyList: raw, format: .xml, options: 0)
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try data.write(to: url, options: .atomic)
+        }
     }
 
     nonisolated static func load(_ source: URL) throws -> [String: Any] {
@@ -181,6 +249,9 @@ public enum ProgramSettingsService {
     private static func validateStored(_ raw: [String: Any]) throws {
         for key in ["arguments", "locale", "executionBackend"] where raw[key] != nil {
             guard raw[key] is String else { throw BridgeFailure("invalid_settings", "Invalid stored \(key)") }
+        }
+        if let pinned = raw["executionBackendPinned"], !(pinned is Bool) {
+            throw BridgeFailure("invalid_settings", "Invalid stored executionBackendPinned")
         }
         if let environment = raw["environment"], !(environment is [String: String]) {
             throw BridgeFailure("invalid_settings", "Invalid stored environment")

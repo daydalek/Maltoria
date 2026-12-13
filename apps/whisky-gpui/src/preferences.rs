@@ -103,6 +103,10 @@ pub(crate) const OFFLINE_MODE: &str = "offlineMode";
 pub(crate) const CHECK_APP_UPDATES: &str = "checkMaltoriaAppUpdates";
 pub(crate) const CHECK_UPDATES: &str = "checkWhiskyWineUpdates";
 pub(crate) const DEFAULT_BOTTLE_LOCATION: &str = "defaultBottleLocation";
+/// App-wide execution backend for games that have not been run yet.
+/// `wine`, `adv-run`, or `native:<engine id>`.
+pub(crate) const DEFAULT_EXECUTION_BACKEND: &str = "defaultExecutionBackend";
+pub(crate) const DEFAULT_EXECUTION_BACKEND_VALUE: &str = "wine";
 /// The library sidebar's presentation; GPUI-only like `libraryCoverWidth`.
 pub(crate) const SIDEBAR_MODE: &str = "librarySidebarMode";
 /// Which collapsed presentation (`icons` or `hidden`) the collapse action
@@ -189,6 +193,20 @@ pub(crate) fn mode_value(index: usize) -> &'static str {
 /// The persisted value for a sort index.
 pub(crate) fn sort_value(index: usize) -> &'static str {
     SORT_VALUES.get(index).copied().unwrap_or(DEFAULT_SORT)
+}
+
+/// `wine`, `adv-run`, or `native:` plus an engine id.
+pub(crate) fn is_default_execution_backend(raw: &str) -> bool {
+    if raw == "wine" || raw == "adv-run" {
+        return true;
+    }
+    let Some(id) = raw.strip_prefix("native:") else {
+        return false;
+    };
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.contains(['\0', ':', '/', '\\'])
+        && !id.chars().any(char::is_whitespace)
 }
 
 /// Whether `raw` is one of the accepted terminal raw values.

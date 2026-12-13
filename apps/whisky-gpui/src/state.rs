@@ -1075,6 +1075,10 @@ pub(crate) struct WhiskyApp {
     setup_prompted: bool,
     /// `defaultBottleLocation` from preferences, used as `bottle.create`'s parent.
     pub(crate) default_bottle_location: Option<String>,
+    /// `defaultExecutionBackend`: `wine`, `adv-run`, or `native:<id>`.
+    pub(crate) default_execution_backend: String,
+    /// Games already told that Hitode cannot run their 64-bit executable.
+    hitode_64_notified: BTreeSet<String>,
     /// Key that "编辑" put in the env inputs; saving with a different name
     /// removes it first, because the bridge has no rename call.
     env_original: Option<String>,
@@ -1460,6 +1464,8 @@ impl WhiskyApp {
             setup_error: None,
             setup_prompted: false,
             default_bottle_location: Self::default_bottle_location(),
+            default_execution_backend: preferences::DEFAULT_EXECUTION_BACKEND_VALUE.to_owned(),
+            hitode_64_notified: BTreeSet::new(),
             env_original: None,
             env_clear_on_reply: false,
             env_fill: None,
@@ -2076,6 +2082,8 @@ impl WhiskyApp {
                 entry_id,
                 backend,
                 backend_from,
+                executable,
+                execution_notice,
             } => {
                 if !self.demo {
                     #[cfg(target_os = "linux")]
@@ -2098,12 +2106,21 @@ impl WhiskyApp {
                         .entries
                         .iter()
                         .find(|e| e.id == entry_id)
-                        .map(|e| e.title.as_str())
-                        .unwrap_or(strings.state.fallback_game);
+                        .map(|e| e.title.clone())
+                        .unwrap_or_else(|| strings.state.fallback_game.to_owned());
                     self.show_notice(
-                        crate::i18n::s().state.notice_launching_with_backend(&backend_label, title),
+                        crate::i18n::s()
+                            .state
+                            .notice_launching_with_backend(&backend_label, &title),
                         cx,
                     );
+                    if execution_notice.as_deref() == Some("hitode64") {
+                        let key = executable
+                            .as_ref()
+                            .map(|path| format!("{container}\u{1}{path}"))
+                            .unwrap_or_else(|| format!("{container}\u{1}{entry_id}"));
+                        self.note_hitode_64(&title, &key, cx);
+                    }
                     if self.flag("bangumi-auto-playing") {
                         if let Some(index) = self
                             .entries
@@ -3180,8 +3197,14 @@ impl WhiskyApp {
                     let pending_switch = self.program_settings.pending_switch.take();
                     let saved_name = settings.program_name.clone();
                     self.program_settings.close_after_save = false;
+                    let fallback = settings.hitode_bitness_fallback;
+                    let fallback_name = settings.program_name.clone();
+                    let fallback_key = format!("{}\u{1}{}", settings.container, settings.executable);
                     self.program_settings.apply_settings(settings);
                     self.preview.program_inputs.clear();
+                    if fallback && !was_saving {
+                        self.note_hitode_64(&fallback_name, &fallback_key, cx);
+                    }
                     if let Some((next_index, next_exe)) = pending_switch {
                         self.show_notice(crate::i18n::s().state.notice_program_saved(&saved_name), cx);
                         self.run_settings_target_exe = Some(next_exe);
@@ -7158,6 +7181,13 @@ impl WhiskyApp {
         {
             self.default_bottle_location = Some(location.to_owned());
         }
+        if let Some(backend) = values
+            .get(preferences::DEFAULT_EXECUTION_BACKEND)
+            .and_then(serde_json::Value::as_str)
+            .filter(|raw| preferences::is_default_execution_backend(raw))
+        {
+            self.default_execution_backend = backend.to_owned();
+        }
         if !self.sidebar_dirty
             && let Some(mode) = values
                 .get(preferences::SIDEBAR_MODE)
@@ -8478,9 +8508,12 @@ impl WhiskyApp {
             return;
         };
         self.program_settings
-            .start(&game.container, &executable, &game.title);
-        self.bridge
-            .load_program_settings(&game.container, &executable);
+            .start(&game.container, &executable, &game.title, &game.identity);
+        self.bridge.load_program_settings(
+            &game.container,
+            &executable,
+            Some(&game.identity),
+        );
         self.bridge.load_program_history(&game.container, &executable);
         // The override rows gate on the container's engine policy — load it
         // even when the bottle configuration page was never opened.
@@ -8535,7 +8568,11 @@ impl WhiskyApp {
         self.program_settings.history_loading = true;
         self.program_settings.history_error = None;
         self.preview.program_inputs.clear();
-        self.bridge.load_program_settings(&container, &executable);
+        self.bridge.load_program_settings(
+            &container,
+            &executable,
+            self.program_settings.metadata_identity.as_deref(),
+        );
         self.bridge.load_program_history(&container, &executable);
         cx.notify();
     }
@@ -9213,6 +9250,24 @@ impl WhiskyApp {
             .is_some_and(|status| status.supported && status.installed)
     }
 
+    /// Persist the app-wide default execution backend (`wine`, `adv-run`, or
+    /// `native:<id>`). Games that have not been run pick this up; games that
+    /// have already run keep their own backend.
+    pub(crate) fn set_default_execution_backend(&mut self, value: &str, cx: &mut Context<Self>) {
+        if !preferences::is_default_execution_backend(value) || self.default_execution_backend == value {
+            return;
+        }
+        self.default_execution_backend = value.to_owned();
+        self.persist(preferences::DEFAULT_EXECUTION_BACKEND, json!(value), cx);
+        cx.notify();
+    }
+
+    fn note_hitode_64(&mut self, name: &str, key: &str, cx: &mut Context<Self>) {
+        if self.hitode_64_notified.insert(key.to_owned()) {
+            self.show_notice(crate::i18n::s().state.hitode_64_notice(name), cx);
+        }
+    }
+
     /// Switch the program's execution backend between Wine, Hitode (`adv-run`),
     /// and a user-registered native engine.
     pub(crate) fn set_program_execution_backend(
@@ -9224,6 +9279,8 @@ impl WhiskyApp {
         let Some(settings) = self.program_settings.settings.as_mut() else {
             return;
         };
+        settings.execution_backend_inherited = false;
+        settings.hitode_bitness_fallback = false;
         match backend {
             "adv-run" => {
                 settings.execution_backend = Some("adv-run".to_owned());

@@ -174,6 +174,9 @@ pub(crate) struct LaunchReplyDto {
     /// only when it cannot run — `backend` is the fallback it landed on.
     #[serde(default, rename = "backendFrom")]
     pub(crate) backend_from: Option<String>,
+    /// `hitode64` when the default backend is Hitode and the executable is 64-bit.
+    #[serde(default, rename = "executionNotice")]
+    pub(crate) execution_notice: Option<String>,
     #[serde(default)]
     pub(crate) interaction: Option<ClipboardInteractionDto>,
 }
