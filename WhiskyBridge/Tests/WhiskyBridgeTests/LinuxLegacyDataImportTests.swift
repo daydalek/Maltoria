@@ -129,6 +129,10 @@ struct LinuxLegacyDataImportTests {
         ) as? [String: Any]
         let enginePath = ((engines?["engines"] as? [[String: Any]])?.first)?["path"] as? String
         #expect(enginePath == pair.current.data.appendingPathComponent("Bottles/Game").path)
+        for name in ["preferences.plist", "BottleVM.plist", "Wine Engines.json"] {
+            let document = pair.current.config.appendingPathComponent(name)
+            #expect(manager.fileExists(atPath: document.appendingPathExtension("lock").path))
+        }
 
         let again = try LinuxLegacyDataImport.importData(legacy: pair.legacy, current: pair.current)
         #expect(again.copied == 0)

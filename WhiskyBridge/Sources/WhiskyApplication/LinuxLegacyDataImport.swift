@@ -221,6 +221,25 @@ extension LinuxLegacyDataImport {
         fileManager: FileManager,
         report: inout Report
     ) throws {
+        // Same process-shared lock the live writers use, so a concurrent
+        // preference, registry, or engine update is not overwritten.
+        try HostFileLock().withExclusiveLock(at: destination.appendingPathExtension("lock")) {
+            try mergeLockedConfigDocument(
+                source, to: destination, name: name, legacy: legacy, current: current,
+                fileManager: fileManager, report: &report
+            )
+        }
+    }
+
+    private static func mergeLockedConfigDocument(
+        _ source: URL,
+        to destination: URL,
+        name: String,
+        legacy: Roots,
+        current: Roots,
+        fileManager: FileManager,
+        report: inout Report
+    ) throws {
         let sourceData = try Data(contentsOf: source)
         switch name {
         case "Wine Engines.json":
