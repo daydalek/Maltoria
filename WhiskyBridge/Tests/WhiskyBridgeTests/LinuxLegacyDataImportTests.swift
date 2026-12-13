@@ -91,13 +91,20 @@ struct LinuxLegacyDataImportTests {
         #expect(report.skipped > 0)
         #expect(try Data(contentsOf: pair.legacy.config.appendingPathComponent("BottleVM.plist")) == sourceRegistry)
         #expect(try String(contentsOf: legacyBottle.appendingPathComponent("save.dat"), encoding: .utf8) == "save")
-        #expect(try String(contentsOf: pair.current.data.appendingPathComponent("Bottles/Game/save.dat"), encoding: .utf8) == "save")
+        #expect(try String(
+            contentsOf: pair.current.data.appendingPathComponent("Bottles/Game/save.dat"),
+            encoding: .utf8
+        ) == "save")
         #expect(try String(contentsOf: keptBottle.appendingPathComponent("save.dat"), encoding: .utf8) == "newer")
         #expect(!manager.fileExists(atPath: keptBottle.appendingPathComponent("only-source.dat").path))
-        #expect(try String(contentsOf: pair.current.data.appendingPathComponent("runtime/wine/current/wine"), encoding: .utf8) == "old-runtime")
-        #expect(try String(contentsOf: pair.current.state.appendingPathComponent("logs/run.log"), encoding: .utf8) == "existing-log")
+        #expect(try String(
+            contentsOf: pair.current.data.appendingPathComponent("runtime/wine/current/wine"),
+            encoding: .utf8
+        ) == "old-runtime")
+        #expect(try String(contentsOf: pair.current.state.appendingPathComponent("logs/run.log"), encoding: .utf8) ==
+            "existing-log")
         let link = pair.current.data.appendingPathComponent("link")
-        #expect((try link.resourceValues(forKeys: [.isSymbolicLinkKey])).isSymbolicLink == true)
+        #expect(try (link.resourceValues(forKeys: [.isSymbolicLinkKey])).isSymbolicLink == true)
         #expect(try String(contentsOf: link.appendingPathComponent("Metadata.plist"), encoding: .utf8) == "outside")
 
         let importedRegistry = try PropertyListSerialization.propertyList(
@@ -114,7 +121,8 @@ struct LinuxLegacyDataImportTests {
         #expect(preferences?["offlineMode"] as? Bool == true)
         #expect(preferences?["gpui"] as? String == "stay")
         #expect(preferences?["futurePreference"] as? String == "from-whisky")
-        #expect(preferences?["defaultBottleLocation"] as? String == pair.current.data.appendingPathComponent("Bottles").path)
+        #expect(preferences?["defaultBottleLocation"] as? String == pair.current.data.appendingPathComponent("Bottles")
+            .path)
 
         let engines = try JSONSerialization.jsonObject(
             with: Data(contentsOf: pair.current.config.appendingPathComponent("Wine Engines.json"))

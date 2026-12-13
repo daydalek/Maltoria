@@ -114,7 +114,9 @@ public enum LinuxLegacyDataImport {
         )
         return report
     }
+}
 
+extension LinuxLegacyDataImport {
     private static func importRoot(
         _ legacyRoot: URL,
         to currentRoot: URL,
@@ -156,7 +158,10 @@ public enum LinuxLegacyDataImport {
         report: inout Report
     ) throws {
         guard exists(source, fileManager: fileManager) else { return }
-        if kind == .config, isConfigDocument(relative), !isSymlink(source), !isRealDirectory(source, fileManager: fileManager) {
+        if kind == .config, isConfigDocument(relative), !isSymlink(source), !isRealDirectory(
+            source,
+            fileManager: fileManager
+        ) {
             try mergeConfigDocument(
                 source, to: destination, name: relative, legacy: legacy, current: current,
                 fileManager: fileManager, report: &report
@@ -166,8 +171,7 @@ public enum LinuxLegacyDataImport {
         let atomic = kind == .data && isAtomicDataPath(relative)
         if exists(destination, fileManager: fileManager) {
             if atomic || isSymlink(source) || !isRealDirectory(source, fileManager: fileManager)
-                || !isRealDirectory(destination, fileManager: fileManager)
-            {
+                || !isRealDirectory(destination, fileManager: fileManager) {
                 report.skipped += nodeCount(source, fileManager: fileManager)
                 return
             }
@@ -205,7 +209,9 @@ public enum LinuxLegacyDataImport {
         guard relative.hasPrefix("Bottles/") else { return false }
         return !relative.dropFirst("Bottles/".count).contains("/")
     }
+}
 
+extension LinuxLegacyDataImport {
     private static func mergeConfigDocument(
         _ source: URL,
         to destination: URL,
@@ -247,7 +253,8 @@ public enum LinuxLegacyDataImport {
         var sourceFormat = PropertyListSerialization.PropertyListFormat.xml
         guard let sourceObject = try? PropertyListSerialization.propertyList(
             from: sourceData, options: [], format: &sourceFormat
-        ) as? [String: Any] else {
+        ) as? [String: Any]
+        else {
             try copyUnparsed(sourceData, to: destination, fileManager: fileManager, report: &report)
             return
         }
@@ -255,8 +262,8 @@ public enum LinuxLegacyDataImport {
         var format = sourceFormat
         if exists(destination, fileManager: fileManager), !isSymlink(destination),
            let data = try? Data(contentsOf: destination),
-           let object = try? PropertyListSerialization.propertyList(from: data, options: [], format: &format) as? [String: Any]
-        {
+           let object = try? PropertyListSerialization
+           .propertyList(from: data, options: [], format: &format) as? [String: Any] {
             destinationObject = object
         } else if exists(destination, fileManager: fileManager) {
             report.skipped += 1
@@ -280,7 +287,13 @@ public enum LinuxLegacyDataImport {
         var changed = destination.isEmpty && !source.isEmpty
         for (key, value) in source where merged[key] == nil {
             if key == "defaultBottleLocation", let path = stringPath(value) {
-                let relocated = relocate(path, legacy: legacy, current: current, fileManager: fileManager, requireDestination: false) ?? path
+                let relocated = relocate(
+                    path,
+                    legacy: legacy,
+                    current: current,
+                    fileManager: fileManager,
+                    requireDestination: false
+                ) ?? path
                 merged[key] = storedPath(relocated, like: value)
             } else {
                 merged[key] = value
@@ -303,7 +316,13 @@ public enum LinuxLegacyDataImport {
         var seen = Set(existing.map { normalize($0) })
         var paths = existing
         for path in pathList(source["paths"]) {
-            let relocated = relocate(path, legacy: legacy, current: current, fileManager: fileManager, requireDestination: true) ?? path
+            let relocated = relocate(
+                path,
+                legacy: legacy,
+                current: current,
+                fileManager: fileManager,
+                requireDestination: true
+            ) ?? path
             if seen.insert(normalize(relocated)).inserted {
                 paths.append(relocated)
                 changed = true
@@ -331,8 +350,7 @@ public enum LinuxLegacyDataImport {
         var destinationObject: [String: Any] = [:]
         if exists(destination, fileManager: fileManager), !isSymlink(destination),
            let data = try? Data(contentsOf: destination),
-           let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        {
+           let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
             destinationObject = object
         } else if exists(destination, fileManager: fileManager) {
             report.skipped += 1
@@ -349,7 +367,13 @@ public enum LinuxLegacyDataImport {
         for var engine in sourceEngines {
             guard let id = engine["id"] as? String, seen.insert(id).inserted else { continue }
             if let path = engine["path"] as? String {
-                engine["path"] = relocate(path, legacy: legacy, current: current, fileManager: fileManager, requireDestination: true) ?? path
+                engine["path"] = relocate(
+                    path,
+                    legacy: legacy,
+                    current: current,
+                    fileManager: fileManager,
+                    requireDestination: true
+                ) ?? path
             }
             engines.append(engine)
             changed = true
@@ -386,9 +410,13 @@ public enum LinuxLegacyDataImport {
         let pairs = [
             (legacy.data, current.data), (legacy.config, current.config), (legacy.state, current.state)
         ]
-        for (from, to) in pairs {
+        for (legacyRoot, currentRoot) in pairs {
             if let mapped = relocate(
-                path, from: from, to: to, fileManager: fileManager, requireDestination: requireDestination
+                path,
+                from: legacyRoot,
+                to: currentRoot,
+                fileManager: fileManager,
+                requireDestination: requireDestination
             ) {
                 return mapped
             }
@@ -401,7 +429,7 @@ public enum LinuxLegacyDataImport {
     ) -> String? {
         guard let rest = relative(path, under: legacyRoot) else { return nil }
         let mapped = rest.isEmpty ? normalize(currentRoot.path) : normalize(currentRoot.path) + "/" + rest
-        if requireDestination && !exists(URL(fileURLWithPath: mapped), fileManager: fileManager) {
+        if requireDestination, !exists(URL(fileURLWithPath: mapped), fileManager: fileManager) {
             return nil
         }
         return mapped
@@ -475,7 +503,8 @@ public enum LinuxLegacyDataImport {
     private static func removeStaging(under root: URL, fileManager: FileManager) {
         guard let enumerator = fileManager.enumerator(
             at: root, includingPropertiesForKeys: [.isSymbolicLinkKey], options: []
-        ) else { return }
+        )
+        else { return }
         var staging: [URL] = []
         while let item = enumerator.nextObject() as? URL {
             if item.lastPathComponent.hasPrefix(".maltoria-import-") {
@@ -485,14 +514,16 @@ public enum LinuxLegacyDataImport {
             }
             if isSymlink(item) { enumerator.skipDescendants() }
         }
-        for url in staging { try? fileManager.removeItem(at: url) }
+        for url in staging {
+            try? fileManager.removeItem(at: url)
+        }
     }
 
     private static func nodeCount(_ url: URL, fileManager: FileManager) -> Int {
         if isSymlink(url) { return 1 }
         guard isRealDirectory(url, fileManager: fileManager),
               let children = try? fileManager.contentsOfDirectory(
-                at: url, includingPropertiesForKeys: [.isSymbolicLinkKey, .isDirectoryKey], options: []
+                  at: url, includingPropertiesForKeys: [.isSymbolicLinkKey, .isDirectoryKey], options: []
               )
         else { return 1 }
         return 1 + children.reduce(0) { $0 + nodeCount($1, fileManager: fileManager) }
@@ -518,7 +549,9 @@ public enum LinuxLegacyDataImport {
 
     private static func normalize(_ path: String) -> String {
         var path = URL(fileURLWithPath: path).standardizedFileURL.path
-        while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
+        while path.count > 1, path.hasSuffix("/") {
+            path.removeLast()
+        }
         return path
     }
 
