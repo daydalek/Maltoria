@@ -17,6 +17,7 @@ mod bridge;
 mod capture;
 mod config;
 mod desktop_open;
+mod guided_install;
 mod host;
 mod i18n;
 mod controls;
@@ -317,6 +318,10 @@ impl Render for WhiskyApp {
                 } else if this.launch_chooser.is_some() {
                     this.close_launch_chooser(window, cx);
                     return;
+                } else if this.guided_install.as_ref().is_some_and(|s| s.is_modal_visible()) {
+                    if !this.guided_install_job().is_some_and(crate::winetricks::InstallJob::running) {
+                        this.dismiss_guided_install(true, cx);
+                    }
                 } else if this.setup_dialog && !this.setup_installing {
                     this.dismiss_setup(cx);
                 } else if this.about {
@@ -459,6 +464,14 @@ impl Render for WhiskyApp {
             if notification.should_render() { 78. } else { 16. },
         ) {
             root = root.child(bar);
+        }
+        if let Some(session) = self.guided_install.clone() {
+            if session.is_modal_visible() {
+                root = root.child(self.guided_install_modal(&session, ww, wh, cx));
+            } else if session.is_card_visible() && !self.has_library_overlay_open() {
+                let bottom_offset = if notification.should_render() { 84. } else { 20. };
+                root = root.child(self.guided_install_card(&session, sw + 20., bottom_offset, cx));
+            }
         }
         if notification.should_render() {
             let message = self.notice.clone().unwrap_or_default();

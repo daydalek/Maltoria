@@ -85,6 +85,10 @@ impl Locale {
             Self::Ru => "Русский",
         }
     }
+
+    pub(crate) const fn is_cjk(self) -> bool {
+        matches!(self, Self::ZhHans | Self::Ja | Self::Ko)
+    }
 }
 
 /// User-facing interface language preference: follow OS locale or override explicitly.
@@ -482,6 +486,71 @@ pub(crate) fn locale_from_tags<'a>(tags: impl IntoIterator<Item = &'a str>) -> L
         }
     }
     Locale::En
+}
+
+/// Whether a single BCP-47 / POSIX locale tag indicates a CJK language or region
+/// (e.g. `zh-Hans`, `ja-JP`, `ko_KR.UTF-8`, `en-CN`, `en_JP`, `en-TW`).
+pub(crate) fn tag_indicates_cjk(raw: &str) -> bool {
+    let base = raw
+        .trim()
+        .split('@')
+        .next()
+        .unwrap_or("")
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .replace('_', "-");
+    if base.is_empty() || base == "c" || base == "posix" {
+        return false;
+    }
+    let mut parts = base.split('-');
+    let Some(lang) = parts.next() else {
+        return false;
+    };
+    if matches!(lang, "zh" | "ja" | "ko") {
+        return true;
+    }
+    parts.any(|subtag| matches!(subtag, "cn" | "tw" | "hk" | "mo" | "sg" | "jp" | "kr"))
+}
+
+/// Whether the active UI language or OS language/region belongs to a CJK locale.
+pub(crate) fn is_cjk_locale_or_region() -> bool {
+    if locale().is_cjk() {
+        return true;
+    }
+    #[cfg(test)]
+    if TEST_LOCALE_OVERRIDE.with(|cell| cell.get()).is_some() {
+        return false;
+    }
+    if let Ok(explicit) = std::env::var("WHISKY_GPUI_LOCALE")
+        && !explicit.trim().is_empty()
+    {
+        return tag_indicates_cjk(&explicit);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let preferred = macos_preferred_languages();
+        if let Some(primary) = preferred.first()
+            && tag_indicates_cjk(primary)
+        {
+            return true;
+        }
+    }
+    if let Ok(language_list) = std::env::var("LANGUAGE")
+        && let Some(primary) = language_list.split(':').find(|part| !part.trim().is_empty())
+        && tag_indicates_cjk(primary)
+    {
+        return true;
+    }
+    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = std::env::var(var)
+            && !val.trim().is_empty()
+        {
+            return tag_indicates_cjk(&val);
+        }
+    }
+    false
 }
 
 /// Detect the operating system's preferred language.
@@ -940,6 +1009,45 @@ mod coverage_tests {
                     "{loc:?}: month_name missing {month}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn cjk_locale_and_region_detection() {
+        for tag in [
+            "zh",
+            "zh-Hans",
+            "zh-Hant-TW",
+            "ja-JP",
+            "ko_KR.UTF-8",
+            "en-CN",
+            "en_JP.UTF-8",
+            "en-HK",
+            "en-TW",
+            "en-KR",
+            "en-SG",
+            "en-MO",
+        ] {
+            assert!(tag_indicates_cjk(tag), "expected CJK for {tag}");
+        }
+        for tag in ["", "C", "POSIX", "en-US", "en_GB.UTF-8", "fr-FR", "de-DE", "ru-RU"] {
+            assert!(!tag_indicates_cjk(tag), "expected non-CJK for {tag}");
+        }
+        {
+            let _guard = LocaleGuard::new(Locale::ZhHans);
+            assert!(is_cjk_locale_or_region());
+        }
+        {
+            let _guard = LocaleGuard::new(Locale::Ja);
+            assert!(is_cjk_locale_or_region());
+        }
+        {
+            let _guard = LocaleGuard::new(Locale::Ko);
+            assert!(is_cjk_locale_or_region());
+        }
+        {
+            let _guard = LocaleGuard::new(Locale::En);
+            assert!(!is_cjk_locale_or_region());
         }
     }
 }

@@ -1,6 +1,7 @@
 //! Local UI state that is not shared with the SwiftUI app: the last window
 //! frame, restored on the next launch.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use gpui_kit::{App, Bounds, Pixels, WindowBounds, point, px, size};
@@ -294,6 +295,7 @@ pub(crate) struct LibraryUiPrefs {
     pub(crate) tag_bar_hint_seen: bool,
     pub(crate) group_by_studio: bool,
     pub(crate) filter_bar_tab: FilterBarTab,
+    pub(crate) dismissed_guided_installs: BTreeSet<String>,
 }
 
 pub(crate) fn capture_mode_active() -> bool {
@@ -354,6 +356,7 @@ mod tests {
             tag_bar_hint_seen: true,
             group_by_studio: true,
             filter_bar_tab: FilterBarTab::Studios,
+            dismissed_guided_installs: BTreeSet::from(["cjkfonts".to_owned()]),
         };
         save_library_ui_prefs_to(&path, &prefs);
         assert_eq!(load_library_ui_prefs_from(&path), prefs);

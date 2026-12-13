@@ -1120,6 +1120,8 @@ pub(crate) struct WhiskyApp {
     pub(crate) tag_bar_hint_peeking: bool,
     tag_bar_hint_generation: u64,
     tag_bar_hint_scheduled: bool,
+    pub(crate) guided_install: Option<crate::guided_install::GuidedInstallSession>,
+    pub(crate) dismissed_guided_installs: BTreeSet<String>,
     pub(crate) pull_reveal: library_view::PullRevealState,
     pull_idle_generation: u64,
     pub(crate) launch_chooser: Option<LaunchChooserState>,
@@ -1510,6 +1512,8 @@ impl WhiskyApp {
             tag_bar_hint_peeking: false,
             tag_bar_hint_generation: 0,
             tag_bar_hint_scheduled: false,
+            guided_install: None,
+            dismissed_guided_installs: library_ui.dismissed_guided_installs,
             pull_reveal,
             pull_idle_generation: 0,
             launch_chooser: None,
@@ -1926,6 +1930,7 @@ impl WhiskyApp {
                     while let Some(file) = self.external_opens.pop_front() {
                         self.receive_external_file(file, cx);
                     }
+                    self.maybe_prompt_cjkfonts(cx);
                 }
             }
             BridgeEvent::DesktopResolved { request, result, retryable } => {
@@ -2054,6 +2059,7 @@ impl WhiskyApp {
                     {
                         self.bottle_dialog = None;
                     }
+                    self.maybe_prompt_cjkfonts(cx);
                 }
             }
             BridgeEvent::ActionFailed { reason } => {
@@ -2378,6 +2384,7 @@ impl WhiskyApp {
                         == Some(false)
                         && self.service_available("preferences.setMany");
                     self.maybe_open_onboarding(cx);
+                    self.maybe_prompt_cjkfonts(cx);
                 }
             }
             BridgeEvent::MetadataPreferencesSaved { result, onboarding } => {
@@ -2387,6 +2394,7 @@ impl WhiskyApp {
                         if onboarding {
                             self.onboarding = None;
                             self.maybe_start_tag_bar_hint(cx);
+                            self.maybe_prompt_cjkfonts(cx);
                         }
                     }
                     Err(error) => {
@@ -3194,6 +3202,7 @@ impl WhiskyApp {
             BridgeEvent::WinetricksInstalled { container, verbs } => {
                 if !self.demo {
                     self.winetricks.set_installed(&container, verbs);
+                    self.maybe_prompt_cjkfonts(cx);
                 }
             }
             BridgeEvent::WinetricksInstalledFailed { container, reason } => {
@@ -3240,6 +3249,9 @@ impl WhiskyApp {
                                 job.succeeded = succeeded;
                                 job.failed = failed.clone();
                                 job.error = None;
+                            }
+                            if failed.is_empty() {
+                                self.on_guided_install_succeeded(&container, cx);
                             }
                             if !failed.is_empty() {
                                 let reason = failed
@@ -8467,6 +8479,159 @@ impl WhiskyApp {
         cx.notify();
     }
 
+    /// Return the active `InstallJob` for the current guided installation session.
+    pub(crate) fn guided_install_job(&self) -> Option<&InstallJob> {
+        let session = self.guided_install.as_ref()?;
+        self.winetricks
+            .job
+            .as_ref()
+            .filter(|job| job.container == session.container)
+    }
+
+    fn preferred_guided_bottle(&self) -> Option<(String, String)> {
+        self.selected_bottle
+            .and_then(|index| self.bottles.get(index))
+            .filter(|bottle| bottle.available)
+            .or_else(|| self.bottles.iter().find(|bottle| bottle.available))
+            .map(|bottle| (bottle.path.clone(), bottle.name.clone()))
+    }
+
+    /// After onboarding finishes on a CJK language or region, gently offer to
+    /// install `cjkfonts` via Winetricks if the target bottle doesn't have it yet.
+    pub(crate) fn maybe_prompt_cjkfonts(&mut self, cx: &mut Context<Self>) {
+        use crate::guided_install::{GuidedInstallKind, GuidedInstallSession};
+
+        let kind = GuidedInstallKind::CjkFonts;
+        if self.demo
+            || crate::ui_state::capture_mode_active()
+            || !self.onboarding_completed
+            || self.onboarding.is_some()
+            || !crate::i18n::is_cjk_locale_or_region()
+            || !self.service_available("winetricks.install")
+            || self.guided_install.is_some()
+            || self.dismissed_guided_installs.contains(kind.id())
+        {
+            return;
+        }
+        let Some((container, name)) = self.preferred_guided_bottle() else {
+            return;
+        };
+        if let Some(installed) = self.winetricks.installed_for(&container) {
+            if kind.is_satisfied_by(installed) {
+                self.dismissed_guided_installs.insert(kind.id().to_owned());
+                self.save_library_ui_prefs();
+                return;
+            }
+            self.guided_install = Some(GuidedInstallSession::new(kind, container, name));
+            cx.notify();
+        } else if !self.winetricks.installed_pending.contains(&container)
+            && !self.winetricks.installed_error.contains_key(&container)
+        {
+            self.winetricks.installed_pending.insert(container.clone());
+            self.bridge.load_installed_winetricks(&container);
+        }
+    }
+
+    /// Trigger the guided installation and open the centered progress modal.
+    pub(crate) fn start_guided_install(&mut self, cx: &mut Context<Self>) {
+        use crate::guided_install::GuidedInstallPhase;
+
+        if self.demo {
+            self.show_notice(demo_notice(), cx);
+            return;
+        }
+        let Some(session) = self.guided_install.as_ref() else {
+            return;
+        };
+        let container = session.container.clone();
+        let verbs: Vec<String> = session
+            .kind
+            .verbs()
+            .iter()
+            .map(|verb| (*verb).to_owned())
+            .collect();
+        if self.winetricks.job.as_ref().is_some_and(InstallJob::running) {
+            if self
+                .winetricks
+                .job
+                .as_ref()
+                .is_some_and(|job| job.container == container)
+            {
+                if let Some(session) = self.guided_install.as_mut() {
+                    session.phase = GuidedInstallPhase::ProgressModal;
+                }
+                cx.notify();
+            } else {
+                self.show_notice(crate::i18n::s().guided_install.busy_notice, cx);
+            }
+            return;
+        }
+        if self.offline() {
+            self.show_notice(crate::i18n::s().state.offline_winetricks_blocked, cx);
+            return;
+        }
+        if let Some(session) = self.guided_install.as_mut() {
+            session.phase = GuidedInstallPhase::ProgressModal;
+            session.started_install = true;
+        }
+        let mut job = InstallJob::new(&container);
+        job.status = Some(JobStatus::Queued);
+        self.winetricks.job = Some(job);
+        self.bridge.install_winetricks(&container, &verbs);
+        cx.notify();
+    }
+
+    /// Hide the centered progress modal while letting the Winetricks job finish in the background.
+    pub(crate) fn minimize_guided_install(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = self.guided_install.as_mut() {
+            session.phase = crate::guided_install::GuidedInstallPhase::Background;
+            cx.notify();
+        }
+    }
+
+    /// Dismiss the guided install card or modal, optionally persisting dismissal.
+    pub(crate) fn dismiss_guided_install(&mut self, persist: bool, cx: &mut Context<Self>) {
+        if let Some(session) = self.guided_install.take() {
+            if persist {
+                self.dismissed_guided_installs
+                    .insert(session.kind.id().to_owned());
+                self.save_library_ui_prefs();
+            }
+            cx.notify();
+        }
+    }
+
+    fn on_guided_install_succeeded(&mut self, container: &str, cx: &mut Context<Self>) {
+        use crate::guided_install::GuidedInstallPhase;
+
+        let Some(session) = self.guided_install.as_ref() else {
+            return;
+        };
+        if session.container != container {
+            return;
+        }
+        let satisfied = self
+            .winetricks
+            .installed_for(container)
+            .is_some_and(|installed| session.kind.is_satisfied_by(installed));
+        if !satisfied {
+            return;
+        }
+        let kind = session.kind;
+        let container_name = session.container_name.clone();
+        let was_background = session.phase == GuidedInstallPhase::Background;
+        self.dismissed_guided_installs.insert(kind.id().to_owned());
+        self.save_library_ui_prefs();
+        if was_background {
+            self.guided_install = None;
+            let title = kind.spec().title;
+            let notice = crate::i18n::s()
+                .guided_install
+                .background_complete_notice(&container_name, title);
+            self.show_notice(notice, cx);
+        }
+    }
+
     /// Capture the entry the move picker will act on.
     pub(crate) fn prepare_move_entry(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.demo {
@@ -11159,6 +11324,7 @@ impl WhiskyApp {
             tag_bar_hint_seen: self.tag_bar_hint_seen,
             group_by_studio: self.group_by_studio,
             filter_bar_tab: self.filter_bar_tab,
+            dismissed_guided_installs: self.dismissed_guided_installs.clone(),
         });
     }
 
@@ -11216,6 +11382,7 @@ impl WhiskyApp {
             || self.setup_dialog
             || self.about
             || self.onboarding.is_some()
+            || self.guided_install.as_ref().is_some_and(|s| s.is_modal_visible())
             || self.capture.panel_open
     }
 
