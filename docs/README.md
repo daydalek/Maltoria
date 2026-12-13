@@ -15,12 +15,11 @@ Whisky 仓库的文档索引。语言说明：部分文档为英文、部分为�
 
 | Doc | 内容 |
 | --- | --- |
-| [portability.md](portability.md) | UI 与运行时解耦、三套界面（SwiftUI / GPUI / SwiftCrossUI）的定位（中文） |
+| [portability.md](portability.md) | UI 与运行时解耦、两套界面（SwiftUI / GPUI）的定位（中文） |
 | [gpui-port/PLAN.md](gpui-port/PLAN.md) | GPUI 移植总纲（English） |
 | [gpui-port/LINUX.md](gpui-port/LINUX.md) | Linux 适配与无头验证（English） |
 | [gpui-port/LINUX_PARITY.md](gpui-port/LINUX_PARITY.md) | Linux 功能对齐修复记录（中文） |
 | [gpui-port/LINUX_WINE_UPDATES.md](gpui-port/LINUX_WINE_UPDATES.md) | Linux Wine 下载与更新契约（English） |
-| [swiftcrossui-parity.md](swiftcrossui-parity.md) | SwiftCrossUI 迁移验收表（**冻结快照**，不再推进） |
 | [GEWineFork.md](GEWineFork.md) | 定制 GE Wine fork 的补丁与基线（English） |
 
 ## Features / 功能

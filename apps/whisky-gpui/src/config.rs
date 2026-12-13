@@ -3,9 +3,7 @@
 //! `configuration.schema` is a flat array of fields. The four control kinds are
 //! the ones `ConfigurationField.Input` declares in
 //! `WhiskyCore/Sources/WhiskyCore/ConfigurationFile.swift`:
-//! `toggle`, `text`, `number(min…max)` and `choice(options)`. SwiftUI renders
-//! them through `ConfigurationControl` in
-//! `experimental/SwiftCrossUI/Sources/WhiskyCrossUI/ConfigurationEditor.swift`.
+//! `toggle`, `text`, `number(min…max)` and `choice(options)`.
 //! Nothing here invents a kind: an unknown wire kind fails the decode.
 //!
 //! Sections live only in `ContainerConfiguration.sections`; the bridge's

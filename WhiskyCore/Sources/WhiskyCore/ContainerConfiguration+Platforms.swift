@@ -1,6 +1,6 @@
 //
 //  ContainerConfiguration+Platforms.swift
-//  WhiskyCrossUI
+//  WhiskyCore
 //
 //  This file is part of Whisky.
 //
