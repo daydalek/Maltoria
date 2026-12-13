@@ -21,7 +21,7 @@ def exercise(window, app, fixture, bottle, registry, snapshot):
     time.sleep(0.4)
     snapshot('linux-terminal-menu')
     click(1100, 294)
-    preferences = fixture / 'config/whisky/preferences.plist'
+    preferences = fixture / 'config/maltoria/preferences.plist'
     deadline = time.monotonic() + 12
     while time.monotonic() < deadline:
         assert app.poll() is None, 'Application exited while choosing a terminal'

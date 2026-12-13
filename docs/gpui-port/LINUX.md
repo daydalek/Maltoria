@@ -962,8 +962,8 @@ directory. Cargo downloads the locked dependency graph on its first run.
 The window check uses an isolated registry, preferences and window-state file.
 
 Linux application preferences live in
-`$XDG_CONFIG_HOME/whisky/preferences.plist`, falling back to
-`~/.config/whisky/preferences.plist`. The existing SwiftUI-compatible macOS
+`$XDG_CONFIG_HOME/maltoria/preferences.plist`, falling back to
+`~/.config/maltoria/preferences.plist`. The existing SwiftUI-compatible macOS
 UserDefaults backend continues to serve macOS callers.
 
 Linux release bundles include the Real-CUGAN ncnn helper and the `models-se`
@@ -974,8 +974,8 @@ hardware affect speed and visual output. Developers can build the pinned helper
 with `apps/whisky-gpui/tools/build-linux-upscaler.py` and set absolute
 `WHISKY_REALCUGAN_HELPER` / `WHISKY_REALCUGAN_MODELS` overrides (the latter must
 name a `models-se` directory).
-Imported program logs resolve under `$XDG_STATE_HOME/whisky/logs`, with
-`~/.local/state/whisky/logs` as the Linux fallback.
+Imported program logs resolve under `$XDG_STATE_HOME/maltoria/logs`, with
+`~/.local/state/maltoria/logs` as the Linux fallback.
 
 ## Remaining gates for the full target
 

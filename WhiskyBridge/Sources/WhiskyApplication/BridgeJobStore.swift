@@ -73,6 +73,7 @@ public final class BridgeJobStore {
     public func start(
         name: String,
         extra: [String: JSONValue] = [:],
+        acquiresRegistryLease: Bool = true,
         operation: @escaping Operation
     ) throws -> JSONValue {
         while records.count >= 32, let index = order.firstIndex(where: { tasks[$0] == nil }) {
@@ -86,7 +87,7 @@ public final class BridgeJobStore {
             guard let self else { return }
             do {
                 try Task.checkCancellation()
-                let lease: Int32? = if let workspace,
+                let lease: Int32? = if acquiresRegistryLease, let workspace,
                                        !name.hasPrefix("bottle."), name != "workspace.recover" {
                     try ContainerRegistry.acquireShared(workspace)
                 } else {

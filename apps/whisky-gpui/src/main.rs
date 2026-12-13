@@ -223,6 +223,7 @@ impl Render for WhiskyApp {
                     || this.engine_dialog.is_some()
                     || this.launch_chooser.is_some()
                     || this.clipboard_prompt.is_some()
+                    || this.legacy_import_prompt
                     || this.legacy_fullscreen_prompt.is_some()
                     || this.native_d3dx9_prompt.is_some()
                     || this.import_bottles.is_some()
@@ -304,6 +305,9 @@ impl Render for WhiskyApp {
                     this.dismiss_engine_dialog(cx);
                 } else if this.bottle_dialog.is_some() {
                     this.dismiss_bottle_dialog(cx);
+                } else if this.legacy_import_prompt {
+                    #[cfg(target_os = "linux")]
+                    this.decline_legacy_import_prompt(cx);
                 } else if this.legacy_fullscreen_prompt.is_some() {
                     this.dismiss_legacy_fullscreen(cx);
                 } else if this.native_d3dx9_prompt.is_some() {
@@ -444,6 +448,17 @@ impl Render for WhiskyApp {
         // Recovery and quit errors must stay actionable even during setup saves.
         if self.bridge_dialog {
             root = root.child(self.bridge_status_dialog(ww, wh, cx));
+        }
+        #[cfg(target_os = "linux")]
+        if self.legacy_import_prompt {
+            root = root.child(self.legacy_import_prompt_dialog(ww, wh, cx));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(bar) = self.legacy_import_status_bar(
+            sw + 16.,
+            if notification.should_render() { 78. } else { 16. },
+        ) {
+            root = root.child(bar);
         }
         if notification.should_render() {
             let message = self.notice.clone().unwrap_or_default();

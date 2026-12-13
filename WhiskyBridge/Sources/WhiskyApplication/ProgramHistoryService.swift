@@ -105,8 +105,6 @@ public enum ProgramHistoryService {
         home: URL = FileManager.default.homeDirectoryForCurrentUser,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> URL {
-        let base = environment["XDG_STATE_HOME"].flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0) : nil }
-            ?? home.appendingPathComponent(".local/state")
-        return base.appendingPathComponent("whisky/logs")
+        HostPaths.logs(home: home, environment: environment)
     }
 }

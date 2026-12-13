@@ -885,6 +885,14 @@ impl ViewCache {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct LegacyImportProgress {
+    pub(crate) phase: String,
+    pub(crate) bytes_done: u64,
+    pub(crate) bytes_total: u64,
+    pub(crate) current: String,
+}
+
 pub(crate) struct WhiskyApp {
     pub(crate) preview: PreviewState,
     pub(crate) search: Entity<InputState>,
@@ -987,6 +995,17 @@ pub(crate) struct WhiskyApp {
     pub(crate) desktop_status: Option<crate::host::DesktopDto>,
     pub(crate) desktop_error: Option<String>,
     pub(crate) desktop_installing: bool,
+    /// Linux import from the `whisky` XDG directories into `maltoria`.
+    pub(crate) legacy_importing: bool,
+    pub(crate) legacy_import_message: Option<String>,
+    /// Byte progress while `legacy_importing` is set. `None` until the first poll.
+    pub(crate) legacy_import_progress: Option<LegacyImportProgress>,
+    /// The first-launch question. Escape and "Don't Import" both remember the decline.
+    pub(crate) legacy_import_prompt: bool,
+    legacy_offer_requested: bool,
+    /// Onboarding waits until this is true so an import can bring preferences over first.
+    legacy_offer_settled: bool,
+    onboarding_should_open: bool,
     /// Winetricks catalog, per-bottle installed sets and the one install job.
     pub(crate) winetricks: WinetricksState,
     /// Draft of the program whose run-settings sheet is open.
@@ -1406,6 +1425,13 @@ impl WhiskyApp {
             desktop_status: None,
             desktop_error: None,
             desktop_installing: false,
+            legacy_importing: false,
+            legacy_import_message: None,
+            legacy_import_progress: None,
+            legacy_import_prompt: false,
+            legacy_offer_requested: false,
+            legacy_offer_settled: !cfg!(target_os = "linux"),
+            onboarding_should_open: false,
             winetricks: WinetricksState::default(),
             program_settings: ProgramSettingsPage::default(),
             translation_page: crate::translation::TranslationPage::default(),
@@ -1847,6 +1873,7 @@ impl WhiskyApp {
                 self.refresh_bangumi_token_status_background();
                 self.maybe_check_updates();
                 self.localize_native_capture_popup();
+                self.consider_legacy_import_offer(cx);
                 if self.service_available("gameConfig.match") {
                     if let Some(page) = self.game_info.as_mut().filter(|page| page.matches.is_none() && page.config_error.is_some()) {
                         page.config_error = None;
@@ -1909,6 +1936,61 @@ impl WhiskyApp {
                         Err(reason) => self.show_notice(reason, cx),
                     }
                 }
+            }
+            BridgeEvent::LegacyImportOffer { should_ask } => {
+                if should_ask && !self.legacy_importing {
+                    self.legacy_import_prompt = true;
+                } else {
+                    self.legacy_offer_settled = true;
+                    self.maybe_open_onboarding(cx);
+                }
+                cx.notify();
+            }
+            BridgeEvent::LegacyImportProgress {
+                phase,
+                bytes_done,
+                bytes_total,
+                current,
+            } => {
+                self.legacy_importing = true;
+                self.legacy_import_progress = Some(LegacyImportProgress {
+                    phase,
+                    bytes_done,
+                    bytes_total,
+                    current,
+                });
+                cx.notify();
+            }
+            BridgeEvent::LegacyDataImported { result } => {
+                self.legacy_importing = false;
+                self.legacy_import_progress = None;
+                self.legacy_offer_settled = true;
+                let mut copied = 0;
+                match result {
+                    Ok(report) if !report.source_present => {
+                        self.legacy_import_message =
+                            Some(crate::i18n::s().settings.import_original_missing.into());
+                    }
+                    Ok(report) => {
+                        copied = report.copied;
+                        self.legacy_import_message = Some(
+                            crate::i18n::s()
+                                .settings
+                                .import_original_result(report.copied, report.skipped),
+                        );
+                        if report.copied > 0 {
+                            self.bridge.load_preferences();
+                            self.bridge.reload_library();
+                            self.bridge.load_setup_status();
+                            self.bridge.load_wine_engines();
+                        }
+                    }
+                    Err(reason) => self.legacy_import_message = Some(reason),
+                }
+                if copied == 0 {
+                    self.maybe_open_onboarding(cx);
+                }
+                cx.notify();
             }
             BridgeEvent::HostDesktop { install, result } => {
                 if install { self.desktop_installing = false; }
@@ -2290,14 +2372,12 @@ impl WhiskyApp {
                     self.apply_preferences(&values);
                     self.update_preferences_loaded = true;
                     self.maybe_check_updates();
-                    if !self.onboarding_checked {
-                        self.onboarding_checked = true;
-                        if values.get(crate::onboarding::COMPLETED).and_then(serde_json::Value::as_bool) == Some(false)
-                            && self.service_available("preferences.setMany")
-                        {
-                            self.open_onboarding(true, cx);
-                        }
-                    }
+                    self.onboarding_should_open = values
+                        .get(crate::onboarding::COMPLETED)
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(false)
+                        && self.service_available("preferences.setMany");
+                    self.maybe_open_onboarding(cx);
                 }
             }
             BridgeEvent::MetadataPreferencesSaved { result, onboarding } => {
@@ -7210,17 +7290,105 @@ impl WhiskyApp {
 
     // MARK: - Bottle surfaces (configuration, environment, folders, scan)
 
-    /// Default bottle location, matching the SwiftUI default.
+    /// Default bottle location, matching the bridge default before preferences load.
     fn default_bottle_location() -> Option<String> {
-        let home = std::env::var_os("HOME")?.to_string_lossy().into_owned();
-        #[cfg(target_os = "macos")]
-        {
-            Some(format!("{}/Library/Containers/com.daydalek.Maltoria/Bottles", home))
+        Some(crate::create_bottle::default_bottles_directory())
+    }
+
+    /// Copy Linux data from the original `whisky` directories. The bridge runs
+    /// the copy as a job, so the window stays usable and can show byte progress.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn import_legacy_data(&mut self, cx: &mut Context<Self>) {
+        if self.legacy_importing || !self.service_available("system.importLegacyData") {
+            return;
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            Some(format!("{}/.local/share/whisky/Bottles", home))
+        self.legacy_import_prompt = false;
+        self.legacy_importing = true;
+        self.legacy_import_message = None;
+        self.legacy_import_progress = None;
+        self.bridge.import_legacy_data();
+        cx.notify();
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn accept_legacy_import_prompt(&mut self, cx: &mut Context<Self>) {
+        self.import_legacy_data(cx);
+        if !self.legacy_importing {
+            self.legacy_import_prompt = false;
+            self.legacy_offer_settled = true;
+            self.maybe_open_onboarding(cx);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn decline_legacy_import_prompt(&mut self, cx: &mut Context<Self>) {
+        self.legacy_import_prompt = false;
+        self.legacy_offer_settled = true;
+        self.bridge.decline_legacy_import_offer();
+        self.maybe_open_onboarding(cx);
+        cx.notify();
+    }
+
+    fn consider_legacy_import_offer(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        if !self.legacy_offer_requested && !self.demo {
+            self.legacy_offer_requested = true;
+            if self.service_available("system.legacyImportOffer") {
+                self.bridge.query_legacy_import_offer();
+            } else {
+                self.legacy_offer_settled = true;
+                self.maybe_open_onboarding(cx);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = cx;
+        }
+    }
+
+    fn maybe_open_onboarding(&mut self, cx: &mut Context<Self>) {
+        if self.onboarding_checked || self.demo || !self.legacy_import_gate_open() {
+            return;
+        }
+        self.onboarding_checked = true;
+        if self.onboarding_should_open {
+            self.open_onboarding(true, cx);
+        }
+    }
+
+    fn legacy_import_gate_open(&self) -> bool {
+        self.legacy_offer_settled && !self.legacy_import_prompt && !self.legacy_importing
+    }
+
+    pub(crate) fn legacy_import_status_text(&self) -> Option<String> {
+        if !self.legacy_importing {
+            return None;
+        }
+        let s = &crate::i18n::s().settings;
+        let Some(progress) = &self.legacy_import_progress else {
+            return Some(s.import_scanning.into());
+        };
+        if progress.phase == "scanning" {
+            return Some(s.import_scanning.into());
+        }
+        let label = if progress.current.is_empty() {
+            s.import_original_busy.to_owned()
+        } else {
+            progress.current.clone()
+        };
+        if progress.bytes_total == 0 {
+            return Some(s.import_progress_plain(label));
+        }
+        let percent = (progress.bytes_done.saturating_mul(100) / progress.bytes_total).min(100);
+        Some(s.import_progress(label, percent))
+    }
+
+    pub(crate) fn legacy_import_fraction(&self) -> Option<f32> {
+        let progress = self.legacy_import_progress.as_ref()?;
+        if progress.phase == "scanning" || progress.bytes_total == 0 {
+            return None;
+        }
+        Some((progress.bytes_done as f32 / progress.bytes_total as f32).clamp(0.0, 1.0))
     }
 
     /// The selected bottle when it is usable; the bottle page only exists for
@@ -11042,6 +11210,7 @@ impl WhiskyApp {
             || self.engine_dialog.is_some()
             || self.launch_chooser.is_some()
             || self.clipboard_prompt.is_some()
+            || self.legacy_import_prompt
             || self.legacy_fullscreen_prompt.is_some()
             || self.native_d3dx9_prompt.is_some()
             || self.setup_dialog

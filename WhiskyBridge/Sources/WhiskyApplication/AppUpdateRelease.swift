@@ -52,8 +52,8 @@ enum AppUpdateFormat: String, Sendable {
         switch self {
         case .macOS: "Maltoria-\(version)-universal.zip"
         case .appImage: "Maltoria-\(version)-x86_64.AppImage"
-        case .deb: "whisky_\(version)_amd64.deb"
-        case .rpm: "whisky-\(version)-1.x86_64.rpm"
+        case .deb: "maltoria_\(version)_amd64.deb"
+        case .rpm: "maltoria-\(version)-1.x86_64.rpm"
         }
     }
 

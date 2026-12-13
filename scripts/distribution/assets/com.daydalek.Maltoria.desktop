@@ -2,8 +2,8 @@
 Type=Application
 Name=Maltoria
 Comment=Manage Wine containers and Windows games
-Exec=whisky
-TryExec=whisky
+Exec=maltoria
+TryExec=maltoria
 Icon=com.daydalek.Maltoria
 Terminal=false
 Categories=Game;Utility;

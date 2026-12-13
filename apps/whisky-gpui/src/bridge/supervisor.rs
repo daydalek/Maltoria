@@ -498,6 +498,17 @@ pub(crate) enum BridgeEvent {
     },
     HostTerminals { result: Result<crate::host::TerminalsDto, String> },
     HostDesktop { install: bool, result: Result<crate::host::DesktopDto, String> },
+    /// `system.importLegacyData`: copy of the pre-0.9.0 `whisky` XDG directories.
+    LegacyDataImported { result: Result<LegacyDataImportDto, String> },
+    /// `system.legacyImportOffer`: whether the first-launch question should appear.
+    LegacyImportOffer { should_ask: bool },
+    /// Progress from the import job while the copy is still running.
+    LegacyImportProgress {
+        phase: String,
+        bytes_done: u64,
+        bytes_total: u64,
+        current: String,
+    },
     DesktopResolved { request: u64, result: Result<crate::desktop_open::ExternalOpen, String>, retryable: bool },
     /// `system.info`: packaged application metadata for the About panel.
     SystemInfo {
@@ -899,6 +910,12 @@ enum Command {
     LoadTerminals,
     #[cfg(target_os = "linux")]
     DesktopIntegration { install: bool },
+    #[cfg(target_os = "linux")]
+    ImportLegacyData,
+    #[cfg(target_os = "linux")]
+    QueryLegacyImportOffer,
+    #[cfg(target_os = "linux")]
+    DeclineLegacyImportOffer,
     SetPreference {
         key: String,
         value: serde_json::Value,
@@ -1442,6 +1459,24 @@ impl BridgeSupervisor {
     #[cfg(target_os = "linux")]
     pub(crate) fn load_terminals(&self) {
         let _ = self.commands.send(Command::LoadTerminals);
+    }
+
+    /// Copy bottles, preferences and the Wine runtime from the `whisky` XDG
+    /// directories into the `maltoria` directories. The helper returns a job
+    /// immediately and reports byte progress while the UI keeps working.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn import_legacy_data(&self) {
+        let _ = self.commands.send(Command::ImportLegacyData);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn query_legacy_import_offer(&self) {
+        let _ = self.commands.send(Command::QueryLegacyImportOffer);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn decline_legacy_import_offer(&self) {
+        let _ = self.commands.send(Command::DeclineLegacyImportOffer);
     }
 
     pub(crate) fn load_preferences(&self) {
@@ -2304,6 +2339,8 @@ fn run_with_spawner_and_backoff<F, B>(
         let mut adv_run_install: Option<LiveAdvRunInstall> = None;
         #[cfg(target_os = "linux")]
         let mut wine_restart_pending = false;
+        #[cfg(target_os = "linux")]
+        let mut legacy_import: Option<LiveLegacyImport> = None;
         // The one opened file being watched for startup failures.
         let mut program_run: Option<LiveProgramRun> = None;
         loop {
@@ -2311,7 +2348,7 @@ fn run_with_spawner_and_backoff<F, B>(
             if wine_restart_pending && scan.is_none() && create.is_none() && tricks.is_none()
                 && update_check.is_none() && app_update.is_none() && bottle_op.is_none() && diagnostic.is_none()
                 && metadata_search.is_none() && metadata_sync.is_none() && metadata_records.is_empty()
-                && program_run.is_none()
+                && program_run.is_none() && legacy_import.is_none()
             {
                 client.close();
                 continue 'session;
@@ -2354,6 +2391,10 @@ fn run_with_spawner_and_backoff<F, B>(
                 wait_for = wait_for.min(job.due.saturating_duration_since(now));
             }
             if let Some(job) = &setup {
+                wait_for = wait_for.min(job.due.saturating_duration_since(now));
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(job) = &legacy_import {
                 wait_for = wait_for.min(job.due.saturating_duration_since(now));
             }
             #[cfg(target_os = "macos")]
@@ -2775,6 +2816,26 @@ fn run_with_spawner_and_backoff<F, B>(
                                     },
                                 );
                                 setup = None;
+                            }
+                            Err(CallFailure::Session(reason)) => reconnect = Some(reason),
+                        }
+                    }
+                    #[cfg(target_os = "linux")]
+                    if let Some(active) = legacy_import.as_mut()
+                        && active.due <= Instant::now()
+                    {
+                        match poll_legacy_import(&mut client, active, &events) {
+                            Ok(None) => {}
+                            Ok(Some(result)) => {
+                                emit_event(&events, BridgeEvent::LegacyDataImported { result });
+                                legacy_import = None;
+                            }
+                            Err(CallFailure::Remote(reason)) => {
+                                emit_event(
+                                    &events,
+                                    BridgeEvent::LegacyDataImported { result: Err(reason) },
+                                );
+                                legacy_import = None;
                             }
                             Err(CallFailure::Session(reason)) => reconnect = Some(reason),
                         }
@@ -3502,6 +3563,80 @@ fn run_with_spawner_and_backoff<F, B>(
                 Some(Command::LoadTerminals) => fetch_terminals(&mut client, &events),
                 #[cfg(target_os = "linux")]
                 Some(Command::DesktopIntegration { install }) => fetch_desktop(&mut client, &events, install),
+                #[cfg(target_os = "linux")]
+                Some(Command::QueryLegacyImportOffer) => {
+                    let should_ask = client
+                        .call("system.legacyImportOffer", json!({}))
+                        .ok()
+                        .and_then(|value| value.get("shouldAsk").and_then(serde_json::Value::as_bool))
+                        .unwrap_or(false);
+                    emit_event(&events, BridgeEvent::LegacyImportOffer { should_ask });
+                }
+                #[cfg(target_os = "linux")]
+                Some(Command::DeclineLegacyImportOffer) => {
+                    if let Err(CallFailure::Session(reason)) = client
+                        .call("system.legacyImportOffer", json!({ "decline": true }))
+                        .map_err(classify)
+                    {
+                        reconnect = Some(reason);
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                Some(Command::ImportLegacyData) => {
+                    if legacy_import.is_none()
+                        && !client
+                            .capabilities()
+                            .methods
+                            .iter()
+                            .any(|method| method == "system.importLegacyData")
+                    {
+                        emit_event(
+                            &events,
+                            BridgeEvent::LegacyDataImported {
+                                result: Err(crate::i18n::s().settings.import_original_unavailable.into()),
+                            },
+                        );
+                    } else if legacy_import.is_none() {
+                        match client.call("system.importLegacyData", json!({})).map_err(classify) {
+                            Ok(reply) => {
+                                if let Some(job_id) = reply.get("jobID").and_then(serde_json::Value::as_str) {
+                                    emit_event(
+                                        &events,
+                                        BridgeEvent::LegacyImportProgress {
+                                            phase: "scanning".into(),
+                                            bytes_done: 0,
+                                            bytes_total: 0,
+                                            current: String::new(),
+                                        },
+                                    );
+                                    legacy_import = Some(LiveLegacyImport {
+                                        job_id: job_id.to_owned(),
+                                        due: Instant::now() + SCAN_POLL,
+                                        fingerprint: None,
+                                    });
+                                } else {
+                                    match serde_json::from_value::<LegacyDataImportDto>(reply) {
+                                        Ok(report) => emit_event(
+                                            &events,
+                                            BridgeEvent::LegacyDataImported { result: Ok(report) },
+                                        ),
+                                        Err(error) => emit_event(
+                                            &events,
+                                            BridgeEvent::LegacyDataImported {
+                                                result: Err(error.to_string()),
+                                            },
+                                        ),
+                                    }
+                                }
+                            }
+                            Err(CallFailure::Remote(reason)) => emit_event(
+                                &events,
+                                BridgeEvent::LegacyDataImported { result: Err(reason) },
+                            ),
+                            Err(CallFailure::Session(reason)) => reconnect = Some(reason),
+                        }
+                    }
+                }
                 Some(Command::ResolveDesktopOpen { request, id, path }) => {
                     let reply = client.call("system.desktop.resolve", json!({"containerID": id, "path": path})).map_err(classify)
                         .and_then(|value| {
@@ -6699,6 +6834,82 @@ fn fetch_desktop(client: &mut Client, events: &smol::channel::Sender<BridgeEvent
         })
         .and_then(|value| serde_json::from_value(value).map_err(|error| error.to_string()));
     emit_event(events, BridgeEvent::HostDesktop { install, result });
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct LegacyDataImportDto {
+    #[serde(rename = "sourcePresent")]
+    pub(crate) source_present: bool,
+    pub(crate) copied: u64,
+    pub(crate) skipped: u64,
+}
+
+#[cfg(target_os = "linux")]
+struct LiveLegacyImport {
+    job_id: String,
+    due: Instant,
+    fingerprint: Option<(String, u64, u64, String)>,
+}
+
+/// The import runs as a `BridgeJobStore` job, so `jobs.get` can report bytes
+/// while the rest of the session keeps serving the UI.
+#[cfg(target_os = "linux")]
+fn poll_legacy_import(
+    client: &mut Client,
+    job: &mut LiveLegacyImport,
+    events: &smol::channel::Sender<BridgeEvent>,
+) -> Result<Option<Result<LegacyDataImportDto, String>>, CallFailure> {
+    let reply = client
+        .call("jobs.get", json!({ "jobID": job.job_id }))
+        .map_err(classify)?;
+    let record: JobDto = serde_json::from_value(reply)
+        .map_err(|error| CallFailure::Remote(format!("invalid import job: {error}")))?;
+    job.due = Instant::now() + SCAN_POLL;
+    let phase = record
+        .progress
+        .get("phase")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("copying")
+        .to_owned();
+    let bytes_done = record
+        .progress
+        .get("bytesDone")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let bytes_total = record
+        .progress
+        .get("bytesTotal")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let current = record
+        .progress
+        .get("current")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let fingerprint = (phase.clone(), bytes_done, bytes_total, current.clone());
+    if job.fingerprint.as_ref() != Some(&fingerprint) {
+        job.fingerprint = Some(fingerprint);
+        emit_event(
+            events,
+            BridgeEvent::LegacyImportProgress { phase, bytes_done, bytes_total, current },
+        );
+    }
+    match JobStatus::from_wire(&record.status) {
+        Some(JobStatus::Queued | JobStatus::Running | JobStatus::Cancelling) => Ok(None),
+        Some(JobStatus::Completed) => {
+            let report = record
+                .result
+                .clone()
+                .ok_or_else(|| CallFailure::Remote("import job returned no result".into()))?;
+            let report = serde_json::from_value(report)
+                .map_err(|error| CallFailure::Remote(format!("invalid import result: {error}")))?;
+            Ok(Some(Ok(report)))
+        }
+        _ => Ok(Some(Err(
+            record.error.as_ref().map(BridgeFailureDto::reason).unwrap_or(record.status),
+        ))),
+    }
 }
 
 fn fetch_terminals(client: &mut Client, events: &smol::channel::Sender<BridgeEvent>) {

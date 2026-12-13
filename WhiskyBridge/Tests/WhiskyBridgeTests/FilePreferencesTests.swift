@@ -59,11 +59,26 @@ import WhiskyCore
     let home = URL(fileURLWithPath: "/tmp/fixture-home")
     #expect(HostPaths.preferences(
         home: home, environment: [:]
-    ).path == "/tmp/fixture-home/.config/whisky/preferences.plist")
+    ).path == "/tmp/fixture-home/.config/maltoria/preferences.plist")
     #expect(HostPaths.preferences(
         home: home, environment: ["XDG_CONFIG_HOME": "relative"]
-    ).path == "/tmp/fixture-home/.config/whisky/preferences.plist")
+    ).path == "/tmp/fixture-home/.config/maltoria/preferences.plist")
     #expect(HostPaths.preferences(
         home: home, environment: ["XDG_CONFIG_HOME": "/tmp/chosen"]
-    ).path == "/tmp/chosen/whisky/preferences.plist")
+    ).path == "/tmp/chosen/maltoria/preferences.plist")
+    #expect(HostPaths.dataDirectory(
+        home: home, environment: ["XDG_DATA_HOME": "/tmp/data"]
+    ).path == "/tmp/data/maltoria")
+    #expect(HostPaths.dataDirectory(
+        home: home, environment: ["XDG_DATA_HOME": "relative"]
+    ).path == "/tmp/fixture-home/.local/share/maltoria")
+    #expect(HostPaths.logs(
+        home: home, environment: [:]
+    ).path == "/tmp/fixture-home/.local/state/maltoria/logs")
+    #expect(HostPaths.wineEnginesRegistry(
+        home: home, environment: ["XDG_CONFIG_HOME": "/tmp/chosen"]
+    ).path == "/tmp/chosen/maltoria/Wine Engines.json")
+    #expect(HostPaths.configDirectory(
+        home: home, environment: [:], directoryName: HostPaths.legacyLinuxDirectoryName
+    ).path == "/tmp/fixture-home/.config/whisky")
 }

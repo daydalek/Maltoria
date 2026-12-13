@@ -55,7 +55,7 @@ existing registration rather than duplicating it.
 
 The registry lives at
 `~/Library/Application Support/<bundle id>/Wine Engines.json` on macOS, and at
-`$XDG_CONFIG_HOME/whisky/Wine Engines.json` (`~/.config/whisky/Wine Engines.json`,
+`$XDG_CONFIG_HOME/maltoria/Wine Engines.json` (`~/.config/maltoria/Wine Engines.json`,
 overridable via `WHISKY_WINE_ENGINES_REGISTRY`) on Linux. A missing registry
 means "no external engines"; a corrupt one is reported to the UI instead of
 silently dropping entries.

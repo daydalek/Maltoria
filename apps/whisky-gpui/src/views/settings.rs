@@ -579,9 +579,46 @@ impl WhiskyApp {
                             })),
                     )
                     .into_any_element(),
+                #[cfg(target_os = "linux")]
+                self.legacy_data_import_row(cx),
             ],
             cx,
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn legacy_data_import_row(&self, cx: &Context<Self>) -> AnyElement {
+        let s = &crate::i18n::s().settings;
+        let message = self.legacy_import_status_text().unwrap_or_else(|| {
+            self.legacy_import_message
+                .clone()
+                .unwrap_or_else(|| s.import_original_desc.into())
+        });
+        crate::controls::col()
+            .gap(px(theme::SPACE_SM))
+            .child(
+                row()
+                    .py(px(theme::SPACE_LG))
+                    .gap(px(theme::SPACE_2XL))
+                    .child(div().flex_1().min_w_0().child(s.import_original_title))
+                    .child(
+                        Button::new("import-original-data")
+                            .label(if self.legacy_importing {
+                                s.import_original_busy
+                            } else {
+                                s.import_original_action
+                            })
+                            .disabled(
+                                self.legacy_importing
+                                    || !self.service_available("system.importLegacyData"),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.import_legacy_data(cx);
+                            })),
+                    ),
+            )
+            .child(muted(message).typ(theme::TypeRole::LabelLarge))
+            .into_any_element()
     }
 
     fn app_icon_section(&self, cx: &Context<Self>) -> AnyElement {

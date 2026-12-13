@@ -26,7 +26,7 @@ def main():
     server = runpy.run_path(str(TOOLS / 'check-linux-wine-update.py'))['FixtureServer']()
     server.publish('0.1.6')
     server.delay_archive = True
-    preferences = fixture / 'config/whisky/preferences.plist'
+    preferences = fixture / 'config/maltoria/preferences.plist'
     preferences.parent.mkdir(parents=True)
     preferences.write_bytes(plistlib.dumps(dict(checkWhiskyWineUpdates=False)))
     env = {key: value for key, value in os.environ.items() if key not in (
@@ -36,7 +36,7 @@ def main():
                WHISKY_GPUI_STATE=str(fixture / 'window.json'), WHISKY_LINUX_WINE_RELEASES_URL=server.endpoint,
                WHISKY_BRIDGE_HELPER=str(TOOLS / 'record-helper.py'), WHISKY_REAL_HELPER=str(args.helper.resolve()),
                WHISKY_REQUEST_LOG=str(fixture / 'requests.jsonl'), WHISKY_RESPONSE_LOG=str(fixture / 'responses.jsonl'))
-    root = Path(env['XDG_DATA_HOME']) / 'whisky/runtime/wine'
+    root = Path(env['XDG_DATA_HOME']) / 'maltoria/runtime/wine'
     app = None
     window = None
     report = dict(passed=False, steps=[], fixture=str(fixture))

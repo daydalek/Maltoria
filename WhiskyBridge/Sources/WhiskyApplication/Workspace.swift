@@ -102,16 +102,45 @@ public struct HostProcessIdentityProvider: ProcessIdentityProviding {
 }
 
 public enum HostPaths {
+    /// Linux directory under the XDG config, data and state roots.
+    /// Published builds through 0.9.0 used ``legacyLinuxDirectoryName``.
+    public static let linuxDirectoryName = "maltoria"
+    public static let legacyLinuxDirectoryName = "whisky"
+
+    public static func configDirectory(
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        directoryName: String = linuxDirectoryName
+    ) -> URL {
+        xdgBase(environment, key: "XDG_CONFIG_HOME", home: home, fallback: ".config")
+            .appendingPathComponent(directoryName, isDirectory: true)
+    }
+
+    public static func dataDirectory(
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        directoryName: String = linuxDirectoryName
+    ) -> URL {
+        xdgBase(environment, key: "XDG_DATA_HOME", home: home, fallback: ".local/share")
+            .appendingPathComponent(directoryName, isDirectory: true)
+    }
+
+    public static func stateDirectory(
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        directoryName: String = linuxDirectoryName
+    ) -> URL {
+        xdgBase(environment, key: "XDG_STATE_HOME", home: home, fallback: ".local/state")
+            .appendingPathComponent(directoryName, isDirectory: true)
+    }
+
     public static func preferences(
         home: URL = FileManager.default.homeDirectoryForCurrentUser,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> URL {
-        let base = environment["XDG_CONFIG_HOME"].flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0) : nil }
-            ?? home.appendingPathComponent(".config")
-        return base.appendingPathComponent("whisky/preferences.plist")
+        configDirectory(home: home, environment: environment).appendingPathComponent("preferences.plist")
     }
 
-    /// The data identity stays fixed as the frontend's bundle identity changes.
     public static func registry(
         home: URL = FileManager.default.homeDirectoryForCurrentUser,
         environment: [String: String] = ProcessInfo.processInfo.environment
@@ -122,9 +151,7 @@ public enum HostPaths {
         #if os(macOS)
         return home.appendingPathComponent("Library/Containers/com.daydalek.Maltoria/BottleVM.plist")
         #else
-        let base = environment["XDG_CONFIG_HOME"].flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0) : nil }
-            ?? home.appendingPathComponent(".config")
-        return base.appendingPathComponent("whisky/BottleVM.plist")
+        return configDirectory(home: home, environment: environment).appendingPathComponent("BottleVM.plist")
         #endif
     }
 
@@ -133,9 +160,7 @@ public enum HostPaths {
         home: URL = FileManager.default.homeDirectoryForCurrentUser,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> URL {
-        let base = environment["XDG_STATE_HOME"].flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0) : nil }
-            ?? home.appendingPathComponent(".local/state")
-        return base.appendingPathComponent("whisky/logs", isDirectory: true)
+        stateDirectory(home: home, environment: environment).appendingPathComponent("logs", isDirectory: true)
     }
 
     public static func wineEnginesRegistry(
@@ -145,9 +170,14 @@ public enum HostPaths {
         if let override = environment["WHISKY_WINE_ENGINES_REGISTRY"], !override.isEmpty {
             return URL(fileURLWithPath: override)
         }
-        let base = environment["XDG_CONFIG_HOME"].flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0) : nil }
-            ?? home.appendingPathComponent(".config")
-        return base.appendingPathComponent("whisky/Wine Engines.json")
+        return configDirectory(home: home, environment: environment).appendingPathComponent("Wine Engines.json")
+    }
+
+    private static func xdgBase(
+        _ environment: [String: String], key: String, home: URL, fallback: String
+    ) -> URL {
+        environment[key].flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0) : nil }
+            ?? home.appendingPathComponent(fallback)
     }
 }
 

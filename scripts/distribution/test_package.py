@@ -129,10 +129,10 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(formats.ARCHITECTURES[self.arch][0], formats.run('dpkg-deb', '-f', deb, 'Architecture').strip())
         extracted = self.root / 'deb-extracted'
         subprocess.run(['dpkg-deb', '-x', deb, extracted], check=True)
-        formats.verify(extracted / 'opt/whisky')
+        formats.verify(extracted / 'opt/maltoria')
         self.assertEqual(formats.ARCHITECTURES[self.arch][1], formats.run('rpm', '-qp', '--qf', '%{ARCH}', rpm).strip())
         entries = formats.run('rpm', '-qpl', rpm)
-        self.assertIn('/usr/bin/whisky', entries)
+        self.assertIn('/usr/bin/maltoria', entries)
         self.assertIn('/usr/share/applications/com.daydalek.Maltoria.desktop', entries)
 
 
