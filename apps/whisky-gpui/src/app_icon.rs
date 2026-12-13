@@ -500,10 +500,13 @@ fn icon_png_bytes(choice: &AppIconChoice, auto_appearance_icon: bool) -> Option<
 pub(crate) fn init_on_startup() -> AppIconState {
     let state = load_state();
     refresh_brand_mark_cache(&state.choice, state.auto_appearance_icon);
-    // On startup, apply the runtime Dock icon for non-default choices, or when
-    // Default resolves to Dark mode with auto-switching enabled.
+    // On startup, apply the runtime Dock icon for non-default choices, when
+    // Default resolves to Dark mode with auto-switching enabled, or for bare
+    // dev binaries that have no `.app` bundle `AppIcon.icns`.
     #[cfg(target_os = "macos")]
-    if (!state.choice.is_default() || (state.auto_appearance_icon && crate::theme::is_dark()))
+    if (!state.choice.is_default()
+        || (state.auto_appearance_icon && crate::theme::is_dark())
+        || current_app_bundle_path().is_none())
         && !cfg!(test)
     {
         if let Some(png) = icon_png_bytes(&state.choice, state.auto_appearance_icon) {
@@ -669,24 +672,25 @@ fn prepare_macos_dock_png(png_bytes: &[u8]) -> Vec<u8> {
     }
 
     // Standard macOS Big Sur+ app icon geometry: 824/1024 (~80.5%) inner body
-    // centered in canvas with continuous superellipse (n ≈ 4.5) corner curve.
+    // centered in canvas with Apple HIG 185.4/824 (22.5%) rounded-rect corners.
     let size = w.max(h).clamp(256, 512);
-    let inner = ((f32::from(size as u16) * 0.81).round() as u32).max(16);
+    let inner = ((f32::from(size as u16) * (824.0 / 1024.0)).round() as u32).max(16);
     let margin = (size - inner) / 2;
     let resized = image::imageops::resize(&rgba, inner, inner, image::imageops::FilterType::Lanczos3);
 
     let mut out = RgbaImage::new(size, size);
     let half = inner as f32 / 2.0;
-    // Superellipse exponent n = 5 closely approximates Apple's continuous corner squircle.
-    let n = 5.0_f32;
+    let radius = inner as f32 * (185.4 / 824.0);
+    let box_half = half - radius;
     for y in 0..inner {
-        let dy = ((y as f32 + 0.5) - half).abs() / half;
+        let qy = ((y as f32 + 0.5) - half).abs() - box_half;
         for x in 0..inner {
-            let dx = ((x as f32 + 0.5) - half).abs() / half;
-            let dist = (dx.powf(n) + dy.powf(n)).powf(1.0 / n);
+            let qx = ((x as f32 + 0.5) - half).abs() - box_half;
+            let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+            let inside = qx.max(qy).min(0.0);
+            let sdf = outside + inside - radius;
             // Smooth 1.5px anti-aliased edge
-            let aa_width = 1.5 / half;
-            let coverage = ((1.0 - dist) / aa_width + 0.5).clamp(0.0, 1.0);
+            let coverage = (0.5 - sdf / 1.5).clamp(0.0, 1.0);
             if coverage > 0.0 {
                 let mut px = *resized.get_pixel(x, y);
                 px.0[3] = (f32::from(px.0[3]) * coverage).round() as u8;

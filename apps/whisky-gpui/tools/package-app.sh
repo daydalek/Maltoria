@@ -211,19 +211,12 @@ cat > "${CONTENTS}/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Build AppIcon.icns from the SwiftUI appiconset PNGs.
+# Build AppIcon.icns with native macOS squircle mask and standard outer margin
+# so the bundle icon renders as a rounded square on macOS 13-15 as well as 26+.
 ICONSET_BUILD="$(mktemp -d)/AppIcon.iconset"
 mkdir -p "${ICONSET_BUILD}"
-cp "${ICONSET_SRC}/16R64x1.png"   "${ICONSET_BUILD}/icon_16x16.png"
-cp "${ICONSET_SRC}/16@2x.png"     "${ICONSET_BUILD}/icon_16x16@2x.png"
-cp "${ICONSET_SRC}/32R64x1.png"   "${ICONSET_BUILD}/icon_32x32.png"
-cp "${ICONSET_SRC}/32@2x.png"     "${ICONSET_BUILD}/icon_32x32@2x.png"
-cp "${ICONSET_SRC}/128R128x1.png" "${ICONSET_BUILD}/icon_128x128.png"
-cp "${ICONSET_SRC}/128@2x.png"    "${ICONSET_BUILD}/icon_128x128@2x.png"
-cp "${ICONSET_SRC}/256R256x1.png" "${ICONSET_BUILD}/icon_256x256.png"
-cp "${ICONSET_SRC}/256@2x.png"    "${ICONSET_BUILD}/icon_256x256@2x.png"
-cp "${ICONSET_SRC}/512R512x1.png" "${ICONSET_BUILD}/icon_512x512.png"
-cp "${ICONSET_SRC}/512@2x.png"    "${ICONSET_BUILD}/icon_512x512@2x.png"
+swift "${REPO_ROOT}/apps/whisky-gpui/tools/render-macos-icon.swift" \
+    "${ICONSET_SRC}/512@2x.png" "${ICONSET_BUILD}"
 iconutil -c icns "${ICONSET_BUILD}" -o "${CONTENTS}/Resources/AppIcon.icns"
 rm -rf "$(dirname "${ICONSET_BUILD}")"
 
