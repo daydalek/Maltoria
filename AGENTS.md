@@ -10,8 +10,11 @@
   The split `app-v*`, `vn-v*`, and `linux-v*` streams and the separate Wine
   repository are not app update channels.
 - Keep the exact update asset names: `Maltoria-X.Y.Z-universal.zip`,
-  `Maltoria-X.Y.Z-x86_64.AppImage`, `whisky_X.Y.Z_amd64.deb`, and
- `whisky-X.Y.Z-1.x86_64.rpm`. The macOS ZIP contains `Maltoria.app` with
+  `Maltoria-X.Y.Z-x86_64.AppImage`, `maltoria_X.Y.Z_amd64.deb`, and
+  `maltoria-X.Y.Z-1.x86_64.rpm`. Published releases through v0.9.0 keep the
+  `whisky_X.Y.Z_amd64.deb` and `whisky-X.Y.Z-1.x86_64.rpm` names; those builds
+  do not select a later release that publishes only the maltoria packages.
+  The macOS ZIP contains `Maltoria.app` with
  bundle ID `com.daydalek.Maltoria`; ad-hoc signatures do not waive Gatekeeper.
  Also publish `Maltoria-X.Y.Z-arm64.zip` (byte-identical to the universal ZIP)
  with `SHA256SUMS-macos-arm64`: builds up to 0.8.x only read that name.

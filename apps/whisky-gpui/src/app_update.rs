@@ -164,7 +164,7 @@ impl InstalledApp {
                     Format::AppImage,
                     Some(PathBuf::from(path)),
                 )
-            } else if root == Path::new("/opt/whisky") {
+            } else if root == Path::new("/opt/maltoria") || root == Path::new("/opt/whisky") {
                 if root.join("input-manifest.json").is_file() {
                     (root.join("input-manifest.json"), Format::Rpm, None)
                 } else {

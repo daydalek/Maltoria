@@ -138,6 +138,7 @@ public final class LinuxApplicationServices: NativeApplicationServices {
     public var methods: [String] {
         var values = [
             "system.reveal", "system.open", "system.resources", "system.terminals",
+            "system.importLegacyData",
             "bottle.tools", "bottle.cleanCache"
         ] + LinuxFilePicker.methods + LinuxDesktopService.methods + LinuxSubtitleOverlay.methods
         if engineStore != nil {
@@ -548,6 +549,13 @@ public final class LinuxApplicationServices: NativeApplicationServices {
     ) throws -> JSONValue {
         switch method {
         case "system.terminals": return try terminals.describe(preferred: terminalPreference())
+        case "system.importLegacyData":
+            let report = try LinuxLegacyDataImport.importFromEnvironment()
+            return .object([
+                "sourcePresent": .bool(report.sourcePresent),
+                "copied": .integer(Int64(report.copied)),
+                "skipped": .integer(Int64(report.skipped))
+            ])
         case "system.resources":
             var tools = ["cabextract", "winetricks", "wine", "wineserver", "xdg-open"].map { name in
                 (name, locateTool(name).map { JSONValue.string($0.path) } ?? .null)

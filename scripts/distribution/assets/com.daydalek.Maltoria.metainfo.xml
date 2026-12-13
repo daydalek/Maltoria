@@ -8,6 +8,6 @@
   <description><p>Maltoria manages Wine containers and a game library. The Wine runtime downloads separately.</p></description>
   <launchable type="desktop-id">com.daydalek.Maltoria.desktop</launchable>
   <url type="homepage">https://github.com/daydalek/Maltoria</url>
-  <provides><binary>whisky</binary></provides>
+  <provides><binary>maltoria</binary></provides>
   <content_rating type="oars-1.1"/>
 </component>

@@ -58,7 +58,7 @@ The Linux shortcuts use Ctrl; the UI font is Noto Sans CJK SC.
 
 Linux Wine setup downloads the producer's `wine-linux-amd64.tar.gz` release,
 checks its manifest/SHA-256 and activates a managed generation under
-`$XDG_DATA_HOME/whisky/runtime/wine`. Settings provides installation and updates;
+`$XDG_DATA_HOME/maltoria/runtime/wine`. Settings provides installation and updates;
 startup checks respect the update and offline preferences. Bundled Wine acts as
 a fallback; `WHISKY_WINE_RUNTIME` selects an externally managed fixed path.
 See the [Linux Wine update contract](../../docs/gpui-port/LINUX_WINE_UPDATES.md).

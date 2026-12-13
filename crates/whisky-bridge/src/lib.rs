@@ -145,6 +145,7 @@ impl Client {
         let mut candidates = Vec::new();
         if let Some(prefix) = bin_dir.parent() {
             candidates.push(prefix.join("Resources/whisky-bridge"));
+            candidates.push(prefix.join("lib/maltoria/whisky-bridge"));
             candidates.push(prefix.join("lib/whisky/whisky-bridge"));
             candidates.push(prefix.join("libexec/whisky-bridge"));
         }

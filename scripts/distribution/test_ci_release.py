@@ -45,7 +45,7 @@ class CIReleaseTests(unittest.TestCase):
             (mac / name).write_bytes(data)
             records[name] = hashlib.sha256(data).hexdigest()
         (mac / 'SHA256SUMS').write_text(''.join(f'{digest}  {name}\n' for name, digest in records.items()))
-        names = {'deb': 'whisky_0.6.0_amd64.deb', 'rpm': 'whisky-0.6.0-1.x86_64.rpm',
+        names = {'deb': 'maltoria_0.6.0_amd64.deb', 'rpm': 'maltoria-0.6.0-1.x86_64.rpm',
                  'appimage': 'Maltoria-0.6.0-x86_64.AppImage'}
         assets = [dict(format=fmt, name=names[fmt],
                        sha256=hashlib.sha256(fmt.encode()).hexdigest()) for fmt in ('deb', 'rpm', 'appimage')]
@@ -96,7 +96,7 @@ class CIReleaseTests(unittest.TestCase):
                 root = Path(folder)
                 self.fixtures(root)
                 if mutation == 'bytes':
-                    (root / 'rpm/whisky-0.6.0-1.x86_64.rpm').write_bytes(b'tampered')
+                    (root / 'rpm/maltoria-0.6.0-1.x86_64.rpm').write_bytes(b'tampered')
                 else:
                     path = root / 'deb/packages.json'
                     report = json.loads(path.read_text())
@@ -131,7 +131,7 @@ class CIReleaseTests(unittest.TestCase):
                 self.fixtures(root)
                 output = release.prepare_assets(root, '0.6.0', COMMIT)
                 checksums = output / 'SHA256SUMS-linux-amd64'
-                package = output / 'whisky_0.6.0_amd64.deb'
+                package = output / 'maltoria_0.6.0_amd64.deb'
                 if mutation == 'missing':
                     package.unlink()
                 elif mutation == 'duplicate':
@@ -140,7 +140,7 @@ class CIReleaseTests(unittest.TestCase):
                 elif mutation == 'tampered':
                     package.write_bytes(b'tampered')
                 else:
-                    package.rename(output / 'whisky_0.7.0_amd64.deb')
+                    package.rename(output / 'maltoria_0.7.0_amd64.deb')
                 with self.assertRaises(ValueError):
                     release.validate_release_assets(output, '0.6.0')
 
@@ -160,7 +160,7 @@ class CIReleaseTests(unittest.TestCase):
 
     def test_final_contract_rejects_installable_packages_over_one_gib(self):
         for name in ('Maltoria-0.6.0-universal.zip', 'Maltoria-0.6.0-x86_64.AppImage',
-                     'whisky_0.6.0_amd64.deb', 'whisky-0.6.0-1.x86_64.rpm'):
+                     'maltoria_0.6.0_amd64.deb', 'maltoria-0.6.0-1.x86_64.rpm'):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
                 self.fixtures(root)

@@ -31,7 +31,7 @@ def main():
     fixture = Path(tempfile.mkdtemp(prefix='fixture-', dir=output))
     # Seed a returning-user profile: the first-run onboarding sheet would race
     # the scripted pointer clicks and grab them before settings opens.
-    preferences_dir = fixture / 'config/whisky'
+    preferences_dir = fixture / 'config/maltoria'
     preferences_dir.mkdir(parents=True, exist_ok=True)
     (preferences_dir / 'preferences.plist').write_bytes(
         plistlib.dumps({'libraryOnboardingCompleted': True}))

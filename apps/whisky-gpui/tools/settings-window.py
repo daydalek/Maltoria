@@ -25,7 +25,7 @@ def exercise(window, app, fixture, snapshot, report):
         raise AssertionError(message)
 
     def preferences():
-        path = fixture / 'config/whisky/preferences.plist'
+        path = fixture / 'config/maltoria/preferences.plist'
         return plistlib.loads(path.read_bytes()) if path.exists() else {}
 
     excluded = ['system.terminals', 'system.desktop.status', 'system.desktop.install']

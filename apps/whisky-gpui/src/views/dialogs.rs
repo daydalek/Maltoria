@@ -5000,11 +5000,9 @@ impl WhiskyApp {
                         .as_ref()
                         .map(|path| crate::create_bottle::display_bottle_location(path))
                         .unwrap_or_else(|| {
-                            if cfg!(target_os = "macos") {
-                                "~/Library/Containers/com.daydalek.Maltoria/Bottles".to_owned()
-                            } else {
-                                "~/.local/share/whisky/Bottles".to_owned()
-                            }
+                            crate::create_bottle::display_bottle_location(
+                                &crate::create_bottle::default_bottles_directory(),
+                            )
                         });
                     self.form(
                         "create-bottle-scroll",
@@ -5939,18 +5937,7 @@ impl WhiskyApp {
         let parent = self
             .default_bottle_location
             .clone()
-            .unwrap_or_else(|| {
-                #[cfg(target_os = "macos")]
-                {
-                    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
-                    format!("{}/Library/Containers/com.daydalek.Maltoria/Bottles", home)
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
-                    format!("{}/.local/share/whisky/Bottles", home)
-                }
-            });
+            .unwrap_or_else(crate::create_bottle::default_bottles_directory);
 
         let engine_id = self.resolved_create_engine_id();
         self.bridge

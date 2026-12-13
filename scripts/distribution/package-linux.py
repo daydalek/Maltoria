@@ -114,10 +114,10 @@ def unpack(archive, output):
 
 
 def install_assets(stage, bundle):
-    shutil.copytree(bundle, stage / 'opt/whisky')
-    launcher = stage / 'usr/bin/whisky'
+    shutil.copytree(bundle, stage / 'opt/maltoria')
+    launcher = stage / 'usr/bin/maltoria'
     launcher.parent.mkdir(parents=True)
-    launcher.write_text('#!/bin/sh\nexec /opt/whisky/Maltoria "$@"\n')
+    launcher.write_text('#!/bin/sh\nexec /opt/maltoria/Maltoria "$@"\n')
     launcher.chmod(0o755)
     for source, destination in [
         ('com.daydalek.Maltoria.desktop', 'usr/share/applications/com.daydalek.Maltoria.desktop'),
@@ -143,14 +143,15 @@ def deb(bundle, manifest, version, output, workspace):
     control.parent.mkdir()
     control.parent.chmod(0o755)
     installed = sum(p.stat().st_size for p in stage.rglob('*') if p.is_file()) // 1024
-    control.write_text(f'Package: whisky\nVersion: {version}\nArchitecture: {ARCHITECTURES[manifest["architecture"]][0]}\n'
+    control.write_text(f'Package: maltoria\nVersion: {version}\nArchitecture: {ARCHITECTURES[manifest["architecture"]][0]}\n'
         'Maintainer: Maltoria contributors <noreply@github.com>\nSection: games\nPriority: optional\n'
         f'Installed-Size: {installed}\nDepends: ' + ', '.join(DEPENDENCIES['deb']) + '\n'
+        'Conflicts: whisky\nReplaces: whisky\n'
         'Recommends: fonts-noto-cjk, mesa-vulkan-drivers\nHomepage: https://github.com/daydalek/Maltoria\n'
         'Description: Wine container and Windows game library manager\n'
         ' Wine runtimes download separately into the user data directory.\n')
     control.chmod(0o644)
-    path = output / f'whisky_{version}_{ARCHITECTURES[manifest["architecture"]][0]}.deb'
+    path = output / f'maltoria_{version}_{ARCHITECTURES[manifest["architecture"]][0]}.deb'
     run('dpkg-deb', '--root-owner-group', '-Zxz', '-z3', '--build', stage, path)
     run('dpkg-deb', '--info', path)
     return path
@@ -159,19 +160,19 @@ def deb(bundle, manifest, version, output, workspace):
 def rpm(bundle, manifest, version, output, workspace):
     stage = workspace / 'rpm-stage'
     install_assets(stage, bundle)
-    portable = stage / 'opt/whisky'
+    portable = stage / 'opt/maltoria'
     (portable / 'manifest.json').rename(portable / 'input-manifest.json')
     portable_libraries(portable)
     portable_manifest(portable, manifest)
-    launcher = stage / 'usr/bin/whisky'
-    launcher.write_text('#!/bin/sh\nset -eu\nroot=/opt/whisky\nbundle="$root"\n' + PORTABLE_RUN)
+    launcher = stage / 'usr/bin/maltoria'
+    launcher.write_text('#!/bin/sh\nset -eu\nroot=/opt/maltoria\nbundle="$root"\n' + PORTABLE_RUN)
     launcher.chmod(0o755)
     top = workspace / 'rpmbuild'
     (top / 'SPECS').mkdir(parents=True)
     requires = DEPENDENCIES['rpm'] + [name + '()(64bit)' for name in manifest['systemLibraries']
         if any(name.startswith(prefix) for prefix in DEPENDENCIES['hostLibraries'])]
-    spec = top / 'SPECS/whisky.spec'
-    spec.write_text(f'''Name: whisky
+    spec = top / 'SPECS/maltoria.spec'
+    spec.write_text(f'''Name: maltoria
 Version: {version}
 Release: 1
 Summary: Wine container and Windows game library manager
@@ -180,6 +181,8 @@ URL: https://github.com/daydalek/Maltoria
 BuildArch: {ARCHITECTURES[manifest['architecture']][1]}
 AutoReqProv: no
 Requires: {', '.join(sorted(set(requires)))}
+Conflicts: whisky
+Obsoletes: whisky <= 0.9.0
 Recommends: google-noto-sans-cjk-fonts
 %global debug_package %{{nil}}
 %global __os_install_post %{{nil}}
@@ -190,8 +193,8 @@ mkdir -p "%{{buildroot}}"
 cp -a "$WHISKY_RPM_STAGE"/. "%{{buildroot}}"/
 %files
 %defattr(-,root,root,-)
-/opt/whisky
-/usr/bin/whisky
+/opt/maltoria
+/usr/bin/maltoria
 /usr/share/applications/com.daydalek.Maltoria.desktop
 /usr/share/icons/hicolor/512x512/apps/com.daydalek.Maltoria.png
 /usr/share/metainfo/com.daydalek.Maltoria.metainfo.xml
@@ -402,7 +405,7 @@ exec "$bundle/bin/whisky-gpui" "$@"
 APPRUN = '''#!/bin/sh
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
-bundle="$root/usr/lib/whisky"
+bundle="$root/usr/lib/maltoria"
 ''' + PORTABLE_RUN
 
 
@@ -416,7 +419,7 @@ def portable_manifest(staged, manifest):
 
 def appimage(bundle, manifest, version, output, workspace, cache):
     appdir = workspace / 'Maltoria.AppDir'
-    staged = appdir / 'usr/lib/whisky'
+    staged = appdir / 'usr/lib/maltoria'
     shutil.copytree(bundle, staged)
     original_manifest = staged / 'manifest.json'
     original_manifest.rename(staged / 'input-manifest.json')
@@ -425,7 +428,7 @@ def appimage(bundle, manifest, version, output, workspace, cache):
     portable_manifest(staged, manifest)
     (appdir / 'AppRun').write_text(APPRUN)
     (appdir / 'AppRun').chmod(0o755)
-    desktop = (HERE / 'assets/com.daydalek.Maltoria.desktop').read_text().replace('Exec=whisky', 'Exec=AppRun').replace('TryExec=whisky\n', '')
+    desktop = (HERE / 'assets/com.daydalek.Maltoria.desktop').read_text().replace('Exec=maltoria', 'Exec=AppRun').replace('TryExec=maltoria\n', '')
     (appdir / 'com.daydalek.Maltoria.desktop').write_text(desktop)
     shutil.copyfile(HERE / 'assets/com.daydalek.Maltoria.png', appdir / 'com.daydalek.Maltoria.png')
     (appdir / '.DirIcon').symlink_to('com.daydalek.Maltoria.png')

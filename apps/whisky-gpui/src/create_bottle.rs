@@ -40,6 +40,28 @@ fn dirs_home() -> Option<String> {
     std::env::var_os("HOME").map(|value| value.to_string_lossy().into_owned())
 }
 
+/// Default bottles directory before preferences have been read.
+/// Linux follows the bridge: an absolute `XDG_DATA_HOME`, otherwise
+/// `~/.local/share/maltoria/Bottles`.
+pub(crate) fn default_bottles_directory() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        let home = dirs_home().unwrap_or_else(|| ".".to_owned());
+        format!("{home}/Library/Containers/com.daydalek.Maltoria/Bottles")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .map(|value| value.to_string_lossy().into_owned())
+            .filter(|path| path.starts_with('/'))
+            .unwrap_or_else(|| {
+                let home = dirs_home().unwrap_or_else(|| ".".to_owned());
+                format!("{home}/.local/share")
+            });
+        format!("{base}/maltoria/Bottles")
+    }
+}
+
 /// `bottle.create` job result once `jobs.get` reports `completed`.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub(crate) struct BottleCreatedDto {

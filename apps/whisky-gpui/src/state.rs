@@ -987,6 +987,9 @@ pub(crate) struct WhiskyApp {
     pub(crate) desktop_status: Option<crate::host::DesktopDto>,
     pub(crate) desktop_error: Option<String>,
     pub(crate) desktop_installing: bool,
+    /// Linux import from the `whisky` XDG directories into `maltoria`.
+    pub(crate) legacy_importing: bool,
+    pub(crate) legacy_import_message: Option<String>,
     /// Winetricks catalog, per-bottle installed sets and the one install job.
     pub(crate) winetricks: WinetricksState,
     /// Draft of the program whose run-settings sheet is open.
@@ -1406,6 +1409,8 @@ impl WhiskyApp {
             desktop_status: None,
             desktop_error: None,
             desktop_installing: false,
+            legacy_importing: false,
+            legacy_import_message: None,
             winetricks: WinetricksState::default(),
             program_settings: ProgramSettingsPage::default(),
             translation_page: crate::translation::TranslationPage::default(),
@@ -1909,6 +1914,30 @@ impl WhiskyApp {
                         Err(reason) => self.show_notice(reason, cx),
                     }
                 }
+            }
+            BridgeEvent::LegacyDataImported { result } => {
+                self.legacy_importing = false;
+                match result {
+                    Ok(report) if !report.source_present => {
+                        self.legacy_import_message =
+                            Some(crate::i18n::s().settings.import_original_missing.into());
+                    }
+                    Ok(report) => {
+                        self.legacy_import_message = Some(
+                            crate::i18n::s()
+                                .settings
+                                .import_original_result(report.copied, report.skipped),
+                        );
+                        if report.copied > 0 {
+                            self.bridge.load_preferences();
+                            self.bridge.reload_library();
+                            self.bridge.load_setup_status();
+                            self.bridge.load_wine_engines();
+                        }
+                    }
+                    Err(reason) => self.legacy_import_message = Some(reason),
+                }
+                cx.notify();
             }
             BridgeEvent::HostDesktop { install, result } => {
                 if install { self.desktop_installing = false; }
@@ -7210,17 +7239,22 @@ impl WhiskyApp {
 
     // MARK: - Bottle surfaces (configuration, environment, folders, scan)
 
-    /// Default bottle location, matching the SwiftUI default.
+    /// Default bottle location, matching the bridge default before preferences load.
     fn default_bottle_location() -> Option<String> {
-        let home = std::env::var_os("HOME")?.to_string_lossy().into_owned();
-        #[cfg(target_os = "macos")]
-        {
-            Some(format!("{}/Library/Containers/com.daydalek.Maltoria/Bottles", home))
+        Some(crate::create_bottle::default_bottles_directory())
+    }
+
+    /// Copy Linux data from the original `whisky` directories. The bridge
+    /// performs the copy so a large Wine prefix does not block the UI thread.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn import_legacy_data(&mut self, cx: &mut Context<Self>) {
+        if self.legacy_importing || !self.service_available("system.importLegacyData") {
+            return;
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            Some(format!("{}/.local/share/whisky/Bottles", home))
-        }
+        self.legacy_importing = true;
+        self.legacy_import_message = None;
+        self.bridge.import_legacy_data();
+        cx.notify();
     }
 
     /// The selected bottle when it is usable; the bottle page only exists for

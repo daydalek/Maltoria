@@ -71,6 +71,27 @@ rm -f  ~/Library/Preferences/com.daydalek.Maltoria.plist
 rm -rf ~/.local/share/whisky
 ```
 
+### 从下一个版本迁移 Linux 包名与数据
+
+上面的下载表和卸载说明对应已发布的 v0.9.0。从下一个版本开始，Linux 的 deb/rpm 包名由 `whisky` 改为 `maltoria`（Debian 包名必须小写）。新的安装包文件名是 `maltoria_X.Y.Z_amd64.deb` 和 `maltoria-X.Y.Z-1.x86_64.rpm`，程序安装到 `/opt/maltoria`，启动器为 `/usr/bin/maltoria`。AppImage 文件名仍是 `Maltoria-X.Y.Z-x86_64.AppImage`。安装新的 deb 或 rpm 时会与旧包 `whisky` 冲突并由包管理器移除旧包；主目录里的数据不会被删除。v0.9.0 自带的更新检查只认 `whisky_*.deb` / `whisky-*.rpm`，不会自动升级到只发布 `maltoria` 包名的版本，请从发布页安装新包。
+
+v0.9.0 及更早版本的数据在这些目录（`XDG_CONFIG_HOME`、`XDG_DATA_HOME`、`XDG_STATE_HOME` 只有在设成绝对路径时才使用；相对路径会被忽略，并回退到下面的默认位置）：
+
+- 配置：`~/.config/whisky`（`preferences.plist`、`BottleVM.plist`、`Wine Engines.json`）
+- 数据：`~/.local/share/whisky`（`Bottles/`、`runtime/wine/`）
+- 日志：`~/.local/state/whisky/logs`
+
+下一个版本改用同级的 `maltoria` 目录：`~/.config/maltoria`、`~/.local/share/maltoria`（`Bottles/` 与 `runtime/wine/`；翻译缓存本来就在这个数据目录下）、`~/.local/state/maltoria/logs`。macOS 的数据位置不变。
+
+把原目录的数据带到新目录：
+
+1. 安装并打开下一个版本的 Maltoria。
+2. 打开 **设置 → 通用**，选择 **从原目录导入数据**。
+3. 导入只复制目标里还没有的内容，不修改、不删除原来的 `whisky` 目录。
+4. 目标里已经存在的某个酒瓶目录（`Bottles/<名称>`）或已经存在的 `runtime/wine` 会整份跳过，不会按文件合并。
+5. `preferences.plist`、`BottleVM.plist` 和 `Wine Engines.json` 保留目标里已有的值，只补上缺少的键、酒瓶登记和引擎登记。`defaultBottleLocation` 会从原来的 whisky 数据目录改写到对应的 maltoria 目录。酒瓶路径和引擎路径只有在复制后的目标路径已经存在时才改写；不在这些目录里的自定义路径保持原样。
+6. 若复制了内容，应用会重新加载游戏库、偏好设置、Wine 安装状态和引擎列表。界面没有刷新时，重新打开应用即可。
+
 ## 相关文档 (Documentation)
 
 - **[Game Metadata Integration](docs/game-metadata.md)** - 文件夹游戏发现、元数据刮削数据源、缓存机制与多语言匹配规则

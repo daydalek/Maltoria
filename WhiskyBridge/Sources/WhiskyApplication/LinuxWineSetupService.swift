@@ -98,10 +98,8 @@ public final class LinuxWineSetupService {
     public nonisolated static func defaultRoot(
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> URL {
-        let base = environment["XDG_DATA_HOME"].flatMap {
-            $0.hasPrefix("/") ? URL(fileURLWithPath: $0) : nil
-        } ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/share")
-        return base.appendingPathComponent("whisky/runtime/wine", isDirectory: true)
+        HostPaths.dataDirectory(environment: environment)
+            .appendingPathComponent("runtime/wine", isDirectory: true)
     }
 
     public static func bundledRuntime(

@@ -53,7 +53,7 @@ def request(method, params):
 request('preferences.set', dict(key='librarySort', value='name'))
 restarted = request('preferences.read', {})
 assert restarted['librarySort'] == 'name', restarted
-path = Path(os.environ['XDG_CONFIG_HOME']) / 'whisky/preferences.plist'
+path = Path(os.environ['XDG_CONFIG_HOME']) / 'maltoria/preferences.plist'
 assert plistlib.loads(path.read_bytes())['librarySort'] == 'name'
 print('Linux XDG preferences survive real helper process restart: passed')
 PY

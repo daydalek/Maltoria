@@ -127,11 +127,7 @@ struct BridgeHost {
             containers: argument("--container").map { [URL(fileURLWithPath: $0)] } ?? []
         )
         #if os(Linux)
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let dataHome = ProcessInfo.processInfo.environment["XDG_DATA_HOME"]
-            .flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0) : nil }
-            ?? home.appendingPathComponent(".local/share")
-        let defaultBottleDirectory = dataHome.appendingPathComponent("whisky/Bottles")
+        let defaultBottleDirectory = HostPaths.dataDirectory().appendingPathComponent("Bottles")
         let preferences = PreferencesService(
             fileURL: HostPaths.preferences(), defaultBottleDirectory: defaultBottleDirectory
         )

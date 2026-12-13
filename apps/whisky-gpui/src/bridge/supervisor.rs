@@ -498,6 +498,8 @@ pub(crate) enum BridgeEvent {
     },
     HostTerminals { result: Result<crate::host::TerminalsDto, String> },
     HostDesktop { install: bool, result: Result<crate::host::DesktopDto, String> },
+    /// `system.importLegacyData`: copy of the pre-0.9.0 `whisky` XDG directories.
+    LegacyDataImported { result: Result<LegacyDataImportDto, String> },
     DesktopResolved { request: u64, result: Result<crate::desktop_open::ExternalOpen, String>, retryable: bool },
     /// `system.info`: packaged application metadata for the About panel.
     SystemInfo {
@@ -899,6 +901,8 @@ enum Command {
     LoadTerminals,
     #[cfg(target_os = "linux")]
     DesktopIntegration { install: bool },
+    #[cfg(target_os = "linux")]
+    ImportLegacyData,
     SetPreference {
         key: String,
         value: serde_json::Value,
@@ -1442,6 +1446,15 @@ impl BridgeSupervisor {
     #[cfg(target_os = "linux")]
     pub(crate) fn load_terminals(&self) {
         let _ = self.commands.send(Command::LoadTerminals);
+    }
+
+    /// Copy bottles, preferences and the Wine runtime from the `whisky` XDG
+    /// directories into the `maltoria` directories. The helper may spend a long
+    /// time on a large prefix; the UI stays responsive because this runs on
+    /// the bridge thread.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn import_legacy_data(&self) {
+        let _ = self.commands.send(Command::ImportLegacyData);
     }
 
     pub(crate) fn load_preferences(&self) {
@@ -3502,6 +3515,12 @@ fn run_with_spawner_and_backoff<F, B>(
                 Some(Command::LoadTerminals) => fetch_terminals(&mut client, &events),
                 #[cfg(target_os = "linux")]
                 Some(Command::DesktopIntegration { install }) => fetch_desktop(&mut client, &events, install),
+                #[cfg(target_os = "linux")]
+                Some(Command::ImportLegacyData) => {
+                    if let Some(reason) = fetch_legacy_import(&mut client, &events) {
+                        reconnect = Some(reason);
+                    }
+                }
                 Some(Command::ResolveDesktopOpen { request, id, path }) => {
                     let reply = client.call("system.desktop.resolve", json!({"containerID": id, "path": path})).map_err(classify)
                         .and_then(|value| {
@@ -6699,6 +6718,48 @@ fn fetch_desktop(client: &mut Client, events: &smol::channel::Sender<BridgeEvent
         })
         .and_then(|value| serde_json::from_value(value).map_err(|error| error.to_string()));
     emit_event(events, BridgeEvent::HostDesktop { install, result });
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct LegacyDataImportDto {
+    #[serde(rename = "sourcePresent")]
+    pub(crate) source_present: bool,
+    pub(crate) copied: u64,
+    pub(crate) skipped: u64,
+}
+
+/// Six hours. Copying a Wine runtime and bottle prefixes is one bridge call,
+/// and the ordinary five-second timeout would kill the helper mid-copy.
+#[cfg(target_os = "linux")]
+fn fetch_legacy_import(
+    client: &mut Client, events: &smol::channel::Sender<BridgeEvent>,
+) -> Option<String> {
+    if !client.capabilities().methods.iter().any(|method| method == "system.importLegacyData") {
+        emit_event(
+            events,
+            BridgeEvent::LegacyDataImported {
+                result: Err(crate::i18n::s().settings.import_original_unavailable.into()),
+            },
+        );
+        return None;
+    }
+    let result = client
+        .call_with_timeout(
+            "system.importLegacyData",
+            json!({}),
+            Duration::from_secs(6 * 60 * 60),
+        )
+        .map_err(classify)
+        .and_then(|value| serde_json::from_value(value).map_err(|error| CallFailure::Remote(error.to_string())));
+    let reconnect = match &result {
+        Err(CallFailure::Session(reason)) => Some(reason.clone()),
+        _ => None,
+    };
+    emit_event(
+        events,
+        BridgeEvent::LegacyDataImported { result: result.map_err(CallFailure::into_message) },
+    );
+    reconnect
 }
 
 fn fetch_terminals(client: &mut Client, events: &smol::channel::Sender<BridgeEvent>) {

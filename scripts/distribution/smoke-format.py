@@ -63,10 +63,10 @@ def main():
             subprocess.run(['runuser', '-u', 'whisky-test', '--', 'dbus-run-session', '--', 'python3', __file__, '--format', args.format,
                             '--output', str(output)], check=True)
             if args.format != 'appimage':
-                subprocess.run(['dpkg', '--remove', 'whisky'] if args.format == 'deb' else ['rpm', '-e', 'whisky'], check=True)
-                assert not Path('/usr/bin/whisky').exists()
-                assert not Path('/opt/whisky').exists()
-                assert (output / 'home/.local/share/whisky/Bottles/keep-game-data').read_text() == 'preserve\n'
+                subprocess.run(['dpkg', '--remove', 'maltoria'] if args.format == 'deb' else ['rpm', '-e', 'maltoria'], check=True)
+                assert not Path('/usr/bin/maltoria').exists()
+                assert not Path('/opt/maltoria').exists()
+                assert (output / 'home/.local/share/maltoria/Bottles/keep-game-data').read_text() == 'preserve\n'
                 (output / 'uninstall.json').write_text(json.dumps(dict(passed=True, userDataPreserved=True)) + '\n')
         except Exception as error:
             report_file = output / 'report.json'
@@ -81,7 +81,7 @@ def main():
     output.mkdir(exist_ok=True)
     home = output / 'home'
     home.mkdir()
-    data = home / '.local/share/whisky/Bottles'
+    data = home / '.local/share/maltoria/Bottles'
     data.mkdir(parents=True)
     (data / 'keep-game-data').write_text('preserve\n')
     env = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(home / '.local/share'),
@@ -90,7 +90,7 @@ def main():
         WHISKY_GPUI_STATE=str(home / 'window.json'), APPIMAGE_EXTRACT_AND_RUN='1',
         GDK_BACKEND='x11', WGPU_BACKEND='vulkan', LIBGL_ALWAYS_SOFTWARE='1')
     assert not shutil.which('swift') and not shutil.which('cargo'), 'Use a clean runtime image'
-    launcher = Path('/usr/bin/whisky')
+    launcher = Path('/usr/bin/maltoria')
     if args.format == 'appimage':
         directory = output / 'Moved 应用 " $HOME ;'
         directory.mkdir()
@@ -106,7 +106,7 @@ def main():
             value = json.loads(result.stdout)
             if name == 'bridge':
                 assert value['platform'] == 'linux'
-                assert {'setup.status', 'setup.install', 'system.desktop.install'}.issubset(value['methods'])
+                assert {'setup.status', 'setup.install', 'system.desktop.install', 'system.importLegacyData'}.issubset(value['methods'])
             else:
                 assert value['containers'] == []
             report['checks'].append(name)
@@ -128,13 +128,13 @@ def main():
             appdir = output / 'squashfs-root'
             wrapper = appdir / 'PickerRun'
             script = (appdir / 'AppRun').read_text().replace('bin/whisky-gpui', 'bin/whisky-file-picker')
-            bundle = appdir / 'usr/lib/whisky'
+            bundle = appdir / 'usr/lib/maltoria'
         else:
             wrapper = output / 'PickerRun'
-            script = Path('/usr/bin/whisky').read_text().replace('bin/whisky-gpui', 'bin/whisky-file-picker')
-            script = script.replace('/opt/whisky/Whisky', '/opt/whisky/bin/whisky-file-picker')
-            script = script.replace('/opt/whisky/Maltoria', '/opt/whisky/bin/whisky-file-picker')
-            bundle = Path('/opt/whisky')
+            script = Path('/usr/bin/maltoria').read_text().replace('bin/whisky-gpui', 'bin/whisky-file-picker')
+            script = script.replace('/opt/maltoria/Whisky', '/opt/maltoria/bin/whisky-file-picker')
+            script = script.replace('/opt/maltoria/Maltoria', '/opt/maltoria/bin/whisky-file-picker')
+            bundle = Path('/opt/maltoria')
         wrapper.write_text(script)
         wrapper.chmod(0o755)
         window_check([wrapper, '--file-selection', '--title', 'Whisky packaging chooser',

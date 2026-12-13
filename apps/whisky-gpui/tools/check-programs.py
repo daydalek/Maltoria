@@ -92,7 +92,7 @@ def main():
         request('programs.settings.set', dict(patch=dict(arguments='bad', overrides={'dxvk': 1})), error='invalid_params')
         assert identity.read_bytes() == original
         report['steps'].append('invalid-patch-preserves-file')
-        logs = root / 'state/whisky/logs'
+        logs = root / 'state/maltoria/logs'
         logs.mkdir(parents=True)
         runs = [dict(id=str(uuid.uuid4()).upper(), startTime=datetime(2026, 1, 1),
                      endTime=datetime(2026, 1, 1, 0, 0, 5), programName='game.exe',

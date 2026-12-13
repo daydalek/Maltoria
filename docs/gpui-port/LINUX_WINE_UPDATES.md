@@ -41,7 +41,7 @@ The helper applies this priority:
 1. `--wine-runtime` or `WHISKY_WINE_RUNTIME`: a fixed external runtime, with its
    existing Wine commands and status. The external owner controls its updates.
 2. A verified managed generation selected by
-   `$XDG_DATA_HOME/whisky/runtime/wine/current`; the data-home fallback is
+   `$XDG_DATA_HOME/maltoria/runtime/wine/current`; the data-home fallback is
    `~/.local/share`.
 3. `WHISKY_WINE_FALLBACK_RUNTIME`, or a sibling `wine/` discovered beside the
    application. The bundled tree remains available while a managed update is installed.

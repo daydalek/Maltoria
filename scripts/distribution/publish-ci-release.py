@@ -113,8 +113,8 @@ def release_inventory(version):
         # only reads the arm64 name. Remove once those builds are out of support.
         'SHA256SUMS-macos-arm64': {f'Maltoria-{version}-arm64.zip'},
         'SHA256SUMS-linux-amd64': {
-            f'Maltoria-{version}-x86_64.AppImage', f'whisky_{version}_amd64.deb',
-            f'whisky-{version}-1.x86_64.rpm', 'packages.json', 'elf-abi.json'
+            f'Maltoria-{version}-x86_64.AppImage', f'maltoria_{version}_amd64.deb',
+            f'maltoria-{version}-1.x86_64.rpm', 'packages.json', 'elf-abi.json'
         }
     }
 
@@ -191,8 +191,8 @@ def prepare_assets(root, version, commit):
     with (output / 'SHA256SUMS-macos-arm64').open('w') as checksums:
         checksums.write(sha256_file(output / arm64) + '  ' + arm64 + '\n')
 
-    expected_linux = {'deb': f'whisky_{version}_amd64.deb',
-                      'rpm': f'whisky-{version}-1.x86_64.rpm',
+    expected_linux = {'deb': f'maltoria_{version}_amd64.deb',
+                      'rpm': f'maltoria-{version}-1.x86_64.rpm',
                       'appimage': f'Maltoria-{version}-x86_64.AppImage'}
     reference = None
     for fmt in ('deb', 'rpm', 'appimage'):

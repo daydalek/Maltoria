@@ -11,7 +11,7 @@
 > SwiftCrossUI 仅作参考保留。详见验收表顶部的冻结声明。
 
 macOS 默认读取原版容器注册表并连接 WhiskyKit 运行时；`--browse-only` 提供浏览检查入口。
-Linux 默认使用 `$XDG_CONFIG_HOME/whisky/BottleVM.plist`，也可以通过 `--registry` 或 `--bottle` 指定数据。
+Linux 默认使用 `$XDG_CONFIG_HOME/maltoria/BottleVM.plist`，也可以通过 `--registry` 或 `--bottle` 指定数据。
 Linux Wine 运行时由用户明确排除在当前完整界面迁移范围外。
 
 ```sh
