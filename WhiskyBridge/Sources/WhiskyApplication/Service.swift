@@ -124,44 +124,56 @@ public final class ApplicationService {
         return capture
     }()
 
-    public static let methods = [
-        "bridge.describe", "bridge.shutdown", "jobs.get", "jobs.cancel", "library.scan", "library.page",
-        "workspace.containers", "system.info",
-        "library.entries",
-        "folders.read",
-        "folders.addRoot",
-        "folders.addRoots",
-        "folders.automaticMetadata",
-        "folders.visibility",
-        "folders.removeRoot",
-        "folders.assign",
-        "folders.exclude",
-        "folders.executable",
-        "folders.candidates",
-        "launchers.read",
-        "launchers.setAutoStart",
-        "entry.rating",
-        "entry.playStatus",
-        "entry.hidden",
-        "entry.tags",
-        "entry.launchOptions",
-        "library.tags.rename",
-        "library.tags.delete",
-        "configuration.schema",
-        "configuration.read",
-        "configuration.set",
-        "programs.list",
-        "programs.pin",
-        "programs.block",
-        "programs.settings.read", "programs.settings.set",
-        "programs.history.read", "programs.history.delete",
-        "processes.list",
-        "processes.kill",
-        "processes.killAll",
-        "environment.read",
-        "environment.set"
-    ] + LibraryMetadataService.methods + GameReferenceService.methods + ApplicationTranslationService
-        .methods + ApplicationCaptureService.methods + AppUpdateService.methods + NativeEngineStore.methods
+    public static let methods: [String] = {
+        let core: [String] = [
+            "bridge.describe", "bridge.shutdown", "jobs.get", "jobs.cancel", "library.scan", "library.page",
+            "workspace.containers", "system.info",
+            "library.entries",
+            "folders.read",
+            "folders.addRoot",
+            "folders.addRoots",
+            "folders.automaticMetadata",
+            "folders.visibility",
+            "folders.removeRoot",
+            "folders.assign",
+            "folders.exclude",
+            "folders.executable",
+            "folders.candidates",
+            "launchers.read",
+            "launchers.setAutoStart",
+            "entry.rating",
+            "entry.playStatus",
+            "entry.hidden",
+            "entry.tags",
+            "entry.launchOptions",
+            "library.tags.rename",
+            "library.tags.delete",
+            "configuration.schema",
+            "configuration.read",
+            "configuration.set",
+            "programs.list",
+            "programs.pin",
+            "programs.block",
+            "programs.settings.read", "programs.settings.set",
+            "programs.history.read", "programs.history.delete",
+            "processes.list",
+            "processes.kill",
+            "processes.killAll",
+            "environment.read",
+            "environment.set"
+        ]
+        let groups: [[String]] = [
+            core,
+            LibraryMetadataService.methods,
+            GameReferenceService.methods,
+            ApplicationTranslationService.methods,
+            ApplicationCaptureService.methods,
+            AppUpdateService.methods,
+            NativeEngineStore.methods
+        ]
+        return groups.flatMap { $0 }
+    }()
+
     public init(
         workspace: ApplicationWorkspace,
         native: (any NativeApplicationServices)? = nil,
