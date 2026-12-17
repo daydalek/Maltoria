@@ -5571,12 +5571,6 @@ impl WhiskyApp {
                                 ))
                             },
                         )
-                        .child(self.action(
-                            "reveal",
-                            crate::platform::reveal_label(),
-                            Command::Reveal(index),
-                            cx,
-                        ))
                         .when(self.game(index).is_some_and(|game| game.game_directory().is_some()), |d| {
                             d.child(self.action(
                                 "open-game-directory",

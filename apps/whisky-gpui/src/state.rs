@@ -4945,16 +4945,6 @@ impl WhiskyApp {
                     self.show_notice(crate::i18n::s().state.game_dir_unavailable, cx);
                 }
             }
-            Command::Reveal(i) => {
-                if self.demo {
-                    self.show_notice(demo_notice(), cx);
-                } else if let Some(game) = self.game(i)
-                    && let Some(path) = game.executable.as_ref()
-                {
-                    self.bridge
-                        .reveal(&game.container, &path.to_string_lossy());
-                }
-            }
             Command::Shortcut => {
                 if self.demo {
                     self.show_notice(demo_notice(), cx);

@@ -51,8 +51,6 @@ pub(crate) enum Command {
     Sort(usize),
     Notice,
     Hide(usize),
-    /// Select the entry's executable (or folder) in Finder.
-    Reveal(usize),
     /// Open the actual installation directory in the host file manager.
     OpenGameDirectory(usize),
     /// Create a macOS shortcut for the entry's executable.
@@ -462,12 +460,6 @@ impl WhiskyApp {
                         Command::Translation(index),
                     ),
                 ]);
-                if has_path {
-                    items.push(item(
-                        crate::platform::reveal_label().into(),
-                        Command::Reveal(index),
-                    ));
-                }
                 if game.is_some_and(|game| game.game_directory().is_some()) {
                     items.push(item(
                         l.open_game_dir.into(),
