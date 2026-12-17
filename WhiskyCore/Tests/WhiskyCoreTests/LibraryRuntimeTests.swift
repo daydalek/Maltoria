@@ -16,6 +16,7 @@
 //  If not, see https://www.gnu.org/licenses/.
 //
 
+import Dispatch
 import Foundation
 import Testing
 @testable import WhiskyCore
@@ -122,6 +123,36 @@ private actor RuntimeSleeper {
     }
 }
 
+/// Deliberately returns success even from a canceled sleep, modelling a
+/// deadline callback already queued when a new launch phase arms its timer.
+private actor NonCooperativeDeadlineSleeper {
+    private var waiters: [CheckedContinuation<Void, Never>?] = []
+
+    func sleep() async {
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func waitForCount(_ count: Int) async -> Bool {
+        let cutoff = ContinuousClock.now + .seconds(10)
+        while waiters.count < count, ContinuousClock.now < cutoff {
+            await Task.yield()
+        }
+        return waiters.count >= count
+    }
+
+    func fire(_ index: Int) {
+        let waiter = waiters[index]
+        waiters[index] = nil
+        waiter?.resume()
+    }
+
+    func finishAll() {
+        for index in waiters.indices {
+            fire(index)
+        }
+    }
+}
+
 @Suite("Portable runtime lifecycle")
 @MainActor
 struct LibraryRuntimeTests {
@@ -182,6 +213,68 @@ struct LibraryRuntimeTests {
         driver.publish()
         await settle { runtime.state.launch.state(for: game) == .idle }
         #expect(runtime.state.observation.completedAt[game.id] == completed)
+    }
+
+    @Test func productionDeadlineExpiresExactlyOnceAfterCancelAndRestart() async {
+        let driver = RuntimeProbe()
+        defer { driver.finishAll() }
+        let runtime = LibraryRuntimeController(driver: driver, launchTimeout: .zero)
+        let game = entry()
+        var received: [LibraryRuntimeEvent] = []
+        let stream = runtime.events()
+        let consumer = Task {
+            for await event in stream {
+                received.append(event)
+            }
+        }
+        defer { consumer.cancel() }
+
+        runtime.launch(LibraryLaunchRequest(entry: game))
+        runtime.cancelLaunch(for: game)
+        runtime.launch(LibraryLaunchRequest(entry: game))
+        #expect(runtime.state.launch.state(for: game) == .preparing)
+        let timeout = LibraryRuntimeEvent.failure(.launchTimedOut(entryID: game.id, queryError: nil))
+        await settle { received.contains(timeout) }
+        #expect(runtime.state.launch.state(for: game) == .idle)
+        await Task.yield()
+        #expect(received.filter { $0 == timeout }.count == 1)
+    }
+
+    @Test func productionDeadlineUsesMonotonicTimeAndNormalizesIntervals() {
+        let now = DispatchTime(uptimeNanoseconds: 1_000)
+        #expect(LibraryLaunchDeadlineTimer.deadline(after: .zero, now: now) == now)
+        #expect(LibraryLaunchDeadlineTimer.deadline(after: .seconds(-1), now: now) == now)
+        let tiny = Duration(secondsComponent: 0, attosecondsComponent: 1)
+        #expect(LibraryLaunchDeadlineTimer.deadline(after: tiny, now: now).uptimeNanoseconds == 1_001)
+        #expect(LibraryLaunchDeadlineTimer.deadline(after: .milliseconds(25), now: now).uptimeNanoseconds == 25_001_000)
+        #expect(LibraryLaunchDeadlineTimer.deadline(after: .seconds(Int64.max), now: now) == .distantFuture)
+        let roundingOverflow = Duration(secondsComponent: 9_223_372_036, attosecondsComponent: 854_775_807_000_000_001)
+        #expect(LibraryLaunchDeadlineTimer.deadline(after: roundingOverflow, now: now) == .distantFuture)
+    }
+
+    @Test func preparationDeadlineCannotExpireTheNewHandoffDeadline() async throws {
+        let driver = RuntimeProbe()
+        let sleeper = NonCooperativeDeadlineSleeper()
+        defer {
+            driver.finishAll()
+            Task { await sleeper.finishAll() }
+        }
+        let runtime = LibraryRuntimeController(driver: driver, sleep: { _ in await sleeper.sleep() })
+        let game = entry()
+        runtime.launch(LibraryLaunchRequest(entry: game))
+        await settle { driver.attempts.count == 1 }
+        try #require(driver.attempts.count == 1)
+        let preparationIsArmed = await sleeper.waitForCount(1)
+        try #require(preparationIsArmed)
+        driver.attempts[0].started()
+        let launchIsArmed = await sleeper.waitForCount(2)
+        try #require(launchIsArmed)
+
+        await sleeper.fire(0)
+        await Task.yield()
+        #expect(runtime.state.launch.state(for: game) == .launching)
+        await sleeper.fire(1)
+        await settle { runtime.state.launch.state(for: game) == .idle }
     }
 
     @Test func timeoutRejectsLateStartAndLateResultFromPriorAttempt() async {

@@ -16,6 +16,7 @@
 //  If not, see https://www.gnu.org/licenses/.
 //
 
+import Dispatch
 import Foundation
 
 /// Shared launch state machine, independent of UI observation and host APIs.
@@ -28,18 +29,34 @@ public final class LibraryRuntimeController: LibraryRuntime {
     private var requests: [String: UUID] = [:]
     private var entries: [String: LibraryEntry] = [:]
     private var preparations: [String: Task<Void, Never>] = [:]
-    private var deadlines: [String: Task<Void, Never>] = [:]
+    private struct Deadline: Sendable {
+        let generation: UUID
+        let cancel: @Sendable () -> Void
+    }
+
+    private var deadlines: [String: Deadline] = [:]
     private var driverRevision: UInt64?
     private let launchTimeout: Duration
-    private let sleep: @Sendable (Duration) async throws -> Void
+    private let sleepOverride: (@Sendable (Duration) async throws -> Void)?
 
-    public init(
+    public convenience init(driver: any LibraryRuntimeDriver, launchTimeout: Duration = .seconds(120)) {
+        self.init(driver: driver, launchTimeout: launchTimeout, sleepOverride: nil)
+    }
+
+    public convenience init(
         driver: any LibraryRuntimeDriver, launchTimeout: Duration = .seconds(120),
-        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+        sleep: @escaping @Sendable (Duration) async throws -> Void
+    ) {
+        self.init(driver: driver, launchTimeout: launchTimeout, sleepOverride: sleep)
+    }
+
+    private init(
+        driver: any LibraryRuntimeDriver, launchTimeout: Duration,
+        sleepOverride: (@Sendable (Duration) async throws -> Void)?
     ) {
         self.driver = driver
         self.launchTimeout = launchTimeout
-        self.sleep = sleep
+        self.sleepOverride = sleepOverride
         apply(driver.snapshot)
         let events = driver.events()
         observationTask = Task { [weak self] in
@@ -150,18 +167,34 @@ public final class LibraryRuntimeController: LibraryRuntime {
     private func setDeadline(for entry: LibraryEntry, token: UUID) {
         let id = entry.id
         deadlines.removeValue(forKey: id)?.cancel()
-        let sleep = sleep
+        let generation = UUID()
+        let bottleURL = entry.bottleURL
         let timeout = launchTimeout
-        deadlines[id] = Task { [weak self] in
-            do { try await sleep(timeout) } catch { return }
-            guard !Task.isCancelled, let self, requests[id] == token,
+        let expire: @MainActor @Sendable () -> Void = { [weak self] in
+            guard let self, deadlines[id]?.generation == generation, requests[id] == token,
                   state.launch.programPreparing.contains(id) || state.launch.programLaunching.contains(id)
             else { return }
-            let queryError = state.queryFailures[entry.bottleURL]
+            let queryError = state.queryFailures[bottleURL]
             clear(id, cancel: true)
             publish()
             channel.send(.failure(.launchTimedOut(entryID: id, queryError: queryError)))
         }
+
+        let cancel: @Sendable () -> Void
+        if let sleepOverride {
+            let task = Task {
+                do { try await sleepOverride(timeout) } catch { return }
+                guard !Task.isCancelled else { return }
+                expire()
+            }
+            cancel = { task.cancel() }
+        } else {
+            // Avoid an indirect throwing async sleep for every production launch.
+            // This path does not allocate or resume a Swift task just for a deadline.
+            let timer = LibraryLaunchDeadlineTimer(after: timeout, fire: expire)
+            cancel = { timer.cancel() }
+        }
+        deadlines[id] = Deadline(generation: generation, cancel: cancel)
     }
 
     private func clear(_ id: String, cancel: Bool) {
@@ -214,8 +247,41 @@ public final class LibraryRuntimeController: LibraryRuntime {
         for task in preparations.values {
             task.cancel()
         }
-        for task in deadlines.values {
-            task.cancel()
+        for deadline in deadlines.values {
+            deadline.cancel()
         }
+    }
+}
+
+/// Owns one activated Dispatch source. Dispatch source cancellation is thread
+/// safe; the source itself is immutable and delivers only to the main queue.
+final class LibraryLaunchDeadlineTimer: @unchecked Sendable {
+    private let source: any DispatchSourceTimer
+
+    init(after duration: Duration, fire: @escaping @MainActor @Sendable () -> Void) {
+        let source = DispatchSource.makeTimerSource(queue: .main)
+        self.source = source
+        source.schedule(deadline: Self.deadline(after: duration, now: .now()))
+        source.setEventHandler {
+            MainActor.assumeIsolated { fire() }
+        }
+        source.activate()
+    }
+
+    /// Scheduling uses monotonic uptime rather than the wall clock. Round
+    /// positive sub-nanosecond intervals up and saturate unrepresentable delays.
+    static func deadline(after duration: Duration, now: DispatchTime) -> DispatchTime {
+        guard duration > .zero else { return now }
+        let (seconds, attoseconds) = duration.components
+        let (whole, wholeOverflow) = seconds.multipliedReportingOverflow(by: 1_000_000_000)
+        guard !wholeOverflow else { return .distantFuture }
+        let fraction = attoseconds / 1_000_000_000 + (attoseconds % 1_000_000_000 == 0 ? 0 : 1)
+        let (total, overflow) = whole.addingReportingOverflow(fraction)
+        guard !overflow, let nanos = Int(exactly: total) else { return .distantFuture }
+        return now + .nanoseconds(nanos)
+    }
+
+    func cancel() {
+        source.cancel()
     }
 }
