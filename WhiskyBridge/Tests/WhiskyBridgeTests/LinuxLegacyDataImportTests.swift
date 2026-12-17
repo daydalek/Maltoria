@@ -51,6 +51,8 @@ struct LinuxLegacyDataImportTests {
         let parent = manager.temporaryDirectory.appendingPathComponent("maltoria-import-\(UUID().uuidString)")
         defer { try? manager.removeItem(at: parent) }
         let pair = roots(in: parent)
+        try manager.createDirectory(at: pair.legacy.config, withIntermediateDirectories: true)
+        try manager.createDirectory(at: pair.current.config, withIntermediateDirectories: true)
         let legacyBottle = pair.legacy.data.appendingPathComponent("Bottles/Game")
         try write("save", to: legacyBottle.appendingPathComponent("save.dat"))
         try write("old-runtime", to: pair.legacy.data.appendingPathComponent("runtime/wine/current/wine"))
@@ -70,8 +72,11 @@ struct LinuxLegacyDataImportTests {
             "defaultBottleLocation": pair.legacy.data.appendingPathComponent("Bottles").path,
             "futurePreference": "from-whisky"
         ]).write(to: pair.legacy.config.appendingPathComponent("preferences.plist"))
-        try Data(#"{"version":1,"engines":[{"id":"ext","name":"External","path":"\#(legacyBottle.path)}"]}"#.utf8)
-            .write(to: pair.legacy.config.appendingPathComponent("Wine Engines.json"))
+        let engineRegistry = try JSONSerialization.data(withJSONObject: [
+            "version": 1,
+            "engines": [["id": "ext", "name": "External", "path": legacyBottle.path]]
+        ])
+        try engineRegistry.write(to: pair.legacy.config.appendingPathComponent("Wine Engines.json"))
         try manager.createSymbolicLink(
             at: pair.legacy.data.appendingPathComponent("link"), withDestinationURL: outside
         )

@@ -17,10 +17,30 @@
 //
 
 import Foundation
+import Synchronization
 import Testing
 @testable import WhiskyApplication
 import WhiskyBridgeProtocol
 import WhiskyCore
+
+/// The monitor owns a single poll timer. Advance only when it schedules the next
+/// poll so other suites cannot spend this test's retry or timeout budget.
+private final class AdvancingSteamPollClock: Clock {
+    private let instant = Mutex(ContinuousClock.now)
+
+    var now: ContinuousClock.Instant {
+        instant.withLock { $0 }
+    }
+
+    var minimumResolution: Duration {
+        .nanoseconds(1)
+    }
+
+    func sleep(until deadline: ContinuousClock.Instant, tolerance: Duration?) async throws {
+        try Task.checkCancellation()
+        instant.withLock { $0 = max($0, deadline) }
+    }
+}
 
 @MainActor
 private final class FakeLinuxSteamClientDriver: LinuxSteamClientDriverProtocol {
@@ -792,9 +812,12 @@ struct LinuxSteamLaunchTests {
         var unacceptedAttempts = 0
         var prepared = 0
         let appeared = try await LinuxSteamGameLaunchMonitor.wait(
-            timeout: 0.25,
-            retryDelay: 0.02,
-            pollInterval: .milliseconds(10),
+            timing: .init(
+                timeout: 0.25,
+                retryDelay: 0.02,
+                pollInterval: .milliseconds(10),
+                clock: AdvancingSteamPollClock()
+            ),
             launch: { _, submit in
                 unacceptedAttempts += 1
                 submit()
@@ -810,9 +833,12 @@ struct LinuxSteamLaunchTests {
 
         var acceptedAttempts = 0
         let timedOut = try await LinuxSteamGameLaunchMonitor.wait(
-            timeout: 0.08,
-            retryDelay: 0.01,
-            pollInterval: .milliseconds(10),
+            timing: .init(
+                timeout: 0.08,
+                retryDelay: 0.01,
+                pollInterval: .milliseconds(10),
+                clock: AdvancingSteamPollClock()
+            ),
             launch: { _, submit in
                 acceptedAttempts += 1
                 submit()
