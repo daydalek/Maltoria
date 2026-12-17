@@ -17,8 +17,31 @@
 //
 
 import Foundation
+import Synchronization
 import Testing
 @testable import WhiskyKit
+
+/// Only advance time when this test explicitly spends its launch budget.
+private final class AdvancingSteamPollClock: Clock {
+    private let instant = Mutex(ContinuousClock.now)
+
+    var now: ContinuousClock.Instant {
+        instant.withLock { $0 }
+    }
+
+    var minimumResolution: Duration {
+        .nanoseconds(1)
+    }
+
+    func sleep(until deadline: ContinuousClock.Instant, tolerance: Duration?) async throws {
+        try Task.checkCancellation()
+        instant.withLock { $0 = max($0, deadline) }
+    }
+
+    func advance(by amount: Duration) {
+        instant.withLock { $0 = $0.advanced(by: amount) }
+    }
+}
 
 @Suite("Steam ready launch sequencing")
 @MainActor
@@ -41,12 +64,13 @@ struct SteamReadyLaunchTests {
         var attempts = 0
         var handedOff = false
         var polls = 0
+        let clock = AdvancingSteamPollClock()
         let appeared = try await SteamGameLaunchMonitor.wait(
-            timeout: 0.2, retryDelay: 0.01, pollInterval: .milliseconds(5),
+            timing: .init(timeout: 0.2, retryDelay: 0.01, pollInterval: .milliseconds(5), clock: clock),
             launch: { _, submit in
                 attempts += 1
                 return Task {
-                    try await Task.sleep(for: .milliseconds(250))
+                    clock.advance(by: .milliseconds(250))
                     handedOff = true
                     submit()
                     return Wine.ProgramRunResult(exitCode: 0, logFileURL: .temporaryDirectory, runLogEntryId: UUID())

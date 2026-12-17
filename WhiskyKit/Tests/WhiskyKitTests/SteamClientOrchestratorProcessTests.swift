@@ -38,22 +38,22 @@ struct SteamClientOrchestratorProcessTests {
         timing.snapshotLifetime = 60
         let model = SteamClientOrchestrator(bottle: bottle, driver: driver, timing: timing)
         defer { model.stop() }
-        var ended = Set<Int>()
-        var samples = 0
+        var samples: [Set<Int>] = []
         model.onSteamSample = { _, _, exits in
-            samples += 1
-            ended.formUnion(exits)
+            samples.append(exits)
+            if samples.count == 1 {
+                // Make the process disappear only after observing the sample
+                // triggered by Steam's removal hint, not after an arbitrary wait.
+                driver.script = [["steam.exe"]]
+            }
         }
         model.startTracking(games: games)
-        await Fixture.eventually("Initial snapshot", timeout: .seconds(3)) { model.runningAppIds == [10] }
+        try await Fixture.requireEventually("Initial snapshot") { model.runningAppIds == [10] }
         let writer = try FileHandle(forWritingTo: log)
         defer { try? writer.close() }
         try writer.write(contentsOf: Data("[2026-12-17 13:47:23] Remove 10 from running list\n".utf8))
-        await Fixture.eventually("Removal checked", timeout: .seconds(3)) { samples == 1 }
-        #expect(ended.isEmpty)
-        #expect(model.runningAppIds == [10])
-        driver.script = [["steam.exe"]]
-        await Fixture.eventually("Late process exit confirmed", timeout: .seconds(3)) { ended == [10] }
+        try await Fixture.requireEventually("Late process exit confirmed") { samples.contains([10]) }
+        #expect(samples == [[], [10]])
         #expect(model.runningAppIds.isEmpty)
         #expect(driver.listCalls == 3)
     }
@@ -71,14 +71,14 @@ struct SteamClientOrchestratorProcessTests {
         let model = SteamClientOrchestrator(bottle: bottle, driver: driver, timing: timing)
         defer { model.stop() }
         model.startTracking(games: games)
-        await Fixture.eventually("Initial snapshot", timeout: .seconds(3)) { model.runningAppIds == [10] }
+        try await Fixture.requireEventually("Initial snapshot") { model.runningAppIds == [10] }
         let writer = try FileHandle(forWritingTo: log)
         defer { try? writer.close() }
         try writer.write(contentsOf: Data("[2026-12-17 13:47:23] SSGL: InternalUpdateClientGame\n".utf8))
         try await Task.sleep(for: .milliseconds(200))
         #expect(driver.listCalls == 1)
         driver.script = [["steam.exe"]]
-        await Fixture.eventually("Fallback caught missed exit", timeout: .seconds(3)) { model.runningAppIds.isEmpty }
+        try await Fixture.requireEventually("Fallback caught missed exit") { model.runningAppIds.isEmpty }
     }
 
     @Test func deepTrackedChildMustBelongToTheInstallBeforeStop() throws {
@@ -156,7 +156,8 @@ struct SteamClientOrchestratorProcessTests {
     func snapshotIsShared() async throws {
         let (bottle, _) = try Fixture.makeBottle()
         var timing = Fixture.patient
-        timing.snapshotLifetime = 1
+        // In this test the snapshot can only become stale by explicit invalidation.
+        timing.snapshotLifetime = .infinity
         let driver = FakeSteamClientDriver(script: [["steam.exe"]])
         let orchestrator = SteamClientOrchestrator(bottle: bottle, driver: driver, timing: timing)
 
@@ -174,7 +175,7 @@ struct SteamClientOrchestratorProcessTests {
         let orchestrator = SteamClientOrchestrator(bottle: bottle, driver: driver, timing: timing)
 
         _ = try await orchestrator.runningProcesses()
-        try await Task.sleep(for: .milliseconds(40))
+        orchestrator.processSnapshot?.taken = .distantPast
         _ = try await orchestrator.runningProcesses()
         #expect(driver.listCalls == 2)
     }
@@ -212,7 +213,8 @@ struct SteamClientOrchestratorProcessTests {
     func stopGame() async throws {
         let (bottle, games) = try Fixture.makeBottle()
         var timing = Fixture.patient
-        timing.snapshotLifetime = 1
+        // In this test the snapshot can only become stale by explicit invalidation.
+        timing.snapshotLifetime = .infinity
         let driver = FakeSteamClientDriver(script: [["steam.exe", "game1.exe"]])
         let orchestrator = SteamClientOrchestrator(bottle: bottle, driver: driver, timing: timing)
         _ = try await orchestrator.runningProcesses()

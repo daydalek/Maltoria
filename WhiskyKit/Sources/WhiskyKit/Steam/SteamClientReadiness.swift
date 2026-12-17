@@ -162,6 +162,13 @@ public enum SteamClientReadiness {
 
 /// Shared GUI/CLI confirmation and conservative one-retry policy.
 public enum SteamGameLaunchMonitor {
+    struct Timing<C: Clock> where C.Duration == Duration {
+        let timeout: TimeInterval
+        let retryDelay: TimeInterval
+        let pollInterval: Duration
+        let clock: C
+    }
+
     private enum Event: Sendable {
         case poll
         case confirmed
@@ -178,13 +185,15 @@ public enum SteamGameLaunchMonitor {
     }
 
     @MainActor
-    private final class EventSource {
+    private final class EventSource<C: Clock> where C.Duration == Duration {
         let stream: AsyncStream<Event>
         private let continuation: AsyncStream<Event>.Continuation
+        private let clock: C
         private var polling: Task<Void, Never>?
         private var observers: [Task<Void, Never>] = []
 
-        init() {
+        init(clock: C) {
+            self.clock = clock
             let (stream, continuation) = AsyncStream<Event>.makeStream()
             self.stream = stream
             self.continuation = continuation
@@ -192,9 +201,10 @@ public enum SteamGameLaunchMonitor {
 
         func poll(after delay: Duration = .zero) {
             let continuation = continuation
+            let clock = clock
             polling = Task {
                 if delay > .zero {
-                    do { try await Task.sleep(for: delay) } catch { return }
+                    do { try await clock.sleep(for: delay) } catch { return }
                 }
                 continuation.yield(.poll)
             }
@@ -261,18 +271,35 @@ public enum SteamGameLaunchMonitor {
             -> Task<Wine.ProgramRunResult, any Error>?,
         isRunning: () async throws -> Bool, accepted: () -> Bool, prepareRetry: () async throws -> Void
     ) async throws -> Bool {
+        try await wait(
+            timing: Timing(
+                timeout: timeout, retryDelay: retryDelay, pollInterval: pollInterval, clock: ContinuousClock()
+            ),
+            confirmed: confirmed, launch: launch,
+            isRunning: isRunning, accepted: accepted, prepareRetry: prepareRetry
+        )
+    }
+
+    @MainActor
+    static func wait<C: Clock>(
+        timing: Timing<C>,
+        confirmed: AsyncStream<Void>? = nil,
+        launch: (_ retry: Bool, _ submitted: @escaping @MainActor () -> Void) async throws
+            -> Task<Wine.ProgramRunResult, any Error>?,
+        isRunning: () async throws -> Bool, accepted: () -> Bool, prepareRetry: () async throws -> Void
+    ) async throws -> Bool where C.Duration == Duration {
         try Task.checkCancellation()
-        let events = EventSource()
+        let clock = timing.clock
+        let events = EventSource(clock: clock)
         defer { events.stop() }
-        var submittedAt: ContinuousClock.Instant?
+        var submittedAt: C.Instant?
         var pending = true
         var request = try await launch(false) {
-            submittedAt = .now
+            submittedAt = clock.now
             pending = false
             events.poll()
         }
         defer { if pending { request?.cancel() } }
-        let clock = ContinuousClock()
         var retried = false
         var received = false
         events.observe(request)
@@ -282,13 +309,13 @@ public enum SteamGameLaunchMonitor {
             try Task.checkCancellation()
             if case .confirmed = event { return true }
             guard try event.isPoll(), let start = submittedAt else { continue }
-            let deadline = start.advanced(by: .seconds(timeout))
+            let deadline = start.advanced(by: .seconds(timing.timeout))
             let running = try await isRunning()
             try Task.checkCancellation()
             if running { return true }
             received = received || accepted()
             if clock.now >= deadline { return false }
-            if !retried, !received, start.duration(to: clock.now) >= .seconds(retryDelay) {
+            if !retried, !received, start.duration(to: clock.now) >= .seconds(timing.retryDelay) {
                 retried = true
                 try await prepareRetry()
                 try Task.checkCancellation()
@@ -303,7 +330,7 @@ public enum SteamGameLaunchMonitor {
                     events.observe(request)
                 }
             }
-            events.poll(after: min(max(pollInterval, .milliseconds(1)), clock.now.duration(to: deadline)))
+            events.poll(after: min(max(timing.pollInterval, .milliseconds(1)), clock.now.duration(to: deadline)))
         }
         try Task.checkCancellation()
         return false

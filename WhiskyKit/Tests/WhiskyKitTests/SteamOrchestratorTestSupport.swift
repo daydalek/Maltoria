@@ -203,11 +203,23 @@ enum SteamOrchestratorFixture {
     static func eventually(
         _ message: Comment, timeout: Duration = .seconds(30), _ condition: () -> Bool
     ) async {
+        let reached = await waitForCondition(timeout: timeout, condition)
+        #expect(reached, message)
+    }
+
+    static func requireEventually(
+        _ message: Comment, timeout: Duration = .seconds(30), _ condition: () -> Bool
+    ) async throws {
+        let reached = await waitForCondition(timeout: timeout, condition)
+        try #require(reached, message)
+    }
+
+    private static func waitForCondition(timeout: Duration, _ condition: () -> Bool) async -> Bool {
         let deadline = ContinuousClock.now + timeout
         while !condition(), ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(5))
         }
-        #expect(condition(), message)
+        return condition()
     }
 
     static func awaitIdle(_ orchestrator: SteamClientOrchestrator) async {
