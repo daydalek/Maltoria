@@ -17,6 +17,7 @@
 //
 
 import Foundation
+import os.log
 
 /// Everything ``SteamClientOrchestrator`` needs from the outside world: process
 /// lists, starting the client, launching and killing games, and two lifecycle
@@ -31,7 +32,7 @@ public protocol SteamClientDriver: AnyObject {
     func hostWineImageNames() async -> Set<String>
 
     /// The bottle's process list, as `tasklist.exe` reports it.
-    func processList() async -> [WineProcess]
+    func processList() async throws -> [WineProcess]
 
     /// Starts the Steam client silently. Must return promptly: the client runs
     /// for the whole session and the orchestrator watches for it separately.
@@ -45,7 +46,8 @@ public protocol SteamClientDriver: AnyObject {
 
     /// Hands `-applaunch` for the game to the running client.
     @discardableResult
-    func launchGame(_ game: SteamGame) throws -> Task<Wine.ProgramRunResult, any Error>?
+    func launchGame(_ game: SteamGame, onRequest: @escaping @MainActor () -> Void)
+        throws -> Task<Wine.ProgramRunResult, any Error>?
 
     /// Asks one of the bottle's processes to close.
     func killProcess(winePID: Int32) async
@@ -60,15 +62,24 @@ public protocol SteamClientDriver: AnyObject {
     /// Implementations must distinguish a client process from usable client IPC.
     func waitUntilReady(onState: @escaping @MainActor (SteamClientReadiness.State) -> Void) async throws
     func launchWasAccepted(_ game: SteamGame) -> Bool
-    func waitForClientProcess(timeout: TimeInterval, pollInterval: Duration) async -> Bool
+    func waitForClientProcess(timeout: TimeInterval, pollInterval: Duration) async throws -> Bool
 }
 
 public extension SteamClientDriver {
     func cancelClientStartup() {}
 
-    @discardableResult
-    func launchGame(_ game: SteamGame) throws -> Task<Wine.ProgramRunResult, any Error>? {
-        nil
+    /// A failed query is not an empty bottle. Give a transient helper failure
+    /// one more chance, then surface it rather than starting a second client.
+    func confirmedProcesses() async throws -> [WineProcess] {
+        do {
+            return try await processList()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            Logger.wineKit.notice("Steam process query failed; retrying once: \(error.localizedDescription)")
+            try await Task.sleep(for: .milliseconds(250))
+            return try await processList()
+        }
     }
 
     /// Non-Wine drivers (including test doubles) may have an intrinsically ready
@@ -81,12 +92,12 @@ public extension SteamClientDriver {
         true
     }
 
-    func waitForClientProcess(timeout: TimeInterval, pollInterval: Duration) async -> Bool {
+    func waitForClientProcess(timeout: TimeInterval, pollInterval: Duration) async throws -> Bool {
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .seconds(timeout))
         repeat {
             guard !Task.isCancelled else { return false }
-            if await processList().contains(where: { $0.imageName.lowercased() == "steam.exe" }) {
+            if try await confirmedProcesses().contains(where: { $0.imageName.lowercased() == "steam.exe" }) {
                 return !Task.isCancelled
             }
             if clock.now >= deadline {
@@ -103,18 +114,18 @@ public extension SteamClientDriver {
 /// hooks (download monitoring) without the kit knowing about it.
 @MainActor
 open class WineSteamClientDriver: SteamClientDriver {
-    typealias ClientStarter = @MainActor (URL, Bottle, @escaping @MainActor () -> Void) -> Task<Void, Never>
+    typealias ClientStarter = @MainActor (
+        URL, Bottle, @escaping @MainActor () -> Void, @escaping @MainActor (Error) -> Void
+    ) -> Task<Void, Never>
 
     public let bottle: Bottle
     private let clientStarter: ClientStarter
-    private let clientStartup = SteamClientStartup()
-    private var previousSession: String?
-    private var startedClient = false
+    private var clientStartup: SteamClientStartup?
     private var receipts: [Int: SteamLaunchReceipt] = [:]
 
     public init(bottle: Bottle) {
         self.bottle = bottle
-        clientStarter = { SteamLauncher.startClient(steamExe: $0, bottle: $1, onHandoff: $2) }
+        clientStarter = { SteamLauncher.startClient(steamExe: $0, bottle: $1, onHandoff: $2, onFailure: $3) }
     }
 
     init(bottle: Bottle, clientStarter: @escaping ClientStarter) {
@@ -160,20 +171,23 @@ open class WineSteamClientDriver: SteamClientDriver {
         )
     }
 
-    open func processList() async -> [WineProcess] {
-        guard await (try? Wine.probeWineserver(for: bottle)) == true else { return [] }
-        return await (try? Wine.listProcesses(for: bottle)) ?? []
+    open func processList() async throws -> [WineProcess] {
+        guard try await Wine.probeWineserver(for: bottle) else { return [] }
+        return try await Wine.listProcesses(for: bottle)
     }
 
     /// `steam.exe -silent` runs for the whole session, so the run is never awaited.
     open func startClient(steamExe: URL) {
-        previousSession = SteamClientReadiness.snapshot(steamRoot: steamExe.deletingLastPathComponent()).session
-        startedClient = true
-        clientStartup.start { onHandoff in clientStarter(steamExe, bottle, onHandoff) }
+        cancelClientStartup()
+        let root = steamExe.deletingLastPathComponent()
+        let startup = SteamClientStartup(previousSession: SteamClientReadiness.snapshot(steamRoot: root).session)
+        clientStartup = startup
+        startup.start { onHandoff, onFailure in clientStarter(steamExe, bottle, onHandoff, onFailure) }
     }
 
     open func cancelClientStartup() {
-        clientStartup.cancel()
+        clientStartup?.cancel()
+        clientStartup = nil
     }
 
     open func waitUntilReady(
@@ -182,10 +196,14 @@ open class WineSteamClientDriver: SteamClientDriver {
         guard let root = SteamLibrary.detectInstall(bottleURL: bottle.url) else {
             throw SteamOrchestratorError.steamNotInstalled
         }
-        defer { startedClient = false }
+        let startup = clientStartup
+        defer {
+            if let startup, clientStartup === startup { cancelClientStartup() }
+        }
         try await SteamClientReadiness.wait(
-            steamRoot: root, previousSession: previousSession, requiresNewSession: startedClient,
-            onState: onState, showClient: { SteamLauncher.showClient(steamRoot: root, bottle: self.bottle) }
+            steamRoot: root, previousSession: startup?.previousSession, requiresNewSession: startup != nil,
+            onState: onState, showClient: { SteamLauncher.showClient(steamRoot: root, bottle: self.bottle) },
+            checkStartup: { try startup?.checkFailure() }
         )
     }
 
@@ -196,17 +214,19 @@ open class WineSteamClientDriver: SteamClientDriver {
 
     /// Confirms the Windows Steam process and the bottle's new log session.
     /// Process queries are bounded and gated by server activity.
-    open func waitForClientProcess(timeout: TimeInterval, pollInterval: Duration) async -> Bool {
+    open func waitForClientProcess(timeout: TimeInterval, pollInterval: Duration) async throws -> Bool {
         guard let root = SteamLibrary.detectInstall(bottleURL: bottle.url) else { return false }
+        let startup = clientStartup
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .seconds(timeout))
         repeat {
             guard !Task.isCancelled else { return false }
+            try startup?.checkFailure()
             let session = SteamClientReadiness.snapshot(steamRoot: root).session
             // The new bootstrap marker means preparation has handed Steam to Wine.
             // Keep Windows snapshots out of the cold registry-import phase.
-            if session != nil, !startedClient || session != previousSession {
-                let names = await Set(processList().map { $0.imageName.lowercased() })
+            if session != nil, session != startup?.previousSession {
+                let names = try await Set(confirmedProcesses().map { $0.imageName.lowercased() })
                 if names.contains("steam.exe") {
                     return true
                 }
@@ -230,13 +250,12 @@ open class WineSteamClientDriver: SteamClientDriver {
     /// confirmed separately through process polling. The install URL is known,
     /// which saves a library rescan.
     @discardableResult
-    open func launchGame(_ game: SteamGame) throws -> Task<Wine.ProgramRunResult, any Error>? {
-        if let root = SteamLibrary.detectInstall(bottleURL: bottle.url) {
-            receipts[game.appId] = SteamLaunchReceipt(steamRoot: root)
-        }
+    open func launchGame(_ game: SteamGame, onRequest: @escaping @MainActor () -> Void)
+        throws -> Task<Wine.ProgramRunResult, any Error>? {
         // The orchestrator has started the client or found it running already.
-        return try SteamLauncher.launch(
-            appId: game.appId, bottle: bottle, installURL: game.installURL, clientIsRunning: true
+        try SteamLauncher.launch(
+            appId: game.appId, bottle: bottle, installURL: game.installURL, clientIsRunning: true,
+            onRequest: onRequest, onReceipt: { [weak self] in self?.receipts[game.appId] = $0 }
         )
     }
 
@@ -255,23 +274,38 @@ open class WineSteamClientDriver: SteamClientDriver {
 /// so cancelling a waiting request preserves a client that has started.
 @MainActor
 final class SteamClientStartup {
+    let previousSession: String?
     private var task: Task<Void, Never>?
     private var id: UUID?
+    private var failure: Error?
 
-    func start(_ makeTask: (@escaping @MainActor () -> Void) -> Task<Void, Never>) {
+    init(previousSession: String? = nil) {
+        self.previousSession = previousSession
+    }
+
+    func start(
+        _ makeTask: (@escaping @MainActor () -> Void, @escaping @MainActor (Error) -> Void) -> Task<Void, Never>
+    ) {
         cancel()
         let id = UUID()
         self.id = id
-        task = makeTask { [weak self] in
+        task = makeTask({ [weak self] in
             guard self?.id == id else { return }
             self?.task = nil
-            self?.id = nil
-        }
+        }, { [weak self] error in
+            guard self?.id == id else { return }
+            self?.failure = error
+        })
+    }
+
+    func checkFailure() throws {
+        if let failure { throw failure }
     }
 
     func cancel() {
         task?.cancel()
         task = nil
         id = nil
+        failure = nil
     }
 }

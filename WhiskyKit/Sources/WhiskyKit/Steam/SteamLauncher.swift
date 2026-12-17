@@ -77,6 +77,7 @@ public enum SteamLauncher {
         clientIsRunning: Bool = false,
         onClientState: (@MainActor (SteamClientReadiness.State) -> Void)? = nil,
         onRequest: (@MainActor () -> Void)? = nil,
+        onReceipt: (@MainActor (SteamLaunchReceipt) -> Void)? = nil,
         onOutput: (@MainActor (ProcessOutput) -> Void)? = nil
     ) throws -> Task<Wine.ProgramRunResult, any Error> {
         guard let steamRoot = SteamLibrary.detectInstall(bottleURL: bottle.url) else {
@@ -109,16 +110,22 @@ public enum SteamLauncher {
             )
             try Task.checkCancellation()
             if !clientIsRunning {
-                let alreadyRunning = await isClientRunning(bottle: bottle)
+                let alreadyRunning = try await isClientRunning(bottle: bottle)
                 let previousSession = SteamClientReadiness.snapshot(steamRoot: steamRoot).session
-                let started = await startClientIfNeeded(
+                let started = try await startClientIfNeeded(
                     isRunning: { alreadyRunning },
                     start: {
-                        clientStartup.start { onHandoff in
-                            startClient(steamExe: steamExe, bottle: bottle, onHandoff: onHandoff)
+                        clientStartup.start { onHandoff, onFailure in
+                            startClient(steamExe: steamExe, bottle: bottle, onHandoff: onHandoff, onFailure: onFailure)
                         }
                     },
-                    hasStarted: { await isClientRunning(bottle: bottle) },
+                    hasStarted: {
+                        try clientStartup.checkFailure()
+                        guard let session = SteamClientReadiness.snapshot(steamRoot: steamRoot).session,
+                              session != previousSession
+                        else { return false }
+                        return try await isClientRunning(bottle: bottle)
+                    },
                     startup: clientStartup
                 )
                 try Task.checkCancellation()
@@ -127,24 +134,29 @@ public enum SteamLauncher {
                     steamRoot: steamRoot, previousSession: previousSession,
                     requiresNewSession: !alreadyRunning,
                     onState: { onClientState?($0) },
-                    showClient: { showClient(steamRoot: steamRoot, bottle: bottle) }
+                    showClient: { showClient(steamRoot: steamRoot, bottle: bottle) },
+                    checkStartup: { try clientStartup.checkFailure() }
                 )
             }
             try Task.checkCancellation()
-            onRequest?()
-            return try await Wine.runProgram(
-                at: steamExe, args: ["-applaunch", String(appId)], bottle: bottle,
-                programOverrides: plan.overrides,
-                gameProfileEnvironment: plan.gameProfileEnvironment,
-                // The plan is the game's; steam.exe is only the vehicle. It goes
-                // into the game executables' own entries, so it reaches the game
-                // whichever process starts it, and the client keeps DXVK even
-                // when this invocation is what brings it up.
-                overridesApplyToDescendants: true,
-                descendantExecutables: gameExecutables,
-                descendantLaunchers: plan.startsLaunchers,
-                onOutput: onOutput
-            )
+            return try await Wine.runProgram(at: steamExe, bottle: bottle, programSettings: nil, onOutput: { output in
+                if case .started = output {
+                    Logger.wineKit.info("Steam -applaunch submitted for AppID \(appId)")
+                    onRequest?()
+                }
+                onOutput?(output)
+            }, prepare: {
+                // Apply the game's overrides only to descendants, never to Steam.
+                let launch = try await Wine.prepareProgramLaunch(
+                    at: steamExe, args: ["-applaunch", String(appId)], bottle: bottle,
+                    programOverrides: plan.overrides, gameProfileEnvironment: plan.gameProfileEnvironment,
+                    overridesApplyToDescendants: true, descendantExecutables: gameExecutables,
+                    descendantLaunchers: plan.startsLaunchers
+                )
+                try Task.checkCancellation()
+                onReceipt?(SteamLaunchReceipt(steamRoot: steamRoot))
+                return launch
+            })
         }
     }
 
@@ -171,7 +183,7 @@ public enum SteamLauncher {
         gpuImporter: @escaping Wine.RegistryImporter = { try await Wine.importRegistry(document: $0, bottle: $1) },
         run: @escaping @MainActor (URL, Bottle, ProgramOverrides?, @escaping @MainActor () -> Void) async throws
             -> Void = { url, bottle, overrides, onHandoff in
-                _ = try await Wine.runProgram(at: url, bottle: bottle, programSettings: nil, onOutput: nil) {
+                let result = try await Wine.runProgram(at: url, bottle: bottle, programSettings: nil, onOutput: nil) {
                     let launch = try await Wine.prepareProgramLaunch(
                         at: url, args: ["-silent"], bottle: bottle, programOverrides: overrides
                     )
@@ -179,8 +191,12 @@ public enum SteamLauncher {
                     onHandoff()
                     return launch
                 }
+                if result.exitCode != 0 {
+                    throw SteamOrchestratorError.launchRequestFailed(code: result.exitCode)
+                }
             },
-        onHandoff: @escaping @MainActor () -> Void = {}
+        onHandoff: @escaping @MainActor () -> Void = {},
+        onFailure: @escaping @MainActor (Error) -> Void = { _ in }
     ) -> Task<Void, Never> {
         let overrides = Program.persistedOverrides(for: steamExe, bottleURL: bottle.url)
         return Task {
@@ -206,6 +222,7 @@ public enum SteamLauncher {
                 return
             } catch {
                 Logger.wineKit.error("Steam client startup failed: \(error.localizedDescription)")
+                onFailure(error)
             }
         }
     }
@@ -226,8 +243,7 @@ public enum SteamLauncher {
 
     /// Starts the client when it isn't running, then waits until it is.
     ///
-    /// Gives up waiting after `timeout` and lets `-applaunch` go ahead anyway,
-    /// which is what happened before the client was started separately.
+    /// A timeout aborts the request rather than sending it to an unready client.
     ///
     /// - Parameters:
     ///   - isRunning: Whether `steam.exe` is running in the bottle. Asked once.
@@ -245,11 +261,11 @@ public enum SteamLauncher {
     static func startClientIfNeeded(
         isRunning: @MainActor () async -> Bool,
         start: @MainActor () -> Void,
-        hasStarted: @MainActor () async -> Bool,
+        hasStarted: @MainActor () async throws -> Bool,
         timeout: Duration = .seconds(150),
         pollInterval: Duration = .seconds(2),
         startup: SteamClientStartup? = nil
-    ) async -> Bool {
+    ) async rethrows -> Bool {
         var started = false
         defer {
             if !started {
@@ -266,7 +282,7 @@ public enum SteamLauncher {
         while ContinuousClock.now < deadline {
             try? await Task.sleep(for: pollInterval)
             guard !Task.isCancelled else { return false }
-            if await hasStarted() {
+            if try await hasStarted() {
                 started = true
                 return true
             }
@@ -278,8 +294,8 @@ public enum SteamLauncher {
     ///
     /// Checks the bottle's Windows process table while the production driver gates idle servers.
     @MainActor
-    static func isClientRunning(bottle: Bottle, hostSteamPIDs _: Set<Int32> = []) async -> Bool {
-        await WineSteamClientDriver(bottle: bottle).processList()
+    static func isClientRunning(bottle: Bottle, hostSteamPIDs _: Set<Int32> = []) async throws -> Bool {
+        try await WineSteamClientDriver(bottle: bottle).confirmedProcesses()
             .contains { $0.imageName.lowercased() == "steam.exe" }
     }
 

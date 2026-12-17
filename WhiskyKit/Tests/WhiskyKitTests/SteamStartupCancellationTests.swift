@@ -23,6 +23,23 @@ import Testing
 @Suite("Steam startup preparation cancellation")
 @MainActor
 struct SteamStartupCancellationTests {
+    @Test func failedPreparationStopsClientWaitImmediately() async throws {
+        let (bottle, _) = try SteamOrchestratorFixture.makeBottle()
+        defer { try? FileManager.default.removeItem(at: bottle.url) }
+        let root = try #require(SteamLibrary.detectInstall(bottleURL: bottle.url))
+        let driver = WineSteamClientDriver(bottle: bottle, clientStarter: { url, bottle, handoff, failure in
+            SteamLauncher.startClient(
+                steamExe: url, bottle: bottle,
+                preparePrefix: { _ in throw SteamOrchestratorError.launchRequestFailed(code: 42) },
+                onHandoff: handoff, onFailure: failure
+            )
+        })
+        driver.startClient(steamExe: root.appendingPathComponent("steam.exe"))
+        await #expect(throws: SteamOrchestratorError.launchRequestFailed(code: 42)) {
+            _ = try await driver.waitForClientProcess(timeout: 1, pollInterval: .milliseconds(5))
+        }
+    }
+
     enum Stage: Sendable { case prefix, gpu }
 
     @MainActor
@@ -59,7 +76,7 @@ struct SteamStartupCancellationTests {
         let gate = Gate()
         var runs = 0
         var preparation: Task<Void, Never>?
-        let driver = WineSteamClientDriver(bottle: bottle, clientStarter: { url, bottle, onHandoff in
+        let driver = WineSteamClientDriver(bottle: bottle, clientStarter: { url, bottle, onHandoff, _ in
             let task = SteamLauncher.startClient(
                 steamExe: url, bottle: bottle,
                 preparePrefix: { _ in if stage == .prefix { await gate.wait() } },
@@ -85,7 +102,7 @@ struct SteamStartupCancellationTests {
         let running = Gate()
         var cancelled = false
         var preparation: Task<Void, Never>?
-        let driver = WineSteamClientDriver(bottle: bottle, clientStarter: { url, bottle, onHandoff in
+        let driver = WineSteamClientDriver(bottle: bottle, clientStarter: { url, bottle, onHandoff, _ in
             let task = SteamLauncher.startClient(
                 steamExe: url, bottle: bottle, preparePrefix: { _ in }, gpuImporter: { _, _ in },
                 run: { _, _, _, onHandoff in
@@ -118,7 +135,7 @@ struct SteamStartupCancellationTests {
             await SteamLauncher.startClientIfNeeded(
                 isRunning: { false },
                 start: {
-                    startup.start { onHandoff in
+                    startup.start { onHandoff, _ in
                         let task = SteamLauncher.startClient(
                             steamExe: bottle.url.appending(path: "steam.exe"), bottle: bottle,
                             preparePrefix: { _ in if stage == .prefix { await gate.wait() } },

@@ -79,7 +79,7 @@ final class WineProcessManagementTests: XCTestCase {
         let (bottle, logsFolder) = try makeBottleWithoutRuntime()
 
         await Wine.$logsFolderOverride.withValue(logsFolder) {
-            _ = await WineSteamClientDriver(bottle: bottle).processList()
+            _ = try? await WineSteamClientDriver(bottle: bottle).processList()
         }
 
         XCTAssertEqual(logFiles(in: logsFolder), [])

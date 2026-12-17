@@ -87,7 +87,7 @@ public final class WineLibraryRuntimeDriver: LibraryRuntimeDriver {
         if games.isEmpty {
             removeClient(at: containerURL)
         } else {
-            client(for: bottle).startTracking(games: games)
+            _ = client(for: bottle, games: games, refresh: true)
         }
     }
 
@@ -108,14 +108,12 @@ public final class WineLibraryRuntimeDriver: LibraryRuntimeDriver {
     }
 
     public func launchSteam(_ entry: LibraryEntry) {
-        guard case let .steam(appID) = entry.launch, let bottle = bottleResolver(entry.bottleURL),
-              let game = SteamLibrary.enumerate(bottleURL: bottle.url).first(where: { $0.appId == appID })
-        else {
+        guard let (client, game) = steamTarget(for: entry) else {
             channel.send(.failure(String(localized: "library.launch.steamGameMissing")))
             return
         }
         tracker.select(entry)
-        client(for: bottle).launch(game)
+        client.launch(game)
     }
 
     public func cancelSteamLaunch(_ entry: LibraryEntry) {
@@ -124,10 +122,8 @@ public final class WineLibraryRuntimeDriver: LibraryRuntimeDriver {
     }
 
     public func stop(_ entry: LibraryEntry) async {
-        guard case let .steam(appID) = entry.launch, let bottle = bottleResolver(entry.bottleURL),
-              let game = SteamLibrary.enumerate(bottleURL: bottle.url).first(where: { $0.appId == appID })
-        else { return }
-        await client(for: bottle).stop(game)
+        guard let (client, game) = steamTarget(for: entry) else { return }
+        await client.stop(game)
     }
 
     public func stopTracking() {
@@ -164,13 +160,24 @@ public final class WineLibraryRuntimeDriver: LibraryRuntimeDriver {
         return nil
     }
 
-    private func client(for bottle: Bottle) -> SteamClientOrchestrator {
+    private func steamTarget(for entry: LibraryEntry) -> (SteamClientOrchestrator, SteamGame)? {
+        guard case let .steam(appID) = entry.launch, let bottle = bottleResolver(entry.bottleURL) else { return nil }
+        let games = SteamLibrary.enumerate(bottleURL: bottle.url)
+        guard let game = games.first(where: { $0.appId == appID }) else { return nil }
+        return (client(for: bottle, games: games), game)
+    }
+
+    private func client(for bottle: Bottle, games: [SteamGame], refresh: Bool = false) -> SteamClientOrchestrator {
         let url = bottle.url
         if let existing = clients[url], existing.bottle === bottle {
+            if refresh { existing.startTracking(games: games) }
             return existing
         }
         removeClient(at: url)
         let made = SteamClientOrchestrator(bottle: bottle, driver: driverFactory(bottle), timing: steamTiming)
+        made.onSteamSample = { [weak tracker] processes, ownership, ended in
+            tracker?.acceptSteamSample(in: url, processes: processes, ownership: ownership, ended: ended)
+        }
         clients[url] = made
         var cancellables = Set<AnyCancellable>()
         made.$phases.sink { [weak self] phases in
@@ -178,13 +185,17 @@ public final class WineLibraryRuntimeDriver: LibraryRuntimeDriver {
             self?.publish()
         }.store(in: &cancellables)
         made.$runningAppIds.sink { [weak self] running in
-            self?.snapshot.steamRunning[url] = running
-            self?.publish()
+            guard let self else { return }
+            snapshot.steamRunning[url] = running
+            publish()
         }.store(in: &cancellables)
         made.$launchError.compactMap { $0 }.sink { [weak self] message in
             self?.channel.send(.failure(message))
         }.store(in: &cancellables)
         subscriptions[url] = cancellables
+        // The bridge may replace Bottle before launch to reload settings. A
+        // replacement client needs the same exit polling as the configured one.
+        made.startTracking(games: games)
         return made
     }
 

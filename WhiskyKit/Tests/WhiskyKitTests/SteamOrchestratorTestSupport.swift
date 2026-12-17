@@ -30,6 +30,7 @@ final class FakeSteamClientDriver: SteamClientDriver {
     var hostOverride: Set<String>?
     /// Simulated `tasklist.exe` latency, for the coalescing test.
     var listDelay: Duration = .zero
+    var queryFailures = 0
     var onStartClient: (() -> Void)?
     var onLaunchGame: ((SteamGame) -> Void)?
     var launchFailure: Error?
@@ -60,8 +61,12 @@ final class FakeSteamClientDriver: SteamClientDriver {
         return hostOverride ?? Set(current)
     }
 
-    func processList() async -> [WineProcess] {
+    func processList() async throws -> [WineProcess] {
         listCalls += 1
+        if queryFailures > 0 {
+            queryFailures -= 1
+            throw CocoaError(.fileReadUnknown)
+        }
         if listDelay > .zero {
             try? await Task.sleep(for: listDelay)
         }
@@ -85,11 +90,13 @@ final class FakeSteamClientDriver: SteamClientDriver {
     }
 
     @discardableResult
-    func launchGame(_ game: SteamGame) throws -> Task<Wine.ProgramRunResult, any Error>? {
+    func launchGame(_ game: SteamGame, onRequest: @escaping @MainActor () -> Void)
+        throws -> Task<Wine.ProgramRunResult, any Error>? {
         if let launchFailure {
             throw launchFailure
         }
         launched.append(game.appId)
+        onRequest()
         onLaunchGame?(game)
         return nil
     }

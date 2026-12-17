@@ -36,6 +36,52 @@ private actor ProcessScript {
 
 @Suite("SteamProcessWatch Tests")
 struct SteamProcessWatchTests {
+    @Test @MainActor func incrementalEventsSurviveCreationPartialLinesAndRotation() async throws {
+        let logs = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: logs) }
+        let file = logs.appending(path: "gameprocess_log.txt")
+        var ids: [Int] = []
+        let watcher = SteamGameLogWatcher(logs: logs) { ids.append($0.appID) }
+        defer { watcher.stop() }
+        let stamp = "[2026-12-17 13:47:09] "
+        try Data("\(stamp)SSGL: unrelated\n\(stamp)AppID 10 adding PID 12".utf8).write(to: file)
+        await SteamOrchestratorFixture.eventually("Attached to new log", timeout: .seconds(3)) { watcher.watchingFile }
+        #expect(ids.isEmpty)
+        let writer = try FileHandle(forWritingTo: file)
+        try writer.seekToEnd()
+        try writer.write(contentsOf: Data(" as a tracked process \"game.exe\"\r\n".utf8))
+        try writer.close()
+        await SteamOrchestratorFixture.eventually("Completed line", timeout: .seconds(3)) { ids == [10] }
+        try FileManager.default.moveItem(at: file, to: logs.appending(path: "gameprocess_log.previous.txt"))
+        try Data("\(stamp)Remove 20 from running list\n".utf8).write(to: file)
+        await SteamOrchestratorFixture.eventually("Reattached after rotation", timeout: .seconds(3)) { ids == [10, 20] }
+        watcher.stop()
+        try Data("\(stamp)Remove 30 from running list\n".utf8).write(to: file)
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(ids == [10, 20])
+    }
+
+    @Test func corroboratesOnlyLiveCurrentSessionProcesses() {
+        let game = WineProcess(imageName: "Game.exe", winePID: 101, memoryUsage: "0", kind: .app)
+        let other = WineProcess(imageName: "game.exe", winePID: 102, memoryUsage: "0", kind: .app)
+        let session = "2026-12-17 11:48:29"
+        let log = #"""
+        [2026-12-16 11:00:00] AppID 20 adding PID 102 as a tracked process "C:\other\game.exe"
+        [2026-12-17 13:05:05] AppID 10 adding PID 101 as a tracked process ""C:\deep folder\bin\game.exe""
+        [2026-12-17 13:05:06] AppID 10 adding PID 102 as a tracked process "C:\different.exe"
+        """#
+        let ownership = SteamProcessOwnership.parse(log, session: session, processes: [game, other])
+        #expect(ownership.owners == [101: 10])
+        #expect(ownership.matches(game, appID: 10, names: ["launcher.exe"]))
+        #expect(!ownership.matches(game, appID: 20, names: ["game.exe"]))
+        #expect(!ownership.matches(other, appID: 10, names: ["game.exe"]))
+        for marker in ["AppID 10 no longer tracking PID 101, exit code 0", "Remove 10 from running list"] {
+            let ended = log + "\n[2026-12-17 13:06:14] " + marker
+            #expect(SteamProcessOwnership.parse(ended, session: session, processes: [game, other]).owners.isEmpty)
+        }
+    }
+
     private func makeWatch(
         responses: [Set<String>],
         pollInterval: Duration = .milliseconds(5)

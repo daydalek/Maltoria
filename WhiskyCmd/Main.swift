@@ -651,7 +651,7 @@ extension Whisky {
         var json: Bool = false
 
         @MainActor
-        // swiftlint:disable:next function_body_length cyclomatic_complexity
+        // swiftlint:disable:next function_body_length
         mutating func run() async throws {
             var bottlesList = BottleData()
             let bottles = bottlesList.loadBottles()
@@ -679,32 +679,8 @@ extension Whisky {
             guard let steamRoot = SteamLibrary.detectInstall(bottleURL: target.url) else {
                 throw SteamLaunchError.steamNotInstalled
             }
-            var receipt = SteamLaunchReceipt(steamRoot: steamRoot)
+            var receipt: SteamLaunchReceipt?
             var lastClientState: SteamClientReadiness.State?
-            var requestSubmitted = false
-            let launch = try SteamLauncher.launch(
-                appId: appId,
-                bottle: target,
-                onClientState: { state in
-                    if state == .waitingForLogin, state != lastClientState {
-                        FileHandle.standardError.write(Data("Waiting for Steam login/connection…\n".utf8))
-                    }
-                    lastClientState = state
-                },
-                onRequest: { requestSubmitted = true },
-                onOutput: { output in
-                    if case .started = output {
-                        FileHandle.standardError
-                            .write(Data("Launch request sent for \(appId); waiting for game process…\n".utf8))
-                    }
-                }
-            )
-            // A submitted request may legitimately outlive confirmation; preparation ends with this invocation.
-            defer {
-                if !requestSubmitted {
-                    launch.cancel()
-                }
-            }
             let selected = try? SteamGameProgram.selectedURL(
                 appID: appId, installURL: game.installURL, bottleURL: target.url
             )
@@ -713,25 +689,33 @@ extension Whisky {
             let appeared: Bool
             do {
                 appeared = try await SteamGameLaunchMonitor.wait(
-                    names: names,
-                    runningImages: {
-                        guard await !driver.hostWineImageNames().isEmpty else { return [] }
-                        return await Set(driver.processList().map { $0.imageName.lowercased() })
+                    launch: { retry, submitted in
+                        try SteamLauncher.launch(
+                            appId: appId, bottle: target, installURL: game.installURL, clientIsRunning: retry,
+                            onClientState: { state in
+                                if state == .waitingForLogin, state != lastClientState {
+                                    FileHandle.standardError.write(Data("Waiting for Steam login/connection…\n".utf8))
+                                }
+                                lastClientState = state
+                            },
+                            onRequest: {
+                                submitted()
+                                FileHandle.standardError
+                                    .write(Data("Launch request sent for \(appId); waiting for game process…\n".utf8))
+                            },
+                            onReceipt: { receipt = $0 }
+                        )
                     },
-                    accepted: { receipt.status(appID: appId) != .waiting },
+                    isRunning: {
+                        let processes = try await driver.confirmedProcesses()
+                        let ownership = await SteamProcessOwnership.read(bottleURL: target.url, processes: processes)
+                        return processes.contains { ownership.matches($0, appID: appId, names: names) }
+                    },
+                    accepted: { receipt?.status(appID: appId) != .waiting },
                     prepareRetry: {
                         try await SteamClientReadiness.wait(
                             steamRoot: steamRoot,
                             showClient: { SteamLauncher.showClient(steamRoot: steamRoot, bottle: target) }
-                        )
-                    },
-                    retry: {},
-                    launchTask: launch,
-                    retryLaunch: {
-                        guard requestSubmitted else { return nil }
-                        receipt = SteamLaunchReceipt(steamRoot: steamRoot)
-                        return try SteamLauncher.launch(
-                            appId: appId, bottle: target, installURL: game.installURL, clientIsRunning: true
                         )
                     }
                 )

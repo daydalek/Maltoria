@@ -19,6 +19,7 @@
 
 import Combine
 import Foundation
+import os.log
 import WhiskyCore
 
 public enum SteamOrchestratorError: LocalizedError, Equatable {
@@ -55,9 +56,8 @@ public enum SteamOrchestratorError: LocalizedError, Equatable {
 ///   attempt instead of each racing to start their own client.
 /// - **Per-game phases.** The launch grace period runs for up to two minutes,
 ///   and starting a second game while the first precompiles shaders is normal.
-/// - **One short-lived process snapshot.** The launch watch polls every 2s and
-///   the status poller every 10s; sharing a snapshot stops them each running
-///   their own `tasklist.exe`, and concurrent reads coalesce into one.
+/// - **One short-lived process snapshot.** Log changes wake the status watch;
+///   periodic reconciliation covers missed events and concurrent reads coalesce.
 @MainActor
 public final class SteamClientOrchestrator: ObservableObject {
     public typealias Phase = SteamLaunchPhase
@@ -73,7 +73,7 @@ public final class SteamClientOrchestrator: ObservableObject {
         /// How often a wait re-reads the process list.
         public var pollInterval: Duration = .seconds(2)
         /// How often running-state tracking re-reads the process list.
-        public var trackingInterval: Duration = .seconds(10)
+        public var trackingInterval: Duration = .seconds(20)
         /// How long one process snapshot answers for.
         public var snapshotLifetime: TimeInterval = 1
         public var retryDelay: TimeInterval = 10
@@ -82,7 +82,7 @@ public final class SteamClientOrchestrator: ObservableObject {
             clientReadyTimeout: TimeInterval = 150,
             launchGrace: TimeInterval = 120,
             pollInterval: Duration = .seconds(2),
-            trackingInterval: Duration = .seconds(10),
+            trackingInterval: Duration = .seconds(20),
             snapshotLifetime: TimeInterval = 1,
             retryDelay: TimeInterval = 10
         ) {
@@ -106,6 +106,12 @@ public final class SteamClientOrchestrator: ObservableObject {
     let timing: Timing
 
     private var trackingTask: Task<Void, Never>?
+    private var trackingSleep: Task<Void, Never>?
+    private var logWatcher: SteamGameLogWatcher?
+    private var changedApps = Set<Int>()
+    private var removalHints = Set<Int>()
+    private var confirmations: [Int: AsyncStream<Void>.Continuation] = [:]
+    var onSteamSample: (([WineProcess], SteamProcessOwnership, Set<Int>) -> Void)?
     private var executableNamesByAppId: [Int: Set<String>] = [:]
     private var installedExecutableNamesByAppId: [Int: Set<String>] = [:]
     private var trackedGames: [SteamGame] = []
@@ -115,11 +121,7 @@ public final class SteamClientOrchestrator: ObservableObject {
     private var launchTasks: [Int: Task<Void, Never>] = [:]
     private var launchIDs: [Int: UUID] = [:]
     var processSnapshot: (processes: [WineProcess], taken: Date)?
-    var snapshotRead: Task<[WineProcess], Never>?
-
-    private lazy var watch = SteamProcessWatch(pollInterval: timing.pollInterval) { [weak self] in
-        await self?.runningImageNames() ?? []
-    }
+    var snapshotRead: Task<[WineProcess], Error>?
 
     /// - Parameters:
     ///   - bottle: The bottle whose Steam client this drives.
@@ -147,6 +149,7 @@ public final class SteamClientOrchestrator: ObservableObject {
     public func cancelLaunch(appID: Int) {
         let hadLaunch = launchTasks[appID] != nil || phases[appID] != nil
         launchTasks[appID]?.cancel()
+        confirmations.removeValue(forKey: appID)?.finish()
         launchTasks[appID] = nil
         launchIDs[appID] = nil
         phases[appID] = nil
@@ -156,23 +159,80 @@ public final class SteamClientOrchestrator: ObservableObject {
         }
     }
 
-    /// Polls the bottle's process list so the library can show which games
-    /// are running, including ones started outside Whisky.
+    /// Watch Steam's per-bottle process log, even for games launched outside Maltoria.
     public func startTracking(games: [SteamGame]) {
-        trackingTask?.cancel()
+        stopWatching()
         trackedGames = games
         installedExecutableNamesByAppId = [:]
         for game in games {
             installedExecutableNamesByAppId[game.appId] = SteamLibrary.executableNames(under: game.installURL)
         }
         refreshExecutableNames()
-        trackingTask = Task { [weak self] in
-            while !Task.isCancelled {
-                await self?.refreshRunningState()
-                guard let interval = self?.timing.trackingInterval else { return }
-                try? await Task.sleep(for: interval)
+        if let root = SteamLibrary.detectInstall(bottleURL: bottle.url) {
+            logWatcher = SteamGameLogWatcher(logs: root.appendingPathComponent("logs")) { [weak self] event in
+                guard let self, executableNamesByAppId[event.appID] != nil else { return }
+                changedApps.insert(event.appID)
+                switch event.change {
+                case .removed: removalHints.insert(event.appID)
+                case .added: removalHints.remove(event.appID)
+                case .untracked: break
+                }
+                trackingSleep?.cancel()
             }
         }
+        trackingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.trackChanges()
+                guard !Task.isCancelled, let sleeper = self?.nextTrackingSleep() else { return }
+                await sleeper.value
+            }
+        }
+    }
+
+    private func stopWatching() {
+        logWatcher?.stop()
+        logWatcher = nil
+        trackingSleep?.cancel()
+        trackingSleep = nil
+        trackingTask?.cancel()
+        trackingTask = nil
+        changedApps.removeAll()
+        removalHints.removeAll()
+    }
+
+    private func nextTrackingSleep() -> Task<Void, Never> {
+        let fallback = logWatcher?.watchingFile != true && !runningAppIds.isEmpty
+        let interval = fallback ? min(timing.pollInterval, timing.trackingInterval) : timing.trackingInterval
+        let delay = changedApps.isEmpty || clientStartup != nil ? interval : .zero
+        let sleeper = Task<Void, Never> { try? await Task.sleep(for: delay) }
+        trackingSleep = sleeper
+        return sleeper
+    }
+
+    private func trackChanges() async {
+        logWatcher?.repairIfNeeded()
+        guard clientStartup == nil else { return }
+        if !changedApps.isEmpty {
+            // Coalesce a launcher handoff or a burst of PID removals into one
+            // observation. A read begun before the write cannot confirm it.
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            if let snapshotRead { _ = await snapshotRead.result }
+            guard !Task.isCancelled, clientStartup == nil else { return }
+            processSnapshot = nil
+        }
+        let changes = changedApps
+        let removed = removalHints
+        changedApps.removeAll()
+        removalHints.removeAll()
+        await refreshRunningState(changes: changes, removed: removed)
+        // Steam may write "Remove" just before the process disappears. Check
+        // once more, unless a later log event already scheduled a fresh read.
+        let uncertain = removed.intersection(runningAppIds)
+        guard !uncertain.isEmpty, changedApps.isEmpty else { return }
+        do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+        guard changedApps.isEmpty else { return }
+        processSnapshot = nil
+        await refreshRunningState(changes: uncertain, removed: uncertain)
     }
 
     private func refreshExecutableNames() {
@@ -184,16 +244,29 @@ public final class SteamClientOrchestrator: ObservableObject {
                 executableNamesByAppId[game.appId, default: []].insert(selected.lastPathComponent.lowercased())
             }
         }
+        var seen = Set<String>()
+        var shared = Set<String>()
+        for names in executableNamesByAppId.values {
+            shared.formUnion(seen.intersection(names))
+            seen.formUnion(names)
+        }
+        executableNamesByAppId = executableNamesByAppId.mapValues { $0.subtracting(shared) }
     }
 
     /// Cancels any in-flight launch for the game, asks its running processes to
     /// close, then refreshes the running state.
     public func stop(_ game: SteamGame) async {
         cancelLaunch(appID: game.appId)
-        let names = executableNames(for: game)
-
-        for process in await runningProcesses()
-            where names.contains(process.imageName.lowercased()) {
+        refreshExecutableNames()
+        let installed = executableNames(for: game)
+        let names = executableNamesByAppId[game.appId] ?? installed
+        guard let processes = try? await runningProcesses() else { return }
+        let ownership = await SteamProcessOwnership.read(bottleURL: bottle.url, processes: processes)
+        // A writable Steam log must not authorize stopping an arbitrary process.
+        for process in processes where ownership.matches(process, appID: game.appId, names: names) {
+            guard installed.contains(process.imageName.lowercased())
+                || ownership.isInstalledChild(process, game: game, bottleURL: bottle.url)
+            else { continue }
             await driver.killProcess(winePID: process.winePID)
         }
         processSnapshot = nil
@@ -204,12 +277,12 @@ public final class SteamClientOrchestrator: ObservableObject {
     /// release anything the ready hook started. Call when the owning view
     /// disappears.
     public func stop() {
-        trackingTask?.cancel()
-        trackingTask = nil
+        stopWatching()
         for task in launchTasks.values {
             task.cancel()
         }
         launchTasks.removeAll()
+        confirmations.removeAll()
         launchIDs.removeAll()
         phases.removeAll()
         clientStartup?.cancel()
@@ -228,7 +301,6 @@ public final class SteamClientOrchestrator: ObservableObject {
 
     // MARK: - Launch sequence
 
-    // swiftlint:disable:next cyclomatic_complexity
     private func performLaunch(_ game: SteamGame, requestID: UUID) async {
         defer {
             if launchIDs[game.appId] == requestID {
@@ -249,26 +321,12 @@ public final class SteamClientOrchestrator: ObservableObject {
         do {
             try await ensureClientRunning(steamExe: steamExe)
             try Task.checkCancellation()
-        } catch is CancellationError {
-            return
-        } catch {
-            if !Task.isCancelled {
-                launchError = error.localizedDescription
-            }
-            return
-        }
-
-        phases[game.appId] = .launching
-        let launchTask: Task<Wine.ProgramRunResult, any Error>?
-        do {
-            launchTask = try driver.launchGame(game)
-        } catch {
-            launchError = error.localizedDescription
-            return
-        }
-
-        do {
-            let appeared = try await waitForLaunchedGame(game, launchTask: launchTask)
+            phases[game.appId] = .launching
+            logWatcher?.repairIfNeeded()
+            if !changedApps.isEmpty { trackingSleep?.cancel() }
+            let appeared = try await launchAndConfirm(game)
+            try Task.checkCancellation()
+            Logger.wineKit.info("Steam AppID \(game.appId) process confirmed: \(appeared)")
             if appeared {
                 runningAppIds.insert(game.appId)
             } else {
@@ -307,7 +365,9 @@ public final class SteamClientOrchestrator: ObservableObject {
 
     private func startClient(steamExe: URL) async throws {
         try Task.checkCancellation()
-        if await isClientRunning() {
+        processSnapshot = nil
+        if try await runningImageNames().contains("steam.exe") {
+            Logger.wineKit.info("Steam already running; checking session readiness")
             try await waitForClientReadiness()
             try Task.checkCancellation()
             driver.clientDidBecomeReady()
@@ -318,9 +378,11 @@ public final class SteamClientOrchestrator: ObservableObject {
         if Self.shouldApplyLauncherFixes(settings: bottle.settings) {
             driver.applyLauncherFixes()
         }
+        Logger.wineKit.info("Starting Steam silently; waiting for a new session")
         driver.startClient(steamExe: steamExe)
 
-        if await driver.waitForClientProcess(timeout: timing.clientReadyTimeout, pollInterval: timing.pollInterval) {
+        if try await driver
+            .waitForClientProcess(timeout: timing.clientReadyTimeout, pollInterval: timing.pollInterval) {
             try await waitForClientReadiness()
             try Task.checkCancellation()
             driver.clientDidBecomeReady()
@@ -339,38 +401,57 @@ public final class SteamClientOrchestrator: ObservableObject {
         }
     }
 
-    private func waitForLaunchedGame(
-        _ game: SteamGame,
-        launchTask: Task<Wine.ProgramRunResult, any Error>? = nil
-    ) async throws -> Bool {
-        let names = executableNames(for: game)
+    private func launchAndConfirm(_ game: SteamGame) async throws -> Bool {
+        refreshExecutableNames()
+        let names = executableNamesByAppId[game.appId] ?? executableNames(for: game)
+        let requestID = launchIDs[game.appId]
+        let (confirmed, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        defer {
+            signal.finish()
+            if launchIDs[game.appId] == requestID { confirmations[game.appId] = nil }
+        }
         return try await SteamGameLaunchMonitor.wait(
-            names: names, timeout: timing.launchGrace, retryDelay: timing.retryDelay,
-            pollInterval: timing.pollInterval,
-            runningImages: { await self.runningImageNames() },
+            timeout: timing.launchGrace, retryDelay: timing.retryDelay,
+            pollInterval: timing.pollInterval, confirmed: confirmed,
+            launch: { _, onRequest in
+                try self.driver.launchGame(game) { [weak self] in
+                    if self?.launchIDs[game.appId] == requestID { self?.confirmations[game.appId] = signal }
+                    onRequest()
+                }
+            },
+            isRunning: {
+                let processes = try await self.runningProcesses()
+                let ownership = await SteamProcessOwnership.read(bottleURL: self.bottle.url, processes: processes)
+                return processes.contains { ownership.matches($0, appID: game.appId, names: names) }
+            },
             accepted: { self.driver.launchWasAccepted(game) },
             prepareRetry: {
                 try await self.driver.waitUntilReady { state in
                     guard !Task.isCancelled, self.phases[game.appId] != nil else { return }
                     self.phases[game.appId] = state.canLaunch ? .launching : .waitingForClient
                 }
-            },
-            retry: {},
-            launchTask: launchTask,
-            retryLaunch: { try self.driver.launchGame(game) }
+            }
         )
     }
 
-    private func isClientRunning() async -> Bool {
-        await runningImageNames().contains("steam.exe")
-    }
-
-    private func refreshRunningState() async {
+    private func refreshRunningState(changes: Set<Int> = [], removed: Set<Int> = []) async {
         // Tracking must not create tasklist.exe during client preparation, even
         // though Wine's background services already show up in the host list.
         guard clientStartup == nil else { return }
         refreshExecutableNames()
-        runningAppIds = await watch.runningKeys(byExecutables: executableNamesByAppId)
+        guard let processes = try? await runningProcesses() else { return }
+        let ownership = await SteamProcessOwnership.read(bottleURL: bottle.url, processes: processes)
+        guard !Task.isCancelled else { return }
+        let running = Set(executableNamesByAppId.filter { appID, names in
+            processes.contains { ownership.matches($0, appID: appID, names: names) }
+        }.keys)
+        if !changes.isEmpty {
+            onSteamSample?(processes, ownership, removed.subtracting(running))
+            for id in changes.intersection(running) {
+                confirmations[id]?.yield()
+            }
+        }
+        if runningAppIds != running { runningAppIds = running }
     }
 }
 
@@ -385,26 +466,28 @@ extension SteamClientOrchestrator {
         return SteamLibrary.executableNames(under: game.installURL, selectedURL: selected)
     }
 
-    func runningImageNames() async -> Set<String> {
-        await Set(runningProcesses().map { $0.imageName.lowercased() })
+    func runningImageNames() async throws -> Set<String> {
+        try await Set(runningProcesses().map { $0.imageName.lowercased() })
     }
 
     /// One process list per ``Timing/snapshotLifetime``, and one read at a
     /// time: a caller arriving while a read is in flight awaits that read.
-    func runningProcesses() async -> [WineProcess] {
+    func runningProcesses() async throws -> [WineProcess] {
         if let processSnapshot, Date().timeIntervalSince(processSnapshot.taken) < timing.snapshotLifetime {
             return processSnapshot.processes
         }
         if let snapshotRead {
-            return await snapshotRead.value
+            return try await snapshotRead.value
         }
 
-        let read = Task { await driver.processList() }
+        let read = Task {
+            defer { snapshotRead = nil }
+            let processes = try await driver.confirmedProcesses()
+            processSnapshot = (processes, Date())
+            return processes
+        }
         snapshotRead = read
-        let processes = await read.value
-        snapshotRead = nil
-        processSnapshot = (processes, Date())
-        return processes
+        return try await read.value
     }
 }
 

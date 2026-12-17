@@ -23,12 +23,84 @@ import Testing
 @Suite("Steam ready launch sequencing")
 @MainActor
 struct SteamReadyLaunchTests {
+    @Test(arguments: [1, 2])
+    func queryFailureNeverStartsAnotherClient(failures: Int) async throws {
+        let (bottle, games) = try SteamOrchestratorFixture.makeBottle()
+        defer { try? FileManager.default.removeItem(at: bottle.url) }
+        let driver = FakeSteamClientDriver(script: [["steam.exe", "game1.exe"]])
+        driver.queryFailures = failures
+        let model = SteamClientOrchestrator(bottle: bottle, driver: driver, timing: SteamOrchestratorFixture.fast)
+        model.launch(games[0])
+        await SteamOrchestratorFixture.awaitIdle(model)
+        #expect(driver.startClientCalls == 0)
+        #expect(driver.launched.count == (failures == 1 ? 1 : 0))
+        #expect((model.launchError != nil) == (failures == 2))
+    }
+
+    @Test func preparationDoesNotConsumeRetryOrConfirmationBudget() async throws {
+        var attempts = 0
+        var handedOff = false
+        var polls = 0
+        let appeared = try await SteamGameLaunchMonitor.wait(
+            timeout: 0.2, retryDelay: 0.01, pollInterval: .milliseconds(5),
+            launch: { _, submit in
+                attempts += 1
+                return Task {
+                    try await Task.sleep(for: .milliseconds(250))
+                    handedOff = true
+                    submit()
+                    return Wine.ProgramRunResult(exitCode: 0, logFileURL: .temporaryDirectory, runLogEntryId: UUID())
+                }
+            },
+            isRunning: {
+                #expect(handedOff)
+                polls += 1
+                return polls >= 2
+            },
+            accepted: { false }, prepareRetry: {}
+        )
+        #expect(appeared)
+        #expect(attempts == 1)
+    }
+
+    @Test func failureBeforeHandoffSurfacesWithoutPolling() async throws {
+        await #expect(throws: SteamOrchestratorError.clientNotReady) {
+            _ = try await SteamGameLaunchMonitor.wait(
+                launch: { _, _ in Task { throw SteamOrchestratorError.clientNotReady } },
+                isRunning: { Issue.record("Polled before submission")
+                    return false
+                }, accepted: { false }, prepareRetry: {}
+            )
+        }
+    }
+
+    @Test func cancellationStopsUnsubmittedPreparation() async throws {
+        var preparing: Task<Wine.ProgramRunResult, Error>?
+        let monitor = Task {
+            try await SteamGameLaunchMonitor.wait(
+                launch: { _, _ in
+                    let task = Task<Wine.ProgramRunResult, Error> {
+                        try await Task.sleep(for: .seconds(60))
+                        throw SteamOrchestratorError.clientTimeout
+                    }
+                    preparing = task
+                    return task
+                },
+                isRunning: { false }, accepted: { false }, prepareRetry: {}
+            )
+        }
+        await SteamOrchestratorFixture.eventually("Preparation started") { preparing != nil }
+        monitor.cancel()
+        await #expect(throws: CancellationError.self) { _ = try await monitor.value }
+        #expect(preparing?.isCancelled == true)
+    }
+
     @Test func genericHostNamesPreserveTheBottleProcessSnapshot() async throws {
         let (bottle, _) = try SteamOrchestratorFixture.makeBottle()
         let driver = FakeSteamClientDriver(script: [["services.exe", "winedevice.exe"]])
         driver.hostOverride = ["wine64", "wineserver"]
         let model = SteamClientOrchestrator(bottle: bottle, driver: driver)
-        let names = await model.runningImageNames()
+        let names = try await model.runningImageNames()
         #expect(names == ["services.exe", "winedevice.exe"])
         #expect(!names.contains("steam.exe"))
         #expect(driver.hostCalls == 0)

@@ -26,6 +26,27 @@ struct SteamClientReadinessTests {
     private let initialized = "[2026-10-16 15:00:10] STARTUP SlowJSMethodCall UI.NotifyAppInitialized took 1ms"
     private let login = "[2026-10-16 15:00:09] [Logged On, 4, 7] Logon response processing complete"
 
+    @Test func normalStartupWithoutSlowJSWarning() {
+        let finished = "[2026-10-16 15:01:17] System startup time: 77.17 seconds"
+        #expect(SteamClientReadiness.parse(bootstrap: bootstrap, connection: login, console: finished).state == .ready)
+        #expect(SteamClientReadiness.parse(bootstrap: bootstrap, connection: "", console: finished)
+            .state == .waitingForLogin)
+        let disconnected = login + "\n[2026-10-16 15:02:00] [Logged Off, 0, 0] Disconnected"
+        #expect(!SteamClientReadiness.parse(bootstrap: bootstrap, connection: disconnected, console: finished)
+            .state.canLaunch)
+        let offline = finished + "\n[2026-10-16 15:01:18] Running in offline mode"
+        #expect(SteamClientReadiness.parse(bootstrap: bootstrap, connection: "", console: offline)
+            .state == .offlineReady)
+        for invalid in [
+            "[2026-10-16 14:59:59] System startup time: 11.04 seconds",
+            "[2026-10-16 15:00:20] System startup time: failed",
+            "[2026-10-16 15:00:20] ExecCommandLine: System startup time: 2 seconds"
+        ] {
+            #expect(!SteamClientReadiness.parse(bootstrap: bootstrap, connection: login, console: invalid).state
+                .canLaunch)
+        }
+    }
+
     @Test func requiresBothLoginAndInitializedUI() {
         #expect(SteamClientReadiness.parse(bootstrap: bootstrap, connection: login, console: "").state == .initializing)
         #expect(SteamClientReadiness.parse(bootstrap: bootstrap, connection: "", console: initialized)

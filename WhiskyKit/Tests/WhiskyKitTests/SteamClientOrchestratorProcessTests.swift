@@ -25,6 +25,104 @@ import Testing
 struct SteamClientOrchestratorProcessTests {
     private typealias Fixture = SteamOrchestratorFixture
 
+    @Test func steamRemovalIsOnlyAHintUntilLastProcessExits() async throws {
+        let (bottle, games) = try Fixture.makeBottle(games: [10])
+        defer { try? FileManager.default.removeItem(at: bottle.url) }
+        let logs = try #require(SteamLibrary.detectInstall(bottleURL: bottle.url)).appending(path: "logs")
+        try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+        let log = logs.appending(path: "gameprocess_log.txt")
+        try Data().write(to: log)
+        let driver = FakeSteamClientDriver(script: [["steam.exe", "game1.exe"]])
+        var timing = Fixture.patient
+        timing.trackingInterval = .seconds(60)
+        timing.snapshotLifetime = 60
+        let model = SteamClientOrchestrator(bottle: bottle, driver: driver, timing: timing)
+        defer { model.stop() }
+        var ended = Set<Int>()
+        var samples = 0
+        model.onSteamSample = { _, _, exits in
+            samples += 1
+            ended.formUnion(exits)
+        }
+        model.startTracking(games: games)
+        await Fixture.eventually("Initial snapshot", timeout: .seconds(3)) { model.runningAppIds == [10] }
+        let writer = try FileHandle(forWritingTo: log)
+        defer { try? writer.close() }
+        try writer.write(contentsOf: Data("[2026-12-17 13:47:23] Remove 10 from running list\n".utf8))
+        await Fixture.eventually("Removal checked", timeout: .seconds(3)) { samples == 1 }
+        #expect(ended.isEmpty)
+        #expect(model.runningAppIds == [10])
+        driver.script = [["steam.exe"]]
+        await Fixture.eventually("Late process exit confirmed", timeout: .seconds(3)) { ended == [10] }
+        #expect(model.runningAppIds.isEmpty)
+        #expect(driver.listCalls == 3)
+    }
+
+    @Test func quietLogStillReconcilesWithoutFastPolling() async throws {
+        let (bottle, games) = try Fixture.makeBottle(games: [10])
+        defer { try? FileManager.default.removeItem(at: bottle.url) }
+        let logs = try #require(SteamLibrary.detectInstall(bottleURL: bottle.url)).appending(path: "logs")
+        try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+        let log = logs.appending(path: "gameprocess_log.txt")
+        try Data().write(to: log)
+        let driver = FakeSteamClientDriver(script: [["steam.exe", "game1.exe"]])
+        var timing = Fixture.patient
+        timing.trackingInterval = .milliseconds(600)
+        let model = SteamClientOrchestrator(bottle: bottle, driver: driver, timing: timing)
+        defer { model.stop() }
+        model.startTracking(games: games)
+        await Fixture.eventually("Initial snapshot", timeout: .seconds(3)) { model.runningAppIds == [10] }
+        let writer = try FileHandle(forWritingTo: log)
+        defer { try? writer.close() }
+        try writer.write(contentsOf: Data("[2026-12-17 13:47:23] SSGL: InternalUpdateClientGame\n".utf8))
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(driver.listCalls == 1)
+        driver.script = [["steam.exe"]]
+        await Fixture.eventually("Fallback caught missed exit", timeout: .seconds(3)) { model.runningAppIds.isEmpty }
+    }
+
+    @Test func deepTrackedChildMustBelongToTheInstallBeforeStop() throws {
+        let (bottle, games) = try Fixture.makeBottle(games: [10, 20])
+        defer { try? FileManager.default.removeItem(at: bottle.url) }
+        let child = games[0].installURL.appending(path: "Binaries/Win64/game.exe")
+        try FileManager.default.createDirectory(
+            at: child.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try Data().write(to: child)
+        let process = WineProcess(imageName: "game.exe", winePID: 101, memoryUsage: "0", kind: .app)
+        let path = #"C:\Program Files (x86)\Steam\steamapps\common\Game 1\Binaries\Win64\game.exe"#
+        for game in games {
+            let log = "[2026-12-17 11:48:40] AppID \(game.appId) adding PID 101 as a tracked process \"\(path)\""
+            let ownership = SteamProcessOwnership.parse(log, session: "2026-12-17 11:48:29", processes: [process])
+            #expect(ownership.isInstalledChild(process, game: game, bottleURL: bottle.url) == (game.appId == 10))
+        }
+    }
+
+    @Test func sharedNameRequiresSteamOwnershipForTrackingAndStop() async throws {
+        let (bottle, games) = try Fixture.makeBottle(games: [10, 20])
+        defer { try? FileManager.default.removeItem(at: bottle.url) }
+        for game in games {
+            try Data().write(to: game.installURL.appending(path: "shared.exe"))
+        }
+        let root = try #require(SteamLibrary.detectInstall(bottleURL: bottle.url))
+        let logs = root.appending(path: "logs")
+        try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+        try "[2026-12-17 11:48:29] Startup - Steam Client launched with: steam.exe"
+            .write(to: logs.appending(path: "bootstrap_log.txt"), atomically: true, encoding: .utf8)
+        try #"[2026-12-17 11:48:40] AppID 20 adding PID 102 as a tracked process "C:\game\shared.exe""#
+            .write(to: logs.appending(path: "gameprocess_log.txt"), atomically: true, encoding: .utf8)
+        let driver = FakeSteamClientDriver(script: [["steam.exe", "shared.exe", "shared.exe"]])
+        let model = SteamClientOrchestrator(bottle: bottle, driver: driver, timing: Fixture.patient)
+        defer { model.stop() }
+        model.startTracking(games: games)
+        await Fixture.eventually("Only the owning AppID should run") { model.runningAppIds == [20] }
+        await model.stop(games[0])
+        #expect(driver.killed.isEmpty)
+        await model.stop(games[1])
+        #expect(driver.killed == [102])
+    }
+
     private final class PreparationProbeDriver: WineSteamClientDriver {
         var listCalls = 0
 
@@ -43,13 +141,13 @@ struct SteamClientOrchestratorProcessTests {
         let bootstrap = logs.appendingPathComponent("bootstrap_log.txt")
         try "[2026-10-20 09:00:00] Startup - Steam Client launched with: steam.exe\n"
             .write(to: bootstrap, atomically: true, encoding: .utf8)
-        let driver = PreparationProbeDriver(bottle: bottle, clientStarter: { _, _, _ in Task {} })
+        let driver = PreparationProbeDriver(bottle: bottle, clientStarter: { _, _, _, _ in Task {} })
         driver.startClient(steamExe: root.appendingPathComponent("steam.exe"))
-        #expect(await driver.waitForClientProcess(timeout: 0, pollInterval: .milliseconds(1)) == false)
+        #expect(try await driver.waitForClientProcess(timeout: 0, pollInterval: .milliseconds(1)) == false)
         #expect(driver.listCalls == 0)
         try "[2026-10-20 09:01:00] Startup - Steam Client launched with: steam.exe\n"
             .write(to: bootstrap, atomically: true, encoding: .utf8)
-        #expect(await driver.waitForClientProcess(timeout: 0, pollInterval: .milliseconds(1)))
+        #expect(try await driver.waitForClientProcess(timeout: 0, pollInterval: .milliseconds(1)))
         #expect(driver.listCalls == 1)
         driver.shutdown()
     }
@@ -62,8 +160,8 @@ struct SteamClientOrchestratorProcessTests {
         let driver = FakeSteamClientDriver(script: [["steam.exe"]])
         let orchestrator = SteamClientOrchestrator(bottle: bottle, driver: driver, timing: timing)
 
-        _ = await orchestrator.runningProcesses()
-        _ = await orchestrator.runningProcesses()
+        _ = try await orchestrator.runningProcesses()
+        _ = try await orchestrator.runningProcesses()
         #expect(driver.listCalls == 1)
     }
 
@@ -75,9 +173,9 @@ struct SteamClientOrchestratorProcessTests {
         timing.snapshotLifetime = 0.02
         let orchestrator = SteamClientOrchestrator(bottle: bottle, driver: driver, timing: timing)
 
-        _ = await orchestrator.runningProcesses()
+        _ = try await orchestrator.runningProcesses()
         try await Task.sleep(for: .milliseconds(40))
-        _ = await orchestrator.runningProcesses()
+        _ = try await orchestrator.runningProcesses()
         #expect(driver.listCalls == 2)
     }
 
@@ -90,7 +188,7 @@ struct SteamClientOrchestratorProcessTests {
 
         async let first = orchestrator.runningProcesses()
         async let second = orchestrator.runningProcesses()
-        let (one, two) = await (first, second)
+        let (one, two) = try await (first, second)
 
         #expect(driver.listCalls == 1)
         #expect(one.map(\.imageName) == two.map(\.imageName))
@@ -103,7 +201,7 @@ struct SteamClientOrchestratorProcessTests {
         driver.hostOverride = []
         let orchestrator = SteamClientOrchestrator(bottle: bottle, driver: driver, timing: Fixture.patient)
 
-        let names = await orchestrator.runningImageNames()
+        let names = try await orchestrator.runningImageNames()
 
         #expect(names == ["steam.exe"])
         #expect(driver.hostCalls == 0)
@@ -117,7 +215,7 @@ struct SteamClientOrchestratorProcessTests {
         timing.snapshotLifetime = 1
         let driver = FakeSteamClientDriver(script: [["steam.exe", "game1.exe"]])
         let orchestrator = SteamClientOrchestrator(bottle: bottle, driver: driver, timing: timing)
-        _ = await orchestrator.runningProcesses()
+        _ = try await orchestrator.runningProcesses()
         #expect(driver.listCalls == 1)
 
         await orchestrator.stop(games[0])

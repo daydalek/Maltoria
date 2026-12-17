@@ -29,6 +29,7 @@ public final class GameActivityTracker: ObservableObject {
     @Published public private(set) var queryFailures: [URL: String] = [:]
     @Published public private(set) var observation = Observation()
     private var runningByBottle: [URL: Set<String>] = [:]
+    private var steamSampleRevision: [URL: UInt64] = [:]
     private var polling = false
     private var pollAgain = false
     private var sleepTask: Task<Void, Never>?
@@ -182,6 +183,7 @@ public final class GameActivityTracker: ObservableObject {
         sequences = sequences.filter { urls.contains($0.key.bottle) }
         selections = selections.filter { urls.contains($0.key) }
         runningByBottle = runningByBottle.filter { urls.contains($0.key) }
+        steamSampleRevision = steamSampleRevision.filter { urls.contains($0.key) }
         publishObservation(completed: [:])
     }
 }
@@ -196,29 +198,15 @@ extension GameActivityTracker {
         pendingLaunches = pendingLaunches.filter { $0.value > now() }
         for (url, bottle) in bottles {
             guard let targets = entries[url], !targets.isEmpty else { continue }
+            let revision = steamSampleRevision[url]
             do {
                 let active = try await wineserverProbe(bottle)
                 let processes = active ? try await processProbe(bottle) : []
-                guard bottles[url] != nil else { continue }
-                if queryFailures[url] != nil {
-                    queryFailures[url] = nil
-                }
-                let date = now()
-                // Only app images count: every `wine start` launch reports a
-                // start.exe system process whose name a scanned folder game may
-                // also contain (e.g. anemoi's Start.exe), wrongly lighting it.
-                let runningNames = Set(
-                    processes.filter { $0.kind == .app }.map { $0.imageName.lowercased() }
-                )
-                let preferred = preferredNames(in: url, runningNames: runningNames, at: date)
-                let matched = GameActivityClock.match(
-                    executables: names[url] ?? [:], runningNames: runningNames, preferred: preferred
-                )
-                let current = Set(targets.filter { matched.contains($0.metadataIdentity) }.map(\.id))
-                observe(current: current, targets: targets, bottleURL: url, at: date, serverStopped: !active)
-                // UI observations are published before any activity-store reads, locks or writes.
-                schedulePersistence(in: url, targets: targets, running: matched, at: date)
+                let ownership = await SteamProcessOwnership.read(bottleURL: url, processes: processes)
+                guard bottles[url] != nil, revision == steamSampleRevision[url] else { continue }
+                applySample(in: url, processes: processes, ownership: ownership, serverStopped: !active)
             } catch {
+                guard bottles[url] != nil, revision == steamSampleRevision[url] else { continue }
                 missingSince = missingSince.filter { key, _ in !(runningByBottle[url] ?? []).contains(key) }
                 let description = error.localizedDescription
                 if queryFailures[url] != description {
@@ -236,6 +224,51 @@ extension GameActivityTracker {
         }
     }
 
+    /// Share the log-triggered Wine snapshot. An older scheduled poll must
+    /// not resurrect a game after this observation.
+    func acceptSteamSample(
+        in url: URL, processes: [WineProcess], ownership: SteamProcessOwnership, ended: Set<Int>
+    ) {
+        guard bottles[url] != nil else { return }
+        steamSampleRevision[url, default: 0] &+= 1
+        applySample(in: url, processes: processes, ownership: ownership, serverStopped: false, ended: ended)
+    }
+
+    private func applySample(
+        in url: URL, processes: [WineProcess], ownership: SteamProcessOwnership,
+        serverStopped: Bool, ended: Set<Int> = []
+    ) {
+        guard let targets = entries[url] else { return }
+        if queryFailures[url] != nil {
+            queryFailures[url] = nil
+        }
+        let date = now()
+        // Only app images count: every `wine start` launch reports a
+        // start.exe system process whose name a scanned folder game may
+        // also contain (e.g. anemoi's Start.exe), wrongly lighting it.
+        // A Steam-owned PID is not evidence for another entry with
+        // the same basename, even when that entry was just selected.
+        let runningNames = Set(processes.filter {
+            $0.kind == .app && ownership.owners[$0.winePID] == nil
+        }.map { $0.imageName.lowercased() })
+        let preferred = preferredNames(in: url, runningNames: runningNames, at: date)
+        var matched = GameActivityClock.match(
+            executables: names[url] ?? [:], runningNames: runningNames, preferred: preferred
+        )
+        matched.formUnion(targets.compactMap { entry in
+            guard case let .steam(appID) = entry.launch, ownership.owners.values.contains(appID)
+            else { return nil }
+            return entry.metadataIdentity
+        })
+        let current = Set(targets.filter { matched.contains($0.metadataIdentity) }.map(\.id))
+        observe(
+            current: current, bottleURL: url, at: date,
+            serverStopped: serverStopped, steamEnded: ended
+        )
+        // UI observations are published before any activity-store reads, locks or writes.
+        schedulePersistence(in: url, targets: targets, running: matched, at: date)
+    }
+
     private func preferredNames(in url: URL, runningNames: Set<String>, at date: Date) -> [String: String] {
         for (name, var selection) in selections[url] ?? [:] {
             if runningNames.contains(name) {
@@ -249,17 +282,19 @@ extension GameActivityTracker {
     }
 
     private func observe(
-        current: Set<String>, targets: [LibraryEntry], bottleURL: URL, at date: Date, serverStopped: Bool
+        current: Set<String>, bottleURL: URL, at date: Date,
+        serverStopped: Bool, steamEnded: Set<Int>
     ) {
         let previous = runningByBottle[bottleURL] ?? []
         var retained = current
         var completed: [String: Date] = [:]
-        for entry in targets {
+        for entry in entries[bottleURL] ?? [] {
             if current.contains(entry.id) {
                 missingSince[entry.id] = nil
                 pendingLaunches[entry.id] = nil
             } else if previous.contains(entry.id) {
-                if serverStopped || missingSince[entry.id] != nil {
+                let confirmed = if case let .steam(appID) = entry.launch { steamEnded.contains(appID) } else { false }
+                if serverStopped || confirmed || missingSince[entry.id] != nil {
                     let ended = missingSince.removeValue(forKey: entry.id) ?? date
                     completed[entry.id] = ended
                     if !entry.isLauncher {
