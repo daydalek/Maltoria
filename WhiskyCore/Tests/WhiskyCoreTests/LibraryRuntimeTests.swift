@@ -127,8 +127,10 @@ private actor RuntimeSleeper {
 /// deadline callback already queued when a new launch phase arms its timer.
 private actor NonCooperativeDeadlineSleeper {
     private var waiters: [CheckedContinuation<Void, Never>?] = []
+    private var isClosed = false
 
     func sleep() async {
+        guard !isClosed else { return }
         await withCheckedContinuation { waiters.append($0) }
     }
 
@@ -147,6 +149,7 @@ private actor NonCooperativeDeadlineSleeper {
     }
 
     func finishAll() {
+        isClosed = true
         for index in waiters.indices {
             fire(index)
         }

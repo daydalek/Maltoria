@@ -68,17 +68,41 @@ struct SteamClientOrchestratorProcessTests {
         let driver = FakeSteamClientDriver(script: [["steam.exe", "game1.exe"]])
         var timing = Fixture.patient
         timing.trackingInterval = .milliseconds(600)
+        timing.snapshotLifetime = 0
         let model = SteamClientOrchestrator(bottle: bottle, driver: driver, timing: timing)
-        defer { model.stop() }
+        let (wakes, wake) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        defer {
+            model.stop()
+            wake.finish()
+        }
+        var sleeping: [Task<Void, Never>] = []
+        var delays: [Duration] = []
+        var reads = 0
+        model.onSteamLogRead = { reads += 1 }
+        model.makeTrackingSleep = { delay in
+            delays.append(delay)
+            let task = Task { for await _ in wakes {
+                return
+            } }
+            sleeping.append(task)
+            return task
+        }
         model.startTracking(games: games)
-        try await Fixture.requireEventually("Initial snapshot") { model.runningAppIds == [10] }
+        try await Fixture.requireEventually("Initial snapshot and fallback timer") {
+            model.runningAppIds == [10] && !sleeping.isEmpty
+        }
         let writer = try FileHandle(forWritingTo: log)
         defer { try? writer.close() }
         try writer.write(contentsOf: Data("[2026-12-17 13:47:23] SSGL: InternalUpdateClientGame\n".utf8))
-        try await Task.sleep(for: .milliseconds(200))
+        try await Fixture.requireEventually("Native watcher consumed the quiet line") { reads > 0 }
+        #expect(delays == [.milliseconds(600)])
+        #expect(sleeping.first?.isCancelled == false)
         #expect(driver.listCalls == 1)
+
         driver.script = [["steam.exe"]]
+        wake.yield()
         try await Fixture.requireEventually("Fallback caught missed exit") { model.runningAppIds.isEmpty }
+        #expect(driver.listCalls == 2)
     }
 
     @Test func deepTrackedChildMustBelongToTheInstallBeforeStop() throws {

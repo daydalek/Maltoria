@@ -56,14 +56,16 @@ struct SteamGameLogEvent {
 final class SteamGameLogWatcher {
     private let file: URL
     private let changed: (SteamGameLogEvent) -> Void
+    private let onRead: (() -> Void)?
     private var source: DispatchSourceFileSystemObject?
     private var cursor: UInt64 = 0
     private var partial = Data()
     private var generation = 0
     private(set) var watchingFile = false
 
-    init(logs: URL, changed: @escaping (SteamGameLogEvent) -> Void) {
+    init(logs: URL, onRead: (() -> Void)? = nil, changed: @escaping (SteamGameLogEvent) -> Void) {
         file = logs.appendingPathComponent("gameprocess_log.txt")
+        self.onRead = onRead
         self.changed = changed
         bind(initial: true)
     }
@@ -139,5 +141,6 @@ final class SteamGameLogWatcher {
             if let line, let event = SteamGameLogEvent(line[...]) { changed(event) }
         }
         if partial.count > limit { partial.removeAll() }
+        onRead?()
     }
 }

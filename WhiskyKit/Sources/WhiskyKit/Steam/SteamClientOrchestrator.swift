@@ -112,6 +112,9 @@ public final class SteamClientOrchestrator: ObservableObject {
     private var removalHints = Set<Int>()
     private var confirmations: [Int: AsyncStream<Void>.Continuation] = [:]
     var onSteamSample: (([WineProcess], SteamProcessOwnership, Set<Int>) -> Void)?
+    // Test seams for observing a native log read and driving a periodic wake.
+    var onSteamLogRead: (() -> Void)?
+    var makeTrackingSleep: ((Duration) -> Task<Void, Never>)?
     private var executableNamesByAppId: [Int: Set<String>] = [:]
     private var installedExecutableNamesByAppId: [Int: Set<String>] = [:]
     private var trackedGames: [SteamGame] = []
@@ -169,7 +172,9 @@ public final class SteamClientOrchestrator: ObservableObject {
         }
         refreshExecutableNames()
         if let root = SteamLibrary.detectInstall(bottleURL: bottle.url) {
-            logWatcher = SteamGameLogWatcher(logs: root.appendingPathComponent("logs")) { [weak self] event in
+            logWatcher = SteamGameLogWatcher(
+                logs: root.appendingPathComponent("logs"), onRead: onSteamLogRead
+            ) { [weak self] event in
                 guard let self, executableNamesByAppId[event.appID] != nil else { return }
                 changedApps.insert(event.appID)
                 switch event.change {
@@ -204,7 +209,7 @@ public final class SteamClientOrchestrator: ObservableObject {
         let fallback = logWatcher?.watchingFile != true && !runningAppIds.isEmpty
         let interval = fallback ? min(timing.pollInterval, timing.trackingInterval) : timing.trackingInterval
         let delay = changedApps.isEmpty || clientStartup != nil ? interval : .zero
-        let sleeper = Task<Void, Never> { try? await Task.sleep(for: delay) }
+        let sleeper = makeTrackingSleep?(delay) ?? Task<Void, Never> { try? await Task.sleep(for: delay) }
         trackingSleep = sleeper
         return sleeper
     }
