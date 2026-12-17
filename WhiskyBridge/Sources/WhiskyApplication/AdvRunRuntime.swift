@@ -294,6 +294,48 @@ public struct AdvRunSettings: Codable, Equatable, Sendable {
         return result
     }
 
+    private static func parseAllowedString(
+        _ object: [String: JSONValue],
+        key: String,
+        allowed: Set<String>,
+        default fallback: String
+    ) throws -> String {
+        guard let value = object[key], value != .null else { return fallback }
+        guard let text = value.string, allowed.contains(text) else {
+            throw BridgeFailure("invalid_params", "Invalid advRunSettings.\(key)")
+        }
+        return text
+    }
+
+    private static func parseBool(
+        _ object: [String: JSONValue],
+        key: String,
+        default fallback: Bool
+    ) throws -> Bool {
+        guard let value = object[key], value != .null else { return fallback }
+        guard let flag = value.bool else {
+            throw BridgeFailure("invalid_params", "Invalid advRunSettings.\(key)")
+        }
+        return flag
+    }
+
+    private static func parseWindowDimension(_ object: [String: JSONValue], key: String) throws -> Int? {
+        guard let value = object[key], value != .null else { return nil }
+        guard let dimension = value.integer, (200 ... 16_384).contains(dimension) else {
+            throw BridgeFailure("invalid_params", "Invalid advRunSettings.\(key)")
+        }
+        return Int(dimension)
+    }
+
+    private static func parsePath(_ object: [String: JSONValue], key: String) throws -> String? {
+        guard let value = object[key], value != .null else { return nil }
+        guard let text = value.string, !text.contains("\0"), text.utf8.count <= 4_096 else {
+            throw BridgeFailure("invalid_params", "Invalid advRunSettings.\(key)")
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     public static func parse(json object: [String: JSONValue]) throws -> AdvRunSettings {
         let allowedKeys: Set = [
             "codepage",
@@ -316,92 +358,32 @@ public struct AdvRunSettings: Codable, Equatable, Sendable {
         }
 
         var result = AdvRunSettings()
-        if let value = object["codepage"], value != .null {
-            guard let text = value.string, validCodepages.contains(text) else {
-                throw BridgeFailure("invalid_params", "Invalid advRunSettings.codepage")
-            }
-            result.codepage = text
-        }
-        if let value = object["cpuBackend"], value != .null {
-            guard let text = value.string, validCpuBackends.contains(text) else {
-                throw BridgeFailure("invalid_params", "Invalid advRunSettings.cpuBackend")
-            }
-            result.cpuBackend = text
-        }
-        if let value = object["compileStrategy"], value != .null {
-            guard let text = value.string, validCompileStrategies.contains(text) else {
-                throw BridgeFailure("invalid_params", "Invalid advRunSettings.compileStrategy")
-            }
-            result.compileStrategy = text
-        }
-        if let value = object["audioEnabled"], value != .null {
-            guard let flag = value.bool else {
-                throw BridgeFailure("invalid_params", "Invalid advRunSettings.audioEnabled")
-            }
-            result.audioEnabled = flag
-        }
-        if let value = object["timeSkipEnabled"], value != .null {
-            guard let flag = value.bool else {
-                throw BridgeFailure("invalid_params", "Invalid advRunSettings.timeSkipEnabled")
-            }
-            result.timeSkipEnabled = flag
-        }
-        if let value = object["codecKernels"], value != .null {
-            guard let text = value.string, validCodecKernels.contains(text) else {
-                throw BridgeFailure("invalid_params", "Invalid advRunSettings.codecKernels")
-            }
-            result.codecKernels = text
-        }
-        if let value = object["gpuSoftware"], value != .null {
-            guard let flag = value.bool else {
-                throw BridgeFailure("invalid_params", "Invalid advRunSettings.gpuSoftware")
-            }
-            result.gpuSoftware = flag
-        }
-        if let value = object["d3d9Sm3"], value != .null {
-            guard let flag = value.bool else {
-                throw BridgeFailure("invalid_params", "Invalid advRunSettings.d3d9Sm3")
-            }
-            result.d3d9Sm3 = flag
-        }
-        if let value = object["upscaler"], value != .null {
-            guard let text = value.string, validUpscalers.contains(text) else {
-                throw BridgeFailure("invalid_params", "Invalid advRunSettings.upscaler")
-            }
-            result.upscaler = text
-        }
-        if let value = object["scaling"], value != .null {
-            guard let text = value.string, validScalings.contains(text) else {
-                throw BridgeFailure("invalid_params", "Invalid advRunSettings.scaling")
-            }
-            result.scaling = text
-        }
-        if let value = object["windowWidth"], value != .null {
-            guard let width = value.integer, (200 ... 16_384).contains(width) else {
-                throw BridgeFailure("invalid_params", "Invalid advRunSettings.windowWidth")
-            }
-            result.windowWidth = Int(width)
-        }
-        if let value = object["windowHeight"], value != .null {
-            guard let height = value.integer, (200 ... 16_384).contains(height) else {
-                throw BridgeFailure("invalid_params", "Invalid advRunSettings.windowHeight")
-            }
-            result.windowHeight = Int(height)
-        }
-        if let value = object["dataDirectory"], value != .null {
-            guard let text = value.string, !text.contains("\0"), text.utf8.count <= 4_096 else {
-                throw BridgeFailure("invalid_params", "Invalid advRunSettings.dataDirectory")
-            }
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            result.dataDirectory = trimmed.isEmpty ? nil : trimmed
-        }
-        if let value = object["cdromImage"], value != .null {
-            guard let text = value.string, !text.contains("\0"), text.utf8.count <= 4_096 else {
-                throw BridgeFailure("invalid_params", "Invalid advRunSettings.cdromImage")
-            }
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            result.cdromImage = trimmed.isEmpty ? nil : trimmed
-        }
+        result.codepage = try parseAllowedString(
+            object, key: "codepage", allowed: validCodepages, default: result.codepage
+        )
+        result.cpuBackend = try parseAllowedString(
+            object, key: "cpuBackend", allowed: validCpuBackends, default: result.cpuBackend
+        )
+        result.compileStrategy = try parseAllowedString(
+            object, key: "compileStrategy", allowed: validCompileStrategies, default: result.compileStrategy
+        )
+        result.audioEnabled = try parseBool(object, key: "audioEnabled", default: result.audioEnabled)
+        result.timeSkipEnabled = try parseBool(object, key: "timeSkipEnabled", default: result.timeSkipEnabled)
+        result.codecKernels = try parseAllowedString(
+            object, key: "codecKernels", allowed: validCodecKernels, default: result.codecKernels
+        )
+        result.gpuSoftware = try parseBool(object, key: "gpuSoftware", default: result.gpuSoftware)
+        result.d3d9Sm3 = try parseBool(object, key: "d3d9Sm3", default: result.d3d9Sm3)
+        result.upscaler = try parseAllowedString(
+            object, key: "upscaler", allowed: validUpscalers, default: result.upscaler
+        )
+        result.scaling = try parseAllowedString(
+            object, key: "scaling", allowed: validScalings, default: result.scaling
+        )
+        result.windowWidth = try parseWindowDimension(object, key: "windowWidth")
+        result.windowHeight = try parseWindowDimension(object, key: "windowHeight")
+        result.dataDirectory = try parsePath(object, key: "dataDirectory")
+        result.cdromImage = try parsePath(object, key: "cdromImage")
         return result
     }
 }

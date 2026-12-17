@@ -74,7 +74,8 @@ private func makeContext(width: Int, height: Int) throws -> CGContext {
         bytesPerRow: width * 4,
         space: colorSpace,
         bitmapInfo: bitmapInfo
-    ) else {
+    )
+    else {
         throw IconRenderError.contextFailed
     }
     ctx.interpolationQuality = .high
@@ -83,23 +84,23 @@ private func makeContext(width: Int, height: Int) throws -> CGContext {
 
 /// Returns true if all four corners of the source image are opaque (full-bleed square).
 private func hasOpaqueCorners(_ image: CGImage) throws -> Bool {
-    let w = image.width
-    let h = image.height
-    guard w >= 16, h >= 16 else { return false }
-    let ctx = try makeContext(width: w, height: h)
-    ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+    let width = image.width
+    let height = image.height
+    guard width >= 16, height >= 16 else { return false }
+    let ctx = try makeContext(width: width, height: height)
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
     guard let data = ctx.data else { return false }
     let bytes = data.assumingMemoryBound(to: UInt8.self)
-    let corners = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)]
-    return corners.allSatisfy { x, y in
-        bytes[(y * w + x) * 4 + 3] > 240
+    let corners = [(0, 0), (width - 1, 0), (0, height - 1), (width - 1, height - 1)]
+    return corners.allSatisfy { col, row in
+        bytes[(row * width + col) * 4 + 3] > 240
     }
 }
 
 /// Renders a 1024x1024 macOS Big Sur+ squircle icon with standard 824/1024 inner body
 /// (Apple HIG 185.4px corner radius on 824px body) and a subtle downward drop shadow
 /// so it looks native on macOS 13-15 as well as macOS 26+.
-private func renderSquircleMaster(from source: CGImage) throws -> CGImage {
+private func renderSquircleBase(from source: CGImage) throws -> CGImage {
     let canvasSize = 1_024
     let innerSize: CGFloat = 824
     let margin = (CGFloat(canvasSize) - innerSize) / 2
@@ -123,18 +124,18 @@ private func renderSquircleMaster(from source: CGImage) throws -> CGImage {
     }
 
     // 2. Composite onto the 1024x1024 canvas with a subtle native macOS drop shadow.
-    let masterCtx = try makeContext(width: canvasSize, height: canvasSize)
+    let canvasCtx = try makeContext(width: canvasSize, height: canvasSize)
     let shadowColor = CGColor(red: 0, green: 0, blue: 0, alpha: 0.28)
-    masterCtx.setShadow(offset: CGSize(width: 0, height: -10), blur: 16, color: shadowColor)
-    masterCtx.draw(
+    canvasCtx.setShadow(offset: CGSize(width: 0, height: -10), blur: 16, color: shadowColor)
+    canvasCtx.draw(
         maskedInner,
         in: CGRect(x: margin, y: margin, width: innerSize, height: innerSize)
     )
 
-    guard let master = masterCtx.makeImage() else {
+    guard let baseImage = canvasCtx.makeImage() else {
         throw IconRenderError.contextFailed
     }
-    return master
+    return baseImage
 }
 
 private func writePNG(_ image: CGImage, to url: URL) throws {
@@ -143,7 +144,8 @@ private func writePNG(_ image: CGImage, to url: URL) throws {
         UTType.png.identifier as CFString,
         1,
         nil
-    ) else {
+    )
+    else {
         throw IconRenderError.writeFailed(url.path)
     }
     CGImageDestinationAddImage(dest, image, nil)
@@ -161,19 +163,19 @@ private func main() throws {
     try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
 
     let source = try loadCGImage(at: sourceURL)
-    let master = try hasOpaqueCorners(source) ? renderSquircleMaster(from: source) : source
+    let baseImage = try hasOpaqueCorners(source) ? renderSquircleBase(from: source) : source
 
     var cache: [Int: CGImage] = [:]
     for spec in iconSpecs {
         let rendered: CGImage
         if let existing = cache[spec.size] {
             rendered = existing
-        } else if master.width == spec.size, master.height == spec.size {
-            rendered = master
+        } else if baseImage.width == spec.size, baseImage.height == spec.size {
+            rendered = baseImage
             cache[spec.size] = rendered
         } else {
             let ctx = try makeContext(width: spec.size, height: spec.size)
-            ctx.draw(master, in: CGRect(x: 0, y: 0, width: spec.size, height: spec.size))
+            ctx.draw(baseImage, in: CGRect(x: 0, y: 0, width: spec.size, height: spec.size))
             guard let scaled = ctx.makeImage() else {
                 throw IconRenderError.contextFailed
             }

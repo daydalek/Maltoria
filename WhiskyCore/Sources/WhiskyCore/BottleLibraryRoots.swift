@@ -38,12 +38,12 @@ public struct BottleLibraryRootSuggestion: Codable, Equatable, Sendable {
 /// Resolves bottle-internal paths (Windows `C:\...` and `drive_c/...`) and
 /// discovers known client download directories inside a Wine bottle.
 public enum BottleLibraryRoots: Sendable {
-    private struct HikariFieldSettings: Decodable {
-        struct Install: Decodable {
-            let root: String?
-        }
+    private struct HikariFieldInstall: Decodable {
+        let root: String?
+    }
 
-        let install: Install?
+    private struct HikariFieldSettings: Decodable {
+        let install: HikariFieldInstall?
     }
 
     /// Resolves a user-entered scan root path against `bottleURL`.
@@ -230,7 +230,8 @@ public enum BottleLibraryRoots: Sendable {
             at: usersDir,
             includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
             options: [.skipsHiddenFiles]
-        ) else {
+        )
+        else {
             return []
         }
 
@@ -253,7 +254,7 @@ public enum BottleLibraryRoots: Sendable {
         guard raw.count >= 2 else { return nil }
         let first = raw[raw.startIndex]
         let second = raw[raw.index(after: raw.startIndex)]
-        guard (first == "C" || first == "c"), second == ":" else { return nil }
+        guard first == "C" || first == "c", second == ":" else { return nil }
         let remainder = raw.dropFirst(2)
         if remainder.isEmpty {
             return ""

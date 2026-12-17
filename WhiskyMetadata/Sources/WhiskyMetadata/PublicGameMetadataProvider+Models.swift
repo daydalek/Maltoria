@@ -49,15 +49,15 @@ struct BangumiImages: Decodable {
     }
 }
 
-struct BangumiInfoboxItem: Decodable {
-    struct Entry: Decodable {
-        let value: String?
+struct BangumiInfoboxEntry: Decodable {
+    let value: String?
 
-        enum CodingKeys: String, CodingKey {
-            case value = "v"
-        }
+    enum CodingKeys: String, CodingKey {
+        case value = "v"
     }
+}
 
+struct BangumiInfoboxItem: Decodable {
     let key: String
     let values: [String]
 
@@ -70,7 +70,7 @@ struct BangumiInfoboxItem: Decodable {
         key = try container.decode(String.self, forKey: .key)
         if let single = try? container.decode(String.self, forKey: .value) {
             values = [single]
-        } else if let entries = try? container.decode([Entry].self, forKey: .value) {
+        } else if let entries = try? container.decode([BangumiInfoboxEntry].self, forKey: .value) {
             values = entries.compactMap(\.value)
         } else {
             values = []

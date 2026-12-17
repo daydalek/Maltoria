@@ -293,11 +293,10 @@ public enum HitodeUserDataSharing {
             shouldBackup = false
         }
 
-        let backupDir: URL?
-        if shouldBackup {
-            backupDir = try makeBackupDirectory(bottleURL: normalizedBottle, resolution: effectiveResolution)
+        let backupDir: URL? = if shouldBackup {
+            try makeBackupDirectory(bottleURL: normalizedBottle, resolution: effectiveResolution)
         } else {
-            backupDir = nil
+            nil
         }
 
         for slot in unlinked {

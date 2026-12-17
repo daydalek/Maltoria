@@ -24,37 +24,40 @@ import WhiskyCore
 
 @Suite("Hitode user data sharing")
 struct HitodeUserDataSharingTests {
-    private let fm = FileManager.default
+    private let fileManager = FileManager.default
 
     private func makeTempDir(_ prefix: String = "hitode-share") throws -> URL {
-        let dir = fm.temporaryDirectory.appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dir = fileManager.temporaryDirectory.appendingPathComponent(
+            "\(prefix)-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
 
     private func writeFile(_ url: URL, contents: String = "data", modified: Date? = nil) throws {
-        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data(contents.utf8).write(to: url)
         if let modified {
-            try fm.setAttributes([.modificationDate: modified], ofItemAtPath: url.path)
+            try fileManager.setAttributes([.modificationDate: modified], ofItemAtPath: url.path)
         }
     }
 
     private func isSymlink(_ url: URL) -> Bool {
-        (try? fm.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType) == .typeSymbolicLink
+        (try? fileManager.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType) == .typeSymbolicLink
     }
 
     private func isDirectory(_ url: URL) -> Bool {
-        (try? fm.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType) == .typeDirectory
+        (try? fileManager.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType) == .typeDirectory
     }
 
     private func symlinkDest(_ url: URL) throws -> String {
-        try fm.destinationOfSymbolicLink(atPath: url.path)
+        try fileManager.destinationOfSymbolicLink(atPath: url.path)
     }
 
     @Test func freshBottleEnableCreatesRelativeSymlinksAndIsIdempotent() throws {
         let bottle = try makeTempDir()
-        defer { try? fm.removeItem(at: bottle) }
+        defer { try? fileManager.removeItem(at: bottle) }
 
         let outcome = try HitodeUserDataSharing.enable(bottleURL: bottle, unixUserName: "alice")
         #expect(outcome == .enabled(backupPath: nil))
@@ -72,7 +75,7 @@ struct HitodeUserDataSharingTests {
         #expect(isDirectory(bottle.appendingPathComponent("drive_c/users/alice/AppData/Roaming")))
         #expect(isDirectory(bottle.appendingPathComponent("drive_c/users/alice/AppData/Local")))
         #expect(isDirectory(bottle.appendingPathComponent("drive_c/users/alice/AppData/LocalLow")))
-        #expect(!fm.fileExists(atPath: bottle.appendingPathComponent("drive_c/users/alice/Documents").path))
+        #expect(!fileManager.fileExists(atPath: bottle.appendingPathComponent("drive_c/users/alice/Documents").path))
 
         // Writing through Hitode symlink lands in Wine prefix.
         try writeFile(playerLink.appendingPathComponent("AppData/Roaming/Game/save.dat"), contents: "hello")
@@ -89,7 +92,7 @@ struct HitodeUserDataSharingTests {
 
     @Test func wineOnlyDataAutoLinksAndIgnoresHitodeSkeletonNoise() throws {
         let bottle = try makeTempDir()
-        defer { try? fm.removeItem(at: bottle) }
+        defer { try? fileManager.removeItem(at: bottle) }
 
         try writeFile(
             bottle.appendingPathComponent("drive_c/users/alice/AppData/Roaming/VisualNovel/save01.sav"),
@@ -100,7 +103,10 @@ struct HitodeUserDataSharingTests {
         try writeFile(hitodeDriveC.appendingPathComponent("users/Player/desktop.ini"), contents: "ini")
         try writeFile(hitodeDriveC.appendingPathComponent("users/Player/Temp/scratch.dat"), contents: "tmp")
         try writeFile(hitodeDriveC.appendingPathComponent("users/Player/AppData/Local/Temp/x.bin"), contents: "tmp")
-        try writeFile(hitodeDriveC.appendingPathComponent("users/Player/AppData/Roaming/Microsoft/foo.bin"), contents: "ms")
+        try writeFile(
+            hitodeDriveC.appendingPathComponent("users/Player/AppData/Roaming/Microsoft/foo.bin"),
+            contents: "ms"
+        )
         try writeFile(hitodeDriveC.appendingPathComponent("ProgramData/Microsoft/Windows/stub.bin"), contents: "ms")
         try writeFile(hitodeDriveC.appendingPathComponent("users/Player/AppData/Roaming/game.log"), contents: "log")
 
@@ -116,16 +122,22 @@ struct HitodeUserDataSharingTests {
 
     @Test func hitodeOnlyDataAutoMigratesAndPreservesWineHostSymlinksAndProgramDataSystemDirs() throws {
         let root = try makeTempDir()
-        defer { try? fm.removeItem(at: root) }
+        defer { try? fileManager.removeItem(at: root) }
         let bottle = root.appendingPathComponent("Bottle", isDirectory: true)
         let hostDocs = root.appendingPathComponent("HostDocuments", isDirectory: true)
-        try fm.createDirectory(at: bottle, withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: bottle, withIntermediateDirectories: true)
         try writeFile(hostDocs.appendingPathComponent("personal.txt"), contents: "host-file")
 
         // Wine side has empty profile + host-linked Documents + ProgramData/Microsoft system dir.
         let wineProfile = bottle.appendingPathComponent("drive_c/users/alice")
-        try fm.createDirectory(at: wineProfile.appendingPathComponent("AppData/Roaming"), withIntermediateDirectories: true)
-        try fm.createSymbolicLink(atPath: wineProfile.appendingPathComponent("Documents").path, withDestinationPath: hostDocs.path)
+        try fileManager.createDirectory(
+            at: wineProfile.appendingPathComponent("AppData/Roaming"),
+            withIntermediateDirectories: true
+        )
+        try fileManager.createSymbolicLink(
+            atPath: wineProfile.appendingPathComponent("Documents").path,
+            withDestinationPath: hostDocs.path
+        )
         try writeFile(
             bottle.appendingPathComponent("drive_c/ProgramData/Microsoft/Windows/system.dat"),
             contents: "wine-ms"
@@ -137,7 +149,7 @@ struct HitodeUserDataSharingTests {
             hitodeDriveC.appendingPathComponent("users/Player/AppData/Roaming/HitodeGame/slot1.sav"),
             contents: "hitode-save"
         )
-        try fm.createDirectory(
+        try fileManager.createDirectory(
             at: hitodeDriveC.appendingPathComponent("users/Player/Documents"),
             withIntermediateDirectories: true
         )
@@ -179,7 +191,7 @@ struct HitodeUserDataSharingTests {
     @Test func bothSidesConflictDoesNotMutateAndSupportsKeepWineAndKeepHitodeWithBackups() throws {
         // 1. Test Keep Wine
         let bottleWine = try makeTempDir("conflict-wine")
-        defer { try? fm.removeItem(at: bottleWine) }
+        defer { try? fileManager.removeItem(at: bottleWine) }
         let tWine = Date(timeIntervalSince1970: 1_700_000_100)
         let tHitode = Date(timeIntervalSince1970: 1_700_000_200)
 
@@ -220,7 +232,8 @@ struct HitodeUserDataSharingTests {
         }
         #expect(isSymlink(bottleWine.appendingPathComponent("AdvRun Data/wine/drive_c/users/Player")))
         #expect(try String(
-            contentsOf: bottleWine.appendingPathComponent("AdvRun Data/wine/drive_c/users/Player/AppData/Roaming/GameA/save.dat"),
+            contentsOf: bottleWine
+                .appendingPathComponent("AdvRun Data/wine/drive_c/users/Player/AppData/Roaming/GameA/save.dat"),
             encoding: .utf8
         ) == "wine-v1")
         // Hitode's displaced data was backed up.
@@ -231,7 +244,7 @@ struct HitodeUserDataSharingTests {
 
         // 2. Test Keep Hitode
         let bottleHitode = try makeTempDir("conflict-hitode")
-        defer { try? fm.removeItem(at: bottleHitode) }
+        defer { try? fileManager.removeItem(at: bottleHitode) }
         try writeFile(
             bottleHitode.appendingPathComponent("drive_c/users/alice/AppData/Roaming/GameA/save.dat"),
             contents: "wine-old"
@@ -274,7 +287,8 @@ struct HitodeUserDataSharingTests {
             contentsOf: bottleHitode.appendingPathComponent("drive_c/ProgramData/HitodeGame/new.sav"),
             encoding: .utf8
         ) == "hitode-pd")
-        #expect(!fm.fileExists(atPath: bottleHitode.appendingPathComponent("drive_c/ProgramData/WineGame/old.sav").path))
+        #expect(!fileManager
+            .fileExists(atPath: bottleHitode.appendingPathComponent("drive_c/ProgramData/WineGame/old.sav").path))
         // Wine's displaced profile & ProgramData were backed up.
         #expect(try String(
             contentsOf: hitodeBackup.appendingPathComponent("wine/users/alice/AppData/Roaming/GameA/save.dat"),
@@ -288,14 +302,17 @@ struct HitodeUserDataSharingTests {
 
     @Test func hostLinkedWineDocumentsCollisionTriggersConflictWithoutTouchingHostFolder() throws {
         let root = try makeTempDir("host-docs")
-        defer { try? fm.removeItem(at: root) }
+        defer { try? fileManager.removeItem(at: root) }
         let bottle = root.appendingPathComponent("Bottle", isDirectory: true)
         let hostDocs = root.appendingPathComponent("HostDocs", isDirectory: true)
         try writeFile(hostDocs.appendingPathComponent("taxes.pdf"), contents: "private-host")
 
         let wineProfile = bottle.appendingPathComponent("drive_c/users/alice")
-        try fm.createDirectory(at: wineProfile, withIntermediateDirectories: true)
-        try fm.createSymbolicLink(atPath: wineProfile.appendingPathComponent("Documents").path, withDestinationPath: hostDocs.path)
+        try fileManager.createDirectory(at: wineProfile, withIntermediateDirectories: true)
+        try fileManager.createSymbolicLink(
+            atPath: wineProfile.appendingPathComponent("Documents").path,
+            withDestinationPath: hostDocs.path
+        )
 
         // Hitode saved a game inside Documents while Wine has 0 in-bottle files.
         try writeFile(
@@ -332,15 +349,21 @@ struct HitodeUserDataSharingTests {
 
     @Test func disableMaterializesIndependentCopyAndNeverCopiesExternalSymlinkTargets() throws {
         let root = try makeTempDir("disable-test")
-        defer { try? fm.removeItem(at: root) }
+        defer { try? fileManager.removeItem(at: root) }
         let bottle = root.appendingPathComponent("Bottle", isDirectory: true)
         let hostDocs = root.appendingPathComponent("HostDocs", isDirectory: true)
         try writeFile(hostDocs.appendingPathComponent("secret.txt"), contents: "must-not-copy")
 
         let wineProfile = bottle.appendingPathComponent("drive_c/users/alice")
         try writeFile(wineProfile.appendingPathComponent("AppData/Roaming/Game/save.dat"), contents: "shared-save")
-        try fm.createSymbolicLink(atPath: wineProfile.appendingPathComponent("Documents").path, withDestinationPath: hostDocs.path)
-        try fm.createSymbolicLink(atPath: wineProfile.appendingPathComponent("My Documents").path, withDestinationPath: "Documents")
+        try fileManager.createSymbolicLink(
+            atPath: wineProfile.appendingPathComponent("Documents").path,
+            withDestinationPath: hostDocs.path
+        )
+        try fileManager.createSymbolicLink(
+            atPath: wineProfile.appendingPathComponent("My Documents").path,
+            withDestinationPath: "Documents"
+        )
 
         _ = try HitodeUserDataSharing.enable(bottleURL: bottle, unixUserName: "alice")
         try HitodeUserDataSharing.disable(bottleURL: bottle, unixUserName: "alice")
@@ -357,13 +380,16 @@ struct HitodeUserDataSharingTests {
         let hitodeDocs = hitodeProfile.appendingPathComponent("Documents")
         #expect(isDirectory(hitodeDocs))
         #expect(!isSymlink(hitodeDocs))
-        #expect(!fm.fileExists(atPath: hitodeDocs.appendingPathComponent("secret.txt").path))
+        #expect(!fileManager.fileExists(atPath: hitodeDocs.appendingPathComponent("secret.txt").path))
         // Internal relative symlink was preserved.
         #expect(isSymlink(hitodeProfile.appendingPathComponent("My Documents")))
         #expect(try symlinkDest(hitodeProfile.appendingPathComponent("My Documents")) == "Documents")
 
         // Mutations are now independent.
-        try writeFile(hitodeProfile.appendingPathComponent("AppData/Roaming/Game/save.dat"), contents: "hitode-diverged")
+        try writeFile(
+            hitodeProfile.appendingPathComponent("AppData/Roaming/Game/save.dat"),
+            contents: "hitode-diverged"
+        )
         #expect(try String(
             contentsOf: wineProfile.appendingPathComponent("AppData/Roaming/Game/save.dat"),
             encoding: .utf8
@@ -372,13 +398,13 @@ struct HitodeUserDataSharingTests {
 
     @Test func ensureLinkedBeforeLaunchSelfHealsDeletedPrefixAndProtectsUnexpectedData() throws {
         let bottle = try makeTempDir("self-heal")
-        defer { try? fm.removeItem(at: bottle) }
+        defer { try? fileManager.removeItem(at: bottle) }
 
         try writeFile(bottle.appendingPathComponent("drive_c/users/alice/AppData/Roaming/G/s.dat"), contents: "wine")
         _ = try HitodeUserDataSharing.enable(bottleURL: bottle, unixUserName: "alice")
 
         // Delete Hitode prefix entirely -> self-healing restores all 3 symlinks.
-        try fm.removeItem(at: bottle.appendingPathComponent("AdvRun Data/wine"))
+        try fileManager.removeItem(at: bottle.appendingPathComponent("AdvRun Data/wine"))
         let healed = HitodeUserDataSharing.ensureLinkedBeforeLaunch(bottleURL: bottle, unixUserName: "alice")
         #expect(healed)
         #expect(isSymlink(bottle.appendingPathComponent("AdvRun Data/wine/drive_c/users/Player")))
@@ -387,22 +413,31 @@ struct HitodeUserDataSharingTests {
 
         // Replace Player symlink with a real directory holding unexpected user saves -> must NOT overwrite!
         let player = bottle.appendingPathComponent("AdvRun Data/wine/drive_c/users/Player")
-        try fm.removeItem(at: player)
+        try fileManager.removeItem(at: player)
         try writeFile(player.appendingPathComponent("AppData/Roaming/NewGame/save.dat"), contents: "precious")
 
         let guarded = HitodeUserDataSharing.ensureLinkedBeforeLaunch(bottleURL: bottle, unixUserName: "alice")
         #expect(!guarded)
         #expect(isDirectory(player))
-        #expect(try String(contentsOf: player.appendingPathComponent("AppData/Roaming/NewGame/save.dat"), encoding: .utf8) == "precious")
+        #expect(try String(
+            contentsOf: player.appendingPathComponent("AppData/Roaming/NewGame/save.dat"),
+            encoding: .utf8
+        ) == "precious")
     }
 
     @Test func detectWineUserNameResolvesCrossOverSymlinksToRealDirectory() throws {
         let bottle = try makeTempDir("detect-user")
-        defer { try? fm.removeItem(at: bottle) }
+        defer { try? fileManager.removeItem(at: bottle) }
 
         let users = bottle.appendingPathComponent("drive_c/users", isDirectory: true)
-        try fm.createDirectory(at: users.appendingPathComponent("crossover"), withIntermediateDirectories: true)
-        try fm.createSymbolicLink(atPath: users.appendingPathComponent("alice").path, withDestinationPath: "crossover")
+        try fileManager.createDirectory(
+            at: users.appendingPathComponent("crossover"),
+            withIntermediateDirectories: true
+        )
+        try fileManager.createSymbolicLink(
+            atPath: users.appendingPathComponent("alice").path,
+            withDestinationPath: "crossover"
+        )
 
         #expect(HitodeUserDataSharing.detectWineUserName(bottleURL: bottle, unixUserName: "alice") == "crossover")
     }
@@ -410,7 +445,7 @@ struct HitodeUserDataSharingTests {
     @Test @MainActor func applicationServiceRPCConflictResolutionAndProgramSettingsFlag() async throws {
         guard AdvRunPlatform.isSupported else { return }
         let bottle = try makeTempDir("rpc-share")
-        defer { try? fm.removeItem(at: bottle) }
+        defer { try? fileManager.removeItem(at: bottle) }
 
         let wineUser = NSUserName()
         try writeFile(

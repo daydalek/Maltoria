@@ -38,6 +38,7 @@ public enum StartupLogFailureDetector {
         try? handle.seek(toOffset: start)
 
         guard let data = try? handle.readToEnd(), !data.isEmpty else { return nil }
+        // swiftlint:disable:next optional_data_string_conversion
         let text = String(decoding: data, as: UTF8.self)
 
         return detectFatalError(inLogText: text)

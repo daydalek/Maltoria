@@ -18,8 +18,8 @@
 
 import Foundation
 import Testing
-import WhiskyBridgeProtocol
 @testable import WhiskyApplication
+import WhiskyBridgeProtocol
 
 private func makeExecutable(at url: URL) throws {
     let fileManager = FileManager.default

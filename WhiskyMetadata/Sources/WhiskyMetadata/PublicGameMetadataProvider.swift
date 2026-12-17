@@ -124,7 +124,7 @@ public struct PublicGameMetadataProvider: GameMetadataProvider {
             return try await ymgalClient.details(candidate, networkAccess: networkAccess)
         }
         if source == .bangumi {
-            return try await refreshBangumi(sourceID: candidate.sourceID, includeCharacters: includeCharacters)
+            return try await fetchBangumiDetails(for: candidate, includeCharacters: includeCharacters)
         }
         if source == .vndb {
             var game = candidate
@@ -134,6 +134,10 @@ public struct PublicGameMetadataProvider: GameMetadataProvider {
             return game
         }
         guard source == .steam else { return candidate }
+        return try await fetchSteamDetails(for: candidate)
+    }
+
+    private func fetchSteamDetails(for candidate: GameMetadata) async throws -> GameMetadata {
         guard Int(candidate.sourceID) != nil else { throw URLError(.badURL) }
         return try await gatekeeper.details("\(candidate.sourceID)|\(displayLanguage.code)") {
             guard var components = URLComponents(string: "https://store.steampowered.com/api/appdetails") else {
@@ -176,6 +180,23 @@ public struct PublicGameMetadataProvider: GameMetadataProvider {
         case .hikarinagi:
             throw ProviderError.directAPIUnavailable
         }
+    }
+
+    private func fetchBangumiDetails(
+        for candidate: GameMetadata,
+        includeCharacters: Bool
+    ) async throws -> GameMetadata {
+        var game = candidate
+        if game.developer.isEmpty,
+           game.characters == nil,
+           let refreshed = try? await refreshBangumi(sourceID: candidate.sourceID, includeCharacters: false),
+           !refreshed.developer.isEmpty {
+            game.developer = refreshed.developer
+        }
+        if includeCharacters, game.characters == nil {
+            game.characters = try await fetchCharacters(for: candidate)
+        }
+        return game
     }
 
     private func refreshBangumi(sourceID: String, includeCharacters: Bool) async throws -> GameMetadata {

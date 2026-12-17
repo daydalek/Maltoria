@@ -148,26 +148,25 @@ private class BangumiInfoboxProtocol: URLProtocol {
 
     override func startLoading() {
         guard let url = request.url else { return }
-        let body: String
-        if url.path.hasSuffix("/characters") {
-            body = "[]"
+        let body = if url.path.hasSuffix("/characters") {
+            "[]"
         } else if url.path.contains("/search/") {
-            body = """
+            """
             {"data":[{"id":1385,"name":"G線上の魔王","name_cn":"G弦上的魔王","summary":"简介"}]}
             """
         } else if url.path.hasSuffix("/3") {
-            body = """
+            """
             {"id":3,"name":"Malformed","infobox":"not-an-array"}
             """
         } else if url.path.hasSuffix("/2") {
-            body = """
+            """
             {"id":2,"name":"Published","infobox":[
               {"key":"发行","value":"5pb."},
               {"key":"别名","value":[{"k":"日文名","v":"G線上の魔王"}]}
             ]}
             """
         } else {
-            body = """
+            """
             {"id":1385,"name":"G線上の魔王","name_cn":"G弦上的魔王","summary":"简介",
              "infobox":[
                {"key":"中文名","value":"G弦上的魔王"},

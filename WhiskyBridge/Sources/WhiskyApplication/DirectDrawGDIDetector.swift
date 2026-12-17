@@ -86,7 +86,8 @@ enum DirectDrawGDIDetector {
             executable: executable,
             programRaw: programRaw,
             containerMetadata: containerMetadata
-        ) else {
+        )
+        else {
             return false
         }
         return isDirectDrawOnlyPE32(at: executable)

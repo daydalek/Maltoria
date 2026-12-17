@@ -144,11 +144,11 @@ enum WineRegistryFile {
         var result = ""
         var index = raw.startIndex
         while index < raw.endIndex {
-            let ch = raw[index]
-            if ch == "\\" {
+            let character = raw[index]
+            if character == "\\" {
                 let next = raw.index(after: index)
                 guard next < raw.endIndex else {
-                    result.append(ch)
+                    result.append(character)
                     break
                 }
                 let esc = raw[next]
@@ -167,7 +167,7 @@ enum WineRegistryFile {
                     continue
                 }
             }
-            result.append(ch)
+            result.append(character)
             index = raw.index(after: index)
         }
         return result

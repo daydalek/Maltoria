@@ -183,6 +183,7 @@ public extension Process {
         // Decode lossily so non-UTF-8 bytes (e.g. GBK/Shift-JIS paths in Wine's
         // `err:module:import_dll` output) are preserved rather than dropped.
         guard let remaining = try handle.readToEnd(), !remaining.isEmpty else { return }
+        // swiftlint:disable:next optional_data_string_conversion
         let text = String(decoding: remaining, as: UTF8.self)
         guard !text.isEmpty else { return }
         emit(line: text, kind: kind, continuation: continuation, fileHandle: fileHandle)
@@ -261,6 +262,7 @@ extension FileHandle {
     func nextOutput() -> OutputRead {
         let data = availableData
         guard !data.isEmpty else { return .endOfFile }
+        // swiftlint:disable:next optional_data_string_conversion
         let text = String(decoding: data, as: UTF8.self)
         return text.isEmpty ? .pending : .text(text)
     }

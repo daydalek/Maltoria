@@ -56,7 +56,7 @@ enum WineFontPresentation {
             let hasHiraginoKaku = fileExists("/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc")
             let hasHiraginoMincho = fileExists("/System/Library/Fonts/ヒラギノ明朝 ProN.ttc")
 
-            let sc: String? = if hasSourceHan {
+            let simplifiedChinese: String? = if hasSourceHan {
                 "Source Han Sans SC"
             } else if hasHiraginoGB {
                 "Hiragino Sans GB W3"
@@ -66,7 +66,7 @@ enum WineFontPresentation {
                 nil
             }
 
-            let tc: String? = if hasSourceHan {
+            let traditionalChinese: String? = if hasSourceHan {
                 "Source Han Sans TC"
             } else if hasSTHeiti {
                 "Heiti TC"
@@ -92,14 +92,14 @@ enum WineFontPresentation {
                 nil
             }
 
-            let kr: String? = hasSourceHan ? "Source Han Sans K" : nil
+            let korean: String? = hasSourceHan ? "Source Han Sans K" : nil
 
             return HostFonts(
-                simplifiedChinese: sc,
-                traditionalChinese: tc,
+                simplifiedChinese: simplifiedChinese,
+                traditionalChinese: traditionalChinese,
                 japaneseSans: jpSans,
                 japaneseSerif: jpSerif,
-                korean: kr
+                korean: korean
             )
         }
     }
@@ -114,20 +114,20 @@ enum WineFontPresentation {
         }
     }
 
+    private enum ScriptBucket {
+        case simplifiedChinese
+        case traditionalChinese
+        case japaneseSans
+        case japaneseSerif
+        case korean
+    }
+
     /// Windows font family aliases grouped by the native Windows font file(s)
     /// that satisfy them and the script bucket they fall back to.
     private struct FamilyGroup {
-        enum Bucket {
-            case simplifiedChinese
-            case traditionalChinese
-            case japaneseSans
-            case japaneseSerif
-            case korean
-        }
-
         let aliases: [String]
         let nativeFiles: [String]
-        let bucket: Bucket
+        let bucket: ScriptBucket
     }
 
     private static let familyGroups: [FamilyGroup] = [
@@ -323,7 +323,10 @@ extension Wine {
         do {
             try await importer(WineFontPresentation.registryDocument(for: plan), bottle)
             logger.info(
-                "Synced default font presentation for '\(bottle.settings.name)' (smoothing=\(plan.applyGrayscaleSmoothing), aliases=\(plan.replacements.count))"
+                """
+                Synced default font presentation for '\(bottle.settings.name)' \
+                (smoothing=\(plan.applyGrayscaleSmoothing), aliases=\(plan.replacements.count))
+                """
             )
         } catch {
             logger.error(
