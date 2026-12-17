@@ -18,6 +18,14 @@
 
 import Foundation
 
+/// Storefront clients that launch the games they install.
+///
+/// These are the clients Maltoria lists under Launchers instead of the game
+/// library and gives client-specific compatibility settings. A product earns
+/// a case here only when it is the storefront client itself; game launchers
+/// and wrappers (Steam emulators, locale launchers) are launched as games.
+/// Detection uses exact executable names for clients that can be confused
+/// with other software; see ``detect(from:)``.
 public enum LauncherType: String, Codable, CaseIterable, Sendable, Identifiable {
     /// Valve Steam platform
     case steam = "Steam"
@@ -33,6 +41,8 @@ public enum LauncherType: String, Codable, CaseIterable, Sendable, Identifiable 
     case battleNet = "Battle.net"
     /// Paradox Launcher
     case paradox = "Paradox Launcher"
+    /// HIKARI FIELD CLIENT storefront client
+    case hikariField = "Hikari Field Client"
 
     public var id: String {
         rawValue
@@ -55,6 +65,8 @@ public enum LauncherType: String, Codable, CaseIterable, Sendable, Identifiable 
             "Battle.net"
         case .paradox:
             "Paradox Launcher"
+        case .hikariField:
+            "Hikari Field Client"
         }
     }
 }
@@ -67,6 +79,25 @@ public extension LauncherType {
             true
         default:
             false
+        }
+    }
+
+    /// Extra command-line switches this client needs when Wine starts it.
+    ///
+    /// Hikari Field Client is an Electron app. Under Wine's macOS driver, a
+    /// separate Chromium GPU process cannot present to the main process's
+    /// window, leaving the client area blank white. `--in-process-gpu` keeps
+    /// ANGLE/D3D11 rendering in the main process alongside DXVK (without
+    /// `--disable-gpu`, which disables hardware compositing and leaves a white
+    /// window), while `--no-sandbox` and `--disable-gpu-sandbox` avoid Windows
+    /// sandbox failures under Wine. These switches belong to the client's own
+    /// executable only, never to the games it starts.
+    var launchArguments: [String] {
+        switch self {
+        case .hikariField:
+            ["--no-sandbox", "--in-process-gpu", "--disable-gpu-sandbox"]
+        default:
+            []
         }
     }
 }

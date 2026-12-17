@@ -431,6 +431,7 @@ public final class LinuxApplicationServices: NativeApplicationServices {
         let resolved = try resolveContainerHost(for: container, missingCapability: false)
         let host = resolved.host
         let executable = try params.path("executable")
+        let registerClient = params["registerClient"]?.bool == true
         let runnable: Set = ["exe", "msi", "bat", "cmd", "com", "url"]
         guard runnable.contains(executable.pathExtension.lowercased()) else {
             throw BridgeFailure("invalid_params", "Expected a runnable Windows file")
@@ -442,6 +443,8 @@ public final class LinuxApplicationServices: NativeApplicationServices {
         do {
             return try jobs.start(name: "programs.run") { _ in
                 defer { lease?.release() }
+                let snapshot = registerClient
+                    ? InstalledClientRegistration.snapshot(container: container) : nil
                 let configuration = try await LinuxLaunchConfiguration.load(
                     container: container,
                     executable: executable,
@@ -476,7 +479,16 @@ public final class LinuxApplicationServices: NativeApplicationServices {
                     let detail = tail.isEmpty ? "" : ": \(tail)"
                     throw BridgeFailure("launch_failed", "Wine exited with status \(result.status)\(detail)")
                 }
-                return .object(["path": .string(executable.path)])
+                var response: [String: JSONValue] = ["path": .string(executable.path)]
+                if let snapshot {
+                    let clients = try await InstalledClientRegistration.registerClients(
+                        container: container, installer: executable, snapshot: snapshot
+                    )
+                    response["registeredClients"] = .array(clients.map {
+                        .object(["path": .string($0.path), "name": .string($0.name)])
+                    })
+                }
+                return .object(response)
             }
         } catch {
             lease?.release()

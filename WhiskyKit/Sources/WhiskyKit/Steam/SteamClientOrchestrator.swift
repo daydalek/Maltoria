@@ -145,11 +145,12 @@ public final class SteamClientOrchestrator: ObservableObject {
 
     /// Cancel only this request, never Steam or an already-running game.
     public func cancelLaunch(appID: Int) {
+        let hadLaunch = launchTasks[appID] != nil || phases[appID] != nil
         launchTasks[appID]?.cancel()
         launchTasks[appID] = nil
         launchIDs[appID] = nil
         phases[appID] = nil
-        if launchTasks.isEmpty {
+        if hadLaunch, launchTasks.isEmpty {
             clientStartup?.cancel()
             driver.cancelClientStartup()
         }
@@ -185,8 +186,10 @@ public final class SteamClientOrchestrator: ObservableObject {
         }
     }
 
-    /// Asks the game's processes to close, then refreshes the running state.
+    /// Cancels any in-flight launch for the game, asks its running processes to
+    /// close, then refreshes the running state.
     public func stop(_ game: SteamGame) async {
+        cancelLaunch(appID: game.appId)
         let names = executableNames(for: game)
 
         for process in await runningProcesses()

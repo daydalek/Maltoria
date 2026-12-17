@@ -23,6 +23,12 @@ fn default_adv_compile_strategy() -> String {
 fn default_adv_codec_kernels() -> String {
     "native".to_owned()
 }
+fn default_adv_upscaler() -> String {
+    "off".to_owned()
+}
+fn default_adv_scaling() -> String {
+    "fit".to_owned()
+}
 fn default_true() -> bool {
     true
 }
@@ -46,6 +52,10 @@ pub(crate) struct AdvRunSettingsDto {
     pub(crate) gpu_software: bool,
     #[serde(default)]
     pub(crate) d3d9_sm3: bool,
+    #[serde(default = "default_adv_upscaler")]
+    pub(crate) upscaler: String,
+    #[serde(default = "default_adv_scaling")]
+    pub(crate) scaling: String,
     #[serde(default)]
     pub(crate) window_width: Option<i64>,
     #[serde(default)]
@@ -67,6 +77,8 @@ impl Default for AdvRunSettingsDto {
             codec_kernels: default_adv_codec_kernels(),
             gpu_software: false,
             d3d9_sm3: false,
+            upscaler: default_adv_upscaler(),
+            scaling: default_adv_scaling(),
             window_width: None,
             window_height: None,
             data_directory: None,
@@ -93,6 +105,8 @@ impl AdvRunSettingsDto {
             "codecKernels": self.codec_kernels,
             "gpuSoftware": self.gpu_software,
             "d3d9Sm3": self.d3d9_sm3,
+            "upscaler": self.upscaler,
+            "scaling": self.scaling,
             "windowWidth": self.window_width,
             "windowHeight": self.window_height,
             "dataDirectory": trim_opt(&self.data_directory),
@@ -120,6 +134,9 @@ pub(crate) struct ProgramSettingsDto {
     /// Hitode was the default and this executable is 64-bit, so Wine is used.
     #[serde(default, rename = "hitodeBitnessFallback")]
     pub(crate) hitode_bitness_fallback: bool,
+    /// Whether this bottle shares user save directories between Wine and Hitode.
+    #[serde(default, rename = "shareHitodeUserData")]
+    pub(crate) share_hitode_user_data: bool,
     /// Hitode (`adv-run`) per-program settings when `execution_backend == "adv-run"`.
     #[serde(default, rename = "advRunSettings")]
     pub(crate) adv_run_settings: Option<AdvRunSettingsDto>,
@@ -146,6 +163,13 @@ pub(crate) struct ProgramSettingsDto {
     /// on Apple Silicon that are not yet overridden to Wine builtin.
     #[serde(default)]
     pub(crate) native_d3dx9_dlls: Vec<String>,
+    /// The user permanently dismissed the DirectDraw WineD3D GDI renderer suggestion.
+    #[serde(default)]
+    pub(crate) direct_draw_gdi_dismissed: bool,
+    /// The executable is a 32-bit DirectDraw-only binary on macOS without an
+    /// explicit `WINE_D3D_CONFIG` renderer or custom `ddraw` override.
+    #[serde(default)]
+    pub(crate) direct_draw_gdi_suggested: bool,
 }
 
 impl ProgramSettingsDto {
@@ -238,6 +262,41 @@ impl ProgramSettingsDto {
     /// pop for this program.
     pub(crate) fn native_d3dx9_suggested(&self) -> bool {
         self.is_wine() && !self.native_d3dx9_dlls.is_empty() && !self.native_d3dx9_dismissed
+    }
+
+    /// Whether the DirectDraw WineD3D GDI renderer prompt should pop for this
+    /// program.
+    pub(crate) fn direct_draw_gdi_suggested(&self) -> bool {
+        self.is_wine() && self.direct_draw_gdi_suggested && !self.direct_draw_gdi_dismissed
+    }
+
+    /// Returns the program's existing environment merged with
+    /// `WINE_D3D_CONFIG` containing `renderer=gdi`, keeping all other
+    /// environment variables and other comma-separated WineD3D options intact.
+    pub(crate) fn merge_wined3d_gdi_environment(
+        existing: &BTreeMap<String, String>,
+    ) -> BTreeMap<String, String> {
+        let mut merged = existing.clone();
+        let current = existing
+            .get("WINE_D3D_CONFIG")
+            .map(String::as_str)
+            .unwrap_or("");
+        let mut entries: Vec<String> = current
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| {
+                !entry.is_empty()
+                    && entry
+                        .split_once('=')
+                        .map(|(name, _)| name.trim().to_ascii_lowercase())
+                        .as_deref()
+                        != Some("renderer")
+            })
+            .map(str::to_owned)
+            .collect();
+        entries.push("renderer=gdi".to_owned());
+        merged.insert("WINE_D3D_CONFIG".to_owned(), entries.join(","));
+        merged
     }
 
     /// Returns the program's existing DLL overrides merged with `mode = "b"`
@@ -837,6 +896,25 @@ pub(crate) fn adv_codec_kernels_label(raw: &str) -> &str {
     }
 }
 
+pub(crate) fn adv_upscaler_label(raw: &str) -> &str {
+    match raw {
+        "anime4k" => "Anime4K (Denoise L x2)",
+        "cunny" => "CuNNy (4x12-NVL x2)",
+        "artcnn" => "ArtCNN (C4F16 x2)",
+        "k7" => "K7 ModernAnime (FHD x2)",
+        _ => crate::i18n::s().common.off,
+    }
+}
+
+pub(crate) fn adv_scaling_label(raw: &str) -> &str {
+    let p = &crate::i18n::s().program_settings;
+    match raw {
+        "integer" => p.adv_run_scaling_integer,
+        "stretch" => p.adv_run_scaling_stretch,
+        _ => p.adv_run_scaling_fit,
+    }
+}
+
 pub(crate) fn locale_label(raw: &str) -> &str {
     match raw {
         "" => crate::i18n::s().program_settings.locale_auto,
@@ -1205,6 +1283,41 @@ mod tests {
     }
 
     #[test]
+    fn direct_draw_gdi_suggestion_and_env_merge() {
+        let mut s = settings();
+        assert!(!s.direct_draw_gdi_suggested());
+
+        s.direct_draw_gdi_suggested = true;
+        assert!(s.direct_draw_gdi_suggested());
+
+        s.direct_draw_gdi_dismissed = true;
+        assert!(!s.direct_draw_gdi_suggested());
+
+        s.direct_draw_gdi_dismissed = false;
+        s.execution_backend = Some("adv-run".into());
+        assert!(!s.direct_draw_gdi_suggested());
+
+        let mut env = BTreeMap::new();
+        env.insert("LANG".into(), "ja_JP.UTF-8".into());
+        env.insert(
+            "WINE_D3D_CONFIG".into(),
+            "csmt=0x1, renderer=gl,shader_backend=glsl".into(),
+        );
+        let merged = ProgramSettingsDto::merge_wined3d_gdi_environment(&env);
+        assert_eq!(merged.get("LANG").map(String::as_str), Some("ja_JP.UTF-8"));
+        assert_eq!(
+            merged.get("WINE_D3D_CONFIG").map(String::as_str),
+            Some("csmt=0x1,shader_backend=glsl,renderer=gdi")
+        );
+
+        let empty_merged = ProgramSettingsDto::merge_wined3d_gdi_environment(&BTreeMap::new());
+        assert_eq!(
+            empty_merged.get("WINE_D3D_CONFIG").map(String::as_str),
+            Some("renderer=gdi")
+        );
+    }
+
+    #[test]
     fn native_engine_id_patch_and_dirty_check() {
         let base = settings();
         let base_patch = settings_patch(&base, &base.arguments, &base.environment);
@@ -1252,6 +1365,8 @@ mod tests {
             codec_kernels: "guest".into(),
             gpu_software: true,
             d3d9_sm3: true,
+            upscaler: "artcnn".into(),
+            scaling: "integer".into(),
             window_width: Some(1280),
             window_height: Some(720),
             data_directory: Some(" /tmp/adv-data ".into()),
@@ -1269,6 +1384,8 @@ mod tests {
         assert_eq!(draft_patch["advRunSettings"]["codecKernels"], json!("guest"));
         assert_eq!(draft_patch["advRunSettings"]["gpuSoftware"], json!(true));
         assert_eq!(draft_patch["advRunSettings"]["d3d9Sm3"], json!(true));
+        assert_eq!(draft_patch["advRunSettings"]["upscaler"], json!("artcnn"));
+        assert_eq!(draft_patch["advRunSettings"]["scaling"], json!("integer"));
         assert_eq!(draft_patch["advRunSettings"]["windowWidth"], json!(1280));
         assert_eq!(draft_patch["advRunSettings"]["windowHeight"], json!(720));
         assert_eq!(draft_patch["advRunSettings"]["dataDirectory"], json!("/tmp/adv-data"));
@@ -1336,5 +1453,7 @@ mod tests {
         assert_eq!(adv.codec_kernels, "native");
         assert!(!adv.gpu_software);
         assert!(adv.d3d9_sm3);
+        assert_eq!(adv.upscaler, "off");
+        assert_eq!(adv.scaling, "fit");
     }
 }

@@ -23,8 +23,19 @@ public struct ContainerProgram: Identifiable, Sendable {
     public let name: String
     public let pinned: Bool
     public let blocked: Bool
+    /// The user marked this program as a client even when its name is not a
+    /// recognized storefront client.
+    public let client: Bool
     public var id: URL {
         url
+    }
+
+    public init(url: URL, name: String, pinned: Bool, blocked: Bool, client: Bool = false) {
+        self.url = url
+        self.name = name
+        self.pinned = pinned
+        self.blocked = blocked
+        self.client = client
     }
 
     public var available: Bool {
@@ -39,7 +50,8 @@ public struct ContainerProgram: Identifiable, Sendable {
             bottleURL: container,
             source: .pinned,
             launch: .program(url),
-            launcher: LauncherType.detect(from: url)
+            launcher: LauncherType.detect(from: url),
+            userClient: client
         )
     }
 }
@@ -57,7 +69,8 @@ extension ConfigurationFile {
                 url: url,
                 name: pin["name"] as? String ?? url.deletingPathExtension().lastPathComponent,
                 pinned: true,
-                blocked: blocked.contains(Self.canonical(url))
+                blocked: blocked.contains(Self.canonical(url)),
+                client: pin["client"] as? Bool ?? false
             )
         }
     }
@@ -90,14 +103,18 @@ extension ConfigurationFile {
                     url: url,
                     name: pin["name"] as? String ?? url.deletingPathExtension().lastPathComponent,
                     pinned: true,
-                    blocked: blockedKeys.contains(key)
+                    blocked: blockedKeys.contains(key),
+                    client: pin["client"] as? Bool ?? false
                 )
             }
         }
         return records.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
-    public func setPinned(_ pinned: Bool, executable: URL, name: String, removable: Bool = false) throws {
+    public func setPinned(
+        _ pinned: Bool, executable: URL, name: String, removable: Bool = false,
+        client: Bool? = nil
+    ) throws {
         try mutate { document in
             var info = try Self.programInfo(document)
             var pins = try Self.pins(info)
@@ -108,6 +125,9 @@ extension ConfigurationFile {
                 var pin: [String: Any] = index.map { pins[$0] } ?? ["removable": removable]
                 pin["name"] = name
                 pin["url"] = try Self.encodeURL(executable)
+                if let client {
+                    pin["client"] = client
+                }
                 if let index {
                     pins[index] = pin
                 } else {

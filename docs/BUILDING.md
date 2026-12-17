@@ -31,6 +31,21 @@ Linux arm64 保留后续目标。公众分发规划见 [DistributionStrategy.md]
 macOS 签名类型、Wine 的 Rosetta 要求和产品最低系统版本分别以对应脚本/manifest 为准。
 当前菜单的 macOS 应用目标沿用 ad-hoc 预发布链路；Developer ID、公证和应用更新签名见分发规划。
 
+## macOS 应用
+
+macOS 开发主机可用脚本准备 GPUI 应用与 LunaHook 本机交叉编译依赖；脚本可重复执行，已安装的工具与缓存会自动跳过：
+
+```bash
+bash scripts/install-macos-build-deps.sh
+```
+
+脚本通过 Homebrew 安装 `cmake`、`llvm`、`lld`、`ninja`、`xwin`、`mono`、`swiftlint`；
+需要时补装 Python 3.11+ 并把 `~/.local/bin/python3` 指向它；安装 CI 固定版本
+SwiftFormat 0.58.7、Rust 的 `x86_64-apple-darwin` 目标与 Cargo 依赖；并将 xwin 的
+Windows SDK/CRT 下载缓存到 `~/.cache/maltoria-xwin`。最后运行
+`./build.sh doctor whisky-macos-gpui-arm64` 校验。Homebrew、rustup 以及 Xcode 或
+Command Line Tools 需要提前安装。
+
 ## Linux 应用
 
 原生构建使用 Ubuntu 24.04 amd64、Swift 6.4 和 Rust 1.99.1，开发依赖入口为

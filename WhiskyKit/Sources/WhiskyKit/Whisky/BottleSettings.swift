@@ -38,9 +38,11 @@ public struct PinnedProgram: Codable, Hashable, Equatable, Sendable, Identifiabl
     ///
     /// When `true`, the pin remains valid even if the volume is disconnected.
     public var removable: Bool
+    /// Whether the user marked this program as a client.
+    public var client: Bool
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, url, removable
+        case id, name, url, removable, client
     }
 
     /// Creates a new pinned program entry.
@@ -49,10 +51,11 @@ public struct PinnedProgram: Codable, Hashable, Equatable, Sendable, Identifiabl
     ///   - name: The display name for the pin.
     ///   - url: The URL to the program's executable.
     ///   - id: Optional stable identifier, defaults to a newly generated UUID.
-    public init(name: String, url: URL, id: UUID = UUID()) {
+    public init(name: String, url: URL, id: UUID = UUID(), client: Bool = false) {
         self.id = id
         self.name = name
         self.url = url
+        self.client = client
         do {
             let volume = try url.resourceValues(forKeys: [.volumeURLKey]).volume
             self.removable = try !(volume?.resourceValues(forKeys: [.volumeIsInternalKey]).volumeIsInternal ?? false)
@@ -73,6 +76,7 @@ public struct PinnedProgram: Codable, Hashable, Equatable, Sendable, Identifiabl
             self.url = nil
         }
         self.removable = try container.decodeIfPresent(Bool.self, forKey: .removable) ?? false
+        self.client = try container.decodeIfPresent(Bool.self, forKey: .client) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -81,16 +85,19 @@ public struct PinnedProgram: Codable, Hashable, Equatable, Sendable, Identifiabl
         try container.encode(name, forKey: .name)
         try container.encodeIfPresent(url, forKey: .url)
         try container.encode(removable, forKey: .removable)
+        try container.encode(client, forKey: .client)
     }
 
     public static func == (lhs: PinnedProgram, rhs: PinnedProgram) -> Bool {
         lhs.name == rhs.name && lhs.url == rhs.url && lhs.removable == rhs.removable
+            && lhs.client == rhs.client
     }
 
     public func hash(into hasher: inout Hasher) {
         hasher.combine(name)
         hasher.combine(url)
         hasher.combine(removable)
+        hasher.combine(client)
     }
 }
 
@@ -320,6 +327,14 @@ public struct BottleSettings: Codable, Equatable {
     public var avxEnabled: Bool {
         get { wineConfig.avxEnabled }
         set { wineConfig.avxEnabled = newValue }
+    }
+
+    /// Whether Hitode (`adv-run`) shares this bottle's user save directories
+    /// (`users/Player`, `users/Public`, `ProgramData`) while keeping system files
+    /// and registries isolated.
+    public var shareHitodeUserData: Bool {
+        get { wineConfig.shareHitodeUserData }
+        set { wineConfig.shareHitodeUserData = newValue }
     }
 
     /// The list of pinned programs for quick access.

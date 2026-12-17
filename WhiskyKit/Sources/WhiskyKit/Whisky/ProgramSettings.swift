@@ -252,6 +252,9 @@ public struct ProgramSettings: Codable, Equatable, Sendable {
     /// Whether the user dismissed the native 32-bit D3DX9 Rosetta x87 performance suggestion.
     public var nativeD3dx9Dismissed: Bool = false
 
+    /// Whether the user dismissed the DirectDraw WineD3D GDI renderer suggestion.
+    public var directDrawGdiDismissed: Bool = false
+
     /// Creates a new ProgramSettings with default values.
     public init() {}
 
@@ -281,6 +284,10 @@ public struct ProgramSettings: Codable, Equatable, Sendable {
         self.nativeD3dx9Dismissed = try container.decodeIfPresent(
             Bool.self,
             forKey: .nativeD3dx9Dismissed
+        ) ?? false
+        self.directDrawGdiDismissed = try container.decodeIfPresent(
+            Bool.self,
+            forKey: .directDrawGdiDismissed
         ) ?? false
     }
 

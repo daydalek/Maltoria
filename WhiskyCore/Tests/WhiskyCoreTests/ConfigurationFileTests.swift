@@ -210,6 +210,25 @@ struct ConfigurationFileTests {
         #expect(graphics["hostMemoryImport"] as? Bool == false)
     }
 
+    @Test func shareHitodeUserDataIsMacOnlyRequiresAdvRunAndDefaultsOff() async throws {
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("Metadata.plist")
+        try write(["wineConfig": ["avxEnabled": true]], to: file)
+        let field = try #require(ContainerConfiguration.fields(for: .macOS)
+            .first { $0.id == "shareHitodeUserData" })
+        #expect(!ContainerConfiguration.fields(for: .linux).contains { $0.id == field.id })
+        #expect(field.defaultValue == .boolean(false))
+        #expect(field.requires == ["adv_run.backend"])
+        let store = ConfigurationFile(url: file, locking: Lock())
+        #expect(try await store.values(for: [field])[field.id] == .boolean(false))
+        try await store.update(field, to: .boolean(true))
+        #expect(try await store.values(for: [field])[field.id] == .boolean(true))
+        let wine = try #require(try document(file)["wineConfig"] as? [String: Any])
+        #expect(wine["shareHitodeUserData"] as? Bool == true)
+        #expect(wine["avxEnabled"] as? Bool == true)
+    }
+
     @Test func legacyDXVKSelectionCanBeReadAndExplicitlyChanged() async throws {
         let root = temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }

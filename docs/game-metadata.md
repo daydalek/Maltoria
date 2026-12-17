@@ -100,7 +100,7 @@ timestamps are no longer consulted.
 
 | Source | Current status |
 | --- | --- |
-| Bangumi | Public game search, candidate confirmation, source snapshot |
+| Bangumi | Public game search, detail `infobox` developer/publisher, candidate confirmation, source snapshot |
 | VNDB | Kana API search, multilingual title and developer information |
 | Steam | Store search, selected-app details, portrait artwork URL |
 | Ymgal | Official OAuth public client, search, selected-game details and source snapshot |

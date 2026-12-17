@@ -494,6 +494,22 @@ struct LinuxParityTests {
             "Z:\(fixture.bottle.appendingPathComponent("dxvk.conf").path)")
     }
 
+    @Test func hikariFieldClientLaunchGetsElectronSwitches() async throws {
+        let fixture = try ParityFixture()
+        defer { fixture.cleanup() }
+        let client = fixture.bottle.appendingPathComponent(
+            "drive_c/Program Files/HIKARI FIELD CLIENT/HIKARI FIELD CLIENT.exe"
+        )
+        try FileManager.default.createDirectory(
+            at: client.deletingLastPathComponent(), withIntermediateDirectories: true
+        )
+        try Data("MZ".utf8).write(to: client)
+
+        let config = try await LinuxLaunchConfiguration.load(container: fixture.bottle, executable: client)
+
+        #expect(config.arguments.suffix(3) == ["--no-sandbox", "--in-process-gpu", "--disable-gpu-sandbox"])
+    }
+
     /// `bottle.cleanCache` deletes shader caches inside the container without
     /// touching files outside it or non-cache files inside it.
     @Test func cleanCacheIsScopedToTheContainer() async throws {

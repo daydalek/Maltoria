@@ -17,23 +17,23 @@
 //
 
 import Foundation
-#if canImport(CoreFoundation)
-import CoreFoundation
-#endif
 
-/// Bridges non-ASCII game directories through a stable, pure-ASCII symlink when
-/// the active Wine locale's ANSI codepage cannot represent the real path.
+/// Bridges game directories unsafe for Win32 or ANSI APIs through a stable, pure-ASCII symlink.
 ///
 /// Older Win32 games (such as KiriKiri 2) resolve their own directory via ANSI
-/// APIs (`GetModuleFileNameA`, `CreateFileA`). When launched with a mismatched
-/// locale—for example `ja_JP.UTF-8` (CP932 / Shift-JIS) on a Simplified Chinese
-/// folder path—unrepresentable characters turn into `?` and startup fails.
+/// APIs (`GetModuleFileNameA`, `CreateFileA`), which break when launched under
+/// a mismatched locale. Even when the path fits the active locale's ANSI
+/// codepage (for example Hiragana under `zh_CN` / CP936), Detours-based
+/// patch launchers inject the full ANSI DLL path into the target process's PE
+/// import table, and Wine's `ntdll` `build_import_name()` converts PE import
+/// descriptors with `ascii_to_unicode()` (7-bit ASCII only), causing
+/// `STATUS_DLL_NOT_FOUND` (`c0000135`). Bridging every non-ASCII directory
+/// through a pure-ASCII symlink avoids both failure modes.
 public enum ASCIILaunchPathBridge {
     /// Resolves the executable URL to pass to Wine.
     ///
-    /// Returns `executableURL` unchanged when bridging is disabled, when the
-    /// parent directory is already representable in the active locale's ANSI
-    /// codepage, or if symlink creation fails.
+    /// The ASCII compatibility preference only controls encoding workarounds.
+    /// Win32-reserved characters require a link regardless of that preference.
     public static func resolve(
         executableURL: URL,
         bottleURL: URL,
@@ -41,11 +41,9 @@ public enum ASCIILaunchPathBridge {
         enabled: Bool = true,
         fileManager: FileManager = .default
     ) -> URL {
-        guard enabled else { return executableURL }
         let directoryURL = executableURL.deletingLastPathComponent().standardizedFileURL
         let directoryPath = directoryURL.path
-        guard !isPureASCII(directoryPath) else { return executableURL }
-        guard needsBridge(directoryPath: directoryPath, locale: locale) else {
+        guard containsReservedCharacters(directoryPath) || (enabled && !isPureASCII(directoryPath)) else {
             return executableURL
         }
 
@@ -71,22 +69,17 @@ public enum ASCIILaunchPathBridge {
         }
     }
 
-    /// Returns `true` when `directoryPath` contains characters that cannot be
-    /// losslessly encoded in the Windows ANSI codepage implied by `locale`.
-    public static func needsBridge(directoryPath: String, locale: String?) -> Bool {
-        guard !isPureASCII(directoryPath) else { return false }
-        let effectiveLocale = normalizedLocale(locale)
-        #if canImport(CoreFoundation)
-        guard let encoding = windowsANSIEncoding(for: effectiveLocale) else {
-            return false
-        }
-        return directoryPath.data(using: encoding, allowLossyConversion: false) == nil
-        #else
-        // On Linux, Foundation lacks CoreFoundation's DOS/Windows codepage
-        // tables. Bridge whenever a locale override is explicitly set on a
-        // non-ASCII path so cross-locale launches stay safe.
-        return !effectiveLocale.isEmpty
-        #endif
+    /// Unix allows literal wildcards such as the star in "eden*". Wine's
+    /// start /unix passes the converted path to Win32 shell APIs, where these
+    /// and other reserved characters cannot name ordinary directory entries.
+    public static func needsBridge(directoryPath: String, locale _: String?) -> Bool {
+        !isPureASCII(directoryPath) || containsReservedCharacters(directoryPath)
+    }
+
+    private static func containsReservedCharacters(_ directoryPath: String) -> Bool {
+        directoryPath.rangeOfCharacter(
+            from: CharacterSet(charactersIn: #"<>:"\|?*"#).union(.controlCharacters)
+        ) != nil
     }
 
     /// Returns `true` when every UTF-8 byte of `path` is 7-bit ASCII.
@@ -94,52 +87,13 @@ public enum ASCIILaunchPathBridge {
         path.utf8.allSatisfy { $0 < 0x80 }
     }
 
-    private static func normalizedLocale(_ locale: String?) -> String {
-        let trimmed = (locale ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
-            return trimmed
-        }
-        return Locale.current.identifier
-    }
-
     private static func linksRootDirectory(bottleURL: URL) -> URL {
         let preferred = bottleURL
             .appendingPathComponent("drive_c", isDirectory: true)
             .appendingPathComponent("MaltoriaLinks", isDirectory: true)
-        if isPureASCII(preferred.path) {
+        if !needsBridge(directoryPath: preferred.path, locale: nil) {
             return preferred
         }
         return URL(fileURLWithPath: "/tmp/maltoria-launch-links", isDirectory: true)
     }
-
-    #if canImport(CoreFoundation)
-    private static func windowsANSIEncoding(for locale: String) -> String.Encoding? {
-        let lowered = locale
-            .replacingOccurrences(of: "-", with: "_")
-            .lowercased()
-        if lowered.hasPrefix("ru") || lowered.hasPrefix("uk") || lowered.hasPrefix("be") {
-            return .windowsCP1251
-        }
-        if lowered.hasPrefix("en") || lowered.hasPrefix("de") || lowered.hasPrefix("fr")
-            || lowered.hasPrefix("es") || lowered.hasPrefix("it") || lowered == "c"
-            || lowered.hasPrefix("c.") || lowered == "posix" {
-            return .windowsCP1252
-        }
-        let cfEncoding: CFStringEncoding? = if lowered.hasPrefix("ja") {
-            CFStringEncoding(CFStringEncodings.dosJapanese.rawValue)
-        } else if lowered.hasPrefix("zh_tw") || lowered.hasPrefix("zh_hk") || lowered.hasPrefix("zh_hant") {
-            CFStringEncoding(CFStringEncodings.dosChineseTrad.rawValue)
-        } else if lowered.hasPrefix("zh") {
-            CFStringEncoding(CFStringEncodings.dosChineseSimplif.rawValue)
-        } else if lowered.hasPrefix("ko") {
-            CFStringEncoding(CFStringEncodings.dosKorean.rawValue)
-        } else {
-            nil
-        }
-        guard let cfEncoding else { return nil }
-        let nsEncoding = CFStringConvertEncodingToNSStringEncoding(cfEncoding)
-        guard nsEncoding != UInt(kCFStringEncodingInvalidId) else { return nil }
-        return String.Encoding(rawValue: nsEncoding)
-    }
-    #endif
 }

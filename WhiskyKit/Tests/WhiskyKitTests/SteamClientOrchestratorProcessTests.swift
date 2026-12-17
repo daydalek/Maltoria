@@ -123,7 +123,29 @@ struct SteamClientOrchestratorProcessTests {
         await orchestrator.stop(games[0])
 
         #expect(driver.killed == [101])
+        #expect(driver.cancelClientStartupCalls == 0)
         #expect(driver.listCalls == 2, "the refresh after a kill must not answer from the stale snapshot")
+    }
+
+    @Test("Stopping a game during Steam startup cancels its in-flight launch")
+    func stopGameCancelsInFlightLaunch() async throws {
+        let (bottle, games) = try Fixture.makeBottle()
+        defer { try? FileManager.default.removeItem(at: bottle.url) }
+        let driver = FakeSteamClientDriver(script: [[]])
+        var timing = Fixture.patient
+        timing.clientReadyTimeout = 60
+        let orchestrator = SteamClientOrchestrator(bottle: bottle, driver: driver, timing: timing)
+        defer { orchestrator.stop() }
+
+        orchestrator.launch(games[0])
+        await Fixture.eventually("launch should start the Steam client") { driver.startClientCalls == 1 }
+        #expect(orchestrator.phases[games[0].appId] == .startingClient)
+
+        await orchestrator.stop(games[0])
+
+        #expect(orchestrator.phases[games[0].appId] == nil)
+        #expect(driver.cancelClientStartupCalls >= 1)
+        #expect(driver.launched.isEmpty)
     }
 
     @Test("Stop cancels an in-flight launch and hands the driver its shutdown")

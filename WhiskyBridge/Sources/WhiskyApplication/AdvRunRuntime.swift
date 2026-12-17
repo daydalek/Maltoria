@@ -115,6 +115,8 @@ public struct AdvRunSettings: Codable, Equatable, Sendable {
     public static let validCpuBackends: Set<String> = ["jit", "interpreter"]
     public static let validCompileStrategies: Set<String> = ["speed", "fast"]
     public static let validCodecKernels: Set<String> = ["native", "guest", "verify"]
+    public static let validUpscalers: Set<String> = ["off", "anime4k", "cunny", "artcnn", "k7"]
+    public static let validScalings: Set<String> = ["fit", "integer", "stretch"]
 
     public var codepage: String
     public var cpuBackend: String
@@ -124,6 +126,8 @@ public struct AdvRunSettings: Codable, Equatable, Sendable {
     public var codecKernels: String
     public var gpuSoftware: Bool
     public var d3d9Sm3: Bool
+    public var upscaler: String
+    public var scaling: String
     public var windowWidth: Int?
     public var windowHeight: Int?
     public var dataDirectory: String?
@@ -138,6 +142,8 @@ public struct AdvRunSettings: Codable, Equatable, Sendable {
         codecKernels: String = "native",
         gpuSoftware: Bool = false,
         d3d9Sm3: Bool = false,
+        upscaler: String = "off",
+        scaling: String = "fit",
         windowWidth: Int? = nil,
         windowHeight: Int? = nil,
         dataDirectory: String? = nil,
@@ -151,6 +157,8 @@ public struct AdvRunSettings: Codable, Equatable, Sendable {
         self.codecKernels = codecKernels
         self.gpuSoftware = gpuSoftware
         self.d3d9Sm3 = d3d9Sm3
+        self.upscaler = upscaler
+        self.scaling = scaling
         self.windowWidth = windowWidth
         self.windowHeight = windowHeight
         self.dataDirectory = dataDirectory
@@ -186,6 +194,8 @@ public struct AdvRunSettings: Codable, Equatable, Sendable {
             "codecKernels": .string(codecKernels),
             "gpuSoftware": .bool(gpuSoftware),
             "d3d9Sm3": .bool(d3d9Sm3),
+            "upscaler": .string(upscaler),
+            "scaling": .string(scaling),
             "windowWidth": windowWidth.map { .integer(Int64($0)) } ?? .null,
             "windowHeight": windowHeight.map { .integer(Int64($0)) } ?? .null,
             "dataDirectory": dataDirectory.map(JSONValue.string) ?? .null,
@@ -202,7 +212,9 @@ public struct AdvRunSettings: Codable, Equatable, Sendable {
             "timeSkipEnabled": timeSkipEnabled,
             "codecKernels": codecKernels,
             "gpuSoftware": gpuSoftware,
-            "d3d9Sm3": d3d9Sm3
+            "d3d9Sm3": d3d9Sm3,
+            "upscaler": upscaler,
+            "scaling": scaling
         ]
         if let windowWidth {
             dict["windowWidth"] = windowWidth
@@ -245,6 +257,12 @@ public struct AdvRunSettings: Codable, Equatable, Sendable {
         if let value = raw["d3d9Sm3"] as? Bool {
             result.d3d9Sm3 = value
         }
+        if let value = raw["upscaler"] as? String, validUpscalers.contains(value) {
+            result.upscaler = value
+        }
+        if let value = raw["scaling"] as? String, validScalings.contains(value) {
+            result.scaling = value
+        }
         if let value = raw["windowWidth"] as? Int, (200 ... 16_384).contains(value) {
             result.windowWidth = value
         } else if let value = raw["windowWidth"] as? NSNumber {
@@ -286,6 +304,8 @@ public struct AdvRunSettings: Codable, Equatable, Sendable {
             "codecKernels",
             "gpuSoftware",
             "d3d9Sm3",
+            "upscaler",
+            "scaling",
             "windowWidth",
             "windowHeight",
             "dataDirectory",
@@ -343,6 +363,18 @@ public struct AdvRunSettings: Codable, Equatable, Sendable {
                 throw BridgeFailure("invalid_params", "Invalid advRunSettings.d3d9Sm3")
             }
             result.d3d9Sm3 = flag
+        }
+        if let value = object["upscaler"], value != .null {
+            guard let text = value.string, validUpscalers.contains(text) else {
+                throw BridgeFailure("invalid_params", "Invalid advRunSettings.upscaler")
+            }
+            result.upscaler = text
+        }
+        if let value = object["scaling"], value != .null {
+            guard let text = value.string, validScalings.contains(text) else {
+                throw BridgeFailure("invalid_params", "Invalid advRunSettings.scaling")
+            }
+            result.scaling = text
         }
         if let value = object["windowWidth"], value != .null {
             guard let width = value.integer, (200 ... 16_384).contains(width) else {
@@ -1048,6 +1080,12 @@ public enum AdvRunCommandBuilder {
         }
         if settings.d3d9Sm3 {
             args.append("--d3d9-sm3")
+        }
+        if settings.upscaler != "off", AdvRunSettings.validUpscalers.contains(settings.upscaler) {
+            args.append(contentsOf: ["--upscaler", settings.upscaler])
+        }
+        if settings.scaling != "fit", AdvRunSettings.validScalings.contains(settings.scaling) {
+            args.append(contentsOf: ["--scaling", settings.scaling])
         }
         if let width = settings.windowWidth {
             args.append(contentsOf: ["--width", String(width)])

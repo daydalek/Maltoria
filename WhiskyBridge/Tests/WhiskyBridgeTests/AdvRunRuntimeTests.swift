@@ -18,6 +18,7 @@
 
 import Foundation
 import Testing
+import WhiskyBridgeProtocol
 @testable import WhiskyApplication
 
 private func makeExecutable(at url: URL) throws {
@@ -245,4 +246,71 @@ private func populateFakeWineDist(at stagingRoot: URL, marker: String = "v1") th
     let after = try AdvRunInstaller.removeManagedInstallation(environment: ["PATH": ""], managedRoot: managedRoot)
     #expect(!fileManager.fileExists(atPath: managedRoot.path))
     #expect(!after.managedInstalled)
+}
+
+@Test func advRunSettingsUpscalerAndScalingRoundtripAndCLIArgs() throws {
+    let defaults = AdvRunSettings()
+    #expect(defaults.upscaler == "off")
+    #expect(defaults.scaling == "fit")
+
+    let custom = AdvRunSettings(upscaler: "artcnn", scaling: "integer")
+    let fromPlist = AdvRunSettings.from(plist: custom.plistDictionary())
+    #expect(fromPlist.upscaler == "artcnn")
+    #expect(fromPlist.scaling == "integer")
+
+    let wireObj = try #require(custom.wireValue().object)
+    let parsed = try AdvRunSettings.parse(json: wireObj)
+    #expect(parsed.upscaler == "artcnn")
+    #expect(parsed.scaling == "integer")
+
+    #expect(throws: Error.self) {
+        _ = try AdvRunSettings.parse(json: ["upscaler": .string("real_cugan")])
+    }
+    #expect(throws: Error.self) {
+        _ = try AdvRunSettings.parse(json: ["scaling": .string("bogus")])
+    }
+
+    guard AdvRunPlatform.isSupported else { return }
+    let fileManager = FileManager.default
+    let temp = fileManager.temporaryDirectory.appendingPathComponent(
+        "advrun-upscale-\(UUID().uuidString)",
+        isDirectory: true
+    )
+    defer { try? fileManager.removeItem(at: temp) }
+
+    let bin = temp.appendingPathComponent("adv-run")
+    try makeExecutable(at: bin)
+    let gameDir = temp.appendingPathComponent("game", isDirectory: true)
+    try fileManager.createDirectory(at: gameDir, withIntermediateDirectories: true)
+    let exe = gameDir.appendingPathComponent("game.exe")
+    let dataDir = temp.appendingPathComponent("data", isDirectory: true)
+    let installation = AdvRunInstallation(executableURL: bin, wineDistURL: nil, source: "env")
+
+    let defaultPlan = try AdvRunCommandBuilder.buildLaunchPlan(
+        installation: installation,
+        settings: defaults,
+        programLocale: "ja_JP",
+        gameDirectory: gameDir,
+        executableURL: exe,
+        defaultDataDirectory: dataDir,
+        extraArguments: "",
+        extraEnvironment: [:]
+    )
+    #expect(!defaultPlan.arguments.contains("--upscaler"))
+    #expect(!defaultPlan.arguments.contains("--scaling"))
+
+    let customPlan = try AdvRunCommandBuilder.buildLaunchPlan(
+        installation: installation,
+        settings: custom,
+        programLocale: "ja_JP",
+        gameDirectory: gameDir,
+        executableURL: exe,
+        defaultDataDirectory: dataDir,
+        extraArguments: "",
+        extraEnvironment: [:]
+    )
+    let upscalerIdx = try #require(customPlan.arguments.firstIndex(of: "--upscaler"))
+    #expect(customPlan.arguments[upscalerIdx + 1] == "artcnn")
+    let scalingIdx = try #require(customPlan.arguments.firstIndex(of: "--scaling"))
+    #expect(customPlan.arguments[scalingIdx + 1] == "integer")
 }

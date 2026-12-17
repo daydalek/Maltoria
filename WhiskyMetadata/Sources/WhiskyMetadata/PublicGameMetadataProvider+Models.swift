@@ -49,6 +49,35 @@ struct BangumiImages: Decodable {
     }
 }
 
+struct BangumiInfoboxItem: Decodable {
+    struct Entry: Decodable {
+        let value: String?
+
+        enum CodingKeys: String, CodingKey {
+            case value = "v"
+        }
+    }
+
+    let key: String
+    let values: [String]
+
+    private enum CodingKeys: String, CodingKey {
+        case key, value
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        key = try container.decode(String.self, forKey: .key)
+        if let single = try? container.decode(String.self, forKey: .value) {
+            values = [single]
+        } else if let entries = try? container.decode([Entry].self, forKey: .value) {
+            values = entries.compactMap(\.value)
+        } else {
+            values = []
+        }
+    }
+}
+
 struct BangumiSubject: Decodable {
     let id: Int
     let name: String
@@ -56,10 +85,49 @@ struct BangumiSubject: Decodable {
     let summary: String?
     let date: String?
     let images: BangumiImages?
+    let infobox: [BangumiInfoboxItem]?
 
     enum CodingKeys: String, CodingKey {
-        case id, name, summary, date, images
+        case id, name, summary, date, images, infobox
         case nameCN = "name_cn"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(Int.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        nameCN = try container.decodeIfPresent(String.self, forKey: .nameCN)
+        summary = try container.decodeIfPresent(String.self, forKey: .summary)
+        date = try container.decodeIfPresent(String.self, forKey: .date)
+        images = try container.decodeIfPresent(BangumiImages.self, forKey: .images)
+        // One malformed user-maintained infobox entry must not fail the whole subject.
+        infobox = (try? container.decodeIfPresent([BangumiInfoboxItem].self, forKey: .infobox)) ?? nil
+    }
+}
+
+extension BangumiSubject {
+    private static let developerKeys: Set<String> = [
+        "开发", "开发商", "开发公司", "开发厂商", "制作公司", "制作", "游戏公司"
+    ]
+    private static let publisherKeys: Set<String> = [
+        "发行", "发行商", "发行公司", "出版公司", "出版"
+    ]
+
+    var developerName: String {
+        Self.companyName(in: infobox, keys: Self.developerKeys)
+            ?? Self.companyName(in: infobox, keys: Self.publisherKeys)
+            ?? ""
+    }
+
+    private static func companyName(in infobox: [BangumiInfoboxItem]?, keys: Set<String>) -> String? {
+        let names = (infobox ?? [])
+            .filter { keys.contains($0.key.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            .flatMap(\.values)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        var seen = Set<String>()
+        let unique = names.filter { seen.insert($0).inserted }
+        return unique.isEmpty ? nil : unique.joined(separator: ", ")
     }
 }
 

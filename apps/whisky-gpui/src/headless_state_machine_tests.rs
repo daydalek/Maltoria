@@ -1752,6 +1752,103 @@ fn confirmable_engine_feature_opens_dialog_and_cancel_drops_it(
 }
 
 #[gpui_kit::test]
+fn hitode_share_conflict_dialog_and_applied_state_transitions(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let window = engine_window(cx);
+    window
+        .update(cx, |this, _, cx| {
+            this.config = Some(crate::state::ConfigPage {
+                container: "/bottles/a".into(),
+                capabilities: vec!["adv_run.backend".into()],
+                fields: vec![toggle_field("shareHitodeUserData")],
+                values: BTreeMap::from([(
+                    "shareHitodeUserData".into(),
+                    serde_json::json!(false),
+                )]),
+                loading: false,
+                error: None,
+            });
+            this.program_settings.container = Some("/bottles/a".into());
+            let mut dto = crate::program_settings::ProgramSettingsDto::default();
+            dto.share_hitode_user_data = false;
+            this.program_settings.settings = Some(dto.clone());
+            this.program_settings.baseline = Some(dto);
+
+            // Toggling enters busy state without optimistically flipping the value.
+            this.set_config_value("shareHitodeUserData", serde_json::json!(true), cx);
+            assert!(this.hitode_share_busy);
+            assert_eq!(
+                this.config
+                    .as_ref()
+                    .unwrap()
+                    .values
+                    .get("shareHitodeUserData"),
+                Some(&serde_json::json!(false))
+            );
+
+            // Conflict opens the modal dialog and releases busy.
+            this.apply_bridge_event(
+                crate::bridge::BridgeEvent::HitodeUserDataSharingConflict {
+                    container: "/bottles/a".into(),
+                    conflict: crate::bridge::dto::HitodeShareConflictDto {
+                        wine_file_count: 3,
+                        hitode_file_count: 2,
+                        wine_latest_modified: Some(1_700_000_000),
+                        hitode_latest_modified: Some(1_700_000_100),
+                        wine_samples: vec!["AppData/Roaming/VN/save.dat".into()],
+                        hitode_samples: vec!["Documents/VN/save2.dat".into()],
+                        wine_documents_host_linked: true,
+                    },
+                },
+                cx,
+            );
+            assert!(!this.hitode_share_busy);
+            assert!(this.hitode_share_dialog.is_some());
+            assert!(this.has_library_overlay_open());
+
+            // Resolving re-enters busy and blocks premature dismiss until applied.
+            this.resolve_hitode_share_conflict("keepWine", cx);
+            assert!(this.hitode_share_busy);
+            this.dismiss_hitode_share_dialog(cx);
+            assert!(this.hitode_share_dialog.is_some());
+
+            // Applied closes the dialog, updates bottle config and open program settings.
+            this.apply_bridge_event(
+                crate::bridge::BridgeEvent::HitodeUserDataSharingApplied {
+                    container: "/bottles/a".into(),
+                    enabled: true,
+                    backup_path: Some("/bottles/a/AdvRun Data/.share-backups/2026-keepWine".into()),
+                    values: BTreeMap::from([(
+                        "shareHitodeUserData".into(),
+                        serde_json::json!(true),
+                    )]),
+                },
+                cx,
+            );
+            assert!(!this.hitode_share_busy);
+            assert!(this.hitode_share_dialog.is_none());
+            assert_eq!(
+                this.config
+                    .as_ref()
+                    .unwrap()
+                    .values
+                    .get("shareHitodeUserData"),
+                Some(&serde_json::json!(true))
+            );
+            assert!(
+                this.program_settings
+                    .settings
+                    .as_ref()
+                    .unwrap()
+                    .share_hitode_user_data
+            );
+            assert!(this.notice.is_some());
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
 fn confirming_engine_feature_applies_the_queued_write(cx: &mut gpui_kit::TestAppContext) {
     let window = engine_window(cx);
     window
@@ -2310,6 +2407,92 @@ fn native_d3dx9_prompt_ignores_stale_first_game_and_restarts_current_game(
             // Clicking Restart must relaunch Game 2, not Game 1.
             this.native_d3dx9_apply(true, cx);
             assert!(this.native_d3dx9_prompt.is_none());
+            assert_eq!(
+                this.runtime.entry("entry:game2").map(|e| e.state),
+                Some(crate::runtime::RuntimeState::Preparing),
+                "Restart must launch Game 2"
+            );
+            assert_eq!(
+                this.runtime.entry("entry:game1").map(|e| e.state),
+                Some(crate::runtime::RuntimeState::Idle),
+                "Game 1 must stay idle"
+            );
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn direct_draw_gdi_prompt_ignores_stale_first_game_and_restarts_current_game(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let window = engine_window(cx);
+    window
+        .update(cx, |this, _, cx| {
+            this.runtime.apply(crate::runtime::RuntimeUpdate {
+                container: "/bottles/a".into(),
+                resync: true,
+                entries: vec![
+                    crate::bridge::dto::RuntimeEntryDto {
+                        id: "entry:game1".into(),
+                        state: "idle".into(),
+                        capabilities: 0,
+                    },
+                    crate::bridge::dto::RuntimeEntryDto {
+                        id: "entry:game2".into(),
+                        state: "idle".into(),
+                        capabilities: 0,
+                    },
+                ],
+            });
+
+            this.note_game_launch("/bottles/a", "entry:game1");
+            let gen1 = this.post_run_prompt_gen;
+
+            this.note_game_launch("/bottles/a", "entry:game2");
+            let gen2 = this.post_run_prompt_gen;
+            assert_ne!(gen1, gen2);
+
+            // Stale DirectDrawGdiPrompt from Game 1 arrives late: must be dropped.
+            this.apply_bridge_event(
+                crate::bridge::BridgeEvent::DirectDrawGdiPrompt {
+                    container: "/bottles/a".into(),
+                    executable: "/bottles/a/drive_c/game1/Fate.exe".into(),
+                    program_name: "Fate.exe".into(),
+                    entry_id: "entry:game1".into(),
+                    existing_environment: std::collections::BTreeMap::new(),
+                    generation: gen1,
+                },
+                cx,
+            );
+            assert!(
+                this.direct_draw_gdi_prompt.is_none(),
+                "stale DirectDraw GDI prompt from Game 1 must be ignored after switching to Game 2"
+            );
+
+            // Current Game 2 prompt arrives: must be accepted.
+            this.apply_bridge_event(
+                crate::bridge::BridgeEvent::DirectDrawGdiPrompt {
+                    container: "/bottles/a".into(),
+                    executable: "/bottles/a/drive_c/game2/Fate.exe".into(),
+                    program_name: "Fate.exe".into(),
+                    entry_id: "entry:game2".into(),
+                    existing_environment: std::collections::BTreeMap::from([(
+                        "LANG".to_owned(),
+                        "ja_JP.UTF-8".to_owned(),
+                    )]),
+                    generation: gen2,
+                },
+                cx,
+            );
+            let prompt = this
+                .direct_draw_gdi_prompt
+                .as_ref()
+                .expect("Game 2 DirectDraw GDI prompt must be active");
+            assert_eq!(prompt.entry_id, "entry:game2");
+
+            // Clicking Restart must relaunch Game 2, not Game 1.
+            this.direct_draw_gdi_apply(true, cx);
+            assert!(this.direct_draw_gdi_prompt.is_none());
             assert_eq!(
                 this.runtime.entry("entry:game2").map(|e| e.state),
                 Some(crate::runtime::RuntimeState::Preparing),

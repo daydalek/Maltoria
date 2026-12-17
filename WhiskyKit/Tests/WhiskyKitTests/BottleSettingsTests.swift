@@ -54,6 +54,7 @@ final class BottleSettingsTests: XCTestCase {
         XCTAssertTrue(settings.dxvkAsync)
         XCTAssertEqual(settings.dxvkHud, .off)
         XCTAssertFalse(settings.avxEnabled)
+        XCTAssertFalse(settings.shareHitodeUserData)
         XCTAssertFalse(settings.dxrEnabled)
         XCTAssertFalse(settings.metalValidation)
         XCTAssertTrue(settings.sequoiaCompatMode)
@@ -74,6 +75,7 @@ final class BottleSettingsTests: XCTestCase {
         settings.metalHud = true
         settings.enhancedSync = .esync
         settings.avxEnabled = true
+        settings.shareHitodeUserData = true
 
         // Encode to PropertyList
         let encoder = PropertyListEncoder()
@@ -92,6 +94,7 @@ final class BottleSettingsTests: XCTestCase {
         XCTAssertTrue(decoded.metalHud)
         XCTAssertEqual(decoded.enhancedSync, .esync)
         XCTAssertTrue(decoded.avxEnabled)
+        XCTAssertTrue(decoded.shareHitodeUserData)
     }
 
     func testBottleSettingsJSONEncodingDecoding() throws {

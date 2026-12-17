@@ -37,9 +37,8 @@ public enum StartupLogFailureDetector {
         let start = end > UInt64(maxBytes) ? end - UInt64(maxBytes) : 0
         try? handle.seek(toOffset: start)
 
-        guard let data = try? handle.readToEnd(),
-              let text = String(data: data, encoding: .utf8)
-        else { return nil }
+        guard let data = try? handle.readToEnd(), !data.isEmpty else { return nil }
+        let text = String(decoding: data, as: UTF8.self)
 
         return detectFatalError(inLogText: text)
     }

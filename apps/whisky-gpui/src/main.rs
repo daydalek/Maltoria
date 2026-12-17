@@ -222,11 +222,13 @@ impl Render for WhiskyApp {
                     || this.bridge_dialog
                     || this.bottle_dialog.is_some()
                     || this.engine_dialog.is_some()
+                    || this.hitode_share_dialog.is_some()
                     || this.launch_chooser.is_some()
                     || this.clipboard_prompt.is_some()
                     || this.legacy_import_prompt
                     || this.legacy_fullscreen_prompt.is_some()
                     || this.native_d3dx9_prompt.is_some()
+                    || this.direct_draw_gdi_prompt.is_some()
                     || this.import_bottles.is_some()
                 {
                     return;
@@ -304,6 +306,8 @@ impl Render for WhiskyApp {
                     }
                 } else if this.engine_dialog.is_some() {
                     this.dismiss_engine_dialog(cx);
+                } else if this.hitode_share_dialog.is_some() {
+                    this.dismiss_hitode_share_dialog(cx);
                 } else if this.bottle_dialog.is_some() {
                     this.dismiss_bottle_dialog(cx);
                 } else if this.legacy_import_prompt {
@@ -313,6 +317,8 @@ impl Render for WhiskyApp {
                     this.dismiss_legacy_fullscreen(cx);
                 } else if this.native_d3dx9_prompt.is_some() {
                     this.dismiss_native_d3dx9(cx);
+                } else if this.direct_draw_gdi_prompt.is_some() {
+                    this.dismiss_direct_draw_gdi(cx);
                 } else if this.clipboard_prompt.is_some() {
                     this.dismiss_clipboard(cx);
                 } else if this.launch_chooser.is_some() {
@@ -426,11 +432,17 @@ impl Render for WhiskyApp {
         if self.native_d3dx9_prompt.is_some() {
             root = root.child(self.native_d3dx9_dialog(ww, wh, cx));
         }
+        if self.direct_draw_gdi_prompt.is_some() {
+            root = root.child(self.direct_draw_gdi_dialog(ww, wh, cx));
+        }
         if self.bottle_dialog.is_some() {
             root = root.child(self.bottle_dialog_view(ww, wh, window, cx));
         }
         if self.engine_dialog.is_some() {
             root = root.child(self.engine_dialog_view(ww, wh, window, cx));
+        }
+        if self.hitode_share_dialog.is_some() {
+            root = root.child(self.hitode_share_dialog_view(ww, wh, window, cx));
         }
         if self.import_bottles.is_some() {
             root = root.child(self.import_bottles_view(ww, wh, cx));

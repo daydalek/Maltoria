@@ -28,46 +28,54 @@ struct ASCIILaunchPathBridgeTests {
         ))
     }
 
-    #if canImport(CoreFoundation)
-    @Test func simplifiedChineseCharactersUnderJapaneseLocaleNeedBridge() {
-        // `圣` and `处` do not exist in CP932 (Shift-JIS).
+    @Test func anyNonASCIIPathNeedsBridgeRegardlessOfLocale() {
+        // Cross-locale Chinese path under Japanese locale.
         #expect(ASCIILaunchPathBridge.needsBridge(
             directoryPath: "/Users/test/game/堕落皇家圣处女",
             locale: "ja_JP.UTF-8"
         ))
-        // Japanese CP932-compatible characters do not need bridging.
-        #expect(!ASCIILaunchPathBridge.needsBridge(
+        // Japanese path under Japanese locale (still breaks Wine's ASCII-only PE import loader).
+        #expect(ASCIILaunchPathBridge.needsBridge(
             directoryPath: "/Users/test/game/堕落ロイヤル聖処女",
             locale: "ja_JP.UTF-8"
         ))
-        // Simplified Chinese path under zh_CN (CP936) does not need bridging.
-        #expect(!ASCIILaunchPathBridge.needsBridge(
-            directoryPath: "/Users/test/game/堕落皇家圣处女",
+        // Hiragana path representable in zh_CN (CP936 / GBK), e.g. Detours-patched VN launchers.
+        #expect(ASCIILaunchPathBridge.needsBridge(
+            directoryPath: "/Users/test/game/さくら、もゆ",
             locale: "zh_CN.UTF-8"
         ))
+        // Default / nil locale still bridges non-ASCII directories.
+        #expect(ASCIILaunchPathBridge.needsBridge(
+            directoryPath: "/Users/test/game/さくら、もゆ",
+            locale: nil
+        ))
     }
-    #endif
 
-    @Test func resolveCreatesAndReusesStableASCIISymlinkWhenEnabled() throws {
+    @Test(arguments: ["eden*", "game?", "a:b", "a|b", "a\\b", "a<b", "a>b", "a\"b"])
+    func reservedCharactersInAncestorNeedBridge(folder: String) {
+        #expect(ASCIILaunchPathBridge.needsBridge(directoryPath: "/games/\(folder)/bin", locale: nil))
+    }
+
+    @Test(arguments: ["堕落皇家圣处女", "eden*"])
+    func resolveCreatesAndReusesStableASCIISymlinkWhenEnabled(folder: String) throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("ascii-launch-bridge-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
         let bottle = root.appendingPathComponent("bottle", isDirectory: true)
-        let gameDir = root.appendingPathComponent("堕落皇家圣处女", isDirectory: true)
+        let gameDir = root.appendingPathComponent(folder, isDirectory: true)
         let exe = gameDir.appendingPathComponent("maiden.exe")
         try FileManager.default.createDirectory(at: bottle, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: gameDir, withIntermediateDirectories: true)
         try Data().write(to: exe)
 
-        // Disabled toggle leaves the original URL untouched.
+        // Only encoding compatibility can be disabled.
         let disabled = ASCIILaunchPathBridge.resolve(
             executableURL: exe,
             bottleURL: bottle,
             locale: "ja_JP.UTF-8",
             enabled: false
         )
-        #expect(disabled == exe)
 
         // Enabled toggle returns a pure-ASCII symlinked path inside the bottle.
         let bridged = ASCIILaunchPathBridge.resolve(
@@ -76,8 +84,10 @@ struct ASCIILaunchPathBridgeTests {
             locale: "ja_JP.UTF-8",
             enabled: true
         )
+        #expect(disabled == (folder.contains("*") ? bridged : exe))
         #expect(bridged != exe)
         #expect(ASCIILaunchPathBridge.isPureASCII(bridged.path))
+        #expect(!bridged.path.contains("*"))
         #expect(bridged.lastPathComponent == "maiden.exe")
         #expect(FileManager.default.fileExists(atPath: bridged.path))
 

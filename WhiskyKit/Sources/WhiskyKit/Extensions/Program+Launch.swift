@@ -34,10 +34,11 @@ public extension Program {
     /// - Throws: An error if the bottle cannot be prepared or the program cannot be started.
     @discardableResult
     func launch(
-        args: [String]? = nil, onOutput: (@MainActor (ProcessOutput) -> Void)? = nil
+        args: [String]? = nil, wait: Bool = false,
+        onOutput: (@MainActor (ProcessOutput) -> Void)? = nil
     ) async throws -> Wine.ProgramRunResult {
         try await Wine.runProgram(at: url, bottle: bottle, programSettings: settings, onOutput: onOutput) {
-            try await prepareLaunch(args: args)
+            try await prepareLaunch(args: args, wait: wait)
         }
     }
 
@@ -69,6 +70,8 @@ extension Program {
     ///
     /// - Parameters:
     ///   - args: Arguments for the program, one word each.
+    ///   - wait: When `true`, passes `/wait` to `start /unix` so `wine64` stays
+    ///     alive until the target process exits (used by client installers).
     ///   - overrideWriter: What writes the DLL overrides into the prefix registry. Tests
     ///     pass a recorder, so they can see what a launch writes without running Wine.
     ///   - importer: What imports the CJK font aliases the prefix is missing. Tests pass
@@ -79,6 +82,7 @@ extension Program {
     /// - Throws: An error if the bottle cannot be prepared.
     func prepareLaunch(
         args: [String]? = nil,
+        wait: Bool = false,
         overrideWriter: Wine.DLLOverrideWriter = { try await Wine.syncDLLOverrides(bottle: $0, scopes: $1) },
         importer: Wine.RegistryImporter = { try await Wine.importRegistry(document: $0, bottle: $1) },
         bootstrapper: Wine.PrefixBootstrapper = { try await Wine.bootstrapPrefix(bottle: $0) }
@@ -97,6 +101,7 @@ extension Program {
             at: url, args: args ?? settings.arguments.split { $0.isWhitespace }.map(String.init),
             bottle: bottle, environment: generateEnvironment(),
             programOverrides: settings.overrides, programSettings: settings,
+            wait: wait,
             overrideWriter: overrideWriter, importer: importer
         )
     }

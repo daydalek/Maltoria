@@ -151,6 +151,7 @@ public final class ApplicationService {
             "configuration.schema",
             "configuration.read",
             "configuration.set",
+            "configuration.setHitodeUserDataSharing",
             "programs.list",
             "programs.pin",
             "programs.block",
@@ -798,7 +799,8 @@ extension ApplicationService {
             try await file.setPinned(
                 params.flag("pinned"),
                 executable: params.path("executable"),
-                name: params.text("name")
+                name: params.text("name"),
+                client: params["client"]?.bool
             )
             return try await call("programs.list", params: params)
         case "programs.block":
@@ -818,7 +820,8 @@ extension ApplicationService {
             "name": .string($0.name),
             "pinned": .bool($0.pinned),
             "blocked": .bool($0.blocked),
-            "available": .bool($0.available)
+            "available": .bool($0.available),
+            "client": .bool($0.client)
         ]) })
     }
 

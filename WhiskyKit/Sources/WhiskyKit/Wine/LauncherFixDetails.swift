@@ -133,6 +133,9 @@ extension LauncherType {
 
         case .paradox:
             []
+
+        case .hikariField:
+            []
         }
     }
 

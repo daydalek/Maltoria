@@ -30,17 +30,20 @@ extension ApplicationService {
             let library = try FolderGameLibrary.load(bottleURL: container)
             return try Self.encodeFolders(library, container: container)
         case "folders.addRoot":
-            let target = try Self.validatedDirectory(params.path("path"))
+            let raw = try params.text("path")
+            let resolved = try Self.resolveFolderInput(raw, container: container)
+            let target = try Self.validatedDirectory(resolved)
             return try addRoots([target], container: container)
         case "folders.addRoots":
             guard case let .array(items)? = params["paths"] else {
                 throw BridgeFailure("invalid_params", "Expected path strings: paths")
             }
             let targets = try items.map { item -> URL in
-                guard let text = item.string, text.hasPrefix("/") else {
-                    throw BridgeFailure("invalid_params", "Expected absolute path strings: paths")
+                guard let text = item.string, !text.isEmpty else {
+                    throw BridgeFailure("invalid_params", "Expected path strings: paths")
                 }
-                return try Self.validatedDirectory(URL(fileURLWithPath: text).standardizedFileURL)
+                let resolved = try Self.resolveFolderInput(text, container: container)
+                return try Self.validatedDirectory(resolved)
             }
             return try addRoots(targets, container: container)
         case "folders.automaticMetadata":
@@ -132,7 +135,8 @@ extension ApplicationService {
     }
 
     private func assignFolder(_ params: [String: JSONValue], container: URL) throws -> JSONValue {
-        let folder = try params.path("path")
+        let raw = try params.text("path")
+        let folder = try Self.resolveFolderInput(raw, container: container)
         let assigned = params["assigned"] == nil ? true : try params.flag("assigned")
         if assigned {
             _ = try Self.validatedDirectory(folder)
@@ -200,6 +204,16 @@ extension ApplicationService {
         ])
     }
 
+    private static func resolveFolderInput(_ raw: String, container: URL) throws -> URL {
+        guard let resolved = BottleLibraryRoots.resolveInputPath(raw, bottleURL: container) else {
+            throw BridgeFailure(
+                "invalid_params",
+                "Expected an absolute path, ~/path, C:\\path, or drive_c/path"
+            )
+        }
+        return resolved
+    }
+
     private static func validatedDirectory(_ url: URL) throws -> URL {
         guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
               values.isDirectory == true,
@@ -244,6 +258,17 @@ extension ApplicationService {
                 bottleURL: container
             ))
         }
+        let suggestedRoots = BottleLibraryRoots.suggestedRoots(
+            inBottleAt: container,
+            existingRoots: library.roots
+        ).map { suggestion in
+            JSONValue.object([
+                "path": .string(suggestion.path),
+                "displayPath": .string(suggestion.displayPath),
+                "label": .string(suggestion.label),
+                "automatic": .bool(suggestion.automatic)
+            ])
+        }
         return .object([
             "roots": .array(library.roots.map { .string(resolve($0)) }),
             "assignedFolders": .array(assigned.map { .string(resolve($0)) }),
@@ -251,7 +276,8 @@ extension ApplicationService {
             "executables": .object(executables),
             "knownFolders": .array(library.knownFolders.map { .string(resolve($0)) }),
             "automaticMetadata": .bool(library.automaticMetadata),
-            "includePinnedAndSteam": .bool(visibility.includePinnedAndSteam)
+            "includePinnedAndSteam": .bool(visibility.includePinnedAndSteam),
+            "suggestedRoots": .array(suggestedRoots)
         ])
     }
 }

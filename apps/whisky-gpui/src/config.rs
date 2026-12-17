@@ -159,6 +159,7 @@ fn decode_field(raw: &Value, platform: &str) -> Result<Option<ConfigField>, Stri
                 | "dxrEnabled"
                 | "metalValidation"
                 | "commandActsAsControl"
+                | "shareHitodeUserData"
         )
     {
         return Ok(None);
@@ -410,7 +411,8 @@ const OTHER: &SectionSpec = &SECTIONS[SECTIONS.len() - 1];
 /// The section a field id belongs to, as `ContainerConfiguration` groups it.
 pub(crate) fn section_for(field_id: &str) -> &'static SectionSpec {
     let id = match field_id {
-        "windowsVersion" | "enhancedSync" | "asfTimestampBase" | "avxEnabled" => "wine",
+        "windowsVersion" | "enhancedSync" | "asfTimestampBase" | "avxEnabled"
+        | "shareHitodeUserData" => "wine",
         "launcherCompatibilityMode" | "launcherMode" | "detectedLauncher" | "launcherLocale"
         | "gpuSpoofing" | "gpuVendor" | "autoEnableDXVK" => "launcher",
         "disableMouseCapture" | "controllerCompatibilityMode" | "disableHIDAPI"
@@ -550,6 +552,26 @@ mod tests {
         assert_eq!(mac[0].kind, FieldKind::Toggle);
         assert_eq!(mac[0].default, json!(false));
         assert_eq!(section_for(&mac[0].id).id, "graphics");
+        assert!(decode_schema(&schema, "linux").unwrap().is_empty());
+        let mut legacy = schema;
+        legacy[0]["platforms"] = json!([]);
+        assert!(decode_schema(&legacy, "linux").unwrap().is_empty());
+    }
+
+    #[test]
+    fn share_hitode_user_data_toggle_is_grouped_and_macos_only() {
+        let schema = json!([{
+            "id": "shareHitodeUserData", "title": "与 Hitode 共享用户存档目录",
+            "input": "toggle", "default": false, "platforms": ["macos"],
+            "requires": ["adv_run.backend"]
+        }]);
+        let mac = decode_schema(&schema, "macos").unwrap();
+        assert_eq!(mac.len(), 1);
+        assert_eq!(mac[0].kind, FieldKind::Toggle);
+        assert_eq!(mac[0].default, json!(false));
+        assert_eq!(section_for(&mac[0].id).id, "wine");
+        assert!(!mac[0].enabled(&[]));
+        assert!(mac[0].enabled(&["adv_run.backend".into()]));
         assert!(decode_schema(&schema, "linux").unwrap().is_empty());
         let mut legacy = schema;
         legacy[0]["platforms"] = json!([]);

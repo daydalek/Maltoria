@@ -24,8 +24,10 @@ import XCTest
 
 final class LauncherTypeTests: XCTestCase {
     func testAllLauncherTypesExist() {
-        let types: [LauncherType] = [.steam, .eaApp, .battleNet, .epicGames, .rockstar, .ubisoft, .paradox]
-        XCTAssertEqual(types.count, 7)
+        let types: [LauncherType] = [
+            .steam, .eaApp, .battleNet, .epicGames, .rockstar, .ubisoft, .paradox, .hikariField
+        ]
+        XCTAssertEqual(types.count, 8)
     }
 
     func testLauncherTypeHashable() {
@@ -44,7 +46,9 @@ final class LauncherTypeTests: XCTestCase {
     }
 
     func testLauncherTypeEnvironmentOverridesNotEmpty() {
-        for launcher in [LauncherType.steam, .eaApp, .battleNet, .epicGames, .rockstar, .ubisoft, .paradox] {
+        for launcher in [
+            LauncherType.steam, .eaApp, .battleNet, .epicGames, .rockstar, .ubisoft, .paradox, .hikariField
+        ] {
             // All launchers should return at least an empty dictionary
             let overrides = launcher.environmentOverrides()
             XCTAssertNotNil(overrides, "Launcher \(launcher) should return environment overrides")
@@ -59,6 +63,7 @@ final class LauncherTypeTests: XCTestCase {
         XCTAssertEqual(LauncherType.ubisoft.rawValue, "Ubisoft Connect")
         XCTAssertEqual(LauncherType.battleNet.rawValue, "Battle.net")
         XCTAssertEqual(LauncherType.paradox.rawValue, "Paradox Launcher")
+        XCTAssertEqual(LauncherType.hikariField.rawValue, "Hikari Field Client")
     }
 }
 

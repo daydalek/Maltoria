@@ -15,6 +15,7 @@ pub(crate) const FIELD_TITLE_KEYS: &[(&str, &str)] = &[
     ("enhancedSync", "config.field.enhancedSync"),
     ("asfTimestampBase", "config.field.asfTimestampBase"),
     ("avxEnabled", "config.field.avxEnabled"),
+    ("shareHitodeUserData", "config.field.shareHitodeUserData"),
     (
         "launcherCompatibilityMode",
         "config.field.launcherCompatibilityMode",

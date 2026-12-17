@@ -191,7 +191,7 @@ final class ProgramLaunchPreparationTests {
         #expect(launch.environment["WINEDEBUG"] == WineDebugPreset.dllLoad.winedebugValue)
     }
 
-    @Test("Every run mode adds the CJK font aliases a bottle with Source Han Sans is missing")
+    @Test("Every run mode adds missing font smoothing and CJK font aliases when Source Han Sans is installed")
     func launchAddsCJKFontAliases() async throws {
         let bottle = try makeBottle()
         try addCJKFonts(to: bottle, collection: true)
@@ -201,11 +201,15 @@ final class ProgramLaunchPreparationTests {
         // The preparation `WhiskyCmd run --command` prints, not only the one a launch runs.
         _ = try await program.prepareLaunch(args: [], overrideWriter: recorder.writer, importer: recorder.importer)
 
-        // One import, holding all four Noto aliases: the hive has only the Microsoft ones.
-        #expect(recorder.imports == [CJKFontReplacements.registryDocument(for: CJKFontReplacements.replacements)])
+        let expected = WineFontPresentation.registryDocument(
+            for: WineFontPresentation.pending(bottleURL: bottle.url)
+        )
+        #expect(recorder.imports == [expected])
+        #expect(recorder.imports[0].contains(#""FontSmoothing"="2""#))
+        #expect(recorder.imports[0].contains(#""Noto Sans CJK SC"="Source Han Sans SC""#))
     }
 
-    @Test("No run mode imports font aliases into a bottle without Source Han Sans")
+    @Test("Without Source Han Sans, launch still applies default grayscale smoothing without Noto Source Han aliases")
     func launchWithoutSourceHanSansImportsNoAliases() async throws {
         let bottle = try makeBottle()
         try addCJKFonts(to: bottle, collection: false)
@@ -214,10 +218,15 @@ final class ProgramLaunchPreparationTests {
 
         _ = try await program.prepareLaunch(args: [], overrideWriter: recorder.writer, importer: recorder.importer)
 
-        #expect(recorder.imports.isEmpty)
+        let expected = WineFontPresentation.registryDocument(
+            for: WineFontPresentation.pending(bottleURL: bottle.url)
+        )
+        #expect(recorder.imports == [expected])
+        #expect(recorder.imports[0].contains(#""FontSmoothing"="2""#))
+        #expect(!recorder.imports[0].contains("Source Han Sans"))
     }
 
-    @Test("A launch without a Program adds the font aliases before it reads a bottle setting")
+    @Test("A launch without a Program adds the font presentation defaults before it reads a bottle setting")
     func launchAddsCJKFontAliasesBeforeReadingSettings() async throws {
         let bottle = try makeBottle()
         try addCJKFonts(to: bottle, collection: true)
@@ -234,7 +243,10 @@ final class ProgramLaunchPreparationTests {
             at: game, bottle: bottle, overrideWriter: recorder.writer, importer: importer
         )
 
-        #expect(recorder.imports == [CJKFontReplacements.registryDocument(for: CJKFontReplacements.replacements)])
+        let expected = WineFontPresentation.registryDocument(
+            for: WineFontPresentation.pending(bottleURL: bottle.url)
+        )
+        #expect(recorder.imports == [expected])
         // The whole launch is wined3d's: none of it is the DXVK the bottle had before the import.
         #expect(launch.environment["WINED3DMETAL"] == "0")
         #expect(recorder.overrides(for: .bottle)?["d2d1"] == "n,b")
@@ -355,6 +367,46 @@ final class ProgramLaunchPreparationTests {
 }
 
 extension ProgramLaunchPreparationTests {
+    @Test("Hikari Field Client's Electron switches and NVAPI disable join its launch under Wine")
+    func hikariClientGetsElectronSwitches() async throws {
+        let bottle = try makeBottle()
+        let client = try makeExecutable(
+            "Program Files/HIKARI FIELD CLIENT/HIKARI FIELD CLIENT.exe", in: bottle
+        )
+        let recorder = RegistryRecorder()
+
+        let launch = try await Wine.prepareProgramLaunch(
+            at: client, args: ["--user-flag"], bottle: bottle, overrideWriter: recorder.writer
+        )
+
+        #expect(launch.arguments == [
+            "start", "/unix", client.path(percentEncoded: false), "--user-flag",
+            "--no-sandbox", "--in-process-gpu", "--disable-gpu-sandbox"
+        ])
+        #expect(recorder.overrides(for: .program("HIKARI FIELD CLIENT.exe"))?["nvapi64"] == "")
+
+        // A switch the caller already passed is not repeated.
+        let explicit = try await Wine.prepareProgramLaunch(
+            at: client, args: ["--in-process-gpu"], bottle: bottle, overrideWriter: recorder.writer
+        )
+        #expect(explicit.arguments.filter { $0 == "--in-process-gpu" }.count == 1)
+    }
+
+    @Test("Wait mode places /wait before /unix so Wine waits for client installers to finish")
+    func waitModeUsesStartWaitBeforeUnix() async throws {
+        let bottle = try makeBottle()
+        let installer = try makeExecutable("Downloads/ClientSetup.exe", in: bottle)
+        let recorder = RegistryRecorder()
+
+        let launch = try await Wine.prepareProgramLaunch(
+            at: installer, bottle: bottle, wait: true, overrideWriter: recorder.writer
+        )
+
+        #expect(launch.arguments == [
+            "start", "/wait", "/unix", installer.path(percentEncoded: false)
+        ])
+    }
+
     @Test("Saved environment and arguments survive repeated program reconstruction")
     func savedEnvironmentAfterReload() async throws {
         let bottle = try makeBottle()

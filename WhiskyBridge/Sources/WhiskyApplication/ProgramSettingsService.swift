@@ -98,23 +98,35 @@ public enum ProgramSettingsService {
                 ? ((try? displayModeChangeFailed(executable: executable, containerURL: container)) ?? false)
                 : false
         )
+        let containerMetadata = (try? load(container.appendingPathComponent("Metadata.plist"))) ?? [:]
+        let shareHitodeUserData = (containerMetadata["wineConfig"] as? [String: Any])?["shareHitodeUserData"] as? Bool
+            ?? false
         let nativeD3dx9Dlls: [String]
+        let directDrawGdiSuggested: Bool
         if backend == .wine {
-            let metadata = (try? load(container.appendingPathComponent("Metadata.plist"))) ?? [:]
             nativeD3dx9Dlls = NativeD3DX9Detector.detect(
                 executable: executable,
                 containerURL: container,
                 programRaw: raw,
-                containerMetadata: metadata
+                containerMetadata: containerMetadata
+            )
+            directDrawGdiSuggested = DirectDrawGDIDetector.detect(
+                executable: executable,
+                programRaw: raw,
+                containerMetadata: containerMetadata
             )
         } else {
             nativeD3dx9Dlls = []
+            directDrawGdiSuggested = false
         }
         payload["nativeEngineID"] = resolution.nativeEngineID.map(JSONValue.string) ?? .null
         payload["executionBackendInherited"] = .bool(resolution.inherited)
         payload["hitodeBitnessFallback"] = .bool(resolution.hitodeBitnessFallback)
+        payload["shareHitodeUserData"] = .bool(shareHitodeUserData)
         payload["nativeD3dx9Dismissed"] = .bool(raw["nativeD3dx9Dismissed"] as? Bool ?? false)
         payload["nativeD3dx9Dlls"] = .array(nativeD3dx9Dlls.map(JSONValue.string))
+        payload["directDrawGdiDismissed"] = .bool(raw["directDrawGdiDismissed"] as? Bool ?? false)
+        payload["directDrawGdiSuggested"] = .bool(directDrawGdiSuggested)
         return .object(payload)
     }
 

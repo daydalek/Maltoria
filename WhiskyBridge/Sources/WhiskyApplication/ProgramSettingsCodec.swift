@@ -149,7 +149,8 @@ enum ProgramSettingsCodec {
                 "advRunSettings",
                 "nativeEngineID",
                 "legacyFullscreenDismissed",
-                "nativeD3dx9Dismissed"
+                "nativeD3dx9Dismissed",
+                "directDrawGdiDismissed"
             ].contains($0)
         })
         else {
@@ -190,6 +191,9 @@ enum ProgramSettingsCodec {
         }
         if let value = patch["nativeD3dx9Dismissed"] {
             try applyDismissedFlag("nativeD3dx9Dismissed", value, into: &raw)
+        }
+        if let value = patch["directDrawGdiDismissed"] {
+            try applyDismissedFlag("directDrawGdiDismissed", value, into: &raw)
         }
         if let value = patch["locale"] {
             guard let locale = value.string, ContainerConfiguration.locales.contains(where: { $0.0 == locale }) else {

@@ -206,15 +206,24 @@ final class FileHandleNextOutputTests: XCTestCase {
         XCTAssertEqual(handle.nextOutput(), .text("日本語テスト 🍷"))
     }
 
-    /// A non-empty but not-yet-decodable chunk (e.g. a split multi-byte sequence)
-    /// is `.pending`, NOT `.endOfFile` — the handler must keep reading, not stop.
-    func testReturnsPendingForUndecodableData() throws {
-        try Data([0xFF, 0xFE]).write(to: tempURL)
+    /// Non-UTF-8 bytes (such as GBK/Shift-JIS paths emitted by Wine's
+    /// `err:module:import_dll`) must be decoded lossily rather than dropped.
+    func testDecodesInvalidUTF8BytesLossilyInsteadOfDropping() throws {
+        var payload = Data("00e8:err:module:import_dll Library Z:\\game\\".utf8)
+        // GBK bytes for "さくら、もゆ" — invalid UTF-8.
+        payload.append(contentsOf: [0xA4, 0xB5, 0xA4, 0xAF, 0xA4, 0xE9, 0xA1, 0xA2, 0xA4, 0xE2, 0xA4, 0xE6])
+        payload.append(Data("\\filter.dll (which is needed by L\"Sakura.exe\") not found\n".utf8))
+        try payload.write(to: tempURL)
 
         let handle = try FileHandle(forReadingFrom: tempURL)
         defer { try? handle.close() }
 
-        XCTAssertEqual(handle.nextOutput(), .pending)
+        guard case let .text(output) = handle.nextOutput() else {
+            return XCTFail("Expected lossily decoded .text output, not .pending or .endOfFile")
+        }
+        XCTAssertTrue(output.contains("err:module:import_dll"))
+        XCTAssertTrue(output.contains("filter.dll"))
+        XCTAssertNotNil(StartupLogFailureDetector.detectFatalError(in: tempURL))
     }
 }
 

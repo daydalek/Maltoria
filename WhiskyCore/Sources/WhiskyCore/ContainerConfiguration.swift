@@ -69,7 +69,15 @@ public enum ContainerConfiguration {
             choice("asfTimestampBase", "ASF/WMV Timestamp Sync", "wineConfig.asfTimestampBase", "auto", [
                 ("auto", "Auto"), ("first", "First"), ("legacy", "Legacy")
             ]),
-            toggle("avxEnabled", "AVX 支持", "wineConfig.avxEnabled", false)
+            toggle("avxEnabled", "AVX 支持", "wineConfig.avxEnabled", false),
+            toggle(
+                "shareHitodeUserData",
+                "与 Hitode 共享用户存档目录",
+                "wineConfig.shareHitodeUserData",
+                false,
+                requires: ["adv_run.backend"],
+                platforms: [.macOS]
+            )
         ]),
         .init(id: "launcher", title: "启动器兼容性", fields: [
             toggle("launcherCompatibilityMode", "启动器兼容模式", "launcherConfig.compatibilityMode", false),

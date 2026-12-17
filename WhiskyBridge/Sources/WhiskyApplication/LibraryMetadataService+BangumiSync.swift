@@ -621,7 +621,7 @@ extension LibraryMetadataService {
 
         for container in containers {
             let entries = await (try? workspace.entries(in: container)) ?? []
-            for entry in entries where entry.launcher == nil {
+            for entry in entries where !entry.isLauncher {
                 guard let presentation = try? LibraryPresentation.load(for: entry) else { continue }
                 guard let subjectID = presentation.bangumiSubjectID else {
                     skippedUnbound += 1

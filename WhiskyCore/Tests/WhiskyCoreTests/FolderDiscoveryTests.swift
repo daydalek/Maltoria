@@ -208,4 +208,85 @@ struct FolderDiscoveryTests {
         let entries = library.scan(bottleURL: bottle, steamDirectories: [])
         #expect(Set(entries.map(\.name)) == ["Game One", "Game Two"])
     }
+
+    @Test func bottleLibraryRootsResolveWindowsAndRelativePathsThroughSymlinks() throws {
+        let bottle = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: bottle) }
+
+        let crossoverDownloads = bottle.appendingPathComponent("drive_c/users/crossover/Downloads/HikariFieldGames")
+        try FileManager.default.createDirectory(at: crossoverDownloads, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            atPath: bottle.appendingPathComponent("drive_c/users/dalekday").path,
+            withDestinationPath: "crossover"
+        )
+
+        let fromWindows = try #require(BottleLibraryRoots.resolveInputPath(
+            #"C:\users\dalekday\Downloads\HikariFieldGames"#,
+            bottleURL: bottle
+        ))
+        #expect(
+            FolderGameLibrary.key(for: fromWindows, bottleURL: bottle)
+                == "drive_c/users/crossover/Downloads/HikariFieldGames"
+        )
+        #expect(
+            BottleLibraryRoots.windowsDisplayPath(for: fromWindows, bottleURL: bottle)
+                == #"C:\users\crossover\Downloads\HikariFieldGames"#
+        )
+
+        let fromRelative = try #require(BottleLibraryRoots.resolveInputPath(
+            "drive_c/users/dalekday/Downloads/HikariFieldGames",
+            bottleURL: bottle
+        ))
+        #expect(
+            FolderGameLibrary.key(for: fromRelative, bottleURL: bottle)
+                == "drive_c/users/crossover/Downloads/HikariFieldGames"
+        )
+
+        #expect(BottleLibraryRoots.resolveInputPath(#"C:\..\..\etc"#, bottleURL: bottle) == nil)
+        #expect(BottleLibraryRoots.resolveInputPath("drive_c/../Metadata.plist", bottleURL: bottle) == nil)
+    }
+
+    @Test func hikariFieldClientDownloadRootIsAutoDiscoveredAndSuggested() throws {
+        let bottle = FileManager.default.temporaryDirectory
+            .resolvingSymlinksInPath()
+            .appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: bottle) }
+
+        let crossover = bottle.appendingPathComponent("drive_c/users/crossover")
+        let settingsDir = crossover.appendingPathComponent("AppData/Roaming/hikari-field-client")
+        let gameDir = crossover.appendingPathComponent("Downloads/HikariFieldGames/Tsukikage")
+        let gamesDir = bottle.appendingPathComponent("drive_c/Games")
+        try FileManager.default.createDirectory(at: settingsDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: gameDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: gamesDir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            atPath: bottle.appendingPathComponent("drive_c/users/dalekday").path,
+            withDestinationPath: "crossover"
+        )
+        let settingsJSON = #"{"install":{"root":"C:\\users\\dalekday\\Downloads\\HikariFieldGames"}}"#
+        try Data(settingsJSON.utf8).write(to: settingsDir.appendingPathComponent("settings.json"))
+
+        let discovery = LibraryDiscovery.scan(in: bottle, folders: FolderGameLibrary())
+        #expect(discovery.entries.map(\.name) == ["Tsukikage"])
+        #expect(discovery.folders.roots.isEmpty)
+
+        var persisted = FolderGameLibrary()
+        #expect(discovery.apply(to: &persisted))
+        #expect(persisted.knownFolders == ["drive_c/users/crossover/Downloads/HikariFieldGames/Tsukikage"])
+
+        let suggestions = BottleLibraryRoots.suggestedRoots(inBottleAt: bottle, existingRoots: [])
+        #expect(suggestions.count == 2)
+        #expect(suggestions[0].label == "Hikari Field Client")
+        #expect(suggestions[0].automatic == true)
+        #expect(suggestions[0].displayPath == #"C:\users\crossover\Downloads\HikariFieldGames"#)
+        #expect(suggestions[1].label == #"C:\Games"#)
+        #expect(suggestions[1].automatic == false)
+
+        let afterManualAdd = BottleLibraryRoots.suggestedRoots(
+            inBottleAt: bottle,
+            existingRoots: ["drive_c/users/crossover/Downloads/HikariFieldGames"]
+        )
+        #expect(afterManualAdd.map(\.label) == [#"C:\Games"#])
+    }
 }

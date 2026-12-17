@@ -317,6 +317,56 @@ pub(crate) struct TagDeleteReplyDto {
     pub(crate) tag: String,
 }
 
+/// `configuration.setHitodeUserDataSharing` conflict payload when both Wine and
+/// Hitode already hold user save data.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HitodeShareConflictDto {
+    #[serde(default)]
+    pub(crate) wine_file_count: u64,
+    #[serde(default)]
+    pub(crate) hitode_file_count: u64,
+    #[serde(default)]
+    pub(crate) wine_latest_modified: Option<i64>,
+    #[serde(default)]
+    pub(crate) hitode_latest_modified: Option<i64>,
+    #[serde(default)]
+    pub(crate) wine_samples: Vec<String>,
+    #[serde(default)]
+    pub(crate) hitode_samples: Vec<String>,
+    #[serde(default)]
+    pub(crate) wine_documents_host_linked: bool,
+}
+
+/// `configuration.setHitodeUserDataSharing` reply envelope.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HitodeShareReplyDto {
+    #[serde(default)]
+    pub(crate) status: String,
+    #[serde(default)]
+    pub(crate) enabled: bool,
+    #[serde(default)]
+    pub(crate) backup_path: Option<String>,
+    #[serde(default)]
+    pub(crate) values: Option<Value>,
+    #[serde(default)]
+    pub(crate) conflict: Option<HitodeShareConflictDto>,
+}
+
+/// A bottle-internal directory detected by the bridge (either auto-scanned for
+/// a known client such as Hikari Field Client, or a common bottle directory
+/// offered for one-click addition).
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SuggestedRootDto {
+    pub(crate) path: String,
+    pub(crate) display_path: String,
+    pub(crate) label: String,
+    #[serde(default)]
+    pub(crate) automatic: bool,
+}
+
 /// `folders.read` and every `folders.*` mutation reply
 /// (`Service+Folders.encodeFolders`).
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -337,6 +387,8 @@ pub(crate) struct FoldersDto {
     pub(crate) automatic_metadata: bool,
     #[serde(default = "default_true")]
     pub(crate) include_pinned_and_steam: bool,
+    #[serde(default)]
+    pub(crate) suggested_roots: Vec<SuggestedRootDto>,
 }
 
 fn default_true() -> bool {
@@ -900,6 +952,15 @@ pub(crate) struct LaunchersDto {
     /// `metadataIdentity` values Whisky launches automatically on startup.
     #[serde(default)]
     pub(crate) auto_start: Vec<String>,
+}
+
+/// One client an installer run from the Launchers page registered.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub(crate) struct RegisteredClientDto {
+    #[serde(default)]
+    pub(crate) path: String,
+    #[serde(default)]
+    pub(crate) name: String,
 }
 
 /// The subset of `GameMetadata` the library surfaces read.

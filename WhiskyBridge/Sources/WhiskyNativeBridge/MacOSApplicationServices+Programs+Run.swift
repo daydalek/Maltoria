@@ -31,6 +31,7 @@ extension MacOSApplicationServices {
             throw BridgeFailure("invalid_container", "Wine settings are unreadable")
         }
         let executable = try params.path("executable")
+        let registerClient = params["registerClient"]?.bool == true
         let runnable = ["exe", "msi", "bat", "msix", "appx", "url"]
         guard runnable.contains(executable.pathExtension.lowercased()) else {
             throw BridgeFailure("invalid_params", "Expected a runnable Windows file")
@@ -52,12 +53,27 @@ extension MacOSApplicationServices {
             extra["backendFrom"] = .string(unavailable.displayName)
         }
         return try jobs.start(name: "programs.run", extra: extra) { _ in
+            let snapshot = registerClient
+                ? InstalledClientRegistration.snapshot(container: container) : nil
+            let succeeded: Bool
             if executable.pathExtension.lowercased() == "bat" {
                 _ = try await Wine.runBatchFile(url: executable, bottle: bottle)
+                succeeded = true
             } else {
-                _ = try await Program(url: executable, bottle: bottle, peFile: nil).launch()
+                let result = try await Program(url: executable, bottle: bottle, peFile: nil)
+                    .launch(wait: registerClient)
+                succeeded = result.exitCode == 0
             }
-            return .object(["path": .string(executable.path)])
+            var response: [String: JSONValue] = ["path": .string(executable.path)]
+            if let snapshot, succeeded {
+                let clients = try await InstalledClientRegistration.registerClients(
+                    container: container, installer: executable, snapshot: snapshot
+                )
+                response["registeredClients"] = .array(clients.map {
+                    .object(["path": .string($0.path), "name": .string($0.name)])
+                })
+            }
+            return .object(response)
         }
     }
 }

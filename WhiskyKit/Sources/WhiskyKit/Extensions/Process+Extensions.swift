@@ -180,10 +180,11 @@ public extension Process {
         fileHandle: FileHandle?
     ) throws {
         // `readabilityHandler` may stop firing before the last bytes are consumed.
-        guard let remaining = try handle.readToEnd(),
-              let text = String(data: remaining, encoding: .utf8),
-              !text.isEmpty
-        else { return }
+        // Decode lossily so non-UTF-8 bytes (e.g. GBK/Shift-JIS paths in Wine's
+        // `err:module:import_dll` output) are preserved rather than dropped.
+        guard let remaining = try handle.readToEnd(), !remaining.isEmpty else { return }
+        let text = String(decoding: remaining, as: UTF8.self)
+        guard !text.isEmpty else { return }
         emit(line: text, kind: kind, continuation: continuation, fileHandle: fileHandle)
     }
 
@@ -252,13 +253,15 @@ extension FileHandle {
         case endOfFile
     }
 
-    /// Reads the next available chunk, distinguishing EOF (an empty read) from a
-    /// merely not-yet-decodable chunk. The distinction lets a `readabilityHandler`
-    /// stop itself on EOF instead of spinning on it (whisky-app/whisky#917).
+    /// Reads the next available chunk, distinguishing EOF (an empty read) from
+    /// non-empty output. Invalid UTF-8 bytes (such as ANSI/GBK paths emitted by
+    /// Wine's `err:module:import_dll`) are decoded lossily with U+FFFD instead of
+    /// dropping the chunk. The EOF distinction lets a `readabilityHandler` stop
+    /// itself on EOF instead of spinning on it (whisky-app/whisky#917).
     func nextOutput() -> OutputRead {
         let data = availableData
         guard !data.isEmpty else { return .endOfFile }
-        guard let text = String(data: data, encoding: .utf8), !text.isEmpty else { return .pending }
-        return .text(text)
+        let text = String(decoding: data, as: UTF8.self)
+        return text.isEmpty ? .pending : .text(text)
     }
 }

@@ -30,7 +30,75 @@ extension ApplicationService {
             let file = try configuration(params)
             return try await Self.encodeValues(file.values(for: Self.fields(params)))
         case "configuration.set": return try await setConfiguration(params)
+        case "configuration.setHitodeUserDataSharing": return try await setHitodeUserDataSharing(params)
         default: return try await nativeCall(method, params: params)
+        }
+    }
+
+    private func setHitodeUserDataSharing(_ params: [String: JSONValue]) async throws -> JSONValue {
+        guard AdvRunPlatform.isSupported else {
+            throw BridgeFailure("capability_unavailable", "Hitode (adv-run) is only supported on Apple Silicon macOS")
+        }
+        let container = try workspace.resolve(params)
+        let enabled = try params.flag("enabled")
+        let resolution: HitodeUserDataSharing.Resolution?
+        if let raw = params["resolution"], raw != .null {
+            guard let text = raw.string,
+                  let parsed = HitodeUserDataSharing.Resolution(rawValue: text)
+            else {
+                throw BridgeFailure("invalid_params", "Expected resolution keepWine or keepHitode")
+            }
+            resolution = parsed
+        } else {
+            resolution = nil
+        }
+        try requireContainerIdleForHitodeSharing(container)
+
+        guard let field = Self.containerFields.first(where: { $0.id == "shareHitodeUserData" }) else {
+            throw BridgeFailure("operation_failed", "shareHitodeUserData configuration field is missing")
+        }
+
+        let backupPath: URL?
+        if enabled {
+            let outcome = try await Task.detached(priority: .userInitiated) {
+                try HitodeUserDataSharing.enable(bottleURL: container, resolution: resolution)
+            }.value
+            switch outcome {
+            case let .conflict(summary):
+                return .object([
+                    "status": .string("conflict"),
+                    "conflict": summary.jsonValue()
+                ])
+            case .alreadyLinked:
+                backupPath = nil
+            case let .enabled(path):
+                backupPath = path
+            }
+        } else {
+            try await Task.detached(priority: .userInitiated) {
+                try HitodeUserDataSharing.disable(bottleURL: container)
+            }.value
+            backupPath = nil
+        }
+
+        let file = try configuration(params, containerOnly: true)
+        try await file.update(field, to: .boolean(enabled))
+        let updatedValues = try await Self.encodeValues(file.values(for: Self.containerFields))
+        return .object([
+            "status": .string("applied"),
+            "enabled": .bool(enabled),
+            "backupPath": backupPath.map { .string($0.path) } ?? .null,
+            "values": updatedValues
+        ])
+    }
+
+    private func requireContainerIdleForHitodeSharing(_ container: URL) throws {
+        if jobs.hasLifecycleOperation || jobs.isRunningProgram || runtime?.containerIsBusy(container) == true {
+            throw BridgeFailure(
+                "container_busy",
+                "Stop running programs and wait for active bottle tasks to finish before changing Hitode save sharing",
+                retryable: true
+            )
         }
     }
 
@@ -52,7 +120,30 @@ extension ApplicationService {
         let file = try configuration(params)
         let current = try await file.values(for: fields)
         if current[field.id] != value {
-            if params["executable"] == nil, field.requires.contains("wine.configuration") {
+            if params["executable"] == nil, field.id == "shareHitodeUserData", case let .boolean(enabled) = value {
+                guard AdvRunPlatform.isSupported else {
+                    throw BridgeFailure(
+                        "capability_unavailable",
+                        "Hitode (adv-run) is only supported on Apple Silicon macOS"
+                    )
+                }
+                try requireContainerIdleForHitodeSharing(container)
+                if enabled {
+                    let outcome = try await Task.detached(priority: .userInitiated) {
+                        try HitodeUserDataSharing.enable(bottleURL: container, resolution: nil)
+                    }.value
+                    if case .conflict = outcome {
+                        throw BridgeFailure(
+                            "confirmation_required",
+                            "Both Wine and Hitode contain save data; resolve the conflict before enabling sharing"
+                        )
+                    }
+                } else {
+                    try await Task.detached(priority: .userInitiated) {
+                        try HitodeUserDataSharing.disable(bottleURL: container)
+                    }.value
+                }
+            } else if params["executable"] == nil, field.requires.contains("wine.configuration") {
                 guard let native else { throw BridgeFailure(
                     "capability_unavailable",
                     "This setting requires the Wine host adapter"

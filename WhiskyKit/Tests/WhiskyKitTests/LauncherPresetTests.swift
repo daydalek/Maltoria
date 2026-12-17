@@ -133,6 +133,30 @@ final class LauncherPresetTests: XCTestCase {
         XCTAssertTrue(LauncherType.paradox.fixDetails().isEmpty)
     }
 
+    func testHikariFieldPreset() {
+        // Its fix is Electron's launch switches and disabling NVAPI on its own
+        // executable, not environment variables.
+        XCTAssertTrue(LauncherType.hikariField.environmentOverrides().isEmpty)
+        XCTAssertTrue(LauncherType.hikariField.fixDetails().isEmpty)
+        XCTAssertEqual(
+            LauncherType.hikariField.launchArguments,
+            ["--no-sandbox", "--in-process-gpu", "--disable-gpu-sandbox"]
+        )
+        XCTAssertEqual(
+            LauncherType.hikariField.helperExecutables,
+            ["HIKARI FIELD CLIENT.exe"]
+        )
+    }
+
+    func testOnlyElectronClientsCarryLaunchArguments() {
+        for launcher in LauncherType.allCases where launcher != .hikariField {
+            XCTAssertTrue(
+                launcher.launchArguments.isEmpty,
+                "\(launcher.rawValue) should not add launch arguments"
+            )
+        }
+    }
+
     func testFixDetailsMatchEnvironmentOverrides() {
         for launcher in LauncherType.allCases {
             let details = Dictionary(uniqueKeysWithValues: launcher.fixDetails().map { ($0.key, $0.value) })

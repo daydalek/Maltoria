@@ -14,6 +14,14 @@ CI builds on `macos-26` runners using the runner's `latest-stable` Xcode (see `X
 
 Run `./build.sh list` for the full target menu and [docs/BUILDING.md](docs/BUILDING.md) (中文) for the detailed build guide.
 
+On macOS, `scripts/install-macos-build-deps.sh` prepares the GPUI and LunaHook
+build environment in one re-runnable step: it installs the Homebrew packages,
+wires a Python 3.11+ interpreter, installs the pinned SwiftFormat, adds Rust's
+`x86_64-apple-darwin` target, fetches Cargo dependencies, populates the xwin
+Windows SDK/CRT cache, and runs `./build.sh doctor whisky-macos-gpui-arm64`.
+Homebrew, rustup and Xcode (or the Command Line Tools) must already be
+installed.
+
 ## Code Style
 
 ### Linting with SwiftLint

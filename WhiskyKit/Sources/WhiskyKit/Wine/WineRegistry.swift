@@ -136,6 +136,42 @@ enum WineRegistryFile {
         }
         return nil
     }
+
+    /// Decodes Wine's `.reg` escape sequences (`\xXXXX`, `\"`, `\\`) in a
+    /// registry value name so non-ASCII aliases such as `宋体` or `メイリオ`
+    /// match the names Wine persists in `user.reg`.
+    static func unescapeValueName(_ raw: String) -> String {
+        var result = ""
+        var index = raw.startIndex
+        while index < raw.endIndex {
+            let ch = raw[index]
+            if ch == "\\" {
+                let next = raw.index(after: index)
+                guard next < raw.endIndex else {
+                    result.append(ch)
+                    break
+                }
+                let esc = raw[next]
+                if esc == "x" {
+                    let hexStart = raw.index(after: next)
+                    if let hexEnd = raw.index(hexStart, offsetBy: 4, limitedBy: raw.endIndex),
+                       let codeUnit = UInt16(raw[hexStart ..< hexEnd], radix: 16),
+                       let scalar = UnicodeScalar(codeUnit) {
+                        result.append(Character(scalar))
+                        index = hexEnd
+                        continue
+                    }
+                } else if esc == "\"" || esc == "\\" {
+                    result.append(esc)
+                    index = raw.index(after: next)
+                    continue
+                }
+            }
+            result.append(ch)
+            index = raw.index(after: index)
+        }
+        return result
+    }
 }
 
 public extension Wine {

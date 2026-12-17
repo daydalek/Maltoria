@@ -109,7 +109,7 @@ public enum LauncherDetection {
                 warnings.append(.eaGPUSpoofing)
             }
 
-        case .epicGames, .battleNet, .ubisoft, .paradox:
+        case .epicGames, .battleNet, .ubisoft, .paradox, .hikariField:
             break
         }
 

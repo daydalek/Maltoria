@@ -80,6 +80,10 @@ pub(crate) enum Command {
     BottleDialogConfirm,
     /// Run a Windows file in the selected bottle through the native picker.
     BottleRun,
+    /// Choose an installer and register what it installs as a client.
+    InstallClient,
+    /// Choose an existing `.exe` and register it directly as a client.
+    AddClient,
     /// Choose an arbitrary Windows file and add it to the library as a pin.
     AddProgram,
     /// Launch a Wine builtin (winecfg, regedit, control, terminal).

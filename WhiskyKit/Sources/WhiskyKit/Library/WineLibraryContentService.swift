@@ -85,7 +85,8 @@ public final class WineLibraryContentService: LibraryContentProviding {
         else { throw CocoaError(.fileNoSuchFile) }
         let moved = LibraryEntry(
             id: entry.id, name: entry.name, iconURL: entry.iconURL, artworkURL: entry.artworkURL,
-            bottleURL: containerURL, source: entry.source, launch: entry.launch, launcher: entry.launcher
+            bottleURL: containerURL, source: entry.source, launch: entry.launch, launcher: entry.launcher,
+            userClient: entry.userClient
         )
         if entry.source == .folder {
             try FolderGameLibrary.moveFolder(url, from: entry.bottleURL, to: containerURL)
@@ -128,7 +129,9 @@ public final class WineLibraryContentService: LibraryContentProviding {
             }
         }
         if !target.settings.pins.contains(where: { $0.url == executable }) {
-            target.settings.pins.append(PinnedProgram(name: entry.name, url: executable))
+            target.settings.pins.append(PinnedProgram(
+                name: entry.name, url: executable, client: entry.userClient
+            ))
         }
         if let program = target.programs.first(where: { $0.url == executable }) {
             program.pinned = true

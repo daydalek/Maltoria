@@ -60,6 +60,9 @@ public struct BottleWineConfig: Codable, Equatable {
     var enhancedSync: EnhancedSync = .msync
     var asfTimestampBase: ASFTimestampBase = .auto
     var avxEnabled: Bool = false
+    /// Whether Hitode (`adv-run`) shares this bottle's user save directories
+    /// (`users/Player`, `users/Public`, `ProgramData`) via relative symlinks.
+    var shareHitodeUserData: Bool = false
     /// Engine the bottle runs under: `"managed"` or a ``WineEngineStore`` id.
     var engineID: String = WineEngine.managedID
     /// Feature confirmations: `WineEngineFeature` raw value → the engine
@@ -79,6 +82,7 @@ public struct BottleWineConfig: Codable, Equatable {
             ASFTimestampBase.self, forKey: .asfTimestampBase
         ) ?? .auto
         self.avxEnabled = try container.decodeIfPresent(Bool.self, forKey: .avxEnabled) ?? false
+        self.shareHitodeUserData = try container.decodeIfPresent(Bool.self, forKey: .shareHitodeUserData) ?? false
         self.engineID = try container.decodeIfPresent(String.self, forKey: .engineID) ?? WineEngine.managedID
         // A malformed overrides map must not take the whole config down;
         // dropping it just means unverified features stay off.

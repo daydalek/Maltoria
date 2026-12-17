@@ -184,6 +184,11 @@ public enum LauncherFixes {
         case .paradox:
             // Paradox's fix is environment-only (see LauncherPresets)
             break
+
+        case .hikariField:
+            // The fix is the launch switches in ``LauncherType/launchArguments``;
+            // there is nothing bottle-wide to configure.
+            break
         }
 
         // Save settings synchronously to disk

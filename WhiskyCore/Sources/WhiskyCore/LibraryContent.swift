@@ -35,7 +35,12 @@ public struct LibraryDiscovery: Sendable {
         additionalEntries: [LibraryEntry] = [], excluding steamDirectories: [URL] = []
     ) -> LibraryDiscovery {
         var scanned = folders
-        let entries = scanned.scan(bottleURL: containerURL, steamDirectories: steamDirectories)
+        let automaticRoots = BottleLibraryRoots.automaticRoots(inBottleAt: containerURL)
+        let entries = scanned.scan(
+            bottleURL: containerURL,
+            steamDirectories: steamDirectories,
+            automaticRoots: automaticRoots
+        )
         return LibraryDiscovery(
             containerURL: containerURL,
             entries: dropDuplicateLaunchTargets(
@@ -77,7 +82,7 @@ public struct LibraryDiscovery: Sendable {
         guard current.roots == folders.roots,
               current.assignedFolders == folders.assignedFolders,
               current.excludedFolders == folders.excludedFolders,
-              !current.roots.isEmpty || !current.assignedFolders.isEmpty
+              !current.roots.isEmpty || !current.assignedFolders.isEmpty || !folders.knownFolders.isEmpty
         else { return false }
         current.knownFolders = folders.knownFolders
         current.initializedRoots = folders.initializedRoots

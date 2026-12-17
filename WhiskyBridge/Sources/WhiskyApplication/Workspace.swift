@@ -273,7 +273,7 @@ public struct EntryRecord: Codable, Sendable {
         }
         icon = entry.iconURL?.path
         hidden = !visibility.includes(entry)
-        isLauncher = entry.launcher != nil
+        isLauncher = entry.isLauncher
         tags = resolvedTags
         if case .steam = entry.launch {
             multiExecutable = false

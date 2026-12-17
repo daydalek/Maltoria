@@ -830,6 +830,7 @@ public class Wine {
         recommendedBackend: GraphicsBackend? = nil,
         builtinD3D12IsD3DMetal: Bool = GPTKImporter.isDeployed(),
         engine explicitEngine: WineEngine? = nil,
+        wait: Bool = false,
         overrideWriter: DLLOverrideWriter = { try await syncDLLOverrides(bottle: $0, scopes: $1) },
         importer: RegistryImporter = { try await importRegistry(document: $0, bottle: $1) }
     ) async throws -> PreparedLaunch {
@@ -848,6 +849,7 @@ public class Wine {
                 recommendedBackend: recommendedBackend,
                 builtinD3D12IsD3DMetal: builtinD3D12IsD3DMetal,
                 engine: explicitEngine,
+                wait: wait,
                 overrideWriter: overrideWriter, importer: importer
             )
         }
@@ -866,6 +868,7 @@ public class Wine {
         recommendedBackend: GraphicsBackend? = nil,
         builtinD3D12IsD3DMetal: Bool = GPTKImporter.isDeployed(),
         engine explicitEngine: WineEngine? = nil,
+        wait: Bool = false,
         overrideWriter: DLLOverrideWriter = { try await syncDLLOverrides(bottle: $0, scopes: $1) },
         importer: RegistryImporter = { try await importRegistry(document: $0, bottle: $1) }
     ) async throws -> PreparedLaunch {
@@ -891,7 +894,7 @@ public class Wine {
         // with one backend's files and another's environment. It must finish
         // before the program starts, since a process reads the aliases once, and
         // like every Wine process it reconciles the user profile before starting.
-        await syncCJKFontReplacements(bottle: bottle, importer: importer)
+        await syncFontPresentation(bottle: bottle, importer: importer)
 
         // The effective backend for this launch: a program-level override wins
         // over the bottle setting, and `.recommended` resolves to its concrete
@@ -950,7 +953,7 @@ public class Wine {
 
         return PreparedLaunch(
             environment: wineEnvironment,
-            arguments: launchArguments(for: launchURL, args: args, programOverrides: programOverrides),
+            arguments: launchArguments(for: launchURL, args: args, plan: plan, wait: wait),
             wineBinary: engine.wineBinary
         )
     }
@@ -1071,12 +1074,22 @@ public class Wine {
 
     /// The `wine64` arguments for a launch, with an optional per-program virtual desktop.
     private static func launchArguments(
-        for url: URL, args: [String], programOverrides: ProgramOverrides?
+        for url: URL, args: [String], plan: LaunchPlan, wait: Bool = false
     ) -> [String] {
-        guard let overrides = programOverrides,
+        // A client may need its own switches for Wine to start it correctly
+        // (Hikari Field Client's Electron renderer). They join its own
+        // command line only; one the caller already passed is not repeated.
+        var args = args
+        for argument in plan.launcher?.launchArguments ?? [] where !args.contains(argument) {
+            args.append(argument)
+        }
+        guard let overrides = plan.programOverrides,
               let vdEnabled = overrides.virtualDesktopEnabled, vdEnabled
         else {
-            return ["start", "/unix", url.path(percentEncoded: false)] + args
+            // `/wait` must precede `/unix` because Wine's `start.exe` stops
+            // option parsing on `/unix`.
+            let prefix = wait ? ["start", "/wait", "/unix"] : ["start", "/unix"]
+            return prefix + [url.path(percentEncoded: false)] + args
         }
         let resolution = Self.resolveVirtualDesktopResolution(from: overrides)
         let desktopName = url.lastPathComponent.replacingOccurrences(of: " ", with: "_")
@@ -1447,7 +1460,7 @@ public class Wine {
     @MainActor
     public static func runBatchFile(url: URL, bottle: Bottle) async throws -> String {
         // A script can start a launcher too, so it gets the aliases a program launch gets.
-        await syncCJKFontReplacements(bottle: bottle)
+        await syncFontPresentation(bottle: bottle)
         return try await runWine(["cmd", "/c", url.path(percentEncoded: false)], bottle: bottle)
     }
 

@@ -30,10 +30,10 @@ use super::{
         ActivityDto, AudioResultDto, BottleOperationResultDto, BridgeFailureDto, CandidatesDto,
         ChecksReplyDto, ConfigChangeDto, Container, ContainerList, DescribeResponse,
         DiagnosticsReportDto, EntryDto, EntryList, EntryTagsReplyDto, FoldersDto,
-        AdvRunStatusDto, AdvRunUpdateDto, GameConfigApplyReplyDto, GameConfigMatchReplyDto, GptkStatusDto, HiddenReplyDto, JobDto,
+        AdvRunStatusDto, AdvRunUpdateDto, GameConfigApplyReplyDto, GameConfigMatchReplyDto, GptkStatusDto, HiddenReplyDto, HitodeShareConflictDto, HitodeShareReplyDto, JobDto,
         JobStartDto, KillReplyDto, LaunchOptionsReplyDto, LaunchReplyDto, LaunchersDto,
         LibraryPageDto, MetadataSearchGroupDto, MetadataSearchReplyDto, MetadataSyncReplyDto,
-        PathReplyDto, PreferencesSchemaDto, ProcessDto, ProgramDto, RUNTIME_METHODS,
+        PathReplyDto, PreferencesSchemaDto, ProcessDto, ProgramDto, RegisteredClientDto, RUNTIME_METHODS,
         RUNTIME_SESSION_METHODS, RuntimeEntryDto, RuntimeEventBatchDto, RuntimeEventPayloadDto,
         RuntimeSnapshotDto, ScanResultDto, SetupStatusDto, SystemInfoDto, TagDeleteReplyDto,
         NativeEngineListDto, TagRenameReplyDto, WineEngineListDto, WineEngineSelectionDto,
@@ -459,6 +459,19 @@ pub(crate) enum BridgeEvent {
         /// stale replies from a previous game never hijack a newer selection.
         generation: u64,
     },
+    /// A 32-bit DirectDraw-only executable on macOS ran without an explicit
+    /// `WINE_D3D_CONFIG` renderer, where WineD3D's default OpenGL renderer can
+    /// present a black screen on double-buffered `GL_FRONT` blits.
+    DirectDrawGdiPrompt {
+        container: String,
+        executable: String,
+        program_name: String,
+        entry_id: String,
+        existing_environment: BTreeMap<String, String>,
+        /// Monotonic generation captured when the probe was dispatched so
+        /// stale replies from a previous game never hijack a newer selection.
+        generation: u64,
+    },
     /// The helper stopped before launching and needs a clipboard decision.
     ClipboardPrompt(ClipboardPrompt),
     /// Something the runtime refused. Shown on the existing error surface; a
@@ -586,6 +599,22 @@ pub(crate) enum BridgeEvent {
     ConfigurationFailed {
         container: String,
         field: Option<String>,
+        reason: String,
+    },
+    /// `configuration.setHitodeUserDataSharing` applied cleanly.
+    HitodeUserDataSharingApplied {
+        container: String,
+        enabled: bool,
+        backup_path: Option<String>,
+        values: BTreeMap<String, serde_json::Value>,
+    },
+    /// `configuration.setHitodeUserDataSharing` detected save data on both sides.
+    HitodeUserDataSharingConflict {
+        container: String,
+        conflict: HitodeShareConflictDto,
+    },
+    /// `configuration.setHitodeUserDataSharing` was rejected or failed.
+    HitodeUserDataSharingFailed {
         reason: String,
     },
     /// `wine.engines.list`/`register`/`remove` result — the refreshed list.
@@ -764,6 +793,13 @@ pub(crate) enum BridgeEvent {
         name: String,
         reason: String,
     },
+    /// A `programs.run` installer started from the Launchers page finished.
+    /// `clients` are the programs pinned as clients from its result.
+    ClientsInstalled {
+        installer: String,
+        container: String,
+        clients: Vec<RegisteredClientDto>,
+    },
     /// One `bottle.*` lifecycle action, synchronous or job-backed.
     BottleOperation {
         operation: BottleOperation,
@@ -926,6 +962,11 @@ enum Command {
         field: String,
         value: serde_json::Value,
     },
+    SetHitodeUserDataSharing {
+        container: String,
+        enabled: bool,
+        resolution: Option<String>,
+    },
     LoadFolders(String),
     EditFolders {
         container: String,
@@ -958,6 +999,7 @@ enum Command {
         path: String,
         name: String,
         pinned: bool,
+        client: Option<bool>,
     },
     SetProgramBlocked {
         container: String,
@@ -1077,6 +1119,9 @@ enum Command {
         container: String,
         path: String,
         name: String,
+        /// `programs.run` should register the program(s) the file installed
+        /// as clients and report them when the job finishes.
+        register_clients: bool,
     },
     /// `system.chooseFolder` starting at the current default location.
     ChooseFolder(String),
@@ -1527,6 +1572,21 @@ impl BridgeSupervisor {
         });
     }
 
+    /// `configuration.setHitodeUserDataSharing`: enable/disable Hitode save
+    /// directory sharing, optionally with a conflict resolution (`keepWine` or `keepHitode`).
+    pub(crate) fn set_hitode_user_data_sharing(
+        &self,
+        container: &str,
+        enabled: bool,
+        resolution: Option<&str>,
+    ) {
+        let _ = self.commands.send(Command::SetHitodeUserDataSharing {
+            container: container.to_owned(),
+            enabled,
+            resolution: resolution.map(str::to_owned),
+        });
+    }
+
     pub(crate) fn load_folders(&self, container: &str) {
         let _ = self
             .commands
@@ -1869,10 +1929,20 @@ impl BridgeSupervisor {
 
     /// Run an opened or dropped Windows file in one bottle.
     pub(crate) fn run_program(&self, container: &str, path: &str, name: &str) {
+        self.send_run_program(container, path, name, false);
+    }
+
+    /// Run an installer from the Launchers page and register what it installed.
+    pub(crate) fn install_client(&self, container: &str, path: &str, name: &str) {
+        self.send_run_program(container, path, name, true);
+    }
+
+    fn send_run_program(&self, container: &str, path: &str, name: &str, register_clients: bool) {
         let _ = self.commands.send(Command::RunProgram {
             container: container.to_owned(),
             path: path.to_owned(),
             name: name.to_owned(),
+            register_clients,
         });
     }
 
@@ -1891,6 +1961,18 @@ impl BridgeSupervisor {
             path: path.to_owned(),
             name: name.to_owned(),
             pinned,
+            client: None,
+        });
+    }
+
+    /// Register an existing `.exe` directly as a launcher without running it.
+    pub(crate) fn register_client(&self, container: &str, path: &str, name: &str) {
+        let _ = self.commands.send(Command::SetProgramPinned {
+            container: container.to_owned(),
+            path: path.to_owned(),
+            name: name.to_owned(),
+            pinned: true,
+            client: Some(true),
         });
     }
 
@@ -2641,7 +2723,29 @@ fn run_with_spawner_and_backoff<F, B>(
                     if let Some(active) = program_run.as_mut() {
                         match poll_program_run(&mut client, active) {
                             Ok(ProgramRunPoll::Pending) => {}
-                            Ok(ProgramRunPoll::Finished) => program_run = None,
+                            Ok(ProgramRunPoll::Finished(result)) => {
+                                if active.register_clients {
+                                    let clients = result
+                                        .as_ref()
+                                        .and_then(|value| value.get("registeredClients"))
+                                        .and_then(|value| {
+                                            serde_json::from_value::<Vec<RegisteredClientDto>>(
+                                                value.clone()
+                                            )
+                                            .ok()
+                                        })
+                                        .unwrap_or_default();
+                                    emit_event(
+                                        &events,
+                                        BridgeEvent::ClientsInstalled {
+                                            installer: active.name.clone(),
+                                            container: active.container.clone(),
+                                            clients,
+                                        },
+                                    );
+                                }
+                                program_run = None;
+                            }
                             Ok(ProgramRunPoll::Failed(reason)) => {
                                 emit_event(
                                     &events,
@@ -3754,6 +3858,96 @@ fn run_with_spawner_and_backoff<F, B>(
                         Err(CallFailure::Session(reason)) => reconnect = Some(reason),
                     }
                 }
+                Some(Command::SetHitodeUserDataSharing {
+                    container,
+                    enabled,
+                    resolution,
+                }) => {
+                    let params = match resolution {
+                        Some(res) => json!({
+                            "container": container,
+                            "enabled": enabled,
+                            "resolution": res,
+                        }),
+                        None => json!({
+                            "container": container,
+                            "enabled": enabled,
+                        }),
+                    };
+                    match client
+                        .call_with_timeout(
+                            "configuration.setHitodeUserDataSharing",
+                            params,
+                            Duration::from_secs(60),
+                        )
+                        .map_err(classify)
+                    {
+                        Ok(raw) => match serde_json::from_value::<HitodeShareReplyDto>(raw) {
+                            Ok(reply) if reply.status == "conflict" => {
+                                if let Some(conflict) = reply.conflict {
+                                    emit_event(
+                                        &events,
+                                        BridgeEvent::HitodeUserDataSharingConflict {
+                                            container,
+                                            conflict,
+                                        },
+                                    );
+                                } else {
+                                    emit_event(
+                                        &events,
+                                        BridgeEvent::HitodeUserDataSharingFailed {
+                                            reason: "Missing conflict summary in bridge reply"
+                                                .to_owned(),
+                                        },
+                                    );
+                                }
+                            }
+                            Ok(reply) if reply.status == "applied" => {
+                                let values = match reply.values {
+                                    Some(raw_values) => match decode_values(&raw_values) {
+                                        Ok(map) => map,
+                                        Err(reason) => {
+                                            emit_event(
+                                                &events,
+                                                BridgeEvent::HitodeUserDataSharingFailed {
+                                                    reason,
+                                                },
+                                            );
+                                            continue;
+                                        }
+                                    },
+                                    None => BTreeMap::new(),
+                                };
+                                emit_event(
+                                    &events,
+                                    BridgeEvent::HitodeUserDataSharingApplied {
+                                        container,
+                                        enabled: reply.enabled,
+                                        backup_path: reply.backup_path,
+                                        values,
+                                    },
+                                );
+                            }
+                            Ok(reply) => emit_event(
+                                &events,
+                                BridgeEvent::HitodeUserDataSharingFailed {
+                                    reason: format!("Unexpected status: {}", reply.status),
+                                },
+                            ),
+                            Err(err) => emit_event(
+                                &events,
+                                BridgeEvent::HitodeUserDataSharingFailed {
+                                    reason: err.to_string(),
+                                },
+                            ),
+                        },
+                        Err(CallFailure::Remote(reason)) => emit_event(
+                            &events,
+                            BridgeEvent::HitodeUserDataSharingFailed { reason },
+                        ),
+                        Err(CallFailure::Session(reason)) => reconnect = Some(reason),
+                    }
+                }
                 Some(Command::LoadFolders(container)) => {
                     match load_folders(&mut client, &container) {
                         Ok(folders) => {
@@ -3970,13 +4164,17 @@ fn run_with_spawner_and_backoff<F, B>(
                     path,
                     name,
                     pinned,
+                    client: is_client,
                 }) => {
-                    let params = json!({
+                    let mut params = json!({
                         "container": container,
                         "executable": path,
                         "name": name,
                         "pinned": pinned,
                     });
+                    if let Some(is_client) = is_client {
+                        params["client"] = json!(is_client);
+                    }
                     let settled = Some((ProgramMutation::Pin, path.clone()));
                     match client.call("programs.pin", params).map_err(classify) {
                         Ok(reply) => match serde_json::from_value::<Vec<ProgramDto>>(reply) {
@@ -4665,6 +4863,18 @@ fn run_with_spawner_and_backoff<F, B>(
                                         generation,
                                     },
                                 );
+                            } else if settings.direct_draw_gdi_suggested() {
+                                emit_event(
+                                    &events,
+                                    BridgeEvent::DirectDrawGdiPrompt {
+                                        container,
+                                        executable,
+                                        program_name: settings.program_name,
+                                        entry_id,
+                                        existing_environment: settings.environment,
+                                        generation,
+                                    },
+                                );
                             } else if settings.native_d3dx9_suggested() {
                                 let existing_overrides = settings
                                     .overrides
@@ -4810,16 +5020,18 @@ fn run_with_spawner_and_backoff<F, B>(
                     container,
                     path,
                     name,
+                    register_clients,
                 }) => {
                     if !describe.methods.iter().any(|method| method == "programs.run") {
                         emit_event(&events, BridgeEvent::ActionFailed { reason: crate::i18n::s().bridge.launch_service_unavailable.into() });
                         continue;
                     }
+                    let mut params = json!({ "container": container, "executable": path });
+                    if register_clients {
+                        params["registerClient"] = json!(true);
+                    }
                     match client
-                        .call(
-                            "programs.run",
-                            json!({ "container": container, "executable": path }),
-                        )
+                        .call("programs.run", params)
                         .map_err(classify)
                     {
                         Ok(reply) => match serde_json::from_value::<JobStartDto>(reply) {
@@ -4836,8 +5048,14 @@ fn run_with_spawner_and_backoff<F, B>(
                                 program_run = Some(LiveProgramRun {
                                     job_id: start.job_id,
                                     name,
+                                    container,
                                     due: now + PROGRAM_RUN_POLL,
-                                    deadline: now + PROGRAM_RUN_GRACE,
+                                    deadline: if register_clients {
+                                        None
+                                    } else {
+                                        Some(now + PROGRAM_RUN_GRACE)
+                                    },
+                                    register_clients,
                                 });
                             }
                             Err(error) => emit_event(
@@ -6530,8 +6748,12 @@ const PROGRAM_RUN_POLL: Duration = Duration::from_millis(500);
 struct LiveProgramRun {
     job_id: String,
     name: String,
+    container: String,
     due: Instant,
-    deadline: Instant,
+    /// `None` for an installer run: its completion, not startup, is the event
+    /// the Launchers page needs, so it is watched until its job finishes.
+    deadline: Option<Instant>,
+    register_clients: bool,
 }
 
 struct LiveMetadataRecord {
@@ -7598,7 +7820,7 @@ enum ScanTerminal {
 enum ProgramRunPoll {
     Pending,
     /// Started (or already exited) successfully; stop watching.
-    Finished,
+    Finished(Option<serde_json::Value>),
     Failed(String),
 }
 
@@ -7608,8 +7830,8 @@ fn poll_program_run(
     client: &mut Client,
     run: &mut LiveProgramRun,
 ) -> Result<ProgramRunPoll, CallFailure> {
-    if Instant::now() >= run.deadline {
-        return Ok(ProgramRunPoll::Finished);
+    if run.deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        return Ok(ProgramRunPoll::Finished(None));
     }
     let reply = client
         .call("jobs.get", json!({ "jobID": run.job_id }))
@@ -7624,7 +7846,7 @@ fn poll_program_run(
                 .map(BridgeFailureDto::reason)
                 .unwrap_or_else(|| job.status),
         )),
-        "completed" => Ok(ProgramRunPoll::Finished),
+        "completed" => Ok(ProgramRunPoll::Finished(job.result)),
         "queued" | "running" | "cancelling" => Ok(ProgramRunPoll::Pending),
         other => Err(CallFailure::Remote(format!("unknown job status: {other}"))),
     }

@@ -133,7 +133,8 @@ public final class LibraryMetadataService {
         if refreshCharacters {
             metadata.characters = try await metadataProvider(metadata.source, language: language)
                 .fetchCharacters(for: metadata)
-        } else if metadata.source == .steam || metadata.source == .nextmoe || includeCharacters {
+        } else if metadata.source == .steam || metadata.source == .nextmoe
+            || metadata.source == .bangumi || includeCharacters {
             metadata = try await metadataProvider(metadata.source, language: language)
                 .details(for: metadata, includeCharacters: includeCharacters)
         }

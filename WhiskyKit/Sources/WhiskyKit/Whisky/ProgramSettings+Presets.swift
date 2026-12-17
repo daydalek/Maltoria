@@ -38,8 +38,9 @@ public extension ProgramSettings {
     var wineD3DRenderer: WineD3DRenderer? {
         for entry in environment["WINE_D3D_CONFIG", default: ""].split(separator: ",") {
             let parts = entry.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-            if parts.first?.trimmingCharacters(in: .whitespaces) == "renderer", parts.count == 2 {
-                let value = parts[1].trimmingCharacters(in: .whitespaces)
+            if parts.first?.trimmingCharacters(in: .whitespaces).lowercased() == "renderer",
+               parts.count == 2 {
+                let value = parts[1].trimmingCharacters(in: .whitespaces).lowercased()
                 return value == "no3d" ? .gdi : WineD3DRenderer(rawValue: value)
             }
         }
@@ -49,7 +50,8 @@ public extension ProgramSettings {
     /// Changes only the renderer, retaining the user's other WineD3D options.
     mutating func applyWineD3DRenderer(_ renderer: WineD3DRenderer) {
         var entries = environment["WINE_D3D_CONFIG", default: ""].split(separator: ",").filter {
-            $0.split(separator: "=", maxSplits: 1).first?.trimmingCharacters(in: .whitespaces) != "renderer"
+            $0.split(separator: "=", maxSplits: 1).first?
+                .trimmingCharacters(in: .whitespaces).lowercased() != "renderer"
         }.map(String.init)
         if renderer != .automatic {
             entries.append("renderer=\(renderer.rawValue)")

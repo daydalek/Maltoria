@@ -143,7 +143,10 @@ pub(crate) fn primary_action_for(state: RuntimeState, capabilities: i64) -> Prim
             enabled: false,
             busy: true,
         },
-        RuntimeState::Preparing | RuntimeState::Launching => {
+        RuntimeState::Preparing
+        | RuntimeState::Launching
+        | RuntimeState::StartingSteam
+        | RuntimeState::WaitingForSteam => {
             if can_cancel {
                 PrimaryAction {
                     label: c.cancel,
@@ -169,23 +172,12 @@ pub(crate) fn primary_action_for(state: RuntimeState, capabilities: i64) -> Prim
             enabled: false,
             busy: false,
         },
-        RuntimeState::Running | RuntimeState::StartingSteam | RuntimeState::WaitingForSteam => {
-            if can_stop {
-                PrimaryAction {
-                    label: r.stop,
-                    action: Some(RuntimeAction::Stop),
-                    enabled: true,
-                    busy: false,
-                }
-            } else {
-                PrimaryAction {
-                    label: r.launching,
-                    action: None,
-                    enabled: false,
-                    busy: true,
-                }
-            }
-        }
+        RuntimeState::Running => PrimaryAction {
+            label: r.stop,
+            action: Some(RuntimeAction::Stop),
+            enabled: true,
+            busy: false,
+        },
         RuntimeState::Unknown => PrimaryAction::unavailable(),
     }
 }
@@ -459,13 +451,37 @@ mod tests {
     fn a_launch_sequence_produces_the_expected_button_labels() {
         let mut table = RuntimeTable::default();
         let mut seen = Vec::new();
-        for state in ["idle", "preparing", "launching", "running", "idle"] {
+        for state in [
+            "idle",
+            "preparing",
+            "startingSteam",
+            "waitingForSteam",
+            "launching",
+            "running",
+            "idle",
+        ] {
             // Deltas only carry the entries that changed; resync only on a
             // configure, which is not what this sequence models.
             table.apply(RuntimeUpdate::merge("bottle", vec![dto("pinned:a", state, STEAM)]));
             seen.push(labels(&table, "pinned:a"));
         }
-        assert_eq!(seen, ["启动", "取消", "取消", "停止", "启动"]);
+        assert_eq!(seen, ["启动", "取消", "取消", "取消", "取消", "停止", "启动"]);
+    }
+
+    #[test]
+    fn steam_startup_phases_offer_cancel_instead_of_stop() {
+        for state in [RuntimeState::StartingSteam, RuntimeState::WaitingForSteam] {
+            let action = primary_action_for(state, STEAM);
+            assert_eq!(action.label, "取消");
+            assert_eq!(action.action, Some(RuntimeAction::Cancel));
+            assert!(action.enabled);
+            assert!(!action.busy);
+
+            let without_cancel = primary_action_for(state, CAP_LAUNCH | CAP_STOP);
+            assert_eq!(without_cancel.action, None);
+            assert!(!without_cancel.enabled);
+            assert!(without_cancel.busy);
+        }
     }
 
     #[test]

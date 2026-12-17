@@ -123,7 +123,10 @@ public struct PublicGameMetadataProvider: GameMetadataProvider {
         if source == .ymgal {
             return try await ymgalClient.details(candidate, networkAccess: networkAccess)
         }
-        if source == .vndb || source == .bangumi {
+        if source == .bangumi {
+            return try await refreshBangumi(sourceID: candidate.sourceID, includeCharacters: includeCharacters)
+        }
+        if source == .vndb {
             var game = candidate
             if includeCharacters, game.characters == nil {
                 game.characters = try await fetchCharacters(for: candidate)
@@ -187,6 +190,7 @@ public struct PublicGameMetadataProvider: GameMetadataProvider {
                 source: .bangumi, sourceID: String(subject.id),
                 title: subject.nameCN.flatMap { $0.isEmpty ? nil : $0 } ?? subject.name,
                 originalTitle: subject.name, summary: subject.summary ?? "",
+                developer: subject.developerName,
                 releaseDate: subject.date ?? "", coverURL: subject.images?.large,
                 thumbnailURL: subject.images?.common,
                 pageURL: URL(string: "https://bgm.tv/subject/\(subject.id)")

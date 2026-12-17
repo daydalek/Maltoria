@@ -180,6 +180,13 @@ public final class CompositeRuntimeDriver: LibraryRuntimeDriver {
             containerURL: request.entry.bottleURL,
             entryID: request.entry.id
         )
+        if launchSettings.advRunSettings.dataDirectory == nil {
+            let metadataURL = request.entry.bottleURL.appendingPathComponent("Metadata.plist")
+            if let metadata = try? ProgramSettingsService.load(metadataURL),
+               (metadata["wineConfig"] as? [String: Any])?["shareHitodeUserData"] as? Bool == true {
+                _ = HitodeUserDataSharing.ensureLinkedBeforeLaunch(bottleURL: request.entry.bottleURL)
+            }
+        }
         let plan: NativeEngineLaunchPlan
         do {
             plan = try AdvRunCommandBuilder.buildLaunchPlan(

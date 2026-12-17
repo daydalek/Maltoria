@@ -138,6 +138,10 @@ extension LauncherType {
             // No environment fix: the old resource lookup workaround
             // (whisky-app/whisky#1091) set a variable no runtime reads.
             break
+
+        case .hikariField:
+            // Its Wine fix is the Electron launch switches, not the environment.
+            break
         }
 
         return env
@@ -176,6 +180,11 @@ extension LauncherType {
             ["EABackgroundService.exe"]
         case .battleNet:
             ["Battle.net Helper.exe"]
+        case .hikariField:
+            // Electron hosts Chromium's renderer and in-process GPU inside its
+            // own executable rather than a separate helper binary, so it needs
+            // NVAPI disabled on itself.
+            ["HIKARI FIELD CLIENT.exe"]
         case .rockstar, .ubisoft, .paradox:
             []
         }
@@ -196,7 +205,7 @@ extension LauncherType {
         switch self {
         case .rockstar:
             ["Launcher.exe", "SocialClubHelper.exe"]
-        case .steam, .epicGames, .eaApp, .battleNet, .ubisoft, .paradox:
+        case .steam, .epicGames, .eaApp, .battleNet, .ubisoft, .paradox, .hikariField:
             []
         }
     }
@@ -242,6 +251,8 @@ extension LauncherType {
             "Fixes authentication and launcher rendering issues"
         case .paradox:
             "No launcher-specific fixes needed"
+        case .hikariField:
+            "Adds the Electron GPU and sandbox switches its UI needs under Wine"
         }
     }
 }

@@ -263,6 +263,10 @@ pub(crate) enum PreviewSheet {
     MoveEntry(usize),
     /// Choose a bottle for a file opened from Finder or dropped on the window.
     OpenFile,
+    /// Choose a bottle for an installer started from the Launchers page.
+    InstallClient,
+    /// Choose a bottle for an existing `.exe` defined as a launcher.
+    AddClient,
     Diagnostics,
     Audio,
     Dll,
@@ -893,6 +897,12 @@ pub(crate) struct LegacyImportProgress {
     pub(crate) current: String,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct HitodeShareDialogState {
+    pub(crate) container: String,
+    pub(crate) conflict: crate::bridge::dto::HitodeShareConflictDto,
+}
+
 pub(crate) struct WhiskyApp {
     pub(crate) preview: PreviewState,
     pub(crate) search: Entity<InputState>,
@@ -1045,6 +1055,10 @@ pub(crate) struct WhiskyApp {
     pub(crate) engine_selections: HashMap<String, WineEngineSelectionDto>,
     /// The pending unverified-feature / engine-rebind confirmation.
     pub(crate) engine_dialog: Option<EngineDialogState>,
+    /// Conflict confirmation dialog when enabling Wine/Hitode save sharing.
+    pub(crate) hitode_share_dialog: Option<HitodeShareDialogState>,
+    /// True while a `configuration.setHitodeUserDataSharing` request is in flight.
+    pub(crate) hitode_share_busy: bool,
     /// The write queued behind an in-flight `setFeatureOverride` approval,
     /// applied only when the matching reply confirms it landed.
     pub(crate) pending_engine_action: Option<PendingEngineAction>,
@@ -1248,6 +1262,8 @@ pub(crate) struct WhiskyApp {
     pub(crate) legacy_fullscreen_prompt: Option<LegacyFullscreenPrompt>,
     /// The post-run native 32-bit D3DX9 Rosetta x87 suggestion awaiting a decision, if any.
     pub(crate) native_d3dx9_prompt: Option<NativeD3dx9Prompt>,
+    /// The post-run DirectDraw WineD3D GDI renderer suggestion awaiting a decision, if any.
+    pub(crate) direct_draw_gdi_prompt: Option<DirectDrawGdiPrompt>,
     /// Most recently launched `(container, entry_id)` so post-run prompts from
     /// an earlier game never hijack a newly switched/launched game.
     pub(crate) last_launched_entry: Option<(String, String)>,
@@ -1293,6 +1309,18 @@ pub(crate) struct NativeD3dx9Prompt {
     pub(crate) entry_id: String,
     pub(crate) dlls: Vec<String>,
     pub(crate) existing_overrides: Vec<crate::program_settings::DllOverrideDto>,
+    pub(crate) enable: bool,
+}
+
+/// Suggestion surfaced when a 32-bit DirectDraw-only executable on macOS ran
+/// without an explicit `WINE_D3D_CONFIG` renderer.
+#[derive(Clone, Debug)]
+pub(crate) struct DirectDrawGdiPrompt {
+    pub(crate) container: String,
+    pub(crate) executable: String,
+    pub(crate) program_name: String,
+    pub(crate) entry_id: String,
+    pub(crate) existing_environment: BTreeMap<String, String>,
     pub(crate) enable: bool,
 }
 
@@ -1456,6 +1484,8 @@ impl WhiskyApp {
             native_engine_inputs: BTreeMap::new(),
             engine_selections: HashMap::new(),
             engine_dialog: None,
+            hitode_share_dialog: None,
+            hitode_share_busy: false,
             pending_engine_action: None,
             engine_folder_pending: false,
             bottle_operation: None,
@@ -1594,6 +1624,7 @@ impl WhiskyApp {
             clipboard_prompt: None,
             legacy_fullscreen_prompt: None,
             native_d3dx9_prompt: None,
+            direct_draw_gdi_prompt: None,
             last_launched_entry: None,
             post_run_prompt_gen: 0,
             bridge,
@@ -1638,6 +1669,8 @@ impl WhiskyApp {
         self.config = None;
         self.config_writes.clear();
         self.config_text_pending.clear();
+        self.hitode_share_dialog = None;
+        self.hitode_share_busy = false;
         self.config_text_generation = self.config_text_generation.wrapping_add(1);
         self.preview.config_inputs.clear();
         self.preview.folder_inputs.clear();
@@ -1753,6 +1786,7 @@ impl WhiskyApp {
                     self.adv_run_install_progress = None;
                     self.adv_run_available_update = None;
                     self.adv_run_update_checked = false;
+                    self.hitode_share_busy = false;
                 }
                 if connected && !self.demo {
                     // One read per connected session; the reply carries both
@@ -2286,6 +2320,25 @@ impl WhiskyApp {
                     });
                 }
             }
+            BridgeEvent::DirectDrawGdiPrompt {
+                container,
+                executable,
+                program_name,
+                entry_id,
+                existing_environment,
+                generation,
+            } => {
+                if self.should_accept_post_run_prompt(&container, &entry_id, generation) {
+                    self.direct_draw_gdi_prompt = Some(DirectDrawGdiPrompt {
+                        container,
+                        executable,
+                        program_name,
+                        entry_id,
+                        existing_environment,
+                        enable: true,
+                    });
+                }
+            }
             BridgeEvent::RuntimeFailed { reason } => {
                 if !self.demo {
                     self.show_notice(reason, cx);
@@ -2699,6 +2752,70 @@ impl WhiskyApp {
                             }
                         }
                     }
+                    self.show_notice(reason, cx);
+                }
+            }
+            BridgeEvent::HitodeUserDataSharingApplied {
+                container,
+                enabled,
+                backup_path,
+                values,
+            } => {
+                if !self.demo {
+                    self.hitode_share_busy = false;
+                    if self
+                        .hitode_share_dialog
+                        .as_ref()
+                        .is_some_and(|dialog| dialog.container == container)
+                    {
+                        self.hitode_share_dialog = None;
+                    }
+                    if let Some(page) = self
+                        .config
+                        .as_mut()
+                        .filter(|page| page.container == container)
+                    {
+                        let value = values
+                            .get("shareHitodeUserData")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Bool(enabled));
+                        page.values.insert("shareHitodeUserData".to_owned(), value);
+                    }
+                    if self.program_settings.container.as_deref() == Some(container.as_str()) {
+                        if let Some(settings) = self.program_settings.settings.as_mut() {
+                            settings.share_hitode_user_data = enabled;
+                        }
+                        if let Some(baseline) = self.program_settings.baseline.as_mut() {
+                            baseline.share_hitode_user_data = enabled;
+                        }
+                    }
+                    let st = &crate::i18n::s().state;
+                    if enabled {
+                        if let Some(path) = backup_path {
+                            self.show_notice(st.hitode_share_enabled_backup_notice(&path), cx);
+                        } else {
+                            self.show_notice(st.hitode_share_enabled_notice, cx);
+                        }
+                    } else {
+                        self.show_notice(st.hitode_share_disabled_notice, cx);
+                    }
+                }
+            }
+            BridgeEvent::HitodeUserDataSharingConflict {
+                container,
+                conflict,
+            } => {
+                if !self.demo {
+                    self.hitode_share_busy = false;
+                    self.hitode_share_dialog = Some(HitodeShareDialogState {
+                        container,
+                        conflict,
+                    });
+                }
+            }
+            BridgeEvent::HitodeUserDataSharingFailed { reason } => {
+                if !self.demo {
+                    self.hitode_share_busy = false;
                     self.show_notice(reason, cx);
                 }
             }
@@ -3372,6 +3489,29 @@ impl WhiskyApp {
             BridgeEvent::ProgramRunFailed { name, reason } => {
                 self.show_notice(crate::i18n::s().state.notice_launch_failed(&name, &reason), cx);
             }
+            BridgeEvent::ClientsInstalled {
+                installer,
+                container,
+                clients,
+            } => {
+                if !self.demo {
+                    self.bridge.load_entries(&container);
+                    let strings = crate::i18n::s();
+                    if clients.is_empty() {
+                        self.show_notice(
+                            strings.state.notice_client_install_empty(&installer),
+                            cx,
+                        );
+                    } else {
+                        let names = clients
+                            .iter()
+                            .map(|client| client.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        self.show_notice(strings.state.notice_clients_installed(&names), cx);
+                    }
+                }
+            }
             BridgeEvent::EntryMoved {
                 source_container,
                 target_container,
@@ -3478,6 +3618,20 @@ impl WhiskyApp {
                             self.gptk_error = None;
                             self.show_notice(crate::i18n::s().state.importing_gptk, cx);
                             self.bridge.import_gptk(&path); }
+                        cx.notify();
+                        return;
+                    }
+                    if purpose == "install-client" {
+                        if let Some(path) = path {
+                            self.begin_client_install(path, cx);
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    if purpose == "add-client" {
+                        if let Some(path) = path {
+                            self.begin_add_client(path, cx);
+                        }
                         cx.notify();
                         return;
                     }
@@ -4877,6 +5031,8 @@ impl WhiskyApp {
             Command::BottleDialogCancel => self.dismiss_bottle_dialog(cx),
             Command::BottleDialogConfirm => self.confirm_bottle_dialog(cx),
             Command::BottleRun => self.start_bottle_run(cx),
+            Command::InstallClient => self.start_install_client_picker(cx),
+            Command::AddClient => self.start_add_client_picker(cx),
             Command::AddProgram => self.start_pin_program(cx),
             Command::BottleTool(tool) => self.open_bottle_tool(tool, cx),
             Command::BottleRepair => self.maintain_bottle(BottleOperation::Repair, cx),
@@ -6333,7 +6489,7 @@ impl WhiskyApp {
             ("arguments", strings.program_settings.args_placeholder),
             ("env-key", strings.bottle.env_key_placeholder),
             ("env-value", strings.bottle.env_value_placeholder),
-            ("scan-path", "~/Games"),
+            ("scan-path", "~/Games / C:\\Games"),
             ("bottle-name", ""),
             ("dll-name", strings.state.input_dll_example),
             ("build", "26100"),
@@ -7627,6 +7783,179 @@ impl WhiskyApp {
             &["exe", "msi", "bat", "msix", "appx", "url"],
         );
         cx.notify();
+    }
+
+    /// The Launchers page's install button: choose an installer now, then the
+    /// target bottle (directly when only one is available).
+    pub(crate) fn start_install_client_picker(&mut self, cx: &mut Context<Self>) {
+        if self.demo {
+            self.show_notice(demo_notice(), cx);
+            return;
+        }
+        let available: Vec<usize> = self
+            .bottles
+            .iter()
+            .enumerate()
+            .filter(|(_, bottle)| bottle.available)
+            .map(|(index, _)| index)
+            .collect();
+        if available.is_empty() {
+            self.show_notice(crate::i18n::s().state.create_bottle_first, cx);
+            return;
+        }
+        let start = if available.len() == 1 {
+            Some(format!("{}/drive_c", self.bottles[available[0]].path))
+        } else {
+            None
+        };
+        self.bridge.choose_path(
+            "install-client",
+            "file",
+            start.as_deref(),
+            None,
+            &["exe", "msi", "bat", "msix", "appx", "url"],
+        );
+        cx.notify();
+    }
+
+    /// A bottle was chosen for an installer picked from the Launchers page.
+    fn begin_client_install(&mut self, path: String, cx: &mut Context<Self>) {
+        let available: Vec<usize> = self
+            .bottles
+            .iter()
+            .enumerate()
+            .filter(|(_, bottle)| bottle.available)
+            .map(|(index, _)| index)
+            .collect();
+        match available.as_slice() {
+            [] => self.show_notice(crate::i18n::s().state.create_bottle_first, cx),
+            [index] => self.install_client_in(*index, &path, cx),
+            _ => {
+                let name = std::path::Path::new(&path)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.clone());
+                self.open_file = Some(OpenFileState { path, name });
+                self.open_preview_sheet(PreviewSheet::InstallClient, cx);
+            }
+        }
+    }
+
+    /// The Launchers-page installer flow chose a bottle in its sheet.
+    pub(crate) fn start_install_client(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(file) = self.open_file.take() else {
+            return;
+        };
+        self.install_client_in(index, &file.path, cx);
+        self.preview.sheet = None;
+        self.preview.sheet_history.clear();
+        self.preview_sheet_return_captured_gen = 0;
+        cx.notify();
+    }
+
+    fn install_client_in(&mut self, index: usize, path: &str, cx: &mut Context<Self>) {
+        let Some(bottle) = self.bottles.get(index) else {
+            return;
+        };
+        if !bottle.available {
+            self.show_notice(crate::i18n::s().state.selected_bottle_unavailable, cx);
+            return;
+        }
+        let container = bottle.path.clone();
+        let name = std::path::Path::new(path)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_owned());
+        self.show_notice(crate::i18n::s().state.notice_launching(&name), cx);
+        self.bridge.install_client(&container, path, &name);
+    }
+
+    /// Choose an existing `.exe` to define directly as a launcher without running it.
+    pub(crate) fn start_add_client_picker(&mut self, cx: &mut Context<Self>) {
+        if self.demo {
+            self.show_notice(demo_notice(), cx);
+            return;
+        }
+        let available: Vec<usize> = self
+            .bottles
+            .iter()
+            .enumerate()
+            .filter(|(_, bottle)| bottle.available)
+            .map(|(index, _)| index)
+            .collect();
+        if available.is_empty() {
+            self.show_notice(crate::i18n::s().state.create_bottle_first, cx);
+            return;
+        }
+        let start = if available.len() == 1 {
+            Some(format!("{}/drive_c", self.bottles[available[0]].path))
+        } else {
+            None
+        };
+        self.bridge
+            .choose_path("add-client", "file", start.as_deref(), None, &["exe"]);
+        cx.notify();
+    }
+
+    fn begin_add_client(&mut self, path: String, cx: &mut Context<Self>) {
+        let available: Vec<usize> = self
+            .bottles
+            .iter()
+            .enumerate()
+            .filter(|(_, bottle)| bottle.available)
+            .map(|(index, _)| index)
+            .collect();
+        // If the chosen `.exe` already lives inside an available bottle, bind it
+        // to that bottle directly instead of prompting.
+        let chosen_path = std::path::Path::new(&path);
+        if let Some(&owner) = available
+            .iter()
+            .find(|&&index| chosen_path.starts_with(&self.bottles[index].path))
+        {
+            self.add_client_in(owner, &path, cx);
+            return;
+        }
+        match available.as_slice() {
+            [] => self.show_notice(crate::i18n::s().state.create_bottle_first, cx),
+            [index] => self.add_client_in(*index, &path, cx),
+            _ => {
+                let name = chosen_path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.clone());
+                self.open_file = Some(OpenFileState { path, name });
+                self.open_preview_sheet(PreviewSheet::AddClient, cx);
+            }
+        }
+    }
+
+    pub(crate) fn start_add_client(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(file) = self.open_file.take() else {
+            return;
+        };
+        self.add_client_in(index, &file.path, cx);
+        self.preview.sheet = None;
+        self.preview.sheet_history.clear();
+        self.preview_sheet_return_captured_gen = 0;
+        cx.notify();
+    }
+
+    fn add_client_in(&mut self, index: usize, path: &str, cx: &mut Context<Self>) {
+        let Some(bottle) = self.bottles.get(index) else {
+            return;
+        };
+        if !bottle.available {
+            self.show_notice(crate::i18n::s().state.selected_bottle_unavailable, cx);
+            return;
+        }
+        let container = bottle.path.clone();
+        let name = std::path::Path::new(path)
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or_else(|| path.to_owned());
+        self.bridge.register_client(&container, path, &name);
+        self.show_notice(crate::i18n::s().state.notice_clients_installed(&name), cx);
     }
 
     pub(crate) fn open_bottle_tool(&mut self, tool: &'static str, cx: &mut Context<Self>) {
@@ -9721,6 +10050,19 @@ impl WhiskyApp {
         // even a direct call can't bypass the launch-side gate. Turning a
         // gated feature *off* is always allowed.
         let container = page.container.clone();
+        if field == "shareHitodeUserData" {
+            let Some(enabled) = next.as_bool() else {
+                return;
+            };
+            if self.hitode_share_busy {
+                return;
+            }
+            self.hitode_share_busy = true;
+            self.bridge
+                .set_hitode_user_data_sharing(&container, enabled, None);
+            cx.notify();
+            return;
+        }
         if self.engine_gate_check(&container, field, &next, cx) {
             return;
         }
@@ -9729,6 +10071,35 @@ impl WhiskyApp {
             page.values.insert(field.to_owned(), next.clone());
         }
         self.bridge.set_configuration(&container, field, next);
+        cx.notify();
+    }
+
+    pub(crate) fn resolve_hitode_share_conflict(
+        &mut self,
+        resolution: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.hitode_share_busy {
+            return;
+        }
+        let Some(container) = self
+            .hitode_share_dialog
+            .as_ref()
+            .map(|dialog| dialog.container.clone())
+        else {
+            return;
+        };
+        self.hitode_share_busy = true;
+        self.bridge
+            .set_hitode_user_data_sharing(&container, true, Some(resolution));
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_hitode_share_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.hitode_share_busy {
+            return;
+        }
+        self.hitode_share_dialog = None;
         cx.notify();
     }
 
@@ -9889,13 +10260,25 @@ impl WhiskyApp {
     }
 
     /// Typed-path fallback for adding one scan root.
+    /// Accepts native absolute paths (`/…`), home paths (`~/…`), Windows C:
+    /// drive paths (`C:\…`), and bottle-relative `drive_c/…` paths.
     pub(crate) fn add_scan_root(&mut self, path: &str, cx: &mut Context<Self>) {
         let path = path.trim();
         if path.is_empty() {
             self.show_notice(crate::i18n::s().state.enter_folder_path, cx);
             return;
         }
-        if !path.starts_with('/') {
+        let lower = path.to_ascii_lowercase();
+        let valid_prefix = path.starts_with('/')
+            || path == "~"
+            || path.starts_with("~/")
+            || lower == "c:"
+            || lower.starts_with("c:\\")
+            || lower.starts_with("c:/")
+            || lower == "drive_c"
+            || lower.starts_with("drive_c/")
+            || lower.starts_with("drive_c\\");
+        if !valid_prefix {
             self.show_notice(crate::i18n::s().state.enter_absolute_path, cx);
             return;
         }
@@ -10888,6 +11271,7 @@ impl WhiskyApp {
         self.post_run_prompt_gen = self.post_run_prompt_gen.wrapping_add(1);
         self.legacy_fullscreen_prompt = None;
         self.native_d3dx9_prompt = None;
+        self.direct_draw_gdi_prompt = None;
     }
 
     fn should_accept_post_run_prompt(
@@ -10929,6 +11313,70 @@ impl WhiskyApp {
 
     pub(crate) fn native_d3dx9_set_enable(&mut self, enable: bool) {
         if let Some(prompt) = self.native_d3dx9_prompt.as_mut() {
+            prompt.enable = enable;
+        }
+    }
+
+    /// Apply `WINE_D3D_CONFIG=renderer=gdi` to this program's environment and
+    /// optionally relaunch the entry that triggered the prompt. If the user
+    /// turned the dialog switch off before applying, permanently dismiss the
+    /// suggestion so it does not keep reappearing.
+    pub(crate) fn direct_draw_gdi_apply(&mut self, relaunch: bool, cx: &mut Context<Self>) {
+        let Some(prompt) = self.direct_draw_gdi_prompt.take() else {
+            return;
+        };
+        if prompt.enable {
+            let merged = crate::program_settings::ProgramSettingsDto::merge_wined3d_gdi_environment(
+                &prompt.existing_environment,
+            );
+            self.bridge.save_program_settings(
+                &prompt.container,
+                &prompt.executable,
+                json!({ "environment": merged }),
+            );
+        } else {
+            self.bridge.save_program_settings(
+                &prompt.container,
+                &prompt.executable,
+                json!({ "directDrawGdiDismissed": true }),
+            );
+        }
+        if relaunch {
+            self.note_game_launch(&prompt.container, &prompt.entry_id);
+            self.active_executables
+                .insert(prompt.entry_id.clone(), prompt.executable.clone());
+            self.runtime
+                .set_state(&prompt.entry_id, RuntimeState::Preparing);
+            self.bridge.launch(
+                &prompt.container,
+                &prompt.entry_id,
+                Some(&prompt.executable),
+            );
+        }
+        cx.notify();
+    }
+
+    /// Permanently silence the DirectDraw WineD3D GDI renderer suggestion for
+    /// this program.
+    pub(crate) fn direct_draw_gdi_dismiss_forever(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = self.direct_draw_gdi_prompt.take() else {
+            return;
+        };
+        self.bridge.save_program_settings(
+            &prompt.container,
+            &prompt.executable,
+            json!({ "directDrawGdiDismissed": true }),
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_direct_draw_gdi(&mut self, cx: &mut Context<Self>) {
+        self.direct_draw_gdi_prompt = None;
+        cx.notify();
+    }
+
+    pub(crate) fn direct_draw_gdi_set_enable(&mut self, enable: bool) {
+        if let Some(prompt) = self.direct_draw_gdi_prompt.as_mut() {
             prompt.enable = enable;
         }
     }
@@ -11374,11 +11822,13 @@ impl WhiskyApp {
             || self.bridge_dialog
             || self.bottle_dialog.is_some()
             || self.engine_dialog.is_some()
+            || self.hitode_share_dialog.is_some()
             || self.launch_chooser.is_some()
             || self.clipboard_prompt.is_some()
             || self.legacy_import_prompt
             || self.legacy_fullscreen_prompt.is_some()
             || self.native_d3dx9_prompt.is_some()
+            || self.direct_draw_gdi_prompt.is_some()
             || self.setup_dialog
             || self.about
             || self.onboarding.is_some()

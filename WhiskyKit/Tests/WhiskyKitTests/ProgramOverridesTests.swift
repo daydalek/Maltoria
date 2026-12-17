@@ -247,14 +247,17 @@ final class ProgramOverridesTests: XCTestCase {
         )
         XCTAssertEqual(decoded.arguments, "-x")
         XCTAssertFalse(decoded.legacyFullscreenDismissed)
+        XCTAssertFalse(decoded.directDrawGdiDismissed)
     }
 
     func testProgramSettingsDismissalFlagRoundTrips() throws {
         var settings = ProgramSettings()
         settings.legacyFullscreenDismissed = true
+        settings.directDrawGdiDismissed = true
         let data = try PropertyListEncoder().encode(settings)
         let decoded = try PropertyListDecoder().decode(ProgramSettings.self, from: data)
         XCTAssertTrue(decoded.legacyFullscreenDismissed)
+        XCTAssertTrue(decoded.directDrawGdiDismissed)
     }
 
     func testDisableMouseCaptureRoundTripsAndAppliesEnv() throws {

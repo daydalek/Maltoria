@@ -72,6 +72,11 @@ public struct LinuxLaunchConfiguration: Sendable, Equatable {
             engine: engine,
             featureOverrides: featureOverrides
         )
+        if let executable, let launcher = LauncherType.detect(from: executable) {
+            for argument in launcher.launchArguments where !configuration.arguments.contains(argument) {
+                configuration.arguments.append(argument)
+            }
+        }
         // A dxvk.conf beside Metadata.plist tunes DXVK the same way it does
         // on macOS (`WineEnvironment`); the variable exists so the file is
         // actually read. DXVK's PE build opens the path through Win32, so it

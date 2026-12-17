@@ -46,7 +46,8 @@ public enum PinnedLibrarySource: LibrarySource {
                 bottleURL: url,
                 source: id,
                 launch: .program(programURL),
-                launcher: LauncherType.detect(from: programURL)
+                launcher: LauncherType.detect(from: programURL),
+                userClient: pin.client
             )
         }
     }

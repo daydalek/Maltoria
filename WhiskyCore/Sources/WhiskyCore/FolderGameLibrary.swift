@@ -61,7 +61,14 @@ public struct FolderGameLibrary: Codable, Sendable {
     public static func key(for url: URL, bottleURL: URL) -> String {
         let path = url.standardizedFileURL.path
         let root = bottleURL.standardizedFileURL.path + "/"
-        return path.hasPrefix(root) ? String(path.dropFirst(root.count)) : path
+        if path.hasPrefix(root) {
+            return String(path.dropFirst(root.count))
+        }
+        let canonicalRoot = bottleURL.resolvingSymlinksInPath().standardizedFileURL.path + "/"
+        if path.hasPrefix(canonicalRoot) {
+            return String(path.dropFirst(canonicalRoot.count))
+        }
+        return path
     }
 
     public static func url(for key: String, bottleURL: URL) -> URL {
@@ -90,23 +97,35 @@ public struct FolderGameLibrary: Codable, Sendable {
     /// An unavailable root keeps its last known entries rather than deleting them.
     public mutating func scan(
         bottleURL: URL, steamDirectories: [URL],
+        automaticRoots: [URL] = [],
         onScanFailure: (URL, any Error) -> Void = { _, _ in }
     ) -> [LibraryEntry] {
         let fileManager = FileManager.default
         var found = Set<String>()
-        let rootKeys = Set(roots.map {
+        var effectiveRoots = roots
+        var seenRootKeys = Set(roots.map {
             Self.key(for: Self.url(for: $0, bottleURL: bottleURL), bottleURL: bottleURL)
         })
-        for rootKey in roots {
+        var automaticRootKeys = Set<String>()
+        for autoRoot in automaticRoots {
+            let autoKey = Self.key(for: autoRoot, bottleURL: bottleURL)
+            automaticRootKeys.insert(autoKey)
+            if seenRootKeys.insert(autoKey).inserted {
+                effectiveRoots.append(autoKey)
+            }
+        }
+        let rootKeys = seenRootKeys
+        for rootKey in effectiveRoots {
             let firstScan = !initializedRoots.contains(rootKey)
             let root = Self.url(for: rootKey, bottleURL: bottleURL)
+            let normalizedRootKey = Self.key(for: root, bottleURL: bottleURL)
+            let isAutomaticRoot = automaticRootKeys.contains(normalizedRootKey)
             let children: [URL]
             do { children = try fileManager.contentsOfDirectory(
                 at: root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
                 options: [.skipsHiddenFiles]
             ) } catch {
                 onScanFailure(root, error)
-                let normalizedRootKey = Self.key(for: root, bottleURL: bottleURL)
                 if knownFolders.contains(normalizedRootKey),
                    !isExcluded(root, key: normalizedRootKey, bottleURL: bottleURL) {
                     found.insert(normalizedRootKey)
@@ -119,7 +138,8 @@ public struct FolderGameLibrary: Codable, Sendable {
                 })
                 continue
             }
-            if Self.isStandaloneGameRoot(root, children: children, bottleURL: bottleURL, fileManager: fileManager) {
+            if !isAutomaticRoot,
+               Self.isStandaloneGameRoot(root, children: children, bottleURL: bottleURL, fileManager: fileManager) {
                 let canonical = root.resolvingSymlinksInPath().standardizedFileURL.path
                 let normalizedRootKey = Self.key(for: root, bottleURL: bottleURL)
                 if !isSteamDirectory(canonical, steamDirectories: steamDirectories),

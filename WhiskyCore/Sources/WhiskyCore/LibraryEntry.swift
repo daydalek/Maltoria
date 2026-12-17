@@ -76,9 +76,12 @@ public struct LibraryEntry: Identifiable, Hashable, Sendable {
     /// account, a store and an update. It is not what somebody scanning the grid
     /// is looking for, so it is labelled and sorted below the games.
     public let launcher: LauncherType?
+    /// Whether the user registered this program as a client even though its
+    /// executable name is not one Maltoria recognizes as a storefront client.
+    public let userClient: Bool
 
     public var isLauncher: Bool {
-        launcher != nil
+        launcher != nil || userClient
     }
 
     public init(
@@ -90,6 +93,7 @@ public struct LibraryEntry: Identifiable, Hashable, Sendable {
         source: LibrarySourceID,
         launch: Launch,
         launcher: LauncherType? = nil,
+        userClient: Bool = false,
         installDirectoryURL: URL? = nil
     ) {
         self.id = id
@@ -100,6 +104,7 @@ public struct LibraryEntry: Identifiable, Hashable, Sendable {
         self.source = source
         self.launch = launch
         self.launcher = launcher
+        self.userClient = userClient
         self.installDirectoryURL = installDirectoryURL
     }
 }

@@ -40,7 +40,7 @@
 
 | 数据源 | 接口说明与获取内容 | 状态与使用条款说明 |
 | --- | --- | --- |
-| **[Bangumi 番组计划](https://bgm.tv/)** | 通过 `api.bgm.tv/v0/search/subjects`（游戏分类 `type=4`）检索作品中文名/原名、简介、发行日期及多尺寸封面图 | 默认启用|
+| **[Bangumi 番组计划](https://bgm.tv/)** | 通过 `api.bgm.tv/v0/search/subjects`（游戏分类 `type=4`）检索作品中文名/原名、简介、发行日期及多尺寸封面图；详情接口的 `infobox` 提供开发/发行会社信息 | 默认启用|
 | **[VNDB](https://vndb.org/)** | 通过 VNDB Kana API（`api.vndb.org/kana/vn`）支持关键词或 `v<id>` 直接检索多语言标题、罗马音、别名、开发商、发售日、简介与封面 | 默认启用|
 | **[Steam](https://store.steampowered.com/)** | 通过 Steam Store Search 与 `appdetails` 接口检索简中商店名称、简介、开发商、发行日及 `library_600x900` 纵向封面 | 默认启用 |
 | **[月幕 Galgame (YMGal)](https://www.ymgal.games/)** | 通过[月幕官方开放 API](https://www.ymgal.games/developer)（公开 OAuth 客户端凭证）提供游戏搜索、中文名/原名、发售日、封面与档案简介；开发商名称取自搜索结果提供的 `orgName`（若有） | 默认启用 |

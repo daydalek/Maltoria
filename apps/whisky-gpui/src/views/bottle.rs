@@ -387,6 +387,9 @@ impl WhiskyApp {
         for group in config::group_sections(&page.fields) {
             let mut rows = Vec::new();
             for field in group.fields {
+                if field.id == "shareHitodeUserData" && !self.adv_run_backend_supported() {
+                    continue;
+                }
                 let value = page
                     .values
                     .get(&field.id)
@@ -507,6 +510,12 @@ impl WhiskyApp {
                             .when(field.id == "metalFX", |d| {
                                 d.child(muted(b.metalfx_bridge_desc))
                             })
+                            .when(field.id == "shareHitodeUserData", |d| {
+                                d.child(
+                                    muted(b.share_hitode_user_data_desc)
+                                        .line_height(relative(1.4)),
+                                )
+                            })
                             .when(!enabled && gate_reason.is_none(), |d| {
                                 d.child(muted(b.needs_wine_host).line_height(relative(1.4)))
                             })
@@ -538,7 +547,12 @@ impl WhiskyApp {
                                     .checked(checked_now)
                                     // Off stays reachable: a gated saved ON
                                     // must remain switchable to OFF.
-                                    .disabled(!outer_enabled || (gated && !checked_now))
+                                    .disabled(
+                                        !outer_enabled
+                                            || (gated && !checked_now)
+                                            || (field.id == "shareHitodeUserData"
+                                                && self.hitode_share_busy),
+                                    )
                                     .on_change(cx.listener(move |this, checked, _, cx| {
                                         this.set_config_value(
                                             &id,

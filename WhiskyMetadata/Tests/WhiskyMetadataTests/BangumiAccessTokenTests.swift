@@ -110,6 +110,82 @@ struct BangumiAccessTokenTests {
         #expect(refreshed.characters?.first?.name == "浅井京介")
         #expect(refreshed.characters?.first?.imageURL == nil)
     }
+
+    @Test func bangumiRefreshMapsInfoboxDeveloperAndFallsBackToPublisher() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [BangumiInfoboxProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let provider = PublicGameMetadataProvider(source: .bangumi, session: session, networkAccess: {})
+
+        let developed = try await provider.refresh(sourceID: "1385", includeCharacters: false)
+        #expect(developed.developer == "Key, Visual Arts")
+
+        let published = try await provider.refresh(sourceID: "2", includeCharacters: false)
+        #expect(published.developer == "5pb.")
+
+        let malformed = try await provider.refresh(sourceID: "3", includeCharacters: false)
+        #expect(malformed.developer == "")
+    }
+
+    @Test func bangumiDetailsFetchesInfoboxDeveloper() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [BangumiInfoboxProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let provider = PublicGameMetadataProvider(source: .bangumi, session: session, networkAccess: {})
+        let candidate = try #require(try await provider.search("G線上の魔王").first)
+        let details = try await provider.details(for: candidate, includeCharacters: false)
+        #expect(details.developer == "Key, Visual Arts")
+        #expect(details.sourceID == candidate.sourceID)
+    }
+}
+
+private class BangumiInfoboxProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        let body: String
+        if url.path.hasSuffix("/characters") {
+            body = "[]"
+        } else if url.path.contains("/search/") {
+            body = """
+            {"data":[{"id":1385,"name":"G線上の魔王","name_cn":"G弦上的魔王","summary":"简介"}]}
+            """
+        } else if url.path.hasSuffix("/3") {
+            body = """
+            {"id":3,"name":"Malformed","infobox":"not-an-array"}
+            """
+        } else if url.path.hasSuffix("/2") {
+            body = """
+            {"id":2,"name":"Published","infobox":[
+              {"key":"发行","value":"5pb."},
+              {"key":"别名","value":[{"k":"日文名","v":"G線上の魔王"}]}
+            ]}
+            """
+        } else {
+            body = """
+            {"id":1385,"name":"G線上の魔王","name_cn":"G弦上的魔王","summary":"简介",
+             "infobox":[
+               {"key":"中文名","value":"G弦上的魔王"},
+               {"key":"开发","value":[{"v":"Key"},{"v":"Visual Arts"}]},
+               {"key":"发行","value":"5pb."},
+               {"key":"官方网站","value":"https://example.org"}
+             ]}
+            """
+        }
+        guard let response = HTTPURLResponse(
+            url: url, statusCode: 200, httpVersion: nil,
+            headerFields: ["Content-Type": "application/json"]
+        )
+        else { return }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
 }
 
 private class BangumiEmptyImageURLProtocol: URLProtocol, @unchecked Sendable {

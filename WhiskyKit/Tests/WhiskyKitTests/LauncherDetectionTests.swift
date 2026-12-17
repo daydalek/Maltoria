@@ -61,6 +61,104 @@ final class LauncherDetectionTests: XCTestCase {
         XCTAssertEqual(detected, .steam, "Detection should be case-insensitive")
     }
 
+    func testDetectSteamClientComponents() {
+        let components = [
+            "steam.exe",
+            "SteamSetup.exe",
+            "steamwebhelper.exe",
+            "steamservice.exe",
+            "steamerrorreporter.exe",
+            "steamerrorreporter64.exe",
+            "steam_monitor.exe",
+            "steamsysinfo.exe",
+            "steamxboxutil.exe",
+            "gameoverlayui.exe",
+            "gameoverlayui64.exe"
+        ]
+
+        for component in components {
+            let url = URL(fileURLWithPath: "C:/Program Files/Steam/\(component)")
+            XCTAssertEqual(
+                LauncherType.detect(from: url), .steam,
+                "Steam client component should detect as Steam: \(component)"
+            )
+        }
+    }
+
+    func testSteamClientWithWindowsSeparators() {
+        let url = URL(fileURLWithPath: "C:\\Program Files\\Steam\\bin\\steamwebhelper.exe")
+        XCTAssertEqual(
+            LauncherType.detect(from: url), .steam,
+            "Steam client component should detect with Windows path separators"
+        )
+    }
+
+    func testSteamEmulatorLoadersAreNotTheSteamClient() {
+        // SmartSteamEmu loads a game through a loader whose path and filename
+        // contain "steam"; the loader is not the Steam client.
+        let loaderPaths = [
+            "C:/Users/player/game/追忆夏色年华/SmartSteamEmu/SmartSteamLoader.exe",
+            "C:/Users/player/game/追忆夏色年华/SmartSteamEmu/SmartSteamLoader_x64.exe",
+            "C:/Users/player/game/追忆夏色年华/SSELauncher.exe",
+            "C:/Games/SmartSteamEmu/SmartSteamLoader.exe"
+        ]
+
+        for path in loaderPaths {
+            let url = URL(fileURLWithPath: path)
+            XCTAssertNil(
+                LauncherType.detect(from: url),
+                "Steam emulator loader should not detect as Steam: \(path)"
+            )
+        }
+    }
+
+    func testSteamNamedGamesAreNotTheSteamClient() {
+        let gamePaths = [
+            "C:/Games/SteamWorld Heist/SteamWorldHeist.exe",
+            "C:/Games/Steam/MyGame/game.exe",
+            "C:/Games/SteamEmulator/SteamGame.exe"
+        ]
+
+        for path in gamePaths {
+            let url = URL(fileURLWithPath: path)
+            XCTAssertNil(
+                LauncherType.detect(from: url),
+                "Game with steam in its name or directory should not detect as Steam: \(path)"
+            )
+        }
+    }
+
+    // MARK: - Hikari Field Client Detection Tests
+
+    func testDetectHikariFieldClient() {
+        let url = URL(fileURLWithPath: "C:/Program Files/HIKARI FIELD CLIENT/HIKARI FIELD CLIENT.exe")
+        XCTAssertEqual(LauncherType.detect(from: url), .hikariField)
+    }
+
+    func testDetectHikariFieldClientCaseInsensitive() {
+        let url = URL(fileURLWithPath: "c:/program files/hikari field client/hikari field client.EXE")
+        XCTAssertEqual(LauncherType.detect(from: url), .hikariField)
+    }
+
+    func testDetectHikariFieldClientWithWindowsSeparators() {
+        let url = URL(fileURLWithPath: "C:\\Program Files\\HIKARI FIELD CLIENT\\HIKARI FIELD CLIENT.exe")
+        XCTAssertEqual(LauncherType.detect(from: url), .hikariField)
+    }
+
+    func testHikariFieldInstallerAndUninstallerAreNotTheClient() {
+        let paths = [
+            "C:/Users/Player/Downloads/HIKARI-FIELD-CLIENT-Setup-1.2.0.exe",
+            "C:/Program Files/HIKARI FIELD CLIENT/Uninstall HIKARI FIELD CLIENT.exe"
+        ]
+
+        for path in paths {
+            XCTAssertNil(
+                LauncherType.detect(from: URL(fileURLWithPath: path)),
+                "Only the installed client executable identifies Hikari Field Client: \(path)"
+            )
+        }
+    }
+
     // MARK: - Rockstar Games Detection Tests
 
     func testDetectRockstarFromStandardPath() {
@@ -369,7 +467,8 @@ final class LauncherDetectionTests: XCTestCase {
             ("C:/Epic Games/EpicGamesLauncher.exe", .epicGames),
             ("C:/Ubisoft/UbisoftConnect.exe", .ubisoft),
             ("C:/Battle.net/Battle.net.exe", .battleNet),
-            ("C:/Paradox/Paradox Launcher.exe", .paradox)
+            ("C:/Paradox/Paradox Launcher.exe", .paradox),
+            ("C:/Program Files/HIKARI FIELD CLIENT/HIKARI FIELD CLIENT.exe", .hikariField)
         ]
 
         for (path, expectedLauncher) in testPaths {

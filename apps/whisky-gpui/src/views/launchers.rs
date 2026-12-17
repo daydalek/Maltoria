@@ -20,8 +20,29 @@ impl WhiskyApp {
     /// `PreviewPage::Launchers`: every launcher entry across the bottles.
     pub(crate) fn launchers_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let indices = self.launchers();
-        let mut rows: Vec<AnyElement> = Vec::new();
         let strings = crate::i18n::s();
+        let mut rows: Vec<AnyElement> = vec![row()
+            .justify_end()
+            .gap(px(theme::SPACE_MD))
+            .child(
+                Button::new("launchers-add-client")
+                    .label(strings.launchers.add_client_ellipsis)
+                    .outline()
+                    .disabled(self.demo || !self.service_available("programs.pin"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.command(Command::AddClient, cx);
+                    })),
+            )
+            .child(
+                Button::new("launchers-install-client")
+                    .label(strings.launchers.install_client_ellipsis)
+                    .primary()
+                    .disabled(self.demo || !self.service_available("programs.run"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.command(Command::InstallClient, cx);
+                    })),
+            )
+            .into_any_element()];
         if indices.is_empty() {
             rows.push(
                 muted(if self.demo {

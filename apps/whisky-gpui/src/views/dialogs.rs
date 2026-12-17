@@ -21,6 +21,13 @@ use crate::winetricks::{category_label, filtered_verbs};
 use crate::theme;
 use crate::controls::TypeExt;
 
+#[derive(Clone, Copy)]
+enum OpenFileSheetMode {
+    Run,
+    InstallClient,
+    AddClient,
+}
+
 fn program_locales() -> Vec<(&'static str, &'static str)> {
     vec![
         ("", crate::i18n::s().program_settings.locale_auto),
@@ -1365,7 +1372,46 @@ impl WhiskyApp {
         ];
         let gfx_section = self.section("adv-run-gfx", p.adv_run_gfx_section, gfx_rows, cx);
 
-        // 3. Storage & Media
+        // 3. Upscaling & Scaling Mode
+        let upscaler_control = self.program_adv_run_choice(
+            "ps-adv-upscaler".into(),
+            program_settings::adv_upscaler_label(&adv.upscaler).to_owned(),
+            vec![
+                ("off", crate::i18n::s().common.off),
+                ("anime4k", "Anime4K (Denoise L x2)"),
+                ("cunny", "CuNNy (4x12-NVL x2)"),
+                ("artcnn", "ArtCNN (C4F16 x2)"),
+                ("k7", "K7 ModernAnime (FHD x2)"),
+            ],
+            |adv, v| adv.upscaler = v,
+            cx,
+        );
+        let scaling_control = self.program_adv_run_choice(
+            "ps-adv-scaling".into(),
+            program_settings::adv_scaling_label(&adv.scaling).to_owned(),
+            vec![
+                ("fit", p.adv_run_scaling_fit),
+                ("integer", p.adv_run_scaling_integer),
+                ("stretch", p.adv_run_scaling_stretch),
+            ],
+            |adv, v| adv.scaling = v,
+            cx,
+        );
+        let upscale_rows = vec![
+            self.program_choice_row(p.upscale_algo, upscaler_control),
+            self.program_choice_row(p.adv_run_scaling_mode, scaling_control),
+            muted(p.restart_game_to_apply)
+                .typ_leading(theme::TypeRole::LabelLarge)
+                .into_any_element(),
+        ];
+        let upscale_section = self.section(
+            "adv-run-upscale",
+            crate::i18n::config::section_title("upscaling"),
+            upscale_rows,
+            cx,
+        );
+
+        // 4. Storage & Media
         let data_dir_str = adv.data_directory.clone().unwrap_or_default();
         let cdrom_str = adv.cdrom_image.clone().unwrap_or_default();
         let data_dir_input = self.program_input(
@@ -1382,12 +1428,20 @@ impl WhiskyApp {
             window,
             cx,
         );
+        let share_hint = if !data_dir_str.trim().is_empty() {
+            p.adv_run_share_custom_dir_hint
+        } else if settings.share_hitode_user_data {
+            p.adv_run_share_enabled_hint
+        } else {
+            p.adv_run_share_disabled_hint
+        };
         let storage_rows = vec![
             col()
                 .gap(px(theme::SPACE_SM))
                 .py(px(theme::SPACE_SM))
                 .child(p.adv_run_data_dir)
                 .child(Input::new(&data_dir_input))
+                .child(muted(share_hint).typ_leading(theme::TypeRole::LabelLarge))
                 .into_any_element(),
             col()
                 .gap(px(theme::SPACE_SM))
@@ -1399,7 +1453,7 @@ impl WhiskyApp {
         let storage_section =
             self.section("adv-run-storage", p.adv_run_storage_section, storage_rows, cx);
 
-        vec![exec_section, gfx_section, storage_section]
+        vec![exec_section, gfx_section, upscale_section, storage_section]
     }
 
     fn program_graphics_section(
@@ -2202,11 +2256,29 @@ impl WhiskyApp {
                         )
                         .into_any_element(),
                 );
-                if folders.roots.is_empty() && folders.assigned_folders.is_empty() {
+                let has_auto_suggested = folders.suggested_roots.iter().any(|s| s.automatic);
+                if folders.roots.is_empty()
+                    && folders.assigned_folders.is_empty()
+                    && !has_auto_suggested
+                {
                     rows.push(muted(crate::i18n::s().dialogs.no_scan_folders_added_yet).into_any_element());
                 }
                 for root in folders.roots.clone() {
                     rows.push(self.scan_root_row(&container, &root, cx));
+                }
+                if !folders.suggested_roots.is_empty() {
+                    rows.push(
+                        div()
+                            .pt(px(theme::SPACE_MD))
+                            .child(
+                                muted(crate::i18n::s().dialogs.detected_bottle_libraries)
+                                    .typ(theme::TypeRole::LabelLarge),
+                            )
+                            .into_any_element(),
+                    );
+                    for suggestion in folders.suggested_roots.clone() {
+                        rows.push(self.scan_suggested_root_row(&suggestion, cx));
+                    }
                 }
                 rows.push(
                     row()
@@ -2342,6 +2414,7 @@ impl WhiskyApp {
                     }),
             )
         };
+        let (display_root, subtitle) = format_scan_root_display(container, root);
         col()
             .gap(px(theme::SPACE_MD))
             .py(px(theme::SPACE_LG))
@@ -2353,8 +2426,8 @@ impl WhiskyApp {
                             .flex_1()
                             .min_w_0()
                             .gap(px(theme::SPACE_XS))
-                            .child(div().truncate().child(root.to_owned()))
-                            .child(muted(crate::i18n::s().dialogs.scan_folder).truncate()),
+                            .child(div().truncate().child(display_root))
+                            .child(muted(subtitle).truncate()),
                     )
                     .when_some(move_button, |d, button| d.child(button))
                     .child(
@@ -2370,6 +2443,44 @@ impl WhiskyApp {
                     ),
             )
             .child(muted(crate::i18n::s().library.container_prefix(&container)).typ(theme::TypeRole::LabelMedium))
+            .into_any_element()
+    }
+
+    fn scan_suggested_root_row(
+        &mut self,
+        suggestion: &crate::bridge::dto::SuggestedRootDto,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let add_path = suggestion.path.clone();
+        let subtitle = if suggestion.label == suggestion.display_path {
+            crate::i18n::s().dialogs.bottle_internal_folder.to_owned()
+        } else {
+            format!("{} · {}", suggestion.label, crate::i18n::s().dialogs.bottle_internal_folder)
+        };
+        row()
+            .gap(px(theme::SPACE_LG))
+            .py(px(theme::SPACE_MD))
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(theme::SPACE_XS))
+                    .child(div().truncate().child(suggestion.display_path.clone()))
+                    .child(muted(subtitle).truncate()),
+            )
+            .child(if suggestion.automatic {
+                muted(crate::i18n::s().dialogs.auto_scanned_client_library)
+                    .typ(theme::TypeRole::LabelLarge)
+                    .into_any_element()
+            } else {
+                Button::new(format!("scan-suggest-add:{}", suggestion.path))
+                    .label(crate::i18n::s().dialogs.add_suggested_root)
+                    .ghost()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.add_scan_root(&add_path, cx);
+                    }))
+                    .into_any_element()
+            })
             .into_any_element()
     }
 
@@ -3350,14 +3461,19 @@ impl WhiskyApp {
         )
     }
 
-    fn open_file_sheet(&self, cx: &Context<Self>) -> AnyElement {
+    fn open_file_sheet(&self, cx: &Context<Self>, mode: OpenFileSheetMode) -> AnyElement {
         let Some(state) = self.open_file.as_ref() else {
+            let empty = match mode {
+                OpenFileSheetMode::Run => crate::i18n::s().dialogs.open_file_empty,
+                OpenFileSheetMode::InstallClient => crate::i18n::s().dialogs.install_client_empty,
+                OpenFileSheetMode::AddClient => crate::i18n::s().dialogs.add_client_empty,
+            };
             return self.form(
                 "open-file-scroll",
                 vec![self.section(
                     "open-file",
                     crate::i18n::s().dialogs.open_file_title,
-                    vec![muted(crate::i18n::s().dialogs.open_file_empty).into_any_element()],
+                    vec![muted(empty).into_any_element()],
                     cx,
                 )], cx,
             );
@@ -3367,6 +3483,20 @@ impl WhiskyApp {
             self.info(crate::i18n::s().common.location, state.path.clone()),
         ];
         for (index, bottle) in self.bottles.iter().enumerate() {
+            let id_prefix = match mode {
+                OpenFileSheetMode::Run => "run",
+                OpenFileSheetMode::InstallClient => "install",
+                OpenFileSheetMode::AddClient => "add-client",
+            };
+            let action_label = if !bottle.available {
+                crate::i18n::s().common.unavailable
+            } else {
+                match mode {
+                    OpenFileSheetMode::Run => crate::i18n::s().common.run,
+                    OpenFileSheetMode::InstallClient => crate::i18n::s().launchers.install_action,
+                    OpenFileSheetMode::AddClient => crate::i18n::s().launchers.add_action,
+                }
+            };
             rows.push(
                 row()
                     .gap(px(theme::SPACE_2XL))
@@ -3385,12 +3515,16 @@ impl WhiskyApp {
                             .child(muted(bottle.path.clone()).truncate()),
                     )
                     .child(
-                        Button::new(format!("run-in:{}", bottle.path))
-                            .label(if bottle.available { crate::i18n::s().common.run } else { crate::i18n::s().common.unavailable })
+                        Button::new(format!("{id_prefix}-in:{}", bottle.path))
+                            .label(action_label)
                             .primary()
                             .disabled(!bottle.available)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.start_open_file(index, cx);
+                            .on_click(cx.listener(move |this, _, _, cx| match mode {
+                                OpenFileSheetMode::Run => this.start_open_file(index, cx),
+                                OpenFileSheetMode::InstallClient => {
+                                    this.start_install_client(index, cx);
+                                }
+                                OpenFileSheetMode::AddClient => this.start_add_client(index, cx),
                             })),
                     )
                     .into_any_element(),
@@ -4927,6 +5061,8 @@ impl WhiskyApp {
             PreviewSheet::CreateBottle => d.sheet_create_bottle,
             PreviewSheet::MoveEntry(_) => d.sheet_move_entry,
             PreviewSheet::OpenFile => d.sheet_open_file,
+            PreviewSheet::InstallClient => d.sheet_install_client,
+            PreviewSheet::AddClient => d.sheet_add_client,
             PreviewSheet::Diagnostics => {
                 if cfg!(target_os = "linux") { d.sheet_diagnostics_linux } else { d.sheet_diagnostics_mac }
             },
@@ -4940,7 +5076,9 @@ impl WhiskyApp {
         let content = match sheet {
             PreviewSheet::RunSettings(i) => self.run_settings(i, window, cx),
             PreviewSheet::MoveEntry(_) => self.move_entry_sheet(cx),
-            PreviewSheet::OpenFile => self.open_file_sheet(cx),
+            PreviewSheet::OpenFile => self.open_file_sheet(cx, OpenFileSheetMode::Run),
+            PreviewSheet::InstallClient => self.open_file_sheet(cx, OpenFileSheetMode::InstallClient),
+            PreviewSheet::AddClient => self.open_file_sheet(cx, OpenFileSheetMode::AddClient),
             PreviewSheet::Scan => self.scan_settings(window, cx),
             PreviewSheet::Executable => self.executable_picker(window, cx),
             PreviewSheet::GameTags(i) => self.game_tags_sheet(i, cx),
@@ -5502,7 +5640,12 @@ impl WhiskyApp {
                                     } else {
                                         c.cancel.to_owned()
                                     }
-                                } else if matches!(sheet, PreviewSheet::OpenFile) {
+                                } else if matches!(
+                                    sheet,
+                                    PreviewSheet::OpenFile
+                                        | PreviewSheet::InstallClient
+                                        | PreviewSheet::AddClient
+                                ) {
                                     c.cancel.to_owned()
                                 } else if matches!(sheet, PreviewSheet::CreateBottle) {
                                     let state = self.create_bottle.as_ref();
@@ -5999,6 +6142,96 @@ impl WhiskyApp {
                                 .primary()
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.native_d3dx9_apply(true, cx);
+                                    this.focus_handle.focus(window, cx);
+                                })),
+                        )),
+                )
+            },
+        )
+        .into_any_element()
+    }
+
+    /// Post-run suggestion: a 32-bit DirectDraw-only executable on macOS ran
+    /// without an explicit `WINE_D3D_CONFIG` renderer. Switching WineD3D to GDI
+    /// avoids macOS OpenGL `GL_FRONT` black screens.
+    pub(crate) fn direct_draw_gdi_dialog(
+        &self,
+        width: f32,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(prompt) = &self.direct_draw_gdi_prompt else {
+            return div().into_any_element();
+        };
+        let detail = crate::i18n::s()
+            .dialogs
+            .direct_draw_gdi_body(&prompt.program_name);
+        let pw = 500_f32.min(width - 48.);
+        let ph = 320_f32.min(height - 48.);
+        let enable = prompt.enable;
+        dialog_frame(
+            "direct-draw-gdi-dialog-card",
+            "direct-draw-gdi-dismiss",
+            (pw, ph),
+            (width, height),
+            cx.listener(|this, _, window, cx| {
+                this.dismiss_direct_draw_gdi(cx);
+                this.focus_handle.focus(window, cx);
+            }),
+            |card| {
+                card.child(
+                    dialog_header(crate::i18n::s().dialogs.direct_draw_gdi_title).child(
+                        dialog_close_button("direct-draw-gdi-close").on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.dismiss_direct_draw_gdi(cx);
+                                this.focus_handle.focus(window, cx);
+                            },
+                        )),
+                    ),
+                )
+                .child(
+                    col()
+                        .flex_1()
+                        .min_h_0()
+                        .px(px(theme::SPACE_3XL))
+                        .py(px(theme::SPACE_2XL))
+                        .gap(px(theme::SPACE_LG))
+                        .child(muted(detail).line_height(relative(1.5)).line_clamp(5))
+                        .child(self.program_switch(
+                            "direct-draw-gdi-switch".into(),
+                            crate::i18n::s().dialogs.direct_draw_gdi_label,
+                            enable,
+                            false,
+                            |this, on, _cx| this.direct_draw_gdi_set_enable(on),
+                            cx,
+                        )),
+                )
+                .child(
+                    dialog_footer()
+                        .child(
+                            Button::new("direct-draw-gdi-never")
+                                .label(crate::i18n::s().dialogs.legacy_fs_dont_ask)
+                                .ghost()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.direct_draw_gdi_dismiss_forever(cx);
+                                    this.focus_handle.focus(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("direct-draw-gdi-apply")
+                                .label(crate::i18n::s().common.apply)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.direct_draw_gdi_apply(false, cx);
+                                    this.focus_handle.focus(window, cx);
+                                })),
+                        )
+                        .child(AutoFocusButton::new(
+                            "direct-draw-gdi-restart",
+                            Button::new("direct-draw-gdi-restart")
+                                .label(crate::i18n::s().dialogs.legacy_fs_apply_restart)
+                                .primary()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.direct_draw_gdi_apply(true, cx);
                                     this.focus_handle.focus(window, cx);
                                 })),
                         )),
@@ -7182,6 +7415,161 @@ impl WhiskyApp {
         .into_any_element()
     }
 
+    /// Modal dialog shown when enabling "Share User Save Directories with Hitode"
+    /// finds existing save data on both Wine and Hitode sides (or a host-linked
+    /// Wine Documents folder colliding with Hitode's Documents).
+    pub(crate) fn hitode_share_dialog_view(
+        &mut self,
+        width: f32,
+        height: f32,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(dialog) = self.hitode_share_dialog.as_ref() else {
+            return div().into_any_element();
+        };
+        let conflict = &dialog.conflict;
+        let d = &crate::i18n::s().dialogs;
+        let busy = self.hitode_share_busy;
+
+        let format_ts = |ts: Option<i64>| -> Option<String> {
+            let secs = ts?;
+            let dt = chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)?;
+            Some(dt.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+        };
+
+        let side_card = |label: &str, count: u64, modified: Option<i64>, samples: &[String]| {
+            let mod_line = format_ts(modified).map(|ts| d.hitode_share_modified(&ts));
+            let sample_line = (!samples.is_empty()).then(|| {
+                let joined = samples.join(", ");
+                d.hitode_share_samples(&joined)
+            });
+            col()
+                .gap(px(theme::SPACE_XS))
+                .p(px(theme::SPACE_XL))
+                .rounded(px(theme::RADIUS_MD))
+                .bg(rgb(theme::surface_container_low()))
+                .border_1()
+                .border_color(rgba(theme::card_border()))
+                .child(
+                    row()
+                        .justify_between()
+                        .items_center()
+                        .gap(px(theme::SPACE_MD))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(label.to_owned()))
+                        .child(
+                            muted(d.hitode_share_files(count as usize))
+                                .typ(theme::TypeRole::LabelLarge),
+                        ),
+                )
+                .when_some(mod_line, |el, line| {
+                    el.child(muted(line).typ_leading(theme::TypeRole::LabelLarge))
+                })
+                .when_some(sample_line, |el, line| {
+                    el.child(muted(line).typ_leading(theme::TypeRole::LabelLarge))
+                })
+        };
+
+        let body = col()
+            .gap(px(theme::SPACE_LG))
+            .child(
+                muted(d.hitode_share_conflict_intro)
+                    .line_height(relative(1.4)),
+            )
+            .child(side_card(
+                d.hitode_share_wine_label,
+                conflict.wine_file_count,
+                conflict.wine_latest_modified,
+                &conflict.wine_samples,
+            ))
+            .child(side_card(
+                d.hitode_share_hitode_label,
+                conflict.hitode_file_count,
+                conflict.hitode_latest_modified,
+                &conflict.hitode_samples,
+            ))
+            .when(conflict.wine_documents_host_linked, |el| {
+                el.child(
+                    muted(d.hitode_share_host_docs_note)
+                        .typ_leading(theme::TypeRole::LabelLarge),
+                )
+            })
+            .child(
+                muted(d.hitode_share_backup_note)
+                    .typ_leading(theme::TypeRole::LabelLarge),
+            );
+
+        let footer = row()
+            .flex_shrink_0()
+            .justify_end()
+            .flex_wrap()
+            .gap(px(theme::SPACE_MD))
+            .px(px(theme::SPACE_3XL))
+            .py(px(theme::SPACE_2XL))
+            .border_t_1()
+            .border_color(rgba(crate::theme::surface_border()))
+            .child(
+                Button::new("hitode-share-cancel")
+                    .label(crate::i18n::s().common.cancel)
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.dismiss_hitode_share_dialog(cx);
+                        this.focus_handle.focus(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("hitode-share-keep-hitode")
+                    .label(d.hitode_share_keep_hitode)
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.resolve_hitode_share_conflict("keepHitode", cx);
+                        this.focus_handle.focus(window, cx);
+                    })),
+            )
+            .child(AutoFocusButton::new(
+                "hitode-share-keep-wine",
+                Button::new("hitode-share-keep-wine")
+                    .label(d.hitode_share_keep_wine)
+                    .primary()
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.resolve_hitode_share_conflict("keepWine", cx);
+                        this.focus_handle.focus(window, cx);
+                    })),
+            ));
+
+        let pw = 520_f32.min(width - 48.);
+        dialog_frame(
+            "hitode-share-dialog-card",
+            "hitode-share-dialog-dismiss",
+            (pw, 0.),
+            (width, height),
+            cx.listener(|this, _, window, cx| {
+                this.dismiss_hitode_share_dialog(cx);
+                this.focus_handle.focus(window, cx);
+            }),
+            |card| {
+                card.child(
+                    col()
+                        .flex_1()
+                        .min_h_0()
+                        .px(px(theme::SPACE_3XL))
+                        .py(px(theme::SPACE_2XL))
+                        .gap(px(theme::SPACE_LG))
+                        .child(
+                            div()
+                                .typ(theme::TypeRole::TitleMedium)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(d.hitode_share_conflict_title),
+                        )
+                        .child(body),
+                )
+                .child(footer)
+            },
+        )
+        .into_any_element()
+    }
+
     fn launch_entry_section(
         &self,
         index: usize,
@@ -8316,6 +8704,34 @@ impl WhiskyApp {
                 ), cx,
         )
     }
+}
+
+fn format_scan_root_display(container: &str, root: &str) -> (String, String) {
+    let drive_c = format!("{}/drive_c", container.trim_end_matches('/'));
+    if root == drive_c {
+        return (
+            "C:\\".to_owned(),
+            format!(
+                "{} · {}",
+                crate::i18n::s().dialogs.bottle_internal_folder,
+                crate::i18n::s().dialogs.scan_folder
+            ),
+        );
+    }
+    if let Some(relative) = root.strip_prefix(&format!("{drive_c}/")) {
+        return (
+            format!("C:\\{}", relative.replace('/', "\\")),
+            format!(
+                "{} · {}",
+                crate::i18n::s().dialogs.bottle_internal_folder,
+                crate::i18n::s().dialogs.scan_folder
+            ),
+        );
+    }
+    (
+        root.to_owned(),
+        crate::i18n::s().dialogs.scan_folder.to_owned(),
+    )
 }
 
 #[cfg(test)]
