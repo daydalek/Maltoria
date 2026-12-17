@@ -1766,22 +1766,36 @@ button {
 }
 
 .directory-list {
-  border-top: 1px solid var(--rule-strong);
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
 }
 
 .dir-row {
   display: grid;
-  grid-template-columns: 34px 1fr 20px;
-  align-items: baseline;
-  gap: 14px;
-  padding: 17px 4px;
-  border-bottom: 1px solid var(--rule);
-  transition: background 0.18s ease, padding-left 0.18s ease;
+  grid-template-columns: 24px minmax(0, 1fr) 16px;
+  align-items: start;
+  gap: 10px;
+  padding: 16px 14px;
+  border: 1px solid var(--rule);
+  background: rgba(252, 249, 236, 0.48);
+  transition: background 0.18s ease, border-color 0.18s ease;
 }
 
-.dir-row:hover {
+.dir-row:last-child {
+  grid-column: 1 / -1;
+}
+
+.dir-row:hover,
+.dir-row:focus-visible {
   background: rgba(252, 249, 236, 0.8);
-  padding-left: 10px;
+  border-color: var(--rule-strong);
+}
+
+.dir-content {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
 }
 
 .dir-num {
@@ -1798,7 +1812,8 @@ button {
 }
 
 .dir-role {
-  font-size: 13.5px;
+  font-size: 12px;
+  line-height: 1.4;
   color: var(--ink-muted);
 }
 
@@ -1810,7 +1825,7 @@ button {
 }
 
 .heatmap-folio {
-  padding: 26px;
+  padding: 22px;
   background: rgba(252, 249, 236, 0.86);
   border: 1px solid var(--rule-strong);
   border-radius: 3px;
@@ -1836,6 +1851,7 @@ button {
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--ink-subtle);
+  text-align: right;
 }
 
 .folio-stats {
@@ -2150,5 +2166,15 @@ button {
 
   .gpui-window {
     height: 560px;
+  }
+}
+
+@media (max-width: 380px) {
+  .directory-list {
+    grid-template-columns: 1fr;
+  }
+
+  .dir-row:last-child {
+    grid-column: auto;
   }
 }
