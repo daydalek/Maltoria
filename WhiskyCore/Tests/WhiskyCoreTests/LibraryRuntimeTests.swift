@@ -243,16 +243,30 @@ struct LibraryRuntimeTests {
         #expect(received.filter { $0 == timeout }.count == 1)
     }
 
-    @Test func productionDeadlineUsesMonotonicTimeAndNormalizesIntervals() {
+    @Test func productionDeadlineNormalizesIntervalsExactly() {
+        #expect(LibraryLaunchDeadlineTimer.normalizedNanoseconds(for: .zero) == 0)
+        #expect(LibraryLaunchDeadlineTimer.normalizedNanoseconds(for: .seconds(-1)) == 0)
+        let tiny = Duration(secondsComponent: 0, attosecondsComponent: 1)
+        #expect(LibraryLaunchDeadlineTimer.normalizedNanoseconds(for: tiny) == 1)
+        let fractional = Duration(secondsComponent: 0, attosecondsComponent: 1_500_000_000)
+        #expect(LibraryLaunchDeadlineTimer.normalizedNanoseconds(for: fractional) == 2)
+        #expect(LibraryLaunchDeadlineTimer.normalizedNanoseconds(for: .milliseconds(25)) == 25_000_000)
+        #expect(LibraryLaunchDeadlineTimer.normalizedNanoseconds(for: .seconds(Int64.max)) == nil)
+        let roundingOverflow = Duration(secondsComponent: 9_223_372_036, attosecondsComponent: 854_775_807_000_000_001)
+        #expect(LibraryLaunchDeadlineTimer.normalizedNanoseconds(for: roundingOverflow) == nil)
+    }
+
+    @Test func productionDeadlineAdvancesByARepresentableMonotonicTick() {
         let now = DispatchTime(uptimeNanoseconds: 1_000)
         #expect(LibraryLaunchDeadlineTimer.deadline(after: .zero, now: now) == now)
         #expect(LibraryLaunchDeadlineTimer.deadline(after: .seconds(-1), now: now) == now)
         let tiny = Duration(secondsComponent: 0, attosecondsComponent: 1)
-        #expect(LibraryLaunchDeadlineTimer.deadline(after: tiny, now: now).uptimeNanoseconds == 1_001)
-        #expect(LibraryLaunchDeadlineTimer.deadline(after: .milliseconds(25), now: now).uptimeNanoseconds == 25_001_000)
+        let deadline = LibraryLaunchDeadlineTimer.deadline(after: tiny, now: now)
+        // The Darwin timebase need not represent each integer nanosecond.
+        #expect(deadline > now)
+        #expect(deadline < now + .milliseconds(1))
+        #expect(LibraryLaunchDeadlineTimer.deadline(after: .milliseconds(25), now: now) == now + .milliseconds(25))
         #expect(LibraryLaunchDeadlineTimer.deadline(after: .seconds(Int64.max), now: now) == .distantFuture)
-        let roundingOverflow = Duration(secondsComponent: 9_223_372_036, attosecondsComponent: 854_775_807_000_000_001)
-        #expect(LibraryLaunchDeadlineTimer.deadline(after: roundingOverflow, now: now) == .distantFuture)
     }
 
     @Test func preparationDeadlineCannotExpireTheNewHandoffDeadline() async throws {

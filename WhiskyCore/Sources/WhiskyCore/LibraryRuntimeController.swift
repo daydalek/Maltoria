@@ -268,17 +268,34 @@ final class LibraryLaunchDeadlineTimer: @unchecked Sendable {
         source.activate()
     }
 
-    /// Scheduling uses monotonic uptime rather than the wall clock. Round
-    /// positive sub-nanosecond intervals up and saturate unrepresentable delays.
+    /// Scheduling uses monotonic uptime rather than the wall clock.
     static func deadline(after duration: Duration, now: DispatchTime) -> DispatchTime {
-        guard duration > .zero else { return now }
+        guard let nanoseconds = normalizedNanoseconds(for: duration) else { return .distantFuture }
+        guard nanoseconds > 0, now < .distantFuture else { return now }
+
+        var interval = nanoseconds
+        while true {
+            let deadline = now + .nanoseconds(interval)
+            if deadline > now { return deadline }
+            // Darwin may round a positive interval down to zero Mach ticks.
+            // Ask dispatch for a wider interval until time actually advances.
+            let (next, overflow) = interval.multipliedReportingOverflow(by: 2)
+            guard !overflow else { return .distantFuture }
+            interval = next
+        }
+    }
+
+    /// Round positive fractions of a nanosecond up. Nil means the delay is
+    /// unrepresentable; the caller schedules it at distant future.
+    static func normalizedNanoseconds(for duration: Duration) -> Int? {
+        guard duration > .zero else { return 0 }
         let (seconds, attoseconds) = duration.components
         let (whole, wholeOverflow) = seconds.multipliedReportingOverflow(by: 1_000_000_000)
-        guard !wholeOverflow else { return .distantFuture }
+        guard !wholeOverflow else { return nil }
         let fraction = attoseconds / 1_000_000_000 + (attoseconds % 1_000_000_000 == 0 ? 0 : 1)
         let (total, overflow) = whole.addingReportingOverflow(fraction)
-        guard !overflow, let nanos = Int(exactly: total) else { return .distantFuture }
-        return now + .nanoseconds(nanos)
+        guard !overflow else { return nil }
+        return Int(exactly: total)
     }
 
     func cancel() {
