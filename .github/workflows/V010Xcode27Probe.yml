@@ -1,0 +1,31 @@
+name: v0.10.0 Xcode 27 probe
+
+on:
+  push:
+    branches: [ci/maltoria-v010-xcode27-probe]
+    paths: [.github/workflows/V010Xcode27Probe.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  exact-tag-coverage:
+    name: v0.10.0 coverage on Xcode 27.2
+    runs-on: xcode-27
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      SWIFT_BACKTRACE: "enable=yes,interactive=no,threads=crashed,registers=none,color=no,sanitize=yes"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 312de9cbc99e1de304aa5fac1b500dabc7aaa654
+          persist-credentials: false
+      - name: Verify checkout and toolchain
+        run: |
+          test "$(git rev-parse HEAD)" = "312de9cbc99e1de304aa5fac1b500dabc7aaa654"
+          sw_vers
+          xcodebuild -version
+          swift --version
+      - name: Run WhiskyKit coverage suite
+        run: swift test --package-path WhiskyKit --enable-code-coverage
