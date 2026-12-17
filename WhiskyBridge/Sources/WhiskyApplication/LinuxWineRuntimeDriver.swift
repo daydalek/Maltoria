@@ -43,6 +43,12 @@ public final class LinuxWineRuntimeDriver: LibraryRuntimeDriver {
     private var histories: [String: LinuxProgramRunHistory] = [:]
     private let activity = LinuxActivityStore()
     private var polling = false
+    private var steamClients: [URL: LinuxSteamClientOrchestrator] = [:]
+    private var steamSampleRevision: [URL: UInt64] = [:]
+    private var configurationIDs: [URL: UUID] = [:]
+    var steamTiming = LinuxSteamClientOrchestrator.Timing()
+    var steamDriverFactory: (@MainActor (URL) -> any LinuxSteamClientDriverProtocol)?
+    var automaticallyPolls = true
 
     /// How long a fresh Wine process is watched for an immediate failure
     /// (missing libraries, an absent translator, a broken prefix).
@@ -70,11 +76,20 @@ public final class LinuxWineRuntimeDriver: LibraryRuntimeDriver {
     }
 
     public func capabilities(for entry: LibraryEntry) -> LibraryRuntimeCapabilities {
-        guard case .program = entry.launch else { return [] }
-        return [.launch, .cancelLaunch, .stop]
+        switch entry.launch {
+        case .program, .steam:
+            [.launch, .cancelLaunch, .stop]
+        }
     }
 
     public func retainContainers(_ urls: Set<URL>) {
+        for url in steamClients.keys where !urls.contains(url) {
+            removeSteamClient(at: url)
+        }
+        configurationIDs = configurationIDs.filter { urls.contains($0.key) }
+        steamSampleRevision = steamSampleRevision.filter { urls.contains($0.key) }
+        snapshot.steamPhases = snapshot.steamPhases.filter { urls.contains($0.key) }
+        snapshot.steamRunning = snapshot.steamRunning.filter { urls.contains($0.key) }
         let retained = entries.filter { urls.contains($0.value.bottleURL) }
         snapshot.observation.endedEntryIDs = snapshot.observation.endedEntryIDs
             .intersection(retained.keys)
@@ -85,6 +100,8 @@ public final class LinuxWineRuntimeDriver: LibraryRuntimeDriver {
     }
 
     public func configure(entries newEntries: [LibraryEntry], containerURL: URL) async {
+        let generation = UUID()
+        configurationIDs[containerURL] = generation
         entries = entries.filter { $0.value.bottleURL != containerURL || processes[$0.key] != nil }
         for entry in newEntries where entry.bottleURL == containerURL {
             entries[entry.id] = entry
@@ -96,18 +113,29 @@ public final class LinuxWineRuntimeDriver: LibraryRuntimeDriver {
                 })
                 switch entry.launch {
                 case let .program(url):
-                    if entry
-                        .source == .folder {
+                    if entry.source == .folder {
                         return SteamLibrary.executableNames(under: url, selectedURL: selected).union(extraNames)
                     }
                     return Set([url.lastPathComponent.lowercased()]).union(extraNames)
                 case let .steam(appID):
                     let game = SteamLibrary.enumerate(bottleURL: containerURL).first { $0.appId == appID }
-                    return game.map { SteamLibrary.executableNames(under: $0.installURL) } ?? []
+                    let picked = game.flatMap {
+                        try? LinuxSteamGameProgram.selectedURL(
+                            appID: appID, installURL: $0.installURL, bottleURL: containerURL
+                        )
+                    }
+                    return game.map { SteamLibrary.executableNames(under: $0.installURL, selectedURL: picked) } ?? []
                 }
             }.value
         }
-        if observationTask == nil {
+        guard configurationIDs[containerURL] == generation else { return }
+        let games = SteamLibrary.enumerate(bottleURL: containerURL)
+        if games.isEmpty {
+            removeSteamClient(at: containerURL)
+        } else {
+            _ = steamClient(for: containerURL, games: games, refresh: true)
+        }
+        if automaticallyPolls, observationTask == nil {
             observationTask = Task { [weak self] in
                 while !Task.isCancelled {
                     await self?.poll()
@@ -294,12 +322,27 @@ public final class LinuxWineRuntimeDriver: LibraryRuntimeDriver {
     }
 
     public func launchSteam(_ entry: LibraryEntry) {
-        channel.send(.failure("Steam launches require the macOS Wine host adapter"))
+        guard let (client, game) = steamTarget(for: entry) else {
+            channel.send(.failure("Steam game is no longer installed"))
+            return
+        }
+        for name in names[entry.id] ?? [] {
+            selections[entry.bottleURL, default: [:]][name] = entry.id
+        }
+        client.launch(game)
     }
 
-    public func cancelSteamLaunch(_ entry: LibraryEntry) {}
+    public func cancelSteamLaunch(_ entry: LibraryEntry) {
+        guard case let .steam(appID) = entry.launch else { return }
+        steamClients[entry.bottleURL]?.cancelLaunch(appID: appID)
+    }
 
     public func stop(_ entry: LibraryEntry) async {
+        if case .steam = entry.launch {
+            guard let (client, game) = steamTarget(for: entry) else { return }
+            await client.stop(game)
+            return
+        }
         do {
             let probe = LinuxWineProcessHost(resolveHost: { [weak self] container in
                 guard let self else {
@@ -333,6 +376,10 @@ public final class LinuxWineRuntimeDriver: LibraryRuntimeDriver {
     public func stopTracking() {
         observationTask?.cancel()
         observationTask = nil
+        configurationIDs.removeAll()
+        for client in steamClients.values {
+            client.stop()
+        }
         for entry in entries.values {
             do {
                 try activity.release(entry)
@@ -341,6 +388,71 @@ public final class LinuxWineRuntimeDriver: LibraryRuntimeDriver {
             }
         }
         clocks.removeAll()
+    }
+
+    private func steamTarget(for entry: LibraryEntry) -> (LinuxSteamClientOrchestrator, SteamGame)? {
+        guard case let .steam(appID) = entry.launch else { return nil }
+        let games = SteamLibrary.enumerate(bottleURL: entry.bottleURL)
+        guard let game = games.first(where: { $0.appId == appID }) else { return nil }
+        return (steamClient(for: entry.bottleURL, games: games), game)
+    }
+
+    private func steamClient(
+        for url: URL,
+        games: [SteamGame],
+        refresh: Bool = false
+    ) -> LinuxSteamClientOrchestrator {
+        if let existing = steamClients[url] {
+            if refresh { existing.startTracking(games: games) }
+            return existing
+        }
+        let driver = steamDriverFactory?(url) ?? LinuxWineSteamClientDriver(
+            containerURL: url,
+            logDirectory: logDirectory,
+            resolveHost: { [weak self] container in
+                guard let self else {
+                    throw BridgeFailure("runtime_unavailable", "The Wine runtime is unavailable")
+                }
+                return try self.resolveHost(for: container)
+            },
+            resolveContext: { [weak self] in
+                guard let self else {
+                    throw BridgeFailure("runtime_unavailable", "The Wine runtime is unavailable")
+                }
+                let context = try self.resolveLaunchContext(for: url)
+                return LinuxSteamLaunchContext(
+                    host: context.host,
+                    engine: context.engine,
+                    overrides: context.overrides,
+                    lease: context.lease
+                )
+            }
+        )
+        let made = LinuxSteamClientOrchestrator(containerURL: url, driver: driver, timing: steamTiming)
+        made.onSteamSample = { [weak self] records, ownership, _ in
+            self?.acceptSteamSample(in: url, records: records, ownership: ownership)
+        }
+        made.onPhasesChanged = { [weak self] phases in
+            self?.snapshot.steamPhases[url] = phases
+            self?.publish()
+        }
+        made.onRunningChanged = { [weak self] running in
+            self?.snapshot.steamRunning[url] = running
+            self?.publish()
+        }
+        made.onLaunchError = { [weak self] message in
+            self?.channel.send(.failure(message))
+        }
+        steamClients[url] = made
+        made.startTracking(games: games)
+        return made
+    }
+
+    private func removeSteamClient(at url: URL) {
+        steamClients.removeValue(forKey: url)?.stop()
+        snapshot.steamPhases[url] = nil
+        snapshot.steamRunning[url] = nil
+        publish()
     }
 
     /// `wine` arguments for a Windows file, relative to its own directory.
@@ -414,44 +526,83 @@ extension LinuxWineRuntimeDriver {
             return try self.resolveHost(for: container)
         })
         for container in Set(entries.values.map(\.bottleURL)) {
-            let targets = entries.values.filter { $0.bottleURL == container }
+            if steamClients[container]?.isStartingClient == true { continue }
+            let revision = steamSampleRevision[container]
             do {
                 let records = try await probe.listProcesses(in: container)
+                let ownership = await LinuxSteamProcessOwnership.read(bottleURL: container, processes: records)
                 try Task.checkCancellation()
-                let runningNames = Set(records.lazy.filter { $0.kind == "app" }.map { $0.name.lowercased() })
-                let candidates = Dictionary(uniqueKeysWithValues: targets.map { ($0.id, names[$0.id] ?? []) })
-                let matched = GameActivityClock.match(
-                    executables: candidates,
-                    runningNames: runningNames,
-                    preferred: selections[container] ?? [:]
-                )
-                let old = snapshot.observation.runningEntryIDs.intersection(targets.map(\.id))
-                let date = Date()
-                for id in old.subtracting(matched) {
-                    completions[id] = date
-                }
-                snapshot.observation.runningEntryIDs.subtract(old)
-                snapshot.observation.runningEntryIDs.formUnion(matched)
-                for id in old.subtracting(matched) {
-                    snapshot.observation.endedEntryIDs.insert(id)
-                    snapshot.observation.completedAt[id] = date
-                    selections[container] = selections[container]?.filter { $0.value != id }
-                }
-                snapshot.observation.endedEntryIDs.subtract(matched)
-                snapshot.observation.revision &+= 1
-                let samples = clocks[container, default: GameActivityClock()].sample(
-                    running: matched, at: date, uptime: ProcessInfo.processInfo.systemUptime
-                )
-                try persist(targets: targets, samples: samples, at: date)
-                snapshot.queryFailures[container] = nil
+                guard revision == steamSampleRevision[container] else { continue }
+                try applySample(in: container, records: records, ownership: ownership)
             } catch is CancellationError {
                 return
             } catch {
+                guard revision == steamSampleRevision[container] else { continue }
                 clocks[container]?.reset()
                 snapshot.queryFailures[container] = error.localizedDescription
             }
         }
         publish()
+    }
+
+    /// Share the log-triggered Wine snapshot. An older scheduled poll must
+    /// not resurrect a game after this observation.
+    private func acceptSteamSample(
+        in container: URL,
+        records: [ProcessRecord],
+        ownership: LinuxSteamProcessOwnership
+    ) {
+        steamSampleRevision[container, default: 0] &+= 1
+        do {
+            try applySample(in: container, records: records, ownership: ownership)
+        } catch {
+            snapshot.queryFailures[container] = error.localizedDescription
+        }
+        publish()
+    }
+
+    private func applySample(
+        in container: URL,
+        records: [ProcessRecord],
+        ownership: LinuxSteamProcessOwnership
+    ) throws {
+        let targets = entries.values.filter { $0.bottleURL == container }
+        guard !targets.isEmpty else { return }
+        // A Steam-owned PID is not evidence for another entry with the same
+        // basename, even when that entry was just selected.
+        let runningNames = Set(records.lazy.filter {
+            $0.kind == "app" && ownership.owners[$0.pid] == nil
+        }.map { $0.name.lowercased() })
+        let candidates = Dictionary(uniqueKeysWithValues: targets.map { ($0.id, names[$0.id] ?? []) })
+        var matched = GameActivityClock.match(
+            executables: candidates,
+            runningNames: runningNames,
+            preferred: selections[container] ?? [:]
+        )
+        matched.formUnion(targets.compactMap { entry in
+            guard case let .steam(appID) = entry.launch, ownership.owners.values.contains(appID)
+            else { return nil }
+            return entry.id
+        })
+        let old = snapshot.observation.runningEntryIDs.intersection(targets.map(\.id))
+        let date = Date()
+        for id in old.subtracting(matched) {
+            completions[id] = date
+        }
+        snapshot.observation.runningEntryIDs.subtract(old)
+        snapshot.observation.runningEntryIDs.formUnion(matched)
+        for id in old.subtracting(matched) {
+            snapshot.observation.endedEntryIDs.insert(id)
+            snapshot.observation.completedAt[id] = date
+            selections[container] = selections[container]?.filter { $0.value != id }
+        }
+        snapshot.observation.endedEntryIDs.subtract(matched)
+        snapshot.observation.revision &+= 1
+        let samples = clocks[container, default: GameActivityClock()].sample(
+            running: matched, at: date, uptime: ProcessInfo.processInfo.systemUptime
+        )
+        try persist(targets: targets, samples: samples, at: date)
+        snapshot.queryFailures[container] = nil
     }
 
     private func persist(targets: [LibraryEntry], samples: [String: TimeInterval], at date: Date) throws {

@@ -31,4 +31,7 @@ int whisky_linux_spawn(
 );
 int whisky_linux_wait_no_reap(pid_t pid);
 int whisky_linux_reap_nowait(pid_t pid, int *status, int *signalled);
+int whisky_linux_inotify_init(void);
+int whisky_linux_inotify_watch(int fd, const char *path, int is_directory);
+int whisky_linux_inotify_drain(int fd, int *needs_rebind);
 #endif

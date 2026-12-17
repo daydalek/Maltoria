@@ -10840,15 +10840,6 @@ impl WhiskyApp {
             return primary_action_for(entry.state, entry.capabilities);
         }
         if !self.demo && self.bottle_path(index).is_some() {
-            // Linux has no Steam launch adapter: a `steam:` entry's optimistic
-            // Play would configure the bottle, then fail inside the helper.
-            #[cfg(target_os = "linux")]
-            if self
-                .game(index)
-                .is_some_and(|game| game.id.starts_with("steam:"))
-            {
-                return PrimaryAction::unavailable();
-            }
             return PrimaryAction {
                 label: crate::i18n::s().runtime.launch,
                 action: Some(RuntimeAction::Launch),

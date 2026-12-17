@@ -86,6 +86,7 @@ void whisky_host_stop(pid_t pid) {
 }
 
 #if defined(__linux__)
+#include <sys/inotify.h>
 #include <sys/syscall.h>
 #include <linux/fs.h>
 #include <string.h>
@@ -216,5 +217,42 @@ int whisky_linux_reap_nowait(pid_t pid, int *status, int *signalled) {
     *signalled = WIFSIGNALED(value);
     *status = *signalled ? WTERMSIG(value) : WEXITSTATUS(value);
     return 0;
+}
+
+int whisky_linux_inotify_init(void) {
+    return inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+}
+
+int whisky_linux_inotify_watch(int fd, const char *path, int is_directory) {
+    uint32_t mask = is_directory
+        ? (IN_CREATE | IN_MOVED_TO | IN_MOVED_FROM | IN_DELETE | IN_MODIFY | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF)
+        : (IN_MODIFY | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF);
+    return inotify_add_watch(fd, path, mask);
+}
+
+int whisky_linux_inotify_drain(int fd, int *needs_rebind) {
+    char buffer[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
+    int saw = 0;
+    *needs_rebind = 0;
+    for (;;) {
+        ssize_t count = read(fd, buffer, sizeof(buffer));
+        if (count < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            return -errno;
+        }
+        if (count == 0) break;
+        saw = 1;
+        size_t offset = 0;
+        while (offset + sizeof(struct inotify_event) <= (size_t)count) {
+            const struct inotify_event *event = (const struct inotify_event *)(buffer + offset);
+            if (event->mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED | IN_Q_OVERFLOW
+                               | IN_MOVED_FROM | IN_DELETE | IN_CREATE | IN_MOVED_TO)) {
+                *needs_rebind = 1;
+            }
+            offset += sizeof(struct inotify_event) + event->len;
+        }
+    }
+    return saw;
 }
 #endif
