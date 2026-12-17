@@ -151,8 +151,42 @@ jobs:
         run: swift test --package-path WhiskyTranslation
 
       - name: Run Tests with Code Coverage
-        run: swift test --package-path WhiskyKit --enable-code-coverage
-          
+        id: whiskykit_tests
+        env:
+          # The macOS 26 default only enables Swift backtraces on a TTY.
+          SWIFT_BACKTRACE: "enable=yes,interactive=no,threads=crashed,registers=none,color=no,sanitize=yes"
+        run: |
+          touch "$RUNNER_TEMP/whiskykit-coverage-start"
+          swift test --package-path WhiskyKit --enable-code-coverage
+
+      - name: Collect WhiskyKit crash reports
+        if: failure() && steps.whiskykit_tests.outcome == 'failure'
+        run: |
+          shopt -s nullglob
+          for attempt in {1..15}; do
+            for directory in "$HOME/Library/Logs/DiagnosticReports" /Library/Logs/DiagnosticReports; do
+              for report in "$directory"/{WhiskyKitPackageTests,swiftpm-testing-helper}*.{ips,crash}; do
+                if [[ -f "$report" && "$report" -nt "$RUNNER_TEMP/whiskykit-coverage-start" ]]; then
+                  mkdir -p "$RUNNER_TEMP/whiskykit-crash"
+                  cp "$report" "$RUNNER_TEMP/whiskykit-crash/"
+                fi
+              done
+            done
+            if [[ -d "$RUNNER_TEMP/whiskykit-crash" ]]; then
+              break
+            fi
+            sleep 1
+          done
+
+      - name: Upload WhiskyKit crash reports
+        if: failure() && steps.whiskykit_tests.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: whiskykit-crash-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/whiskykit-crash/
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Generate Coverage Report
         id: coverage
         run: |
