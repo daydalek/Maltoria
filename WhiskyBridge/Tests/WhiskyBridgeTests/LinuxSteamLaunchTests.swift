@@ -294,6 +294,13 @@ struct LinuxSteamLaunchTests {
         let offline = finished + "\n[2026-10-16 15:01:18] Running in offline mode"
         #expect(LinuxSteamClientReadiness.parse(bootstrap: bootstrap, connection: "", console: offline)
             .state == .offlineReady)
+        let reconnect = "[2026-10-16 15:01:18] [Connecting, 3, 7] Starting connection"
+        #expect(LinuxSteamClientReadiness.parse(bootstrap: bootstrap, connection: reconnect, console: offline)
+            .state == .waitingForLogin)
+        let laterOffline = finished + "\n[2026-10-16 15:01:19] Entering offline mode"
+        #expect(LinuxSteamClientReadiness.parse(bootstrap: bootstrap, connection: reconnect, console: laterOffline)
+            .state == .offlineReady)
+
         for invalid in [
             "[2026-10-16 14:59:59] System startup time: 11.04 seconds",
             "[2026-10-16 15:00:20] System startup time: failed",

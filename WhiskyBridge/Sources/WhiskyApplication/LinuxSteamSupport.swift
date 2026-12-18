@@ -128,7 +128,9 @@ public enum LinuxSteamClientReadiness {
             $0.localizedCaseInsensitiveContains("running in offline mode")
                 || $0.localizedCaseInsensitiveContains("entering offline mode")
         }).flatMap(timestamp)
-        if uiReady, let offlineDate, offlineDate >= lastOnlineAttempt {
+        // These are distinct log streams with only second-level resolution.
+        // A tie cannot prove offline mode followed the last reconnect attempt.
+        if uiReady, let offlineDate, offlineDate > lastOnlineAttempt {
             return Snapshot(session: session, state: .offlineReady)
         }
         return Snapshot(session: session, state: uiReady ? .waitingForLogin : .initializing)
