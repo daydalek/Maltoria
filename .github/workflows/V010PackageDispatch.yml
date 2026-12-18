@@ -1,0 +1,29 @@
+name: Request v0.10.0 packaging
+on:
+  push:
+    branches: [ci/maltoria-v010-package-verified]
+    paths: [.github/workflows/V010PackageDispatch.yml]
+permissions:
+  actions: write
+  contents: read
+concurrency:
+  group: maltoria-v010-package-dispatch
+  cancel-in-progress: false
+jobs:
+  dispatch:
+    if: github.repository == 'daydalek/Maltoria'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      FIXED_SHA: dc26ac680f2ad4cc2f5ad7f3ba2482e256f4daf2
+    steps:
+      - name: Dispatch full CI for the verified main commit
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$FIXED_SHA"
+          existing="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow CI.yml --event workflow_dispatch --commit "$FIXED_SHA" --limit 10 --json status,conclusion,url --jq 'map(select(.status != "completed" or .conclusion == "success")) | first | .url // empty')"
+          if [[ -n "$existing" ]]; then
+            echo "Full CI already requested: $existing"
+            exit 0
+          fi
+          gh workflow run CI.yml --repo "$GITHUB_REPOSITORY" --ref main -f macos_runner=macos-26
