@@ -964,7 +964,9 @@ impl WhiskyApp {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{batch, GameIdentity, Repository, Status, Trigger, WhiskyApp};
+    use std::path::PathBuf;
+    use gpui_kit::AppContext as _;
     use crate::state::PreviewSheet;
     use maltoria_saves::{Location, Source, new_id};
 
