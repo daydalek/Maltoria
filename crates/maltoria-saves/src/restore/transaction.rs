@@ -30,6 +30,9 @@ fn ensure_dir(path: &Path) -> io::Result<()> {
 }
 fn exclusive(path: &Path) -> io::Result<File> {
     let (d, n) = parent_name(path)?;
+    exclusive_at(&d, &n)
+}
+fn exclusive_at(d: &File, n: &CString) -> io::Result<File> {
     let fd = unsafe {
         libc::openat(
             d.as_raw_fd(),
@@ -62,6 +65,9 @@ fn rename_local(a: &Path, b: &Path) -> io::Result<()> {
 }
 fn remove(p: &Path, dir: bool) -> io::Result<()> {
     let (d, n) = parent_name(p)?;
+    unlink_at(&d, &n, dir)
+}
+fn unlink_at(d: &File, n: &CString, dir: bool) -> io::Result<()> {
     if unsafe {
         libc::unlinkat(
             d.as_raw_fd(),
@@ -75,6 +81,11 @@ fn remove(p: &Path, dir: bool) -> io::Result<()> {
     d.sync_all()
 }
 fn copy_checked(src: &Path, to: &Path, node: &Node) -> io::Result<()> {
+    let dest = exclusive(to)?;
+    copy_to(src, dest, node)?;
+    open_dir(to.parent().unwrap())?.sync_all()
+}
+fn copy_to(src: &Path, mut d: File, node: &Node) -> io::Result<()> {
     let Node::File { size, sha256 } = node else {
         return Err(err("not a file"));
     };
@@ -82,7 +93,6 @@ fn copy_checked(src: &Path, to: &Path, node: &Node) -> io::Result<()> {
     if !s.metadata()?.is_file() {
         return Err(err("source is not regular"));
     }
-    let mut d = exclusive(to)?;
     let mut hash = Sha256::new();
     let mut total = 0u64;
     let mut buf = [0u8; 65536];
@@ -103,21 +113,127 @@ fn copy_checked(src: &Path, to: &Path, node: &Node) -> io::Result<()> {
     if total != *size || format!("{:x}", hash.finalize()) != *sha256 {
         return Err(err("source digest changed"));
     }
-    d.sync_all()?;
-    open_dir(to.parent().unwrap())?.sync_all()
+    d.sync_all()
 }
-fn current(p: &Path) -> io::Result<Option<Node>> {
-    match anchored_open(p) {
-        Ok(f) => {
-            if f.metadata()?.is_dir() {
-                Ok(Some(Node::Dir))
-            } else {
-                fingerprint(f).map(Some)
-            }
+// All checks, staging, main mutation, cleanup and fsync for an operation
+// act relative to one pinned descriptor. No string re-resolution between them.
+struct Target {
+    dir: File,
+    name: CString,
+    parent: PathBuf,
+}
+impl Target {
+    fn open(anchor: &(PathBuf, u64, u64), path: &Path) -> io::Result<Self> {
+        let (base, dev, ino) = anchor;
+        let mut dir = open_dir(base)?;
+        let meta = dir.metadata()?;
+        if (meta.dev(), meta.ino()) != (*dev, *ino) {
+            return Err(err("restore anchor changed"));
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+        let parent = path
+            .parent()
+            .ok_or_else(|| err("target requires a parent"))?;
+        let tail = parent
+            .strip_prefix(base)
+            .map_err(|_| err("restore escaped approved anchor"))?;
+        for c in tail.components() {
+            let Component::Normal(n) = c else {
+                return Err(err("unsafe restore target component"));
+            };
+            let n = descriptor(Path::new(n))?;
+            let fd = unsafe {
+                libc::openat(
+                    dir.as_raw_fd(),
+                    n.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                )
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            dir = unsafe { File::from_raw_fd(fd) };
+        }
+        Ok(Self {
+            dir,
+            name: descriptor(Path::new(
+                path.file_name().ok_or_else(|| err("no target name"))?,
+            ))?,
+            parent: parent.into(),
+        })
     }
+    // Fail rather than knowingly mutating a now-detached directory.
+    fn verify(&self) -> io::Result<()> {
+        let m = self.dir.metadata()?;
+        let live = open_dir(&self.parent)?.metadata()?;
+        if (m.dev(), m.ino()) != (live.dev(), live.ino()) {
+            return Err(err("target parent changed"));
+        }
+        Ok(())
+    }
+    fn current(&self) -> io::Result<Option<Node>> {
+        self.current_named(&self.name)
+    }
+    fn current_named(&self, name: &CString) -> io::Result<Option<Node>> {
+        let f = match self.open_named(name) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if f.metadata()?.is_dir() {
+            Ok(Some(Node::Dir))
+        } else {
+            fingerprint(f).map(Some)
+        }
+    }
+    fn open_named(&self, name: &CString) -> io::Result<File> {
+        crate::scan::openat(&self.dir, name.to_str().map_err(err)?, libc::O_RDONLY)
+    }
+    fn check_staged_identity(&self, name: &CString, expected: &File) -> io::Result<()> {
+        let m = self.open_named(name)?.metadata()?;
+        let e = expected.metadata()?;
+        if (m.dev(), m.ino()) != (e.dev(), e.ino()) {
+            return Err(err("staged file identity changed"));
+        }
+        Ok(())
+    }
+}
+fn publish_at(d: &File, x: &CString, y: &CString, exclusive: bool) -> io::Result<()> {
+    let fd = d.as_raw_fd();
+    // Exclusive moves for Add/retire; atomic swap for Replace. A swap
+    // retains the displaced bytes until their identity has been verified.
+    #[cfg(target_os = "linux")]
+    let res = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            fd,
+            x.as_ptr(),
+            fd,
+            y.as_ptr(),
+            if exclusive {
+                libc::RENAME_NOREPLACE
+            } else {
+                libc::RENAME_EXCHANGE
+            },
+        ) as libc::c_int
+    };
+    #[cfg(target_os = "macos")]
+    let res = unsafe {
+        libc::renameatx_np(
+            fd,
+            x.as_ptr(),
+            fd,
+            y.as_ptr(),
+            if exclusive {
+                libc::RENAME_EXCL
+            } else {
+                libc::RENAME_SWAP
+            },
+        )
+    };
+    if res != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    d.sync_all()
 }
 fn locks(containers: &[PathBuf]) -> io::Result<Vec<File>> {
     let mut result = vec![];
@@ -350,29 +466,55 @@ fn operations(rec: &Record) -> Vec<(usize, PathBuf, Option<Node>, Option<Node>)>
     }
     ops
 }
-fn stage(p: &Path, id: Uuid, idx: usize) -> PathBuf {
-    p.with_file_name(format!(".maltoria-restore-{id}-{idx}"))
+fn stage(id: Uuid, idx: usize) -> CString {
+    CString::new(format!(".maltoria-restore-{id}-{idx}")).expect("ASCII stage name")
 }
 fn mutate(
-    path: &Path,
-    tmp: &Path,
+    p: &Target,
+    tmp: &CString,
     from: Option<&Node>,
     to: Option<&Node>,
     src: &Path,
 ) -> io::Result<()> {
-    if current(path)?.as_ref() != from {
+    p.verify()?;
+    if p.current()?.as_ref() != from {
         return Err(err("target changed since confirmation"));
     }
     match to {
-        Some(Node::Dir) => create_dir(path),
+        Some(Node::Dir) => {
+            if unsafe { libc::mkdirat(p.dir.as_raw_fd(), p.name.as_ptr(), 0o700) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            p.dir.sync_all()
+        }
         Some(n) => {
-            copy_checked(src, tmp, n)?;
-            if current(path)?.as_ref() != from {
+            let staged = exclusive_at(&p.dir, tmp)?;
+            copy_to(src, staged.try_clone()?, n)?;
+            p.check_staged_identity(tmp, &staged)?;
+            p.verify()?;
+            if p.current()?.as_ref() != from {
                 return Err(err("target changed during staging"));
             }
-            rename_local(tmp, path)
+            publish_at(&p.dir, tmp, &p.name, from.is_none())?;
+            p.check_staged_identity(&p.name, &staged)?;
+            if from.is_some() {
+                // Never discard an unexpected displaced version.
+                if p.current_named(tmp)?.as_ref() != from {
+                    return Err(err("concurrent replacement retained; recovery required"));
+                }
+                unlink_at(&p.dir, tmp, false)?;
+            }
+            Ok(())
         }
-        None => remove(path, from == Some(&Node::Dir)),
+        None if from == Some(&Node::Dir) => unlink_at(&p.dir, &p.name, true),
+        None => {
+            // Retire first without clobber; inspect what was actually moved.
+            publish_at(&p.dir, &p.name, tmp, true)?;
+            if p.current_named(tmp)?.as_ref() != from {
+                return Err(err("concurrent change retained; recovery required"));
+            }
+            unlink_at(&p.dir, tmp, false)
+        }
     }
 }
 fn marker_value(p: &Path) -> io::Result<Option<Uuid>> {
@@ -417,7 +559,8 @@ fn install_markers(rec: &Record) -> io::Result<()> {
                     remove(&tmp, false)?;
                 }
                 write_new(&tmp, rec.txn.to_string().as_bytes())?;
-                rename_local(&tmp, &p)?;
+                let (d, t) = parent_name(&tmp)?;
+                publish_at(&d, &t, &descriptor(Path::new(MARKER))?, true)?;
             }
         }
     }
@@ -430,12 +573,25 @@ fn finish(folder: &Path, rec: &Record, name: &str) -> io::Result<()> {
 fn rollback(dir: &Path, rec: &Record) -> io::Result<()> {
     verify_anchors(&rec.anchors)?;
     for (idx, (i, k, old, new)) in operations(rec).into_iter().enumerate().rev() {
-        let p = rec.targets[i].1.join(&k);
-        let tmp = stage(&p, rec.txn, idx);
-        if !absent(&tmp)? {
-            remove(&tmp, false)?;
+        let path = rec.targets[i].1.join(&k);
+        let p = match Target::open(&rec.anchors[i], &path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && old.is_none() => continue,
+            result => result?,
+        };
+        p.verify()?;
+        let tmp = stage(rec.txn, idx);
+        if let Some(staged) = p.current_named(&tmp)? {
+            if Some(&staged) != old.as_ref() && Some(&staged) != new.as_ref() {
+                // Could be a partial stage or an unexpected displaced version.
+                // Keep both the journal and the bytes for explicit recovery.
+                return Err(err(format!(
+                    "unrecognized staged file retained for review: {}",
+                    p.parent.join(tmp.to_str().map_err(err)?).display()
+                )));
+            }
+            unlink_at(&p.dir, &tmp, false)?;
         }
-        let state = current(&p)?;
+        let state = p.current()?;
         if state == old {
             continue;
         }
@@ -537,9 +693,8 @@ fn apply_inner(
     }
     let changes = (|| {
         for (idx, (i, k, old, new)) in operations(&rec).into_iter().enumerate() {
-            verify_anchors(std::slice::from_ref(&rec.anchors[i]))?;
-            let p = rec.targets[i].1.join(&k);
-            let tmp = stage(&p, id, idx);
+            let p = Target::open(&rec.anchors[i], &rec.targets[i].1.join(&k))?;
+            let tmp = stage(id, idx);
             mutate(
                 &p,
                 &tmp,
@@ -614,6 +769,19 @@ fn read_record(path: &Path) -> io::Result<Record> {
         || r.anchors.len() != r.targets.len()
     {
         return Err(err("invalid restore journal shape"));
+    }
+    for (i, (_, target)) in r.targets.iter().enumerate() {
+        clean(target)?;
+        let expected = if r.old[i].contains_key(Path::new("")) {
+            target.as_path()
+        } else {
+            target
+                .parent()
+                .ok_or_else(|| err("invalid journal parent"))?
+        };
+        if r.anchors[i].0 != expected {
+            return Err(err("journal anchor is not the selected target"));
+        }
     }
     for tree in r.old.iter().chain(&r.new) {
         if tree.len() > MAX_ITEMS {
@@ -794,6 +962,21 @@ mod tests {
         );
     }
     #[test]
+    fn exclusive_publication_preserves_the_existing_file_and_stage() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = open_dir(&t.path().canonicalize().unwrap()).unwrap();
+        fs::write(t.path().join("saved"), b"existing").unwrap();
+        fs::write(t.path().join("staged"), b"new").unwrap();
+        let staged = CString::new("staged").unwrap();
+        let saved = CString::new("saved").unwrap();
+        assert_eq!(
+            publish_at(&dir, &staged, &saved, true).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(t.path().join("saved")).unwrap(), b"existing");
+        assert_eq!(fs::read(t.path().join("staged")).unwrap(), b"new");
+    }
+    #[test]
     fn item_bound_is_inclusive_for_the_final_kept_union() {
         assert!(check_inventory_size(3, 3).is_ok());
         assert!(check_inventory_size(4, 3).is_err());
@@ -814,6 +997,7 @@ mod tests {
     #[test]
     fn rollback_preserves_data_across_roots_and_removes_created_directories() {
         let f = fixture();
+        fs::create_dir(f.r.locations[0].target.join("existing-empty")).unwrap();
         let v = preview(&f.r).unwrap();
         let result = apply_inner(
             &f.r,
@@ -830,6 +1014,7 @@ mod tests {
         );
         assert!(result.is_err());
         let old = &f.r.locations[0].target;
+        assert!(old.join("existing-empty").is_dir());
         assert_eq!(fs::read(old.join("slot")).unwrap(), b"old");
         assert_eq!(fs::read(old.join("extra")).unwrap(), b"keep");
         assert!(!old.join("empty").exists() && !f.r.locations[1].target.exists());
@@ -965,6 +1150,7 @@ mod tests {
         }
         let f = fixture();
         let root = f.r.repository.parent().unwrap();
+        fs::create_dir(f.r.locations[0].target.join("existing-empty")).unwrap();
         let mut ids = vec![f.r.game];
         ids.extend(f.r.locations.iter().map(|l| l.id));
         fs::write(root.join("fixture-ids"), serde_json::to_vec(&ids).unwrap()).unwrap();
@@ -981,6 +1167,11 @@ mod tests {
             fs::read(f.r.locations[0].target.join("slot")).unwrap(),
             b"old"
         );
+        assert_eq!(
+            fs::read(f.r.locations[0].target.join("extra")).unwrap(),
+            b"keep"
+        );
+        assert!(f.r.locations[0].target.join("existing-empty").is_dir());
         assert!(!f.r.locations[1].target.exists());
     }
     #[test]
@@ -1008,12 +1199,17 @@ mod tests {
     fn exact_needs_positive_ownership_and_second_confirmation() {
         let mut f = fixture();
         f.r.exact = true;
+        fs::write(f.r.locations[0].target.join("unowned-sibling"), b"keep me").unwrap();
         f.r.locations[0].owned_files.insert("extra".into());
         let v = preview(&f.r).unwrap();
         assert!(apply(&f.r, &v, &f.a, |_| Ok(())).is_err());
         f.a.remove.insert((f.r.locations[0].id, "extra".into()));
         apply(&f.r, &v, &f.a, |_| Ok(())).unwrap();
         assert!(!f.r.locations[0].target.join("extra").exists());
+        assert_eq!(
+            fs::read(f.r.locations[0].target.join("unowned-sibling")).unwrap(),
+            b"keep me"
+        );
     }
     #[test]
     fn overlapping_scopes_symlinks_and_launch_lock_are_denied() {
