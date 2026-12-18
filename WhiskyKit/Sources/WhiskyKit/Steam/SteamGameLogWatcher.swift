@@ -18,37 +18,7 @@
 
 import Darwin
 import Foundation
-
-/// Shared by the incremental watcher and the current-session ownership lookup.
-struct SteamGameLogEvent {
-    enum Change {
-        case added(Int32, String)
-        case untracked(Int32)
-        case removed
-    }
-
-    let appID: Int
-    let change: Change
-
-    init?(_ line: Substring) {
-        let message = line.dropFirst(22)
-        if let match = message.prefixMatch(of: #/^Remove (\d+) from running list/#), let id = Int(match.1) {
-            appID = id
-            change = .removed
-        } else if let match = message.prefixMatch(of: #/^AppID (\d+) no longer tracking PID (\d+)/#),
-                  let id = Int(match.1), let pid = Int32(match.2) {
-            appID = id
-            change = .untracked(pid)
-        } else if let match = message.prefixMatch(of: #/^AppID (\d+) adding PID (\d+) as a tracked process /#),
-                  let id = Int(match.1), let pid = Int32(match.2) {
-            let path = message[match.range.upperBound...].drop(while: { $0 == "\"" }).prefix { $0 != "\"" }
-            appID = id
-            change = .added(pid, String(path))
-        } else {
-            return nil
-        }
-    }
-}
+import WhiskyCore
 
 /// A log write is a hint to take a Windows process snapshot, not proof of exit.
 /// Keep a cursor so Steam's unrelated status messages don't trigger Wine probes.

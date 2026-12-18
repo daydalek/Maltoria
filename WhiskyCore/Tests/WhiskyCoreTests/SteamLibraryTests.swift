@@ -22,6 +22,33 @@ import Testing
 
 @Suite("SteamLibrary Tests")
 struct SteamLibraryTests {
+    @Test func steamEvidenceReadsCaseInsensitiveWindowsLogsAndIgnoresPriorSessions() async throws {
+        let (bottle, tempRoot) = try makeSteamLibraryFixtureBottle()
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let root = try #require(SteamLibrary.detectInstall(bottleURL: bottle))
+        let logs = root.appendingPathComponent("LOGS")
+        try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+        let startup = "[2026-12-17 13:47:00] Startup - Steam Client launched with: steam.exe"
+        let login = "[2026-12-17 13:47:01] [Logged On, 0, 0]"
+        let ready = "[2026-12-17 13:47:02] System startup time: 2.0 seconds"
+        let processLog = #"""
+        [2026-12-17 13:46:59] AppID 20 adding PID 102 as a tracked process "C:\other\same.exe"
+        [2026-12-17 13:47:03] AppID 10 adding PID 101 as a tracked process ""C:\deep\same.exe""
+        """#
+        for (name, text) in [
+            ("BOOTSTRAP_LOG.TXT", startup), ("CONNECTION_LOG.TXT", login),
+            ("CONSOLE_LOG.TXT", ready), ("GAMEPROCESS_LOG.TXT", processLog)
+        ] {
+            try Data(text.utf8).write(to: logs.appendingPathComponent(name))
+        }
+        #expect(SteamSessionLog.snapshot(steamRoot: root).state == .ready)
+        let evidence = await SteamProcessEvidence.read(
+            bottleURL: bottle, images: [100: "STEAM.EXE", 101: "Same.exe", 102: "same.exe"]
+        )
+        #expect(evidence.owners == [101: 10])
+        #expect(!evidence.matches(pid: 101, image: "same.exe", appID: 20, names: ["same.exe"]))
+    }
+
     @Test("Detects a Steam install")
     func detectsInstall() throws {
         let (bottle, tempRoot) = try makeSteamLibraryFixtureBottle()

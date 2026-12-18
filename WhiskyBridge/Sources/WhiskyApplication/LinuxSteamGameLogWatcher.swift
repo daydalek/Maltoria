@@ -32,7 +32,7 @@ import Darwin
 @MainActor
 final class LinuxSteamGameLogWatcher {
     private let logsDirectory: URL
-    private let changed: (LinuxSteamGameLogEvent) -> Void
+    private let changed: (SteamGameLogEvent) -> Void
     private var file: URL
     private var cursor: UInt64 = 0
     private var partial = Data()
@@ -48,7 +48,7 @@ final class LinuxSteamGameLogWatcher {
     private var watchedDescriptor: Int32 = -1
     #endif
 
-    init(logs: URL, changed: @escaping (LinuxSteamGameLogEvent) -> Void) {
+    init(logs: URL, changed: @escaping (SteamGameLogEvent) -> Void) {
         logsDirectory = logs
         file = CaseInsensitivePath.resolve(base: logs, components: ["gameprocess_log.txt"])
         self.changed = changed
@@ -236,7 +236,7 @@ final class LinuxSteamGameLogWatcher {
                 ? partial.index(before: newline) : newline
             let line = String(bytes: partial[..<lineEnd], encoding: .utf8)
             partial.removeSubrange(...newline)
-            if let line, let event = LinuxSteamGameLogEvent(line[...]) { changed(event) }
+            if let line, let event = SteamGameLogEvent(line[...]) { changed(event) }
         }
         if partial.count > limit { partial.removeAll() }
     }

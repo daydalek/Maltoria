@@ -56,84 +56,19 @@ public enum LinuxSteamError: LocalizedError, Equatable, Sendable {
 /// Conservative, container-local readiness evidence. A `steam.exe` process alone is
 /// insufficient. Log timestamps are compared with each other, never against the host clock.
 public enum LinuxSteamClientReadiness {
-    public enum State: Sendable, Equatable {
-        case initializing, waitingForLogin, ready, offlineReady
-
-        public var canLaunch: Bool {
-            self == .ready || self == .offlineReady
-        }
-    }
-
-    public struct Snapshot: Sendable, Equatable {
-        public let session: String?
-        public let state: State
-    }
+    public typealias State = SteamSessionLog.State
+    public typealias Snapshot = SteamSessionLog.Snapshot
 
     public static func logsDirectory(steamRoot: URL) -> URL {
-        CaseInsensitivePath.resolve(base: steamRoot, components: ["logs"])
+        SteamSessionLog.logsDirectory(steamRoot: steamRoot)
     }
 
     public static func snapshot(steamRoot: URL) -> Snapshot {
-        let logs = logsDirectory(steamRoot: steamRoot)
-        return parse(
-            bootstrap: tail(CaseInsensitivePath.resolve(base: logs, components: ["bootstrap_log.txt"])),
-            connection: tail(CaseInsensitivePath.resolve(base: logs, components: ["connection_log.txt"])),
-            console: tail(CaseInsensitivePath.resolve(base: logs, components: ["console_log.txt"]))
-        )
+        SteamSessionLog.snapshot(steamRoot: steamRoot)
     }
 
     static func parse(bootstrap: String, connection: String, console: String) -> Snapshot {
-        guard let session = session(in: bootstrap) else {
-            return Snapshot(session: nil, state: .initializing)
-        }
-        func current(_ text: String) -> [Substring] {
-            text.split(whereSeparator: \.isNewline).filter {
-                guard let date = timestamp($0) else { return false }
-                return date >= session
-            }
-        }
-        let consoleLines = current(console)
-        // NotifyAppInitialized is often only logged as a slow JS call. Normal
-        // startups instead report the elapsed time just before processing IPC.
-        let uiReady = consoleLines.contains { line in
-            if line.contains("UI.NotifyAppInitialized") { return true }
-            let message = line.dropFirst(22)
-            let prefix = "System startup time: "
-            guard message.hasPrefix(prefix),
-                  let seconds = message.dropFirst(prefix.count).split(separator: " ").first,
-                  let duration = Double(seconds)
-            else { return false }
-            return duration.isFinite && duration >= 0
-        }
-        var loggedOn = false
-        var lastOnlineAttempt = ""
-        for line in current(connection) {
-            if line.contains("[Logged On,") {
-                loggedOn = true
-            }
-            if line.contains("[Logged Off,") || line.contains("[Logging On,")
-                || line.contains("[Connecting,") {
-                loggedOn = false
-            }
-            if line.contains("[Logging On,") || line.contains("[Connecting,") {
-                lastOnlineAttempt = timestamp(line) ?? lastOnlineAttempt
-            }
-        }
-        if uiReady, loggedOn {
-            return Snapshot(session: session, state: .ready)
-        }
-        // Only explicit offline-mode evidence counts, never a generic network
-        // failure or a cached account. The UI must also have initialized.
-        let offlineDate = consoleLines.last(where: {
-            $0.localizedCaseInsensitiveContains("running in offline mode")
-                || $0.localizedCaseInsensitiveContains("entering offline mode")
-        }).flatMap(timestamp)
-        // These are distinct log streams with only second-level resolution.
-        // A tie cannot prove offline mode followed the last reconnect attempt.
-        if uiReady, let offlineDate, offlineDate > lastOnlineAttempt {
-            return Snapshot(session: session, state: .offlineReady)
-        }
-        return Snapshot(session: session, state: uiReady ? .waitingForLogin : .initializing)
+        SteamSessionLog.parse(bootstrap: bootstrap, connection: connection, console: console)
     }
 
     @MainActor
@@ -173,31 +108,6 @@ public enum LinuxSteamClientReadiness {
             try await Task.sleep(for: pollInterval)
         } while true
         throw LinuxSteamError.clientNotReady
-    }
-
-    static func session(in bootstrap: String) -> String? {
-        bootstrap.split(whereSeparator: \.isNewline).last {
-            $0.contains("Startup - Steam Client launched with:")
-        }.flatMap(timestamp)
-    }
-
-    static func timestamp(_ line: Substring) -> String? {
-        guard line.first == "[", line.count >= 21 else { return nil }
-        let date = String(line.dropFirst().prefix(19))
-        guard date.count == 19, date.contains("-"), date.contains(":") else { return nil }
-        return date
-    }
-
-    static func tail(_ url: URL) -> String {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return "" }
-        defer { try? handle.close() }
-        do {
-            let end = try handle.seekToEnd()
-            try handle.seek(toOffset: end > 524_288 ? end - 524_288 : 0)
-            guard let data = try handle.readToEnd() else { return "" }
-            // A log-tail boundary can split a code point; retain the remaining lines.
-            return String(decoding: data, as: UTF8.self)
-        } catch { return "" }
     }
 }
 
@@ -264,137 +174,42 @@ public struct LinuxSteamLaunchReceipt: Sendable {
     }
 }
 
-/// Shared by the incremental log watcher and the current-session ownership lookup.
-struct LinuxSteamGameLogEvent: Equatable, Sendable {
-    enum Change: Equatable, Sendable {
-        case added(Int32, String)
-        case untracked(Int32)
-        case removed
-    }
-
-    let appID: Int
-    let change: Change
-
-    init?(_ line: Substring) {
-        let message = line.dropFirst(22)
-        if message.hasPrefix("Remove ") {
-            let rest = message.dropFirst("Remove ".count)
-            let digits = rest.prefix(while: Self.isASCIIDigit)
-            guard !digits.isEmpty,
-                  rest.dropFirst(digits.count).hasPrefix(" from running list"),
-                  let id = Int(digits)
-            else { return nil }
-            appID = id
-            change = .removed
-        } else if message.hasPrefix("AppID ") {
-            let rest = message.dropFirst("AppID ".count)
-            let idDigits = rest.prefix(while: Self.isASCIIDigit)
-            guard !idDigits.isEmpty, let id = Int(idDigits) else { return nil }
-            let afterID = rest.dropFirst(idDigits.count)
-            if afterID.hasPrefix(" no longer tracking PID ") {
-                let pidRest = afterID.dropFirst(" no longer tracking PID ".count)
-                let pidDigits = pidRest.prefix(while: Self.isASCIIDigit)
-                guard !pidDigits.isEmpty, let pid = Int32(pidDigits) else { return nil }
-                appID = id
-                change = .untracked(pid)
-            } else if afterID.hasPrefix(" adding PID ") {
-                let pidRest = afterID.dropFirst(" adding PID ".count)
-                let pidDigits = pidRest.prefix(while: Self.isASCIIDigit)
-                let afterPID = pidRest.dropFirst(pidDigits.count)
-                guard !pidDigits.isEmpty,
-                      let pid = Int32(pidDigits),
-                      afterPID.hasPrefix(" as a tracked process ")
-                else { return nil }
-                let tail = afterPID.dropFirst(" as a tracked process ".count)
-                let path = tail.drop(while: { $0 == "\"" }).prefix { $0 != "\"" }
-                appID = id
-                change = .added(pid, String(path))
-            } else {
-                return nil
-            }
-        } else {
-            return nil
-        }
-    }
-
-    private static func isASCIIDigit(_ character: Character) -> Bool {
-        guard let scalar = character.unicodeScalars.first, character.unicodeScalars.count == 1 else {
-            return false
-        }
-        return scalar.value >= 48 && scalar.value <= 57
-    }
-}
-
 /// Steam records Windows PIDs, not host PIDs. Corroborate each association
 /// with a live image in the same container; neither log history nor a PID alone
 /// can establish that a game is running.
 public struct LinuxSteamProcessOwnership: Sendable {
-    public let owners: [Int32: Int]
-    private let paths: [Int32: String]
+    private let evidence: SteamProcessEvidence
+    public var owners: [Int32: Int] { evidence.owners }
 
     public init(owners: [Int32: Int] = [:], paths: [Int32: String] = [:]) {
-        self.owners = owners
-        self.paths = paths
+        evidence = SteamProcessEvidence(owners: owners, paths: paths)
+    }
+
+    private init(evidence: SteamProcessEvidence) {
+        self.evidence = evidence
     }
 
     public static func read(bottleURL: URL, processes: [ProcessRecord]) async -> Self {
-        guard processes.contains(where: { $0.name.lowercased() == "steam.exe" }) else {
-            return Self()
-        }
-        return await Task.detached {
-            guard let root = SteamLibrary.detectInstall(bottleURL: bottleURL) else { return Self() }
-            let logs = LinuxSteamClientReadiness.logsDirectory(steamRoot: root)
-            let bootstrap = LinuxSteamClientReadiness.tail(
-                CaseInsensitivePath.resolve(base: logs, components: ["bootstrap_log.txt"])
-            )
-            guard let session = LinuxSteamClientReadiness.session(in: bootstrap) else { return Self() }
-            let text = LinuxSteamClientReadiness.tail(
-                CaseInsensitivePath.resolve(base: logs, components: ["gameprocess_log.txt"])
-            )
-            return parse(text, session: session, processes: processes)
-        }.value
+        await Self(evidence: SteamProcessEvidence.read(bottleURL: bottleURL, images: images(processes)))
     }
 
     static func parse(_ text: String, session: String, processes: [ProcessRecord]) -> Self {
-        var owners: [Int32: Int] = [:]
-        var paths: [Int32: String] = [:]
-        let live = Dictionary(
-            processes.map { ($0.pid, $0.name.lowercased()) },
-            uniquingKeysWith: { first, _ in first }
-        )
-        for line in text.split(whereSeparator: \.isNewline) {
-            guard let date = LinuxSteamClientReadiness.timestamp(line), date >= session else { continue }
-            guard let event = LinuxSteamGameLogEvent(line) else { continue }
-            switch event.change {
-            case .removed:
-                owners = owners.filter { $0.value != event.appID }
-            case let .untracked(pid):
-                if owners[pid] == event.appID { owners[pid] = nil }
-            case let .added(pid, path):
-                guard let image = live[pid] else { continue }
-                let name = path.split(whereSeparator: { $0 == "\\" || $0 == "/" }).last?.lowercased()
-                owners[pid] = name == image && image != "steam.exe" ? event.appID : nil
-                paths[pid] = path
-            }
-        }
-        return Self(owners: owners, paths: paths)
+        Self(evidence: .parse(text, session: session, images: images(processes)))
+    }
+
+    private static func images(_ processes: [ProcessRecord]) -> [Int32: String] {
+        Dictionary(processes.map { ($0.pid, $0.name) }, uniquingKeysWith: { first, _ in first })
     }
 
     /// A multi-stage launcher can start a binary below the shallow library scan.
     /// Before stopping it, independently verify that the file belongs to this game.
     func isInstalledChild(_ process: ProcessRecord, game: SteamGame, bottleURL: URL) -> Bool {
-        guard owners[process.pid] == game.appId, let path = paths[process.pid],
-              let url = SteamLibrary.mapWindowsPath(path, bottleURL: bottleURL),
-              url.pathExtension.lowercased() == "exe", FileManager.default.fileExists(atPath: url.path)
-        else { return false }
-        let root = game.installURL.resolvingSymlinksInPath().pathComponents
-        return url.resolvingSymlinksInPath().pathComponents.starts(with: root)
+        evidence.isInstalledChild(pid: process.pid, game: game, bottleURL: bottleURL)
     }
 
     /// Only fall back to an unambiguous name when Steam has no live owner.
     public func matches(_ process: ProcessRecord, appID: Int, names: Set<String>) -> Bool {
-        if let owner = owners[process.pid] { return owner == appID }
-        return !owners.values.contains(appID) && names.contains(process.name.lowercased())
+        evidence.matches(pid: process.pid, image: process.name, appID: appID, names: names)
     }
 }
 

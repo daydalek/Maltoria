@@ -18,82 +18,21 @@
 
 import Foundation
 import os.log
+import WhiskyCore
 
 /// Conservative, bottle-local readiness evidence. A steam.exe process alone is
 /// insufficient. Log timestamps are compared with each other, not the host's
 /// clock (Wine and macOS may use different time zones).
 public enum SteamClientReadiness {
-    public enum State: Sendable, Equatable {
-        case initializing, waitingForLogin, ready, offlineReady
-        public var canLaunch: Bool {
-            self == .ready || self == .offlineReady
-        }
-    }
-
-    public struct Snapshot: Sendable {
-        public let session: String?
-        public let state: State
-    }
+    public typealias State = SteamSessionLog.State
+    public typealias Snapshot = SteamSessionLog.Snapshot
 
     public static func snapshot(steamRoot: URL) -> Snapshot {
-        let logs = steamRoot.appendingPathComponent("logs")
-        return parse(
-            bootstrap: tail(logs.appendingPathComponent("bootstrap_log.txt")),
-            connection: tail(logs.appendingPathComponent("connection_log.txt")),
-            console: tail(logs.appendingPathComponent("console_log.txt"))
-        )
+        SteamSessionLog.snapshot(steamRoot: steamRoot)
     }
 
     static func parse(bootstrap: String, connection: String, console: String) -> Snapshot {
-        guard let session = session(in: bootstrap) else { return Snapshot(session: nil, state: .initializing) }
-        func current(_ text: String) -> [Substring] {
-            text.split(whereSeparator: \.isNewline).filter {
-                guard let date = timestamp($0) else { return false }
-                return date >= session
-            }
-        }
-        let consoleLines = current(console)
-        // NotifyAppInitialized is often only logged as a slow JS call. Normal
-        // startups instead report the elapsed time just before processing IPC.
-        let uiReady = consoleLines.contains { line in
-            if line.contains("UI.NotifyAppInitialized") { return true }
-            let message = line.dropFirst(22)
-            let prefix = "System startup time: "
-            guard message.hasPrefix(prefix),
-                  let seconds = message.dropFirst(prefix.count).split(separator: " ").first,
-                  let duration = Double(seconds)
-            else { return false }
-            return duration.isFinite && duration >= 0
-        }
-        var loggedOn = false
-        var lastOnlineAttempt = ""
-        for line in current(connection) {
-            if line.contains("[Logged On,") {
-                loggedOn = true
-            }
-            if line.contains("[Logged Off,") || line.contains("[Logging On,")
-                || line.contains("[Connecting,") {
-                loggedOn = false
-            }
-            if line.contains("[Logging On,") || line.contains("[Connecting,") {
-                lastOnlineAttempt = timestamp(line) ?? lastOnlineAttempt
-            }
-        }
-        if uiReady, loggedOn {
-            return Snapshot(session: session, state: .ready)
-        }
-        // Only explicit offline-mode evidence counts, never a generic network
-        // failure or a cached account. The UI must also have initialized.
-        let offlineDate = consoleLines.last(where: {
-            $0.localizedCaseInsensitiveContains("running in offline mode")
-                || $0.localizedCaseInsensitiveContains("entering offline mode")
-        }).flatMap(timestamp)
-        // These are distinct log streams with only second-level resolution.
-        // A tie cannot prove offline mode followed the last reconnect attempt.
-        if uiReady, let offlineDate, offlineDate > lastOnlineAttempt {
-            return Snapshot(session: session, state: .offlineReady)
-        }
-        return Snapshot(session: session, state: uiReady ? .waitingForLogin : .initializing)
+        SteamSessionLog.parse(bootstrap: bootstrap, connection: connection, console: console)
     }
 
     @MainActor
@@ -135,30 +74,8 @@ public enum SteamClientReadiness {
         throw SteamOrchestratorError.clientNotReady
     }
 
-    static func session(in bootstrap: String) -> String? {
-        bootstrap.split(whereSeparator: \.isNewline).last {
-            $0.contains("Startup - Steam Client launched with:")
-        }.flatMap(timestamp)
-    }
-
-    static func timestamp(_ line: Substring) -> String? {
-        guard line.first == "[", line.count >= 21 else { return nil }
-        let date = String(line.dropFirst().prefix(19))
-        guard date.count == 19, date.contains("-"), date.contains(":") else { return nil }
-        return date
-    }
-
     static func tail(_ url: URL) -> String {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return "" }
-        defer { try? handle.close() }
-        do {
-            let end = try handle.seekToEnd()
-            try handle.seek(toOffset: end > 524_288 ? end - 524_288 : 0)
-            guard let data = try handle.readToEnd() else { return "" }
-            // A log-tail boundary can split a code point; retain the remaining lines.
-            // swiftlint:disable:next optional_data_string_conversion
-            return String(decoding: data, as: UTF8.self)
-        } catch { return "" }
+        SteamSessionLog.tail(url)
     }
 }
 

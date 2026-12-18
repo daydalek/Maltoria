@@ -18,6 +18,7 @@
 
 import Foundation
 import os.log
+import WhiskyCore
 
 private let processLogger = Logger(
     subsystem: Bundle.whiskyBundleIdentifier,

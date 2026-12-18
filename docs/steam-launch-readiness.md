@@ -1,8 +1,9 @@
 # Steam launch readiness
 
-The game library and `WhiskyCmd launch` share `SteamClientReadiness` and
-`SteamGameLaunchMonitor`. A Steam process or an accepted Wine invocation is not
-proof that a game has started.
+The macOS and Linux game libraries launch the Windows Steam client inside the
+selected Wine Bottle. They share Steam session log parsing and process ownership
+rules in `WhiskyCore`. `WhiskyCmd launch` uses the macOS launch adapter. A Steam
+process or an accepted Wine invocation is not proof that a game has started.
 
 ## Sequence
 
@@ -59,11 +60,16 @@ or unrecognized evidence times out and exposes the Steam window rather than
 silently treating a process as ready. This is not a guarantee that every Steam
 version's offline mode is recognized.
 
-Process matching uses the existing shallow game-executable discovery. Deeply nested
-executables and games that exit before the next poll may not be confirmed; they
-are not automatically relaunched after an acknowledgement. No cloud settings,
-account credentials, saves or network configuration are changed by this feature.
+On Linux, `inotify` wakes the Bottle's process observer when Steam appends a
+game process event. On macOS the observer uses `DispatchSource`. Log records are
+hints, not proof: the observer checks the App ID and Windows PID against a fresh
+Bottle-local process snapshot, with periodic reconciliation as a fallback.
+Steam ownership evidence can identify executables below the shallow library scan.
+Games that exit before a process can be observed are not automatically relaunched
+after an acknowledgement. This feature does not control native Linux Steam or Proton.
 
-Run `swift test --filter Steam` in `WhiskyKit` for regression tests. A real cold
-start must be tested after the user has closed the game and Steam normally; do
-not terminate an active play session to test this path.
+Run `swift test --package-path WhiskyKit --filter Steam` on macOS and
+`swift test --package-path WhiskyBridge --filter LinuxSteamLaunchTests` on Linux.
+The Linux fixtures exercise the platform watcher and launch sequencing without a
+real Steam account. A real cold start must be tested after the user has closed
+the game and Steam normally; do not terminate an active play session to test it.

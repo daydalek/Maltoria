@@ -11,6 +11,7 @@
 - 启动取消：取消启动等待会终止该次启动进程并完成失败历史。
 - 运行观察：按真实 Windows 进程名称、游戏目录内可执行文件集合和启动选择匹配条目；同瓶无关进程与后台 wineserver 独立于目标游戏状态。
 - 活动记录：使用共享 `GameActivityClock`、跨进程文件锁和观察者租约保存游戏时长、最近游玩及会话结束；启动器参与观察，活动写入覆盖游戏条目。
+- Steam：从游戏库启动 Bottle 内的 Windows Steam，确认登录或离线就绪后发送 `-applaunch`。Linux 用 `inotify` 监听游戏进程日志，结合当前会话的 AppID、Windows PID 和 Bottle 进程快照确认启动或退出，并保留定时检查兜底。不识别或控制宿主机原生 Steam/Proton 会话。
 - 运行历史：库启动和直接运行均写入原生兼容的 run-history plist，保留退出码与独立日志。
 - 程序设置：Linux 的图形、同步与分辨率选项按平台过滤；导入的 macOS 设置在界面映射到 Linux 的有效选项。隐藏的 Metal 字段保存在原文档中。
 
@@ -18,7 +19,7 @@
 
 以下功能仍需要独立的 Linux 实现，界面和配置 schema 采取能力限制：
 
-- Steam 专用登录就绪、游戏启动编排及下载状态。
+- Steam 下载进度与状态。
 - Discord presence/IPC、指定音频设备、启动前剪贴板策略、自动启动器检测与 Rockstar 后端自动部署。
 - AVX 模拟开关、MSync、D3DMetal/DXMT/Metal 4、自动匹配显示器尺寸。
 - 游戏条目跨 Bottle 移动、Wine 音频探针、修复/缓存维护等缺少服务的方法。
