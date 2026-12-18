@@ -173,6 +173,33 @@ public enum ProgramSettingsService {
         let source = FileManager.default.fileExists(atPath: locations.identity.path)
             ? locations.identity : locations.legacy
         let raw = (try? load(source)) ?? [:]
+        return resolveNativeSettings(
+            raw: raw, executable: executable, containerURL: containerURL,
+            metadataIdentity: metadataIdentity, defaultBackend: defaultBackend
+        )
+    }
+
+    /// Unlike a launch fallback, save ownership cannot silently treat an
+    /// unreadable or future backend configuration as Wine.
+    static func saveContextSettings(
+        executable: URL, containerURL: URL, metadataIdentity: String
+    ) throws -> NativeLaunchSettings {
+        let paths = ProgramStorageLayout.locations(for: executable, containerURL: containerURL)
+        let raw = try load(FileManager.default.fileExists(atPath: paths.identity.path) ? paths.identity : paths.legacy)
+        try validateStored(raw)
+        if let backend = raw["executionBackend"] as? String, ExecutionBackend(rawValue: backend) == nil {
+            throw BridgeFailure("invalid_settings", "Unknown save backend")
+        }
+        return resolveNativeSettings(
+            raw: raw, executable: executable, containerURL: containerURL,
+            metadataIdentity: metadataIdentity, defaultBackend: nil
+        )
+    }
+
+    private nonisolated static func resolveNativeSettings(
+        raw: [String: Any], executable: URL, containerURL: URL,
+        metadataIdentity: String?, defaultBackend: DefaultExecutionBackend?
+    ) -> NativeLaunchSettings {
         let resolution = ExecutionBackendPolicy.resolve(
             raw: raw,
             defaultBackend: defaultBackend ?? DefaultExecutionBackend.current(),

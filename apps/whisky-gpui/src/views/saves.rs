@@ -18,6 +18,7 @@ pub(crate) struct SavePage {
     picker: String,
     report: Report,
     busy: bool,
+    confirm_empty: bool,
 }
 
 fn status_text(status: &Status) -> String {
@@ -55,6 +56,7 @@ impl WhiskyApp {
             picker: format!("save-folders-{}", uuid::Uuid::new_v4()),
             report: Report::default(),
             busy: false,
+            confirm_empty: false,
         });
         self.save_action(Action::Inspect, cx);
     }
@@ -96,6 +98,7 @@ impl WhiskyApp {
         if page.busy {
             return;
         }
+        page.confirm_empty = false;
         page.busy = true;
         let key = page.key.clone();
         self.save_job(key, action, cx);
@@ -106,12 +109,10 @@ impl WhiskyApp {
         let generation = self.preview_sheet_generation;
         let repo = key.repository();
         let context = self.bridge.save_context(&key.container, &key.id);
-        let job = cx
-            .background_executor()
-            .spawn(async move {
-                let ctx = context.recv().await.ok();
-                saves::execute_for_game(repo, action, ctx.as_ref())
-            });
+        let job = cx.background_executor().spawn(async move {
+            let ctx = context.recv().await.ok();
+            saves::execute_for_game(repo, action, ctx.as_ref())
+        });
         cx.spawn(async move |this, cx| {
             let report = job.await;
             let _ = this.update(cx, |this, cx| {
@@ -160,6 +161,12 @@ impl WhiskyApp {
             .runtime
             .entry(&page.key.id)
             .is_some_and(|e| e.state.is_active());
+        let known_backend = self.service_available("library.saveContext");
+        let empty_history = matches!(report.state, Status::Empty)
+            && report
+                .history
+                .iter()
+                .any(|v| v.materializable && v.readable);
         let error = matches!(report.state, Status::Failed(_));
         let status = if busy {
             c.processing.to_owned()
@@ -188,7 +195,7 @@ impl WhiskyApp {
                         Button::new(("save-unpin", i))
                             .small()
                             .ghost()
-                            .disabled(busy)
+                            .disabled(busy || !known_backend)
                             .label(t.unpin)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.save_action(Action::Unpin(folder.clone()), cx)
@@ -204,7 +211,10 @@ impl WhiskyApp {
                     .child(
                         Button::new("save-pin")
                             .label(t.pin)
-                            .disabled(busy || !self.service_available("system.chooseFolders"))
+                            .disabled(
+                                busy || !known_backend
+                                    || !self.service_available("system.chooseFolders"),
+                            )
                             .on_click(cx.listener(|this, _, _, _| {
                                 if let Some(page) = &this.save_page {
                                     this.bridge.choose_folders(&page.picker, &page.start);
@@ -222,11 +232,26 @@ impl WhiskyApp {
                     .child(
                         Button::new("save-backup")
                             .primary()
-                            .label(t.backup)
-                            .disabled(busy || active || settings.folders.is_empty())
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.save_action(Action::Backup, cx)),
-                            ),
+                            .label(if empty_history && page.confirm_empty {
+                                s().save_identity.confirm_empty
+                            } else {
+                                t.backup
+                            })
+                            .disabled(
+                                busy || !known_backend || active || settings.folders.is_empty(),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if empty_history && let Some(page) = &mut this.save_page {
+                                    if !page.confirm_empty {
+                                        page.confirm_empty = true;
+                                        cx.notify();
+                                        return;
+                                    }
+                                    this.save_action(Action::BackupConfirmedEmpty, cx);
+                                } else {
+                                    this.save_action(Action::Backup, cx);
+                                }
+                            })),
                     ),
             )
             .child(
@@ -237,20 +262,27 @@ impl WhiskyApp {
                     .child(
                         Switch::new("save-automatic")
                             .checked(settings.automatic)
-                            .disabled(busy || settings.folders.is_empty())
+                            .disabled(busy || !known_backend || settings.folders.is_empty())
                             .on_change(cx.listener(|this, value, _, cx| {
                                 this.save_action(Action::Automatic(*value), cx)
                             })),
                     ),
             )
-            .when(active, |d| d.child(muted(t.running)));
+            .when(active, |d| d.child(muted(t.running)))
+            .when(!known_backend, |d| {
+                d.child(muted(s().save_identity.helper_needed))
+            })
+            .when(page.confirm_empty && empty_history, |d| {
+                d.child(muted(s().save_identity.empty_hint))
+            });
 
         let mut history = col().gap(px(theme::SPACE_MD));
         if report.history.is_empty() {
             history = history.child(muted(t.no_history));
         }
         for (i, snapshot) in report.history.iter().enumerate() {
-            let path = snapshot.directory.display().to_string();
+            let path = snapshot.directory.clone();
+            let materialize = snapshot.materializable;
             let container = page.key.container.clone();
             let date = chrono::DateTime::from_timestamp_millis(snapshot.created_ms)
                 .map(|d| {
@@ -281,8 +313,26 @@ impl WhiskyApp {
                         Button::new(("snapshot-open", i))
                             .small()
                             .label(t.open)
-                            .on_click(cx.listener(move |this, _, _, _| {
-                                this.bridge.open(&container, &path)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !materialize {
+                                    this.bridge.open(&container, &path.to_string_lossy());
+                                    return;
+                                }
+                                let path = path.clone();
+                                let container = container.clone();
+                                let job = cx
+                                    .background_executor()
+                                    .spawn(async move { saves::open_snapshot(&path) });
+                                cx.spawn(async move |this, cx| {
+                                    let result = job.await;
+                                    let _ = this.update(cx, |this, cx| match result {
+                                        Ok(p) => this.bridge.open(&container, &p.to_string_lossy()),
+                                        Err(e) => {
+                                            this.show_notice(s().saves.io_error(&e.to_string()), cx)
+                                        }
+                                    });
+                                })
+                                .detach()
                             })),
                     ),
             );

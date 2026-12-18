@@ -15,9 +15,12 @@ extension ApplicationService {
             nil
         }
         let metadata = record?.resolved().metadata
-        let executable = CompositeRuntimeDriver.targetExecutableURL(for: entry, override: nil)
-        let settings = executable.map {
-            ProgramSettingsService.nativeLaunchSettings(
+        let launchOptions = try LibraryLaunchOptions.load(bottleURL: entry.bottleURL)
+        let selected = launchOptions.options(for: entry).multiExecutable
+            ? launchOptions.resolvedLastExecutable(for: entry) : nil
+        let executable = CompositeRuntimeDriver.targetExecutableURL(for: entry, override: selected)
+        let settings = try executable.map {
+            try ProgramSettingsService.saveContextSettings(
                 executable: $0,
                 containerURL: entry.bottleURL,
                 metadataIdentity: entry.metadataIdentity

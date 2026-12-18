@@ -858,6 +858,16 @@ pub(crate) fn bind_shortcuts(cx: &mut App) {
 
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if arguments.first().is_some_and(|argument| argument == "--save-identity") {
+        let result = saves::store_root().and_then(|root| {
+            maltoria_saves::identity::identity_command(&root, &arguments[1..])
+        });
+        match result {
+            Ok(text) => { if !text.is_empty() { println!("{text}"); } }
+            Err(error) => { eprintln!("{error}"); std::process::exit(1); }
+        }
+        return;
+    }
     if arguments.iter().any(|argument| argument == "--print-bridge-status") {
         std::process::exit(bridge::print_status());
     }

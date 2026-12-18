@@ -1,0 +1,248 @@
+use maltoria_saves::identity::*;
+use std::{
+    fs,
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
+};
+use tempfile::TempDir;
+fn fixture() -> (TempDir, PathBuf, CatalogEntry) {
+    let tmp = TempDir::new().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let repo = base.join("repository");
+    fs::create_dir(&repo).unwrap();
+    let bottle = base.join("private-user/bottle");
+    fs::create_dir_all(&bottle).unwrap();
+    let g = bottle.join("ゲーム");
+    fs::create_dir(&g).unwrap();
+    let c = CatalogEntry {
+        key: EntryKey {
+            container: bottle.to_string_lossy().into(),
+            entry: "steam:007".into(),
+        },
+        work: Work {
+            title: "Same".into(),
+            source: "steam".into(),
+            launch_steam_app_id: Some("007".into()),
+            bindings: [
+                ("steam".into(), "124".into()),
+                ("future".into(), "J-0007".into()),
+            ]
+            .into(),
+            ..Default::default()
+        },
+        container_name: "Bottle A".into(),
+        game_directory: Some(g),
+        executable: None,
+        backend: "wine".into(),
+        account: None,
+        scope_path: None,
+    };
+    (tmp, repo, c)
+}
+fn dir(p: PathBuf) -> PathBuf {
+    fs::create_dir_all(&p).unwrap();
+    p.canonicalize().unwrap()
+}
+#[test]
+fn same_work_different_installs_rename_and_move_require_explicit_confirmation() {
+    let (tmp, repo, mut a) = fixture();
+    let path = dir(a.game_directory.as_ref().unwrap().join("save"));
+    let (ga, sa) = resolve_current(&repo, &a, std::slice::from_ref(&path)).unwrap();
+    let mut b = a.clone();
+    b.key.container = dir(tmp.path().join("B")).display().to_string();
+    assert!(current(&repo, &b).unwrap().is_none());
+    let (gb, sb) = resolve_current(&repo, &b, std::slice::from_ref(&path)).unwrap();
+    assert_ne!(ga.install_id, gb.install_id);
+    assert_ne!(ga.set_id, gb.set_id);
+    assert_ne!(sa[0].location.id, sb[0].location.id);
+    a.work.title = "renamed".into();
+    a.work.bindings.clear();
+    let (after, _) = resolve_current(&repo, &a, std::slice::from_ref(&path)).unwrap();
+    assert_eq!(after.install_id, ga.install_id);
+    assert_eq!(after.set_id, ga.set_id);
+    assert!(after.bindings.is_empty());
+    assert_eq!(after.steam_app_id.as_deref(), Some("007"));
+    let before = fs::read(repo.join("identity-v1.json")).unwrap();
+    assert!(Registry::update(&repo, |r| r.rebind(&ga.install_id, b.key.clone())).is_err());
+    assert_eq!(before, fs::read(repo.join("identity-v1.json")).unwrap());
+    Registry::update(&repo, |r| r.detach(&ga.install_id)).unwrap();
+    assert!(current(&repo, &a).unwrap().is_none());
+    a.key.container = dir(tmp.path().join("moved")).display().to_string();
+    Registry::update(&repo, |r| r.rebind(&ga.install_id, a.key.clone())).unwrap();
+    assert!(current(&repo, &a).is_err()); // no partial configuration can be captured
+    let target = dir(tmp.path().join("Moved/新"));
+    Registry::update(&repo, |r| {
+        r.bind_folder(&ga.set_id, &sa[0].location.id, &target, &repo)
+    })
+    .unwrap();
+    let (moved, locs) = resolve_current(&repo, &a, std::slice::from_ref(&target)).unwrap();
+    assert_eq!(moved.install_id, ga.install_id);
+    assert_eq!(locs[0].location, sa[0].location);
+}
+#[test]
+fn logical_forms_and_portable_privacy_are_independent_of_host_roots() {
+    let (tmp, repo, c) = fixture();
+    let base = Path::new(&c.key.container);
+    for (p, root, relative) in [
+        (
+            c.game_directory.clone().unwrap().join("存档"),
+            "game",
+            "存档",
+        ),
+        (
+            base.join("drive_c/users/private-user/Documents/進度"),
+            "documents",
+            "進度",
+        ),
+        (
+            base.join("drive_c/users/private-user/AppData/LocalLow/x"),
+            "local_low",
+            "x",
+        ),
+        (
+            base.join("drive_c/users/private-user/AppData/Local/x"),
+            "local",
+            "x",
+        ),
+        (
+            base.join("drive_c/users/private-user/AppData/Roaming/vn/x"),
+            "roaming",
+            "vn/x",
+        ),
+        (
+            base.join("drive_c/users/private-user/Saved Games/vn"),
+            "saved_games",
+            "vn",
+        ),
+        (base.join("other/profile"), "container", "other/profile"),
+        (
+            tmp.path().join("external/private-user/session"),
+            "custom",
+            "",
+        ),
+    ] {
+        let (g, src) = resolve_current(&repo, &c, &[dir(p)]).unwrap();
+        let l = &src[0].location;
+        assert_eq!((&*l.root, &*l.relative), (root, relative));
+        let json = serde_json::to_string(&(&g, l)).unwrap();
+        assert!(!json.contains("private-user") && !json.contains(&*base.display().to_string()));
+    }
+}
+#[test]
+fn verified_shared_and_isolated_backends_keep_independent_ownership() {
+    let (tmp, repo, mut c) = fixture();
+    let b = Path::new(&c.key.container).to_owned();
+    let wine = dir(b.join("drive_c/users/local/Documents/vn"));
+    let (w, _) = resolve_current(&repo, &c, std::slice::from_ref(&wine)).unwrap();
+    let alias = b.join("AdvRun Data/wine/drive_c/users/Player");
+    dir(alias.parent().unwrap().into());
+    symlink(b.join("drive_c/users/local"), &alias).unwrap();
+    let shared = alias.join("Documents/vn");
+    c.backend = "adv-run-shared".into();
+    c.scope_path = Some(b.join("AdvRun Data/game"));
+    let (a, src) = resolve_current(&repo, &c, &[shared.clone(), wine.clone()]).unwrap();
+    assert_eq!(src.len(), 1);
+    assert_eq!(w.install_id, a.install_id);
+    assert_ne!(w.set_id, a.set_id);
+    assert_eq!(src[0].location.root, "documents");
+    fs::remove_file(&alias).unwrap();
+    let new = dir(tmp.path().join("different/Documents/vn"));
+    symlink(new.parent().unwrap().parent().unwrap(), &alias).unwrap();
+    assert!(resolve_current(&repo, &c, &[shared]).is_err());
+    let mut ids = vec![w.set_id, a.set_id];
+    for (n, k) in ["adv-run", "adv-run-custom", "adv-run-custom", "native:ons"]
+        .iter()
+        .enumerate()
+    {
+        c.backend = (*k).into();
+        let scope = dir(tmp.path().join(format!("scope-{n}")));
+        c.scope_path = Some(scope.clone());
+        let path = dir(scope.join("wine/drive_c/users/Player/AppData/Roaming/VN"));
+        let (g, src) = resolve_current(&repo, &c, &[path]).unwrap();
+        assert!(!ids.contains(&g.set_id));
+        ids.push(g.set_id);
+        assert_eq!(src[0].location.root, "roaming");
+    }
+}
+#[test]
+fn steam_launch_id_is_not_provider_binding_and_accounts_do_not_merge() {
+    let (_tmp, repo, c) = fixture();
+    let userdata = Path::new(&c.key.container).join("drive_c/Program Files (x86)/Steam/userdata");
+    let a = dir(userdata.join("101/007/remote"));
+    let b = dir(userdata.join("202/007/remote"));
+    let (g, sa) = resolve_current(&repo, &c, std::slice::from_ref(&a)).unwrap();
+    assert_eq!(g.account.as_deref(), Some("101"));
+    assert_eq!(g.steam_app_id.as_deref(), Some("007"));
+    assert_eq!(g.bindings["steam"], "124");
+    assert_eq!(g.bindings["future"], "J-0007");
+    let (h, sb) = resolve_current(&repo, &c, std::slice::from_ref(&b)).unwrap();
+    assert_ne!(g.set_id, h.set_id);
+    assert_eq!(sa[0].location.root, "steam_userdata");
+    assert_eq!(sb[0].location.relative, "remote");
+    assert!(resolve_current(&repo, &c, &[a.clone(), b]).is_err());
+    Registry::update(&repo, |r| r.select_set(&g.install_id, &g.set_id)).unwrap();
+    assert_eq!(current(&repo, &c).unwrap().unwrap().1, vec![a]);
+}
+#[test]
+fn historical_paths_are_never_touched_or_assumed_to_be_live() {
+    let (_tmp, repo, mut c) = fixture();
+    let key = c.key.legacy_key();
+    let absent = PathBuf::from("/fixture/not/there/空");
+    let (a, src) = resolve_legacy(&repo, &key, std::slice::from_ref(&absent)).unwrap();
+    assert!(current(&repo, &c).unwrap().is_none());
+    assert_eq!(src[0].location.label, "空");
+    let (b, other) = resolve_legacy(&repo, &key, &[absent]).unwrap();
+    assert_eq!(a, b);
+    assert_eq!(src, other);
+    c.backend = "unknown".into();
+    assert!(resolve_current(&repo, &c, &[]).is_err());
+    assert_eq!(Registry::read(&repo).unwrap().installations.len(), 1);
+}
+#[test]
+fn foreign_installations_remain_unbound_and_corrupt_versions_block_writes() {
+    let (_tmp, repo, c) = fixture();
+    let (g, src) = resolve_current(
+        &repo,
+        &c,
+        &[dir(c.game_directory.clone().unwrap().join("save"))],
+    )
+    .unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let l = src[0].location.clone();
+    Registry::update(other.path(), |r| {
+        r.remember_import(&g, std::slice::from_ref(&l))
+    })
+    .unwrap();
+    let i = &Registry::read(other.path()).unwrap().installations[0];
+    assert!(i.key.is_none());
+    assert!(i.sets[0].sources().is_err());
+    let unknown = br#"{"version":2,"installations":[]}"#;
+    fs::write(repo.join("identity-v1.json"), unknown).unwrap();
+    assert!(Registry::update(&repo, |_| Ok(())).is_err());
+    assert_eq!(fs::read(repo.join("identity-v1.json")).unwrap(), unknown);
+}
+#[test]
+fn identity_mutation_never_touches_unrelated_files() {
+    let (tmp, repo, c) = fixture();
+    let p = dir(tmp.path().join("外部/save"));
+    fs::write(p.join("empty"), b"").unwrap();
+    // Sources can go offline after pinning; the catalog still retains the record.
+    let (g, src) = resolve_current(&repo, &c, std::slice::from_ref(&p)).unwrap();
+    fs::rename(&p, tmp.path().join("offline")).unwrap();
+    assert!(current(&repo, &c).unwrap().is_some());
+    assert!(
+        Registry::read(&repo).unwrap().installations[0].sets[0]
+            .sources()
+            .is_err()
+    );
+    assert!(!p.exists());
+    assert!(
+        Registry::update(&repo, |r| r.bind_folder(
+            &g.set_id,
+            &src[0].location.id,
+            &repo,
+            &repo
+        ))
+        .is_err()
+    );
+}

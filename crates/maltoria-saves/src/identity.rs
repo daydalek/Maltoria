@@ -3,25 +3,46 @@
 use crate::{GameIdentity, Source};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::{BTreeMap, HashSet}, fs::{self, File}, io::{self, Write}, path::{Path, PathBuf}};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs::File,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
 use uuid::Uuid;
 
-fn invalid(reason: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, reason) }
-fn missing() -> io::Error { io::Error::new(io::ErrorKind::NotFound, "save association not found") }
-fn id() -> String { Uuid::new_v4().to_string() }
+fn invalid(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+fn missing() -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, "save association not found")
+}
+fn id() -> String {
+    Uuid::new_v4().to_string()
+}
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
-pub struct EntryKey { pub container: String, pub entry: String }
+pub struct EntryKey {
+    pub container: String,
+    pub entry: String,
+}
 impl EntryKey {
     pub fn legacy_key(&self) -> String {
-        let mut h = Sha256::new(); h.update(self.container.as_bytes()); h.update([0]); h.update(self.entry.as_bytes());
-        format!("{:x}",h.finalize())
+        let mut h = Sha256::new();
+        h.update(self.container.as_bytes());
+        h.update([0]);
+        h.update(self.entry.as_bytes());
+        format!("{:x}", h.finalize())
     }
 }
 #[derive(Default, Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Work {
-    pub title: String, pub original_title: Option<String>, pub developer: Option<String>,
-    pub bindings: BTreeMap<String,String>, pub launch_steam_app_id: Option<String>, pub source: String,
+    pub title: String,
+    pub original_title: Option<String>,
+    pub developer: Option<String>,
+    pub bindings: BTreeMap<String, String>,
+    pub launch_steam_app_id: Option<String>,
+    pub source: String,
 }
 
 /// Skinny projection of library.saveContext. No credentials, environment,
@@ -29,287 +50,860 @@ pub struct Work {
 /// distinguishes independently configured Hitode data directories.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CatalogEntry {
-    pub key: EntryKey, pub work: Work, pub container_name: String,
-    pub executable: Option<PathBuf>, pub game_directory: Option<PathBuf>,
-    pub backend: String, pub scope_path: Option<PathBuf>, pub account: Option<String>,
+    pub key: EntryKey,
+    pub work: Work,
+    pub container_name: String,
+    pub executable: Option<PathBuf>,
+    pub game_directory: Option<PathBuf>,
+    pub backend: String,
+    pub scope_path: Option<PathBuf>,
+    pub account: Option<String>,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
-pub struct LogicalPath { pub root: String, pub relative: String, pub label: String }
+pub struct LogicalPath {
+    pub root: String,
+    pub relative: String,
+    pub label: String,
+}
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Location {
-    pub id: String, pub logical: LogicalPath,
+    pub id: String,
+    pub logical: LogicalPath,
     /// Original selection may contain a Wine profile symlink; never let a later
     /// retargeting change its verified destination silently.
-    pub selected: Option<PathBuf>, pub physical: Option<PathBuf>,
+    pub selected: Option<PathBuf>,
+    pub physical: Option<PathBuf>,
 }
 impl Location {
     pub fn portable(&self) -> crate::Location {
-        crate::Location { id: self.id.clone(), root:self.logical.root.clone(),relative:self.logical.relative.clone(),label:self.logical.label.clone() }
+        crate::Location {
+            id: self.id.clone(),
+            root: self.logical.root.clone(),
+            relative: self.logical.relative.clone(),
+            label: self.logical.label.clone(),
+        }
     }
 }
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SaveSet {
-    pub id: String, pub backend: String, pub account: Option<String>, pub scope_path: Option<PathBuf>,
+    /// Imported placeholders are not selected as a writable local configuration.
+    #[serde(default)]
+    pub imported_only: bool,
+    pub id: String,
+    pub backend: String,
+    pub account: Option<String>,
+    pub scope_path: Option<PathBuf>,
     pub locations: Vec<Location>,
-    #[serde(default)] pub retired: Vec<Location>,
+    #[serde(default)]
+    pub retired: Vec<Location>,
 }
 impl SaveSet {
     pub fn sources(&self) -> io::Result<Vec<Source>> {
-        self.locations.iter().map(|l|{
-            let p = l.physical.as_ref().ok_or_else(missing)?;
-            let selected = l.selected.as_ref().ok_or_else(missing)?;
-            if selected.canonicalize()? != *p || !p.is_dir() { return Err(invalid("save directory was redirected")); }
-            Ok(Source {location:l.portable(), physical:p.clone()})
-        }).collect()
+        if self.imported_only {
+            return Err(missing());
+        }
+        self.locations
+            .iter()
+            .map(|l| {
+                let p = l.physical.as_ref().ok_or_else(missing)?;
+                let selected = l.selected.as_ref().ok_or_else(missing)?;
+                if selected.canonicalize()? != *p || !p.is_dir() {
+                    return Err(invalid("save directory was redirected"));
+                }
+                Ok(Source {
+                    location: l.portable(),
+                    physical: p.clone(),
+                })
+            })
+            .collect()
     }
 }
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Installation {
-    pub id:String, pub key:Option<EntryKey>, pub work:Work, pub container_name:String,
-    pub executable:Option<PathBuf>, pub sets:Vec<SaveSet>, pub legacy_keys: Vec<String>,
-    #[serde(default)] pub selected_set:Option<String>,
+    pub id: String,
+    pub key: Option<EntryKey>,
+    pub work: Work,
+    pub container_name: String,
+    pub executable: Option<PathBuf>,
+    pub sets: Vec<SaveSet>,
+    pub legacy_keys: Vec<String>,
+    #[serde(default)]
+    pub selected_set: Option<String>,
 }
 impl Installation {
     pub fn game(&self, set: &SaveSet) -> GameIdentity {
-        GameIdentity{ install_id:self.id.clone(), set_id:set.id.clone(), title:self.work.title.clone(),original_title:self.work.original_title.clone(),developer:self.work.developer.clone(),bindings:self.work.bindings.clone(),backend:set.backend.clone(),account:set.account.clone(),source:self.work.source.clone(),steam_app_id:self.work.launch_steam_app_id.clone(),container_label:(!self.container_name.is_empty()).then(|| self.container_name.clone()) }
+        GameIdentity {
+            install_id: self.id.clone(),
+            set_id: set.id.clone(),
+            title: self.work.title.clone(),
+            original_title: self.work.original_title.clone(),
+            developer: self.work.developer.clone(),
+            bindings: self.work.bindings.clone(),
+            backend: set.backend.clone(),
+            account: set.account.clone(),
+            source: self.work.source.clone(),
+            steam_app_id: self.work.launch_steam_app_id.clone(),
+            container_label: (!self.container_name.is_empty()).then(|| self.container_name.clone()),
+        }
     }
-    fn select(&self, ctx:&CatalogEntry) -> Option<&SaveSet> {
-        let matches = |s:&SaveSet| s.backend == ctx.backend && s.scope_path == ctx.scope_path &&
-            ctx.account.as_ref().is_none_or(|a| s.account.as_ref()==Some(a));
-        self.sets.iter().find(|s| matches(s) && self.selected_set.as_ref()==Some(&s.id))
-            .or_else(|| self.sets.iter().find(|s| matches(s) && s.account==ctx.account))
+    fn select(&self, ctx: &CatalogEntry) -> Option<&SaveSet> {
+        let matches = |s: &SaveSet| {
+            !s.imported_only
+                && s.backend == ctx.backend
+                && s.scope_path == ctx.scope_path
+                && ctx
+                    .account
+                    .as_ref()
+                    .is_none_or(|a| s.account.as_ref() == Some(a))
+        };
+        self.sets
+            .iter()
+            .find(|s| matches(s) && self.selected_set.as_ref() == Some(&s.id))
+            .or_else(|| {
+                self.sets
+                    .iter()
+                    .find(|s| matches(s) && s.account == ctx.account)
+            })
     }
 }
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
-pub struct Registry { pub version:u32, pub installations:Vec<Installation> }
-impl Default for Registry {fn default()->Self{Self{ version:1, installations:vec![] }}}
-impl Registry {
-    pub fn read(root:&Path)->io::Result<Self>{
-        let file=match File::open(root.join("identity-v1.json")) {
-            Err(e) if e.kind()==io::ErrorKind::NotFound =>return Ok(Self::default()), other=>other?
-        };
-        if file.metadata()?.len()>64*1024*1024 {return Err(invalid("oversized identity registry"));}
-        let r:Self=serde_json::from_reader(file)?;
-        r.validate()?; Ok(r)
+pub struct Registry {
+    pub version: u32,
+    pub installations: Vec<Installation>,
+}
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            installations: vec![],
+        }
     }
-    fn validate(&self)->io::Result<()> {
-        if self.version!=1 {return Err(invalid("unsupported identity registry"));}
-        let mut ids=HashSet::new(); let mut keys=HashSet::new();
+}
+impl Registry {
+    pub fn read(root: &Path) -> io::Result<Self> {
+        let file = match File::open(root.join("identity-v1.json")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            other => other?,
+        };
+        if file.metadata()?.len() > 64 * 1024 * 1024 {
+            return Err(invalid("oversized identity registry"));
+        }
+        let r: Self = serde_json::from_reader(file)?;
+        r.validate()?;
+        Ok(r)
+    }
+    pub(crate) fn validate(&self) -> io::Result<()> {
+        if self.version != 1 {
+            return Err(invalid("unsupported identity registry"));
+        }
+        let mut ids = HashSet::new();
+        let mut keys = HashSet::new();
         for i in &self.installations {
-            if let Some(key)=&i.key && !keys.insert(key.legacy_key()) {return Err(invalid("duplicate installation key"));}
-            for uid in std::iter::once(&i.id).chain(i.sets.iter().flat_map(|s| std::iter::once(&s.id).chain(s.locations.iter().chain(&s.retired).map(|l| &l.id)))) {
-                if Uuid::parse_str(uid).ok().is_none_or(|u|u.to_string()!=*uid) || !ids.insert(uid) {return Err(invalid("invalid or duplicate identity"));}
+            if let Some(key) = &i.key
+                && !keys.insert(key.legacy_key())
+            {
+                return Err(invalid("duplicate installation key"));
+            }
+            for uid in std::iter::once(&i.id).chain(i.sets.iter().flat_map(|s| {
+                std::iter::once(&s.id).chain(s.locations.iter().chain(&s.retired).map(|l| &l.id))
+            })) {
+                if !crate::is_id(uid) || !ids.insert(uid) {
+                    return Err(invalid("invalid or duplicate identity"));
+                }
             }
         }
         Ok(())
     }
-    pub fn update<T>(root:&Path, f:impl FnOnce(&mut Self)->io::Result<T>)->io::Result<T>{
+    pub fn update<T>(root: &Path, f: impl FnOnce(&mut Self) -> io::Result<T>) -> io::Result<T> {
         // Root is an existing opened repository. Never create a game directory.
-        let lock=File::options().create(true).truncate(false).write(true).open(root.join(".identity.lock"))?;
-        lock.lock()?; let mut r=Self::read(root)?;
-        let before=r.clone(); let v=f(&mut r)?;
-        if r!=before {
-            r.validate()?; let mut tmp=tempfile::NamedTempFile::new_in(root)?;
-            serde_json::to_writer(&mut tmp,&r)?;tmp.flush()?;tmp.as_file().sync_all()?;
-            tmp.persist(root.join("identity-v1.json")).map_err(|e|e.error)?;File::open(root)?.sync_all()?;
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(root.join(".identity.lock"))?;
+        lock.lock()?;
+        let mut r = Self::read(root)?;
+        let before = r.clone();
+        let v = f(&mut r)?;
+        if r != before {
+            r.validate()?;
+            let mut tmp = tempfile::NamedTempFile::new_in(root)?;
+            serde_json::to_writer(&mut tmp, &r)?;
+            tmp.flush()?;
+            tmp.as_file().sync_all()?;
+            tmp.persist(root.join("identity-v1.json"))
+                .map_err(|e| e.error)?;
+            File::open(root)?.sync_all()?;
         }
         Ok(v)
     }
     /// Explicit move/rebind. A path previously occupied by a different game is
     /// not proof of ownership. Keep logical hints but require repinning every
     /// physical destination, including custom paths outside the container.
-    pub fn rebind(&mut self, install:&str, target:EntryKey)->io::Result<()>{
-        if self.installations.iter().any(|i| i.id!=install && i.key.as_ref()==Some(&target)) {
+    pub fn rebind(&mut self, install: &str, target: EntryKey) -> io::Result<()> {
+        if self
+            .installations
+            .iter()
+            .any(|i| i.id != install && i.key.as_ref() == Some(&target))
+        {
             return Err(invalid("target is already associated"));
         }
-        let i=self.installations.iter_mut().find(|i|i.id==install).ok_or_else(missing)?;
-        if i.key.as_ref()==Some(&target){return Ok(())}
-        if let Some(old)=i.key.take(){let alias=old.legacy_key(); if !i.legacy_keys.contains(&alias){i.legacy_keys.push(alias);}}
-        clear_physical(i); i.key=Some(target); Ok(())
+        let i = self
+            .installations
+            .iter_mut()
+            .find(|i| i.id == install)
+            .ok_or_else(missing)?;
+        if i.key.as_ref() == Some(&target) {
+            return Ok(());
+        }
+        if let Some(old) = i.key.take() {
+            let alias = old.legacy_key();
+            if !i.legacy_keys.contains(&alias) {
+                i.legacy_keys.push(alias);
+            }
+        }
+        clear_physical(i);
+        i.key = Some(target);
+        Ok(())
     }
-    pub fn detach(&mut self, install:&str)->io::Result<()>{
-        let i=self.installations.iter_mut().find(|i|i.id==install).ok_or_else(missing)?;
-        if let Some(old)=i.key.take(){let alias=old.legacy_key();if !i.legacy_keys.contains(&alias){i.legacy_keys.push(alias);}}
-        clear_physical(i);Ok(())
+    pub fn detach(&mut self, install: &str) -> io::Result<()> {
+        let i = self
+            .installations
+            .iter_mut()
+            .find(|i| i.id == install)
+            .ok_or_else(missing)?;
+        if let Some(old) = i.key.take() {
+            let alias = old.legacy_key();
+            if !i.legacy_keys.contains(&alias) {
+                i.legacy_keys.push(alias);
+            }
+        }
+        clear_physical(i);
+        Ok(())
     }
     /// Adopt an imported manifest into local discovery without selecting any
     /// physical targets. Never change the binding of an installed game.
-    pub fn remember_import(&mut self, game:&GameIdentity, locations:&[crate::Location])->io::Result<()>{
-        let pos=if let Some(p)=self.installations.iter().position(|i|i.id==game.install_id){p}else{
-            self.installations.push(Installation{id:game.install_id.clone(),key:None,
-                work:Work{title:game.title.clone(),original_title:game.original_title.clone(),developer:game.developer.clone(),bindings:game.bindings.clone(),launch_steam_app_id:game.steam_app_id.clone(),source:game.source.clone()},
-                container_name:game.container_label.clone().unwrap_or_default(),executable:None,sets:vec![],legacy_keys:vec![],selected_set:None});self.installations.len()-1
+    pub fn remember_import(
+        &mut self,
+        game: &GameIdentity,
+        locations: &[crate::Location],
+    ) -> io::Result<()> {
+        let pos = if let Some(p) = self
+            .installations
+            .iter()
+            .position(|i| i.id == game.install_id)
+        {
+            p
+        } else {
+            self.installations.push(Installation {
+                id: game.install_id.clone(),
+                key: None,
+                work: Work {
+                    title: game.title.clone(),
+                    original_title: game.original_title.clone(),
+                    developer: game.developer.clone(),
+                    bindings: game.bindings.clone(),
+                    launch_steam_app_id: game.steam_app_id.clone(),
+                    source: game.source.clone(),
+                },
+                container_name: game.container_label.clone().unwrap_or_default(),
+                executable: None,
+                sets: vec![],
+                legacy_keys: vec![],
+                selected_set: None,
+            });
+            self.installations.len() - 1
         };
-        let i=&mut self.installations[pos];
-        if i.key.is_some(){return Ok(())}
-        let pos=if let Some(p)=i.sets.iter().position(|s|s.id==game.set_id){p}else{
-            let mut x=set(&game.backend,game.account.clone(),None);x.id=game.set_id.clone();i.sets.push(x);i.sets.len()-1
+        let i = &mut self.installations[pos];
+        let pos = if let Some(p) = i.sets.iter().position(|s| s.id == game.set_id) {
+            p
+        } else {
+            let mut x = set(&game.backend, game.account.clone(), None);
+            x.id = game.set_id.clone();
+            x.imported_only = true;
+            i.sets.push(x);
+            i.sets.len() - 1
         };
-        let s=&mut i.sets[pos];
-        for l in locations{
-            if s.locations.iter().chain(&s.retired).all(|v|v.id!=l.id){
-                s.locations.push(Location{id:l.id.clone(),logical:LogicalPath{root:l.root.clone(),relative:l.relative.clone(),label:l.label.clone()},physical:None,selected:None});
+        let s = &mut i.sets[pos];
+        if !s.imported_only {
+            return Ok(());
+        }
+        for l in locations {
+            if s.locations.iter().chain(&s.retired).all(|v| v.id != l.id) {
+                s.locations.push(Location {
+                    id: l.id.clone(),
+                    logical: LogicalPath {
+                        root: l.root.clone(),
+                        relative: l.relative.clone(),
+                        label: l.label.clone(),
+                    },
+                    physical: None,
+                    selected: None,
+                });
             }
         }
         Ok(())
     }
+    /// User-confirmed association across machines. Installed and imported
+    /// UUIDs remain independent when they disagree: no automatic merge.
+    pub fn bind_catalog(
+        &mut self,
+        set_id: &str,
+        ctx: &CatalogEntry,
+        snapshot: Option<&crate::Snapshot>,
+    ) -> io::Result<()> {
+        if matches!(ctx.backend.as_str(), "" | "legacy" | "unknown") {
+            return Err(invalid("unknown target backend"));
+        }
+        if let Some(s) = snapshot {
+            s.validate()?;
+            if s.game.set_id != set_id {
+                return Err(invalid("selected snapshot differs"));
+            }
+            self.remember_import(&s.game, &s.locations)?;
+        }
+        let idx = self
+            .installations
+            .iter()
+            .position(|i| i.sets.iter().any(|s| s.id == set_id))
+            .ok_or_else(missing)?;
+        let id = self.installations[idx].id.clone();
+        self.rebind(&id, ctx.key.clone())?;
+        let i = &mut self.installations[idx];
+        let selected_account = i
+            .sets
+            .iter()
+            .find(|s| s.id == set_id)
+            .and_then(|s| s.account.clone());
+        if i.sets.iter().any(|s| {
+            s.id != set_id
+                && !s.imported_only
+                && s.backend == ctx.backend
+                && s.scope_path == ctx.scope_path
+                && s.account == selected_account
+        }) {
+            return Err(invalid(
+                "another local profile is already associated with this backend and account",
+            ));
+        }
+        let s = i
+            .sets
+            .iter_mut()
+            .find(|s| s.id == set_id)
+            .ok_or_else(missing)?;
+        // Once migrated, M0's synthetic historical set must stay immutable
+        // for repeatable import. Let the restore wizard pair its locations;
+        // ordinary snapshots have stable original set identifiers.
+        if s.backend == "legacy" {
+            return Err(invalid(
+                "legacy history has no backend; restore into an explicitly selected current set",
+            ));
+        }
+        let changed = s.backend != ctx.backend || s.scope_path != ctx.scope_path;
+        if changed {
+            for l in &mut s.locations {
+                l.selected = None;
+                l.physical = None;
+            }
+        }
+        s.imported_only = false;
+        s.backend = ctx.backend.clone();
+        s.scope_path = ctx.scope_path.clone();
+        i.selected_set = Some(set_id.into());
+        i.executable = ctx.executable.clone();
+        i.work = ctx.work.clone();
+        i.container_name = ctx.container_name.clone();
+        Ok(())
+    }
     /// Explicitly bind an existing location UUID, retaining its original logical
     /// path even when a different physical target has been selected.
-    pub fn bind_folder(&mut self, set_id:&str, loc_id:&str, folder:&Path, repo:&Path)->io::Result<()>{
-        if !folder.is_absolute() {return Err(invalid("expected absolute save directory"))}
-        let p=folder.canonicalize()?;let root=repo.canonicalize()?;
-        if !p.is_dir()||p.parent().is_none()||p.starts_with(&root)||root.starts_with(&p){return Err(invalid("unsafe save directory"))}
-        let s=self.installations.iter_mut().flat_map(|i|&mut i.sets).find(|s|s.id==set_id).ok_or_else(missing)?;
-        if s.locations.iter().filter(|l|l.id!=loc_id).filter_map(|l|l.physical.as_ref()).any(|x|x.starts_with(&p)||p.starts_with(x)){return Err(invalid("overlapping save directories"))}
-        let l=s.locations.iter_mut().find(|l|l.id==loc_id).ok_or_else(missing)?;
-        l.selected=Some(folder.to_owned());l.physical=Some(p);Ok(())
+    pub fn bind_folder(
+        &mut self,
+        set_id: &str,
+        loc_id: &str,
+        folder: &Path,
+        repo: &Path,
+    ) -> io::Result<()> {
+        if !folder.is_absolute() {
+            return Err(invalid("expected absolute save directory"));
+        }
+        let p = folder.canonicalize()?;
+        check_target(&p, repo)?;
+        let root = repo.canonicalize()?;
+        if !p.is_dir() || p.parent().is_none() || p.starts_with(&root) || root.starts_with(&p) {
+            return Err(invalid("unsafe save directory"));
+        }
+        let s = self
+            .installations
+            .iter_mut()
+            .flat_map(|i| &mut i.sets)
+            .find(|s| s.id == set_id)
+            .ok_or_else(missing)?;
+        if s.locations
+            .iter()
+            .filter(|l| l.id != loc_id)
+            .filter_map(|l| l.physical.as_ref())
+            .any(|x| x.starts_with(&p) || p.starts_with(x))
+        {
+            return Err(invalid("overlapping save directories"));
+        }
+        let l = s
+            .locations
+            .iter_mut()
+            .find(|l| l.id == loc_id)
+            .ok_or_else(missing)?;
+        l.selected = Some(folder.to_owned());
+        l.physical = Some(p);
+        Ok(())
     }
     /// Set the local data root of a known Hitode profile after moving it.
-    pub fn bind_scope(&mut self,set_id:&str, scope:&Path)->io::Result<()> {
-        if !scope.is_absolute()||!scope.is_dir(){return Err(invalid("expected existing data directory"))}
-        let s=self.installations.iter_mut().flat_map(|i|&mut i.sets).find(|s|s.id==set_id).ok_or_else(missing)?;
-        if !s.backend.starts_with("adv-run"){return Err(invalid("only Hitode scopes have a data directory"))}
-        s.scope_path=Some(scope.to_owned());Ok(())
+    pub fn bind_scope(&mut self, set_id: &str, scope: &Path) -> io::Result<()> {
+        if !scope.is_absolute() || !scope.is_dir() {
+            return Err(invalid("expected existing data directory"));
+        }
+        let s = self
+            .installations
+            .iter_mut()
+            .flat_map(|i| &mut i.sets)
+            .find(|s| s.id == set_id)
+            .ok_or_else(missing)?;
+        if !s.backend.starts_with("adv-run") {
+            return Err(invalid("only Hitode scopes have a data directory"));
+        }
+        s.scope_path = Some(scope.to_owned());
+        Ok(())
     }
-    pub fn select_set(&mut self,install:&str,set:&str)->io::Result<()>{
-        let i=self.installations.iter_mut().find(|i|i.id==install).ok_or_else(missing)?;
-        if !i.sets.iter().any(|s|s.id==set){return Err(missing())}
-        i.selected_set=Some(set.to_owned()); Ok(())
+    pub fn select_set(&mut self, install: &str, set: &str) -> io::Result<()> {
+        let i = self
+            .installations
+            .iter_mut()
+            .find(|i| i.id == install)
+            .ok_or_else(missing)?;
+        if !i.sets.iter().any(|s| s.id == set) {
+            return Err(missing());
+        }
+        i.selected_set = Some(set.to_owned());
+        Ok(())
     }
 }
-pub fn identity_command(root:&Path,args:&[String])->io::Result<String>{
-    let args:Vec<_>=args.iter().map(String::as_str).collect();
-    match args.as_slice(){
+pub fn identity_command(root: &Path, args: &[String]) -> io::Result<String> {
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
         ["list"] => return Ok(serde_json::to_string_pretty(&Registry::read(root)?)?),
-        ["move",install,container,entry] if Path::new(container).is_absolute() => Registry::update(root,|r|r.rebind(install,EntryKey{container:(*container).into(),entry:(*entry).into()}))?,
-        ["detach",install]=> Registry::update(root,|r|r.detach(install))?,
-        ["select",install,set]=> Registry::update(root,|r|r.select_set(install,set))?,
-        ["bind-folder",set,location,folder]=> Registry::update(root,|r|r.bind_folder(set,location,Path::new(folder),root))?,
-        ["bind-scope",set,scope]=> Registry::update(root,|r|r.bind_scope(set,Path::new(scope)))?,
-        _=>return Err(invalid("expected list, move INSTALL CONTAINER ENTRY, detach INSTALL, select INSTALL SET, bind-folder SET LOCATION PATH, or bind-scope SET DIRECTORY"))
+        ["move", install, container, entry] if Path::new(container).is_absolute() => {
+            Registry::update(root, |r| {
+                r.rebind(
+                    install,
+                    EntryKey {
+                        container: (*container).into(),
+                        entry: (*entry).into(),
+                    },
+                )
+            })?
+        }
+        ["detach", install] => Registry::update(root, |r| r.detach(install))?,
+        ["select", install, set] => Registry::update(root, |r| r.select_set(install, set))?,
+        ["bind-folder", set, location, folder] => Registry::update(root, |r| {
+            r.bind_folder(set, location, Path::new(folder), root)
+        })?,
+        ["bind-scope", set, scope] => {
+            Registry::update(root, |r| r.bind_scope(set, Path::new(scope)))?
+        }
+        _ => {
+            return Err(invalid(
+                "expected list, move INSTALL CONTAINER ENTRY, detach INSTALL, select INSTALL SET, bind-folder SET LOCATION PATH, or bind-scope SET DIRECTORY",
+            ));
+        }
     }
     Ok(String::new())
 }
-fn clear_physical(i:&mut Installation){
-    i.executable=None;
+fn clear_physical(i: &mut Installation) {
+    i.executable = None;
     for s in &mut i.sets {
         // Keep the previous profile selector (including custom Hitode data directories)
         // until the operator explicitly reassociates the set on the new machine.
-        if s.backend=="legacy" { continue; }
-        for l in s.locations.iter_mut().chain(s.retired.iter_mut()){l.physical=None;l.selected=None;}
+        if s.backend == "legacy" {
+            continue;
+        }
+        for l in s.locations.iter_mut().chain(s.retired.iter_mut()) {
+            l.physical = None;
+            l.selected = None;
+        }
     }
 }
-fn set(backend:&str, account:Option<String>, scope_path:Option<PathBuf>)->SaveSet{
-    SaveSet{id:id(),backend:backend.into(),account,scope_path,locations:vec![],retired:vec![]}
+fn set(backend: &str, account: Option<String>, scope_path: Option<PathBuf>) -> SaveSet {
+    SaveSet {
+        imported_only: false,
+        id: id(),
+        backend: backend.into(),
+        account,
+        scope_path,
+        locations: vec![],
+        retired: vec![],
+    }
 }
-fn leaf(p:&Path)->String{p.file_name().and_then(|x|x.to_str()).filter(|s|!s.contains(['/', '\\', ':']) && !s.chars().any(char::is_control)).unwrap_or("save").to_string()}
-fn components(p:&Path)->Option<Vec<&str>>{p.iter().map(|s|s.to_str()).collect()}
-const PROFILES:[(&str,&str);5]=[("AppData/Roaming","roaming"),("AppData/Local","local"),("AppData/LocalLow","local_low"),("Saved Games","saved_games"),("Documents","documents")];
-fn steam_scope<'a>(p:&'a Path,app:Option<&str>)->Option<(&'a str,PathBuf)>{
-    let app=app?;
-    for parent in p.ancestors(){
-        let account=parent.parent()?;
-        if parent.file_name().and_then(|s|s.to_str())==Some(app)
-            && account.parent()?.file_name()?.eq_ignore_ascii_case("userdata")
-            && account.parent()?.parent()?.file_name()?.eq_ignore_ascii_case("steam")
-            && let Some(a)=account.file_name().and_then(|s|s.to_str()).filter(|a|!a.is_empty()&&a.bytes().all(|b|b.is_ascii_digit())) {
-                return Some((a,parent.to_path_buf()));
-            }
+fn leaf(p: &Path) -> String {
+    p.file_name()
+        .and_then(|x| x.to_str())
+        .filter(|s| !s.contains(['/', '\\', ':']) && !s.chars().any(char::is_control))
+        .unwrap_or("save")
+        .to_string()
+}
+fn check_target(path: &Path, repo: &Path) -> io::Result<()> {
+    let repo = repo.canonicalize()?;
+    if path.parent().is_none()
+        || path.starts_with(&repo)
+        || repo.starts_with(path)
+        || [
+            "/etc",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib64",
+            "/dev",
+            "/proc",
+            "/sys",
+            "/boot",
+            "/root",
+            "/System",
+            "/Library",
+            "/Applications",
+            "/private/etc",
+            "/private/var/db",
+        ]
+        .iter()
+        .any(|s| path.starts_with(s))
+    {
+        return Err(invalid("unsafe save directory"));
+    }
+    if let Some(home) = std::env::var_os("HOME").and_then(|v| PathBuf::from(v).canonicalize().ok())
+        && (home.starts_with(path)
+            || ["Documents", "Desktop", "Downloads", "Library"]
+                .iter()
+                .any(|p| home.join(p) == path))
+    {
+        return Err(invalid("choose a specific save directory"));
+    }
+    Ok(())
+}
+fn components(p: &Path) -> Option<Vec<&str>> {
+    p.iter().map(|s| s.to_str()).collect()
+}
+const PROFILES: [(&str, &str); 5] = [
+    ("AppData/Roaming", "roaming"),
+    ("AppData/Local", "local"),
+    ("AppData/LocalLow", "local_low"),
+    ("Saved Games", "saved_games"),
+    ("Documents", "documents"),
+];
+fn steam_scope<'a>(p: &'a Path, app: Option<&str>) -> Option<(&'a str, PathBuf)> {
+    let app = app?;
+    for parent in p.ancestors() {
+        let account = parent.parent()?;
+        if parent.file_name().and_then(|s| s.to_str()) == Some(app)
+            && account
+                .parent()?
+                .file_name()?
+                .eq_ignore_ascii_case("userdata")
+            && account
+                .parent()?
+                .parent()?
+                .file_name()?
+                .eq_ignore_ascii_case("steam")
+            && let Some(a) = account
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|a| !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Some((a, parent.to_path_buf()));
+        }
     }
     None
 }
-fn logical(ctx:&CatalogEntry,path:&Path,canonical:&Path)->LogicalPath{
-    let label=leaf(path);
-    let mut roots=vec![];
-    if let Some(game)=&ctx.game_directory {roots.push(("game",game.clone()));}
-    if let Some((_,base))=steam_scope(path,ctx.work.launch_steam_app_id.as_deref()){roots.push(("steam_userdata",base));}
-    let bottle=Path::new(&ctx.key.container);
-    for prefix in [Some(bottle.to_path_buf()),ctx.scope_path.as_ref().map(|p|p.join("wine")),Some(bottle.join("AdvRun Data/wine"))].into_iter().flatten() {
-        let users=prefix.join("drive_c/users");
+fn logical(ctx: &CatalogEntry, path: &Path, canonical: &Path) -> LogicalPath {
+    let label = leaf(path);
+    let mut roots = vec![];
+    if let Some(game) = &ctx.game_directory {
+        roots.push(("game", game.clone()));
+    }
+    if let Some((_, base)) = steam_scope(path, ctx.work.launch_steam_app_id.as_deref()) {
+        roots.push(("steam_userdata", base));
+    }
+    let bottle = Path::new(&ctx.key.container);
+    for prefix in [
+        Some(bottle.to_path_buf()),
+        ctx.scope_path.as_ref().map(|p| p.join("wine")),
+        Some(bottle.join("AdvRun Data/wine")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let users = prefix.join("drive_c/users");
         // No disk enumeration: inspect components of the path actually pinned.
-        for selected in [path,canonical] {
-            if let Ok(relative)=selected.strip_prefix(&users) && let Some(user)=relative.components().next() {
-                let profile=users.join(user);
-                for (suffix,k) in PROFILES {roots.push((k,profile.join(suffix)));}
+        for selected in [path, canonical] {
+            if let Ok(relative) = selected.strip_prefix(&users)
+                && let Some(user) = relative.components().next()
+            {
+                let profile = users.join(user);
+                for (suffix, k) in PROFILES {
+                    roots.push((k, profile.join(suffix)));
+                }
             }
         }
     }
-    if let Some(home)=std::env::var_os("HOME"){roots.push(("documents",PathBuf::from(home).join("Documents")));}
-    roots.sort_by_key(|(_,p)|std::cmp::Reverse(p.components().count()));
-    for (k,anchor) in roots {
+    if let Some(home) = std::env::var_os("HOME") {
+        roots.push(("documents", PathBuf::from(home).join("Documents")));
+    }
+    roots.sort_by_key(|(_, p)| std::cmp::Reverse(p.components().count()));
+    for (k, anchor) in roots {
         // A symlinked Documents may deliberately redirect outside the bottle.
-        if let Ok(rel)=path.strip_prefix(&anchor).or_else(|_|canonical.strip_prefix(&anchor))
-            && let Some(rel)=components(rel) {
-            return LogicalPath{root:k.into(),relative:rel.join("/"),label}
+        if let Ok(rel) = path
+            .strip_prefix(&anchor)
+            .or_else(|_| canonical.strip_prefix(&anchor))
+            && let Some(rel) = components(rel)
+        {
+            return LogicalPath {
+                root: k.into(),
+                relative: rel.join("/"),
+                label,
+            };
         }
     }
-    if let Ok(rel)=path.strip_prefix(bottle) && let Some(rel)=components(rel)
-        && !rel.iter().any(|s|["users","userdata","AdvRun Data"].iter().any(|x|s.eq_ignore_ascii_case(x))) {
-        return LogicalPath{root:"container".into(),relative:rel.join("/"),label}
-    }
-    LogicalPath{root:"custom".into(),relative:String::new(),label}
-}
-fn current_install<'a>(r:&'a Registry,ctx:&CatalogEntry)->Option<&'a Installation>{r.installations.iter().find(|i|i.key.as_ref()==Some(&ctx.key))}
-pub fn current(root:&Path,ctx:&CatalogEntry)->io::Result<Option<(GameIdentity,Vec<PathBuf>)>>{
-    let r=Registry::read(root)?;
-    Ok(current_install(&r,ctx).and_then(|i| i.select(ctx).map(|s|(i.game(s),s.locations.iter().filter_map(|l|l.selected.clone()).collect()))))
-}
-pub fn resolve_current(root:&Path,ctx:&CatalogEntry,folders:&[PathBuf])->io::Result<(GameIdentity,Vec<Source>)>{
-    if matches!(ctx.backend.as_str(),""|"unknown"|"legacy"){return Err(invalid("unknown save backend"))}
-    Registry::update(root,|r|{
-        let idx=if let Some(idx)=r.installations.iter().position(|i|i.key.as_ref()==Some(&ctx.key)){idx}else{
-            r.installations.push(Installation{id:id(),key:Some(ctx.key.clone()),work:ctx.work.clone(),container_name:ctx.container_name.clone(),executable:ctx.executable.clone(),sets:vec![],legacy_keys:vec![ctx.key.legacy_key()],selected_set:None});r.installations.len()-1
+    if let Ok(rel) = path.strip_prefix(bottle)
+        && let Some(rel) = components(rel)
+        && !rel.iter().any(|s| {
+            ["users", "userdata", "AdvRun Data"]
+                .iter()
+                .any(|x| s.eq_ignore_ascii_case(x))
+        })
+    {
+        return LogicalPath {
+            root: "container".into(),
+            relative: rel.join("/"),
+            label,
         };
-        let i=&mut r.installations[idx];i.work=ctx.work.clone();i.container_name=ctx.container_name.clone();i.executable=ctx.executable.clone();
-        let mut account=ctx.account.clone();
+    }
+    LogicalPath {
+        root: "custom".into(),
+        relative: String::new(),
+        label,
+    }
+}
+fn current_install<'a>(r: &'a Registry, ctx: &CatalogEntry) -> Option<&'a Installation> {
+    r.installations
+        .iter()
+        .find(|i| i.key.as_ref() == Some(&ctx.key))
+}
+pub fn current(
+    root: &Path,
+    ctx: &CatalogEntry,
+) -> io::Result<Option<(GameIdentity, Vec<PathBuf>)>> {
+    let r = Registry::read(root)?;
+    let Some(i) = current_install(&r, ctx) else {
+        return Ok(None);
+    };
+    let Some(s) = i.select(ctx) else {
+        return Ok(None);
+    };
+    let paths = s
+        .locations
+        .iter()
+        .map(|l| {
+            l.selected
+                .clone()
+                .ok_or_else(|| invalid("confirm all rebound location folders first"))
+        })
+        .collect::<io::Result<_>>()?;
+    Ok(Some((i.game(s), paths)))
+}
+pub fn resolve_current(
+    root: &Path,
+    ctx: &CatalogEntry,
+    folders: &[PathBuf],
+) -> io::Result<(GameIdentity, Vec<Source>)> {
+    if matches!(ctx.backend.as_str(), "" | "unknown" | "legacy") {
+        return Err(invalid("unknown save backend"));
+    }
+    Registry::update(root, |r| {
+        let idx = if let Some(idx) = r
+            .installations
+            .iter()
+            .position(|i| i.key.as_ref() == Some(&ctx.key))
+        {
+            idx
+        } else {
+            r.installations.push(Installation {
+                id: id(),
+                key: Some(ctx.key.clone()),
+                work: ctx.work.clone(),
+                container_name: ctx.container_name.clone(),
+                executable: ctx.executable.clone(),
+                sets: vec![],
+                legacy_keys: vec![ctx.key.legacy_key()],
+                selected_set: None,
+            });
+            r.installations.len() - 1
+        };
+        let i = &mut r.installations[idx];
+        i.work = ctx.work.clone();
+        i.container_name = ctx.container_name.clone();
+        i.executable = ctx.executable.clone();
+        let mut account = ctx.account.clone();
         for p in folders {
-            if let Some((a,_))=steam_scope(p,ctx.work.launch_steam_app_id.as_deref()){
-                if account.as_ref().is_some_and(|x|x!=a){return Err(invalid("multiple Steam accounts; select separate save profiles"))}
-                account=Some(a.into());
+            if let Some((a, _)) = steam_scope(p, ctx.work.launch_steam_app_id.as_deref()) {
+                if account.as_ref().is_some_and(|x| x != a) {
+                    return Err(invalid(
+                        "multiple Steam accounts; select separate save profiles",
+                    ));
+                }
+                account = Some(a.into());
             }
         }
-        if account.is_none(){account=i.select(ctx).and_then(|s|s.account.clone())}
-        let index=if let Some(x)=i.sets.iter().position(|s|s.backend==ctx.backend && s.account==account && s.scope_path==ctx.scope_path){x}else{
-            i.sets.push(set(&ctx.backend,account,ctx.scope_path.clone()));i.sets.len()-1
-        };
-        let s=&mut i.sets[index];
-        let mut next=Vec::<Location>::new();
-        let mut pool=std::mem::take(&mut s.locations);pool.append(&mut s.retired);
-        for p in folders {
-            if !p.is_absolute() || p.components().any(|x|matches!(x,std::path::Component::ParentDir)) {return Err(invalid("invalid selected directory"))}
-            let physical=p.canonicalize()?;
-            if !physical.is_dir(){return Err(invalid("not a save directory"))}
-            if next.iter().any(|l|l.physical.as_ref()==Some(&physical)){continue}
-            if next.iter().filter_map(|l|l.physical.as_ref()).any(|v|v.starts_with(&physical)||physical.starts_with(v)){return Err(invalid("overlapping save directories"))}
-            let logical=logical(ctx,p,&physical);
-            let found=pool.iter().position(|l|l.selected.as_ref()==Some(p)||l.physical.as_ref()==Some(&physical));
-            let mut l=if let Some(n)=found { pool.remove(n) } else {
-                Location{id:id(),logical:logical.clone(),selected:None,physical:None}
-            };
-            if l.selected.as_ref()==Some(p) && l.physical.as_ref().is_some_and(|old|old!=&physical){return Err(invalid("save directory was redirected"))}
-            l.physical=Some(physical);l.selected=Some(p.clone());next.push(l)
+        if account.is_none() {
+            account = i.select(ctx).and_then(|s| s.account.clone())
         }
-        s.locations=next;s.retired=pool;i.selected_set=Some(s.id.clone());
-        let sources=s.sources()?;Ok((i.game(&i.sets[index]),sources))
+        let index = if let Some(x) = i.sets.iter().position(|s| {
+            !s.imported_only
+                && s.backend == ctx.backend
+                && s.account == account
+                && s.scope_path == ctx.scope_path
+        }) {
+            x
+        } else {
+            i.sets
+                .push(set(&ctx.backend, account, ctx.scope_path.clone()));
+            i.sets.len() - 1
+        };
+        let s = &mut i.sets[index];
+        let mut next = Vec::<Location>::new();
+        let mut pool = std::mem::take(&mut s.locations);
+        pool.append(&mut s.retired);
+        for p in folders {
+            if !p.is_absolute()
+                || p.components()
+                    .any(|x| matches!(x, std::path::Component::ParentDir))
+            {
+                return Err(invalid("invalid selected directory"));
+            }
+            let physical = p.canonicalize()?;
+            check_target(&physical, root)?;
+            if !physical.is_dir() {
+                return Err(invalid("not a save directory"));
+            }
+            if next.iter().any(|l| l.physical.as_ref() == Some(&physical)) {
+                continue;
+            }
+            if next
+                .iter()
+                .filter_map(|l| l.physical.as_ref())
+                .any(|v| v.starts_with(&physical) || physical.starts_with(v))
+            {
+                return Err(invalid("overlapping save directories"));
+            }
+            let logical = logical(ctx, p, &physical);
+            let found = pool.iter().position(|l| {
+                l.selected.as_ref() == Some(p) || l.physical.as_ref() == Some(&physical)
+            });
+            let mut l = if let Some(n) = found {
+                pool.remove(n)
+            } else {
+                Location {
+                    id: id(),
+                    logical: logical.clone(),
+                    selected: None,
+                    physical: None,
+                }
+            };
+            if l.selected.as_ref() == Some(p)
+                && l.physical.as_ref().is_some_and(|old| old != &physical)
+            {
+                return Err(invalid("save directory was redirected"));
+            }
+            l.physical = Some(physical);
+            l.selected = Some(p.clone());
+            next.push(l)
+        }
+        s.locations = next;
+        s.retired = pool;
+        i.selected_set = Some(s.id.clone());
+        let sources = s.sources()?;
+        Ok((i.game(&i.sets[index]), sources))
     })
 }
 /// Historical v0 packages lack backend/account/title proof. Preserve stable
 /// location IDs even across missing folders; never open any path from v0 JSON.
-pub fn resolve_legacy(root:&Path,key:&str,folders:&[PathBuf])->io::Result<(GameIdentity,Vec<Source>)>{
-    if key.len()!=64||!key.bytes().all(|c|c.is_ascii_digit()||(b'a'..=b'f').contains(&c)){return Err(invalid("invalid legacy identity"))}
-    Registry::update(root,|r|{
-        let idx=if let Some(i)=r.installations.iter().position(|i|i.sets.iter().any(|s|s.backend=="legacy")&&i.legacy_keys.iter().any(|k|k==key)){i}else{
-            r.installations.push(Installation{id:id(),key:None,work:Work{title:format!("M0 {}",&key[..12]),source:"legacy".into(),..Default::default()},container_name:String::new(),executable:None,sets:vec![set("legacy",None,None)],legacy_keys:vec![key.into()],selected_set:None});r.installations.len()-1
+pub fn resolve_legacy(
+    root: &Path,
+    key: &str,
+    folders: &[PathBuf],
+) -> io::Result<(GameIdentity, Vec<Source>)> {
+    if key.len() != 64
+        || !key
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    {
+        return Err(invalid("invalid legacy identity"));
+    }
+    Registry::update(root, |r| {
+        let idx = if let Some(i) = r.installations.iter().position(|i| {
+            i.sets.iter().any(|s| s.backend == "legacy") && i.legacy_keys.iter().any(|k| k == key)
+        }) {
+            i
+        } else {
+            r.installations.push(Installation {
+                id: id(),
+                key: None,
+                work: Work {
+                    title: format!("M0 {}", &key[..12]),
+                    source: "legacy".into(),
+                    ..Default::default()
+                },
+                container_name: String::new(),
+                executable: None,
+                sets: vec![set("legacy", None, None)],
+                legacy_keys: vec![key.into()],
+                selected_set: None,
+            });
+            r.installations.len() - 1
         };
-        let i=&mut r.installations[idx];let n=i.sets.iter().position(|s|s.backend=="legacy").ok_or_else(missing)?;let s=&mut i.sets[n];let mut sources=vec![];
-        for folder in folders{
-            if !folder.is_absolute()||folder.file_name().is_none(){return Err(invalid("invalid legacy folder"))}
-            let pos=if let Some(p)=s.retired.iter().position(|l|l.selected.as_ref()==Some(folder)){p}else{
-                s.retired.push(Location{id:id(),logical:LogicalPath{root:"custom".into(),relative:String::new(),label:leaf(folder)},selected:Some(folder.clone()),physical:None});s.retired.len()-1
+        let i = &mut r.installations[idx];
+        let n = i
+            .sets
+            .iter()
+            .position(|s| s.backend == "legacy")
+            .ok_or_else(missing)?;
+        let s = &mut i.sets[n];
+        let mut sources = vec![];
+        for folder in folders {
+            if !folder.is_absolute() || folder.file_name().is_none() {
+                return Err(invalid("invalid legacy folder"));
+            }
+            let pos = if let Some(p) = s
+                .retired
+                .iter()
+                .position(|l| l.selected.as_ref() == Some(folder))
+            {
+                p
+            } else {
+                s.retired.push(Location {
+                    id: id(),
+                    logical: LogicalPath {
+                        root: "custom".into(),
+                        relative: String::new(),
+                        label: leaf(folder),
+                    },
+                    selected: Some(folder.clone()),
+                    physical: None,
+                });
+                s.retired.len() - 1
             };
-            sources.push(Source{location:s.retired[pos].portable(),physical:folder.clone()})
+            sources.push(Source {
+                location: s.retired[pos].portable(),
+                physical: folder.clone(),
+            })
         }
-        Ok((i.game(&i.sets[n]),sources))
+        Ok((i.game(&i.sets[n]), sources))
     })
 }
