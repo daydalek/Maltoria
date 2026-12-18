@@ -305,7 +305,7 @@ impl WhiskyApp {
         .detach();
         cx.notify()
     }
-    fn global_store_root(&self) -> io::Result<PathBuf> {
+    pub(super) fn global_store_root(&self) -> io::Result<PathBuf> {
         #[cfg(test)]
         if let Some(root) = &self.global_saves.fixture_repository {
             return Ok(root.clone());
@@ -468,8 +468,9 @@ impl WhiskyApp {
         })
     }
     fn mark_global_version(&mut self, id: String, mark: Mark, cx: &mut Context<Self>) {
+        let root = self.global_store_root();
         self.global_job(cx, move || {
-            let r = crate::saves::store()?;
+            let r = Repository::open(root?)?;
             retention::annotate(&r, &id, mark)?;
             Ok(ResultPage::Data(inventory(&r)?))
         })
@@ -870,9 +871,10 @@ impl WhiskyApp {
                         .label(t.estimate)
                         .disabled(busy)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.global_job(cx, || {
+                            let root = this.global_store_root();
+                            this.global_job(cx, move || {
                                 Ok(ResultPage::Reviewed(retention::review(
-                                    &crate::saves::store()?,
+                                    &Repository::open(root?)?,
                                     Policy::default(),
                                 )?))
                             })
@@ -891,8 +893,9 @@ impl WhiskyApp {
                                 .disabled(busy)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let r = r.clone();
+                                    let root = this.global_store_root();
                                     this.global_job(cx, move || {
-                                        let repo = crate::saves::store()?;
+                                        let repo = Repository::open(root?)?;
                                         retention::apply(&repo, &r)?;
                                         Ok(ResultPage::Data(inventory(&repo)?))
                                     })
