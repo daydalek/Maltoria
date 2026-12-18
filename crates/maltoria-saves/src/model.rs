@@ -45,11 +45,14 @@ pub fn safe_component(s: &str) -> bool {
         })
         && !matches!(
             stem.as_str(),
-            "AUX" | "CON" | "PRN" | "NUL" | "CONIN$" | "CONOUT$"
+            "AUX" | "CON" | "PRN" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$"
         )
         && !["LPT", "COM"].iter().any(|p| {
             stem.strip_prefix(p).is_some_and(|s| {
-                ["1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"].contains(&s)
+                [
+                    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³",
+                ]
+                .contains(&s)
             })
         })
 }

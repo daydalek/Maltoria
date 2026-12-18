@@ -321,43 +321,15 @@ fn preview(s: &Snapshot) -> VersionInfo {
         .into(),
     }
 }
-// Forbid aliases at *every prefix*, even when the producer omitted explicit
-// directory entries. All keys are scoped to their logical location UUID.
-fn path_parts(p: &str) -> Result<Vec<&str>> {
+// The archive profile limits depth independently, but local manifests,
+// remote manifests and portable packs use one set of filename rules.
+fn portable_path(p: &str) -> Result<()> {
     require(p.len() <= 4096, "path too long")?;
     if p.is_empty() {
-        return Ok(vec![]);
+        return Ok(());
     }
-    let parts: Vec<_> = p.split('/').collect();
-    require(parts.len() <= 64, "path too deep")?;
-    for c in &parts {
-        require(
-            c.len() <= 255
-                && !c.is_empty()
-                && *c != "."
-                && *c != ".."
-                && !c.ends_with([' ', '.'])
-                && !c.contains(['\\', ':', '*', '?', '"', '<', '>', '|'])
-                && !c.chars().any(char::is_control),
-            "non-portable path",
-        )?;
-        let stem = c.split('.').next().unwrap_or_default().to_ascii_uppercase();
-        require(
-            !matches!(
-                stem.as_str(),
-                "CON" | "NUL" | "PRN" | "AUX" | "CLOCK$" | "CONIN$" | "CONOUT$"
-            ) && !["COM", "LPT"].iter().any(|prefix| {
-                stem.strip_prefix(prefix).is_some_and(|n| {
-                    matches!(
-                        n,
-                        "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-                    )
-                })
-            }),
-            "reserved device name",
-        )?;
-    }
-    Ok(parts)
+    require(p.split('/').count() <= 64, "path too deep")?;
+    require(p.split('/').all(crate::safe_component), "non-portable path")
 }
 fn meta_text(s: &str) -> bool {
     safe_text(s, 512)
@@ -370,11 +342,11 @@ fn validate_portable(s: &Snapshot) -> Result<()> {
     s.validate()?;
     portable_game(&s.game)?;
     for l in &s.locations {
-        path_parts(&l.relative)?;
+        portable_path(&l.relative)?;
     }
     let mut expanded = 0u64;
     for e in &s.entries {
-        path_parts(&e.path)?;
+        portable_path(&e.path)?;
         expanded = expanded
             .checked_add(e.size)
             .ok_or_else(|| bad("snapshot size overflow"))?;
@@ -800,4 +772,31 @@ pub fn export_batch(path: &Path, b: &crate::batch::Batch, repo: &Repository) -> 
     publish(path, true, Some(b.clone()), |out| {
         sel.iter().map(|s| write_member(repo, out, s)).collect()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portable_pack_names_follow_the_snapshot_name_rules() {
+        for name in ["slot1.sav", "セーブ.dat", "profile 1", "COM10", "CLOCK"] {
+            assert!(crate::safe_component(name));
+            assert!(portable_path(&format!("saves/{name}")).is_ok());
+        }
+        for name in [
+            "CLOCK$.sav",
+            "COM0",
+            "LPT0.txt",
+            "CON .txt",
+            "LPT¹.sav",
+            "Save.",
+        ] {
+            assert!(!crate::safe_component(name));
+            assert!(portable_path(&format!("saves/{name}")).is_err());
+        }
+        let within_model_limit = vec!["slot"; 65].join("/");
+        assert!(crate::portable_relative(&within_model_limit));
+        assert!(portable_path(&within_model_limit).is_err());
+    }
 }
