@@ -1,0 +1,1012 @@
+//! Explicit, append-only remote backup. None of these operations restores a live save.
+use crate::batch::{self, Batch};
+use crate::{Repository, Snapshot};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    io::{self, Read, Seek, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+use url::Url;
+use uuid::Uuid;
+
+const CHUNK: usize = 4 * 1024 * 1024;
+const META: usize = 16 * 1024 * 1024;
+const MAX_ITEMS: usize = 100_000;
+const MAX_GAMES: usize = 2048;
+const MAX_OBJECT: u64 = 16 << 30;
+const MAX_TOTAL: u64 = 128 << 30;
+const NS: &str = "maltoria-remote-v1";
+fn bad(s: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, s)
+}
+fn sha(b: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(b))
+}
+fn hash_ok(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+fn id_ok(s: &str) -> bool {
+    Uuid::parse_str(s).is_ok_and(|x| x.get_version_num() == 4 && x.to_string() == s)
+}
+fn bounded(r: impl Read, n: usize) -> io::Result<Vec<u8>> {
+    let mut v = Vec::new();
+    r.take(n as u64 + 1).read_to_end(&mut v)?;
+    if v.len() > n {
+        Err(bad("remote item exceeds size limit"))
+    } else {
+        Ok(v)
+    }
+}
+fn json<T: Serialize>(v: &T) -> io::Result<Vec<u8>> {
+    let b = serde_json::to_vec(v)?;
+    if b.len() > META {
+        Err(bad("metadata exceeds limit"))
+    } else {
+        Ok(b)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Version {
+    pub created_ms: i64,
+    pub device: String,
+    pub digest: String,
+}
+impl Version {
+    fn name(&self) -> io::Result<String> {
+        if !id_ok(&self.device) || !hash_ok(&self.digest) {
+            return Err(bad("invalid remote receipt"));
+        }
+        Ok(format!(
+            "{}_{}_{}",
+            self.created_ms, self.device, self.digest
+        ))
+    }
+    fn parse(s: &str) -> Option<Self> {
+        let (t, rest) = s.split_once('_')?;
+        let (a, b) = rest.split_once('_')?;
+        let v = Self {
+            created_ms: t.parse().ok()?,
+            device: a.into(),
+            digest: b.into(),
+        };
+        (v.name().ok()? == s).then_some(v)
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LibraryRecord {
+    version: u32,
+    device: String,
+    games: Vec<RemoteGame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch: Option<Batch>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteGame {
+    digest: String,
+    pub title: String,
+    pub snapshot_id: String,
+    pub created_ms: i64,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GameRecord {
+    version: u32,
+    snapshot: Snapshot,
+    objects: BTreeMap<String, Vec<String>>,
+}
+
+pub struct Remote {
+    inner: Transport,
+}
+enum Transport {
+    Folder(Folder),
+    Dav(Dav),
+}
+impl Remote {
+    /// The destination must already exist; opening or listing does not create anything.
+    pub fn folder(existing: &Path) -> io::Result<Self> {
+        Ok(Self {
+            inner: Transport::Folder(Folder::open(existing)?),
+        })
+    }
+    /// No URL credentials, redirects, ambient netrc, or persisted password. A rate of None
+    /// leaves curl unthrottled. Basic auth is sent only over validated TLS.
+    pub fn webdav(
+        endpoint: &str,
+        credentials: Option<(String, String)>,
+        bytes_per_second: Option<u64>,
+    ) -> io::Result<Self> {
+        Self::dav(endpoint, credentials, bytes_per_second, false)
+    }
+    fn dav(
+        endpoint: &str,
+        credentials: Option<(String, String)>,
+        rate: Option<u64>,
+        fixture: bool,
+    ) -> io::Result<Self> {
+        let mut url = Url::parse(endpoint).map_err(|_| bad("invalid WebDAV collection URL"))?;
+        if (url.scheme() != "https"
+            && !(fixture && url.scheme() == "http" && url.host_str() == Some("127.0.0.1")))
+            || !url.has_host()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || endpoint.chars().any(char::is_control)
+            || rate == Some(0)
+            || credentials.as_ref().is_some_and(|(u, p)| {
+                u.is_empty()
+                    || u.contains(':')
+                    || u.len() + p.len() > 4096
+                    || u.chars().chain(p.chars()).any(char::is_control)
+            })
+        {
+            return Err(bad("unsupported WebDAV endpoint or credentials"));
+        }
+        if !url.path().ends_with('/') {
+            url.path_segments_mut()
+                .map_err(|_| bad("invalid collection"))?
+                .push("");
+        }
+        let root = url
+            .join(&format!("{NS}/"))
+            .map_err(|_| bad("invalid remote path"))?;
+        Ok(Self {
+            inner: Transport::Dav(Dav {
+                root,
+                credentials,
+                rate,
+            }),
+        })
+    }
+    fn init(&self) -> io::Result<()> {
+        match &self.inner {
+            Transport::Folder(f) => {
+                f.bucket("data", true)?;
+                f.bucket("history", true)?;
+                Ok(())
+            }
+            Transport::Dav(d) => d.init(),
+        }
+    }
+    fn get(&self, bucket: &str, key: &str, cap: usize) -> io::Result<Option<Vec<u8>>> {
+        match &self.inner {
+            Transport::Folder(f) => f.get(bucket, key, cap),
+            Transport::Dav(d) => d.get(bucket, key, cap),
+        }
+    }
+    fn put(&self, bucket: &str, key: &str, b: &[u8]) -> io::Result<()> {
+        if let Some(found) = self.get(bucket, key, b.len())? {
+            return if found == b {
+                Ok(())
+            } else {
+                Err(bad("immutable remote key collision"))
+            };
+        }
+        match &self.inner {
+            Transport::Folder(f) => f.put(bucket, key, b)?,
+            Transport::Dav(d) => d.put(bucket, key, b)?,
+        }
+        if self.get(bucket, key, b.len())?.as_deref() != Some(b) {
+            return Err(bad("remote readback mismatch"));
+        }
+        Ok(())
+    }
+    fn fetch(&self, bucket: &str, key: &str, hash: &str, cap: usize) -> io::Result<Vec<u8>> {
+        let b = self
+            .get(bucket, key, cap)?
+            .ok_or_else(|| bad("missing remote item"))?;
+        if sha(&b) != hash {
+            return Err(bad("remote digest mismatch"));
+        }
+        Ok(b)
+    }
+    pub fn versions(&self) -> io::Result<Vec<Version>> {
+        let mut v = match &self.inner {
+            Transport::Folder(f) => f.versions()?,
+            Transport::Dav(d) => d.versions()?,
+        };
+        v.sort_by(|a, b| {
+            b.created_ms
+                .cmp(&a.created_ms)
+                .then_with(|| a.device.cmp(&b.device))
+                .then_with(|| a.digest.cmp(&b.digest))
+        });
+        v.dedup();
+        Ok(v)
+    }
+    fn distinct(&self, repo: &Repository) -> io::Result<()> {
+        if let Transport::Folder(f) = &self.inner {
+            let path = fs::canonicalize(repo.root())?;
+            if f.path.starts_with(&path) || path.starts_with(&f.path) {
+                return Err(bad("repository and external folder overlap"));
+            }
+            let registry = crate::identity::Registry::read(repo.root())?;
+            for installation in &registry.installations {
+                let protected = installation
+                    .sets
+                    .iter()
+                    .flat_map(|s| s.locations.iter().chain(s.retired.iter()))
+                    .filter_map(|l| l.physical.as_deref())
+                    .chain(installation.key.iter().map(|k| Path::new(&k.container)))
+                    .chain(installation.executable.iter().filter_map(|p| p.parent()));
+                for p in protected {
+                    if p.is_absolute() && (f.path.starts_with(p) || p.starts_with(&f.path)) {
+                        return Err(bad(
+                            "external folder overlaps a known game, container or save directory",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Holds the local writer lock so retention cannot remove an object in flight.
+    /// Retrying the same selection from the same device yields the same receipt.
+    pub fn publish(&self, repo: &Repository, device: &str, ids: &[String]) -> io::Result<Version> {
+        self.publish_selected(repo, device, ids, None)
+    }
+    pub fn publish_batch(
+        &self,
+        repo: &Repository,
+        device: &str,
+        batch_id: &str,
+    ) -> io::Result<Version> {
+        self.publish_selected(repo, device, &[], Some(batch_id))
+    }
+    fn publish_selected(
+        &self,
+        repo: &Repository,
+        device: &str,
+        ids: &[String],
+        batch_id: Option<&str>,
+    ) -> io::Result<Version> {
+        self.distinct(repo)?;
+        if !id_ok(device) || ids.len() > MAX_GAMES {
+            return Err(bad("invalid remote selection"));
+        }
+        let _guard = repo.lock()?;
+        let batch = if let Some(id) = batch_id {
+            if !id_ok(id) {
+                return Err(bad("invalid batch ID"));
+            }
+            let b: Batch =
+                batch::read_record(&repo.root().join("library").join(format!("{id}.json")))?;
+            if b.id != id || b.items.len() > MAX_GAMES {
+                return Err(bad("invalid selected batch"));
+            }
+            for i in &b.items {
+                identity_privacy(&i.game)?;
+            }
+            batch::validate(repo, &b)?;
+            Some(b)
+        } else {
+            None
+        };
+        let ids: BTreeSet<_> = match &batch {
+            Some(b) => b
+                .items
+                .iter()
+                .filter_map(|i| i.snapshot_id.as_ref())
+                .collect(),
+            None => ids.iter().collect(),
+        };
+        if ids.is_empty() {
+            return Err(bad("no backed-up games in selection"));
+        }
+        let mut games = Vec::new();
+        let mut known = BTreeMap::<String, (u64, Vec<String>)>::new();
+        let mut total = 0u64;
+        self.init()?;
+        for id in ids {
+            let snapshot = repo.read_snapshot(id)?;
+            privacy_check(&snapshot)?;
+            if snapshot.entries.len() > MAX_ITEMS || snapshot.game.title.len() > 8192 {
+                return Err(bad("game manifest exceeds remote limit"));
+            }
+            let mut objects = BTreeMap::new();
+            for e in &snapshot.entries {
+                let Some(h) = e.object.as_ref() else { continue };
+                if !hash_ok(h) || e.size > MAX_OBJECT {
+                    return Err(bad("invalid local object"));
+                }
+                if let Some((size, chunks)) = known.get(h) {
+                    if *size != e.size {
+                        return Err(bad("inconsistent object length"));
+                    }
+                    objects.entry(h.clone()).or_insert_with(|| chunks.clone());
+                    continue;
+                }
+                total = total
+                    .checked_add(e.size)
+                    .filter(|x| *x <= MAX_TOTAL)
+                    .ok_or_else(|| bad("backup exceeds safety limit"))?;
+                let mut file = crate::scan::open_abs(&repo.object_path(h)?, false)?;
+                if !file.metadata()?.is_file() {
+                    return Err(bad("invalid local object type"));
+                }
+                let mut hasher = Sha256::new();
+                let mut chunks = Vec::new();
+                let mut remaining = e.size;
+                while remaining > 0 {
+                    let n = remaining.min(CHUNK as u64) as usize;
+                    let mut b = vec![0; n];
+                    file.read_exact(&mut b)?;
+                    hasher.update(&b);
+                    chunks.push(sha(&b));
+                    remaining -= n as u64;
+                }
+                if file.read(&mut [0])? != 0 || format!("{:x}", hasher.finalize()) != *h {
+                    return Err(bad("local object changed or corrupt"));
+                }
+                // Only send bytes known to belong to the requested object, even if a local
+                // object was corrupted/replaced between capture and export.
+                file.rewind()?;
+                let mut remaining = e.size;
+                for key in &chunks {
+                    let n = remaining.min(CHUNK as u64) as usize;
+                    let mut b = vec![0; n];
+                    file.read_exact(&mut b)?;
+                    if sha(&b) != *key {
+                        return Err(bad("local object changed during upload"));
+                    }
+                    self.put("data", key, &b)?;
+                    remaining -= n as u64;
+                }
+                objects.insert(h.clone(), chunks.clone());
+                known.insert(h.clone(), (e.size, chunks));
+            }
+            let mut g = RemoteGame {
+                digest: String::new(),
+                title: snapshot.game.title.clone(),
+                snapshot_id: snapshot.id.clone(),
+                created_ms: snapshot.created_ms,
+            };
+            let data = json(&GameRecord {
+                version: 1,
+                snapshot,
+                objects,
+            })?;
+            let h = sha(&data);
+            self.put("data", &h, &data)?;
+            g.digest = h;
+            games.push(g);
+        }
+        let created_ms = batch
+            .as_ref()
+            .map(|b| b.created_ms)
+            .or_else(|| games.iter().map(|g| g.created_ms).max())
+            .ok_or_else(|| bad("empty remote history"))?;
+        let data = json(&LibraryRecord {
+            version: 1,
+            device: device.into(),
+            games,
+            batch,
+        })?;
+        let v = Version {
+            created_ms,
+            device: device.into(),
+            digest: sha(&data),
+        };
+        self.put("history", &v.name()?, &data)?;
+        Ok(v)
+    }
+    fn history(&self, v: &Version) -> io::Result<LibraryRecord> {
+        let data = self.fetch("history", &v.name()?, &v.digest, META)?;
+        let lib: LibraryRecord = serde_json::from_slice(&data)?;
+        if lib.version != 1
+            || lib
+                .batch
+                .as_ref()
+                .map(|b| b.created_ms)
+                .or_else(|| lib.games.iter().map(|g| g.created_ms).max())
+                != Some(v.created_ms)
+            || lib.device != v.device
+            || lib.games.is_empty()
+            || lib.games.len() > MAX_GAMES
+        {
+            return Err(bad("unsupported remote history"));
+        }
+        if lib.games.iter().any(|g| {
+            !hash_ok(&g.digest)
+                || !id_ok(&g.snapshot_id)
+                || g.title.chars().any(char::is_control)
+                || g.title.len() > 8192
+        }) {
+            return Err(bad("invalid remote game summary"));
+        }
+        if let Some(b) = &lib.batch {
+            if !id_ok(&b.id) || b.version != 1 || b.items.len() > MAX_GAMES {
+                return Err(bad("invalid remote batch header"));
+            }
+            for i in &b.items {
+                identity_privacy(&i.game)?;
+            }
+            let refs: BTreeSet<_> = b
+                .items
+                .iter()
+                .filter_map(|i| i.snapshot_id.as_ref())
+                .collect();
+            let actual: BTreeSet<_> = lib.games.iter().map(|g| &g.snapshot_id).collect();
+            if refs != actual || actual.len() != lib.games.len() {
+                return Err(bad("remote batch references mismatch"));
+            }
+        }
+        Ok(lib)
+    }
+    pub fn inspect(&self, v: &Version) -> io::Result<Vec<RemoteGame>> {
+        Ok(self.history(v)?.games)
+    }
+    /// Imports complete verified snapshots to the repository only. No account, directory
+    /// association, launch, overwrite, or deletion on the destination machine.
+    pub fn retrieve(&self, repo: &Repository, v: &Version) -> io::Result<Vec<String>> {
+        self.distinct(repo)?;
+        let lib = self.history(v)?;
+        let games = lib.games;
+        let guard = repo.lock()?;
+        let mut owners = BTreeMap::new();
+        let owner =
+            |g: &crate::GameIdentity| (g.install_id.clone(), g.backend.clone(), g.account.clone());
+        for old in repo.list_snapshots()? {
+            let who = owner(&old.game);
+            if owners
+                .insert(old.game.set_id, who.clone())
+                .is_some_and(|v| v != who)
+            {
+                return Err(bad("inconsistent local save-set owner"));
+            }
+        }
+        let mut done = Vec::new();
+        let mut total = 0u64;
+        let mut checked = BTreeSet::new();
+        for g in games {
+            let game = g.digest;
+            let rec: GameRecord = serde_json::from_slice(&self.fetch("data", &game, &game, META)?)?;
+            let s = rec.snapshot;
+            if rec.version != 1 || s.entries.len() > MAX_ITEMS || rec.objects.len() > MAX_ITEMS {
+                return Err(bad("unsupported remote game manifest"));
+            }
+            if s.id != g.snapshot_id || s.created_ms != g.created_ms || s.game.title != g.title {
+                return Err(bad("remote game summary mismatch"));
+            }
+            privacy_check(&s)?;
+            let who = owner(&s.game);
+            if owners
+                .insert(s.game.set_id.clone(), who.clone())
+                .is_some_and(|v| v != who)
+            {
+                return Err(bad("conflicting save-set owner"));
+            }
+            let mut seen = BTreeSet::new();
+            for e in &s.entries {
+                let Some(h) = e.object.as_ref() else { continue };
+                if !hash_ok(h) || e.size > MAX_OBJECT {
+                    return Err(bad("invalid remote object"));
+                }
+                let chunks = rec
+                    .objects
+                    .get(h)
+                    .ok_or_else(|| bad("missing chunk descriptor"))?;
+                if chunks.len() as u64 != e.size.div_ceil(CHUNK as u64)
+                    || chunks.iter().any(|k| !hash_ok(k))
+                {
+                    return Err(bad("invalid remote chunk descriptor"));
+                }
+                seen.insert(h);
+                if !checked.insert((h.clone(), e.size)) {
+                    continue;
+                }
+                total = total
+                    .checked_add(e.size)
+                    .filter(|x| *x <= MAX_TOTAL)
+                    .ok_or_else(|| bad("retrieval exceeds safety limit"))?;
+                if repo.verify_object(h, e.size).is_ok() {
+                    continue;
+                }
+                let mut reader = ChunkReader {
+                    remote: self,
+                    chunks: chunks.iter(),
+                    remaining: e.size,
+                    buffer: io::Cursor::new(Vec::new()),
+                };
+                guard.put_object(&mut reader, h, e.size)?;
+            }
+            if seen.len() != rec.objects.len() {
+                return Err(bad("unreferenced remote object descriptor"));
+            }
+            crate::identity::Registry::update(repo.root(), |reg| {
+                for install in &reg.installations {
+                    for set in &install.sets {
+                        if set.id == s.game.set_id
+                            && (install.id != s.game.install_id
+                                || set.backend != s.game.backend
+                                || set.account != s.game.account)
+                        {
+                            return Err(bad("local registry owner mismatch"));
+                        }
+                    }
+                }
+                reg.remember_import(&s.game, &s.locations)?;
+                reg.validate()?;
+                guard.publish_snapshot(&s)
+            })?;
+            done.push(s.id);
+        }
+        if let Some(b) = lib.batch {
+            batch::validate(repo, &b)?;
+            let dir = repo.root().join("library");
+            batch::directory(&dir, true)?;
+            let path = dir.join(format!("{}.json", b.id));
+            match batch::put_record(repo, &path, &b, false) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let old: Batch = batch::read_record(&path)?;
+                    if json(&old)? != json(&b)? {
+                        return Err(bad("local batch ID collision"));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(done)
+    }
+}
+
+struct ChunkReader<'a> {
+    remote: &'a Remote,
+    chunks: std::slice::Iter<'a, String>,
+    remaining: u64,
+    buffer: io::Cursor<Vec<u8>>,
+}
+impl Read for ChunkReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let n = self.buffer.read(buf)?;
+        if n > 0 {
+            return Ok(n);
+        }
+        let Some(h) = self.chunks.next() else {
+            return Ok(0);
+        };
+        let n = self.remaining.min(CHUNK as u64) as usize;
+        let b = self.remote.fetch("data", h, h, n)?;
+        if b.len() != n {
+            return Err(bad("remote chunk length mismatch"));
+        }
+        self.remaining -= n as u64;
+        self.buffer = io::Cursor::new(b);
+        self.buffer.read(buf)
+    }
+}
+fn identity_privacy(g: &crate::GameIdentity) -> io::Result<()> {
+    // Avoid exporting path-shaped text under a pre-existing snapshot ID.
+    fn label(x: &str) -> bool {
+        x.len() <= 8192
+            && !x.chars().any(char::is_control)
+            && !x.contains('\\')
+            && !x.contains(":/")
+            && !x.contains("~/")
+            && !x
+                .split(|c: char| c.is_whitespace() || "([=:\"'".contains(c))
+                .any(|word| word.starts_with('/'))
+    }
+    if !id_ok(&g.install_id)
+        || !id_ok(&g.set_id)
+        || !label(&g.title)
+        || !label(&g.backend)
+        || !label(&g.source)
+        || [
+            &g.original_title,
+            &g.developer,
+            &g.account,
+            &g.container_label,
+            &g.steam_app_id,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|s| !label(s))
+        || g.bindings.iter().any(|(k, v)| !label(k) || !label(v))
+    {
+        return Err(bad("nonportable identity metadata"));
+    }
+    Ok(())
+}
+fn privacy_check(s: &Snapshot) -> io::Result<()> {
+    s.validate()?;
+    identity_privacy(&s.game)
+}
+
+/// Private local random identifier, never derived from a host, account, or network address.
+pub fn device_id(repo: &Repository) -> io::Result<String> {
+    let _guard = repo.lock()?;
+    let path = repo.root().join("remote-device-v1");
+    let read = || -> io::Result<String> {
+        let mut opt = fs::OpenOptions::new();
+        use std::os::unix::fs::OpenOptionsExt;
+        let f = opt
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)?;
+        if !f.metadata()?.is_file() {
+            return Err(bad("invalid local device file"));
+        }
+        let b = bounded(f, 36)?;
+        let s = String::from_utf8(b).map_err(|_| bad("invalid local device ID"))?;
+        if !id_ok(&s) {
+            return Err(bad("invalid local device ID"));
+        }
+        Ok(s)
+    };
+    match read() {
+        Ok(s) => Ok(s),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let id = Uuid::new_v4().to_string();
+            let mut tmp = tempfile::NamedTempFile::new_in(repo.root())?;
+            tmp.write_all(id.as_bytes())?;
+            tmp.as_file().sync_all()?;
+            tmp.persist_noclobber(path)?;
+            File::open(repo.root())?.sync_all()?;
+            Ok(id)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+use std::{
+    ffi::{CStr, CString},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::fs::OpenOptionsExt,
+    },
+};
+struct Folder {
+    root: File,
+    path: PathBuf,
+}
+fn leaf(name: &str) -> io::Result<CString> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        return Err(bad("invalid storage component"));
+    }
+    CString::new(name).map_err(|_| bad("invalid storage component"))
+}
+fn open_at(d: &File, name: &str, flags: i32) -> io::Result<File> {
+    let name = leaf(name)?;
+    // SAFETY: live directory fd, nul-terminated component; on success ownership transfers once.
+    let fd = unsafe {
+        libc::openat(
+            d.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            0o600 as libc::c_int,
+        )
+    };
+    if fd < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+}
+fn child_dir(d: &File, name: &str, create: bool) -> io::Result<File> {
+    if create {
+        let p = leaf(name)?;
+        if unsafe { libc::mkdirat(d.as_raw_fd(), p.as_ptr(), 0o700) } != 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::AlreadyExists {
+                return Err(e);
+            }
+        } else {
+            d.sync_all()?;
+        }
+    }
+    open_at(d, name, libc::O_RDONLY | libc::O_DIRECTORY)
+}
+impl Folder {
+    fn open(path: &Path) -> io::Result<Self> {
+        let root = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)?;
+        Ok(Self {
+            root,
+            path: fs::canonicalize(path)?,
+        })
+    }
+    fn bucket(&self, name: &str, create: bool) -> io::Result<File> {
+        child_dir(&child_dir(&self.root, NS, create)?, name, create)
+    }
+    fn get(&self, bucket: &str, key: &str, n: usize) -> io::Result<Option<Vec<u8>>> {
+        let r = (|| {
+            let d = self.bucket(bucket, false)?;
+            let f = open_at(&d, key, libc::O_RDONLY)?;
+            if !f.metadata()?.is_file() {
+                return Err(bad("invalid storage entry"));
+            }
+            bounded(f, n)
+        })();
+        match r {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    fn put(&self, bucket: &str, key: &str, data: &[u8]) -> io::Result<()> {
+        let d = self.bucket(bucket, false)?;
+        let tmp = format!(".staging-{}", Uuid::new_v4());
+        let mut f = open_at(&d, &tmp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)?;
+        let temp = leaf(&tmp)?;
+        let dst = leaf(key)?;
+        let r = (|| {
+            f.write_all(data)?;
+            f.sync_all()?;
+            if unsafe { libc::linkat(d.as_raw_fd(), temp.as_ptr(), d.as_raw_fd(), dst.as_ptr(), 0) }
+                != 0
+            {
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(e);
+                }
+            }
+            d.sync_all()
+        })();
+        // Remove only this invocation's staging name, never a published history or object.
+        unsafe { libc::unlinkat(d.as_raw_fd(), temp.as_ptr(), 0) };
+        r
+    }
+    fn versions(&self) -> io::Result<Vec<Version>> {
+        let d = match self.bucket("history", false) {
+            Ok(d) => d,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => return Err(e),
+        };
+        use std::os::fd::IntoRawFd;
+        let fd = d.into_raw_fd();
+        let dir = unsafe { libc::fdopendir(fd) };
+        if dir.is_null() {
+            let e = io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(e);
+        }
+        struct Close(*mut libc::DIR);
+        impl Drop for Close {
+            fn drop(&mut self) {
+                unsafe { libc::closedir(self.0) };
+            }
+        }
+        let _close = Close(dir);
+        let mut v = Vec::new();
+        for _ in 0..MAX_ITEMS {
+            #[cfg(target_os = "linux")]
+            let errno = unsafe { libc::__errno_location() };
+            #[cfg(target_os = "macos")]
+            let errno = unsafe { libc::__error() };
+            unsafe { *errno = 0 };
+            let entry = unsafe { libc::readdir(dir) };
+            if entry.is_null() {
+                return if unsafe { *errno } == 0 {
+                    Ok(v)
+                } else {
+                    Err(io::Error::last_os_error())
+                };
+            }
+            let c = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            if let Some(r) = c.to_str().ok().and_then(Version::parse) {
+                v.push(r)
+            }
+        }
+        Err(bad("remote history listing exceeds limit"))
+    }
+}
+
+struct Dav {
+    root: Url,
+    credentials: Option<(String, String)>,
+    rate: Option<u64>,
+}
+impl Dav {
+    fn url(&self, path: &str) -> io::Result<Url> {
+        self.root.join(path).map_err(|_| bad("invalid DAV path"))
+    }
+    // Pass secrets via curl's config on stdin (never argv, environment, log, or tempfile).
+    // The upload temp file has restrictive permissions and contains only the object bytes.
+    fn call(
+        &self,
+        method: &str,
+        url: &Url,
+        headers: &[String],
+        body: Option<&[u8]>,
+        cap: usize,
+    ) -> io::Result<(u16, Vec<u8>)> {
+        let timeout = 90
+            + if let Some(rate) = self.rate {
+                ((body.map_or(0, <[u8]>::len) + cap) as u64).div_ceil(rate)
+            } else {
+                0
+            };
+        let mut cmd = Command::new("/usr/bin/curl");
+        cmd.arg("--disable").args([
+            "--silent",
+            "--globoff",
+            "--path-as-is",
+            "--proto",
+            if self.root.scheme() == "https" {
+                "=https"
+            } else {
+                "=http"
+            },
+            "--max-redirs",
+            "0",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            &timeout.to_string(),
+            "--max-filesize",
+            &cap.max(1).to_string(),
+            "--request",
+            method,
+            "--write-out",
+            "\n%{http_code}",
+            "--config",
+            "-",
+        ]);
+        if self.root.scheme() == "http" {
+            cmd.args(["--noproxy", "127.0.0.1"]);
+        }
+        if let Some(rate) = self.rate {
+            cmd.args(["--limit-rate", &rate.to_string()]);
+        }
+        for h in headers {
+            cmd.arg("--header").arg(h);
+        }
+        let mut file = None;
+        if let Some(data) = body {
+            let mut f = tempfile::NamedTempFile::new()?;
+            f.write_all(data)?;
+            f.flush()?;
+            cmd.arg("--upload-file")
+                .arg(f.path())
+                .args(["--header", "Expect:"]);
+            file = Some(f);
+        }
+        cmd.arg("--url").arg(url.as_str());
+        // No diagnostic stderr or response text reaches logs/UI.
+        let mut child = cmd
+            .stdout(Stdio::piped())
+            .stdin(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut input = child.stdin.take().unwrap();
+        let config_ok = if let Some((u, p)) = &self.credentials {
+            let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+            writeln!(input, "user = \"{}:{}\"", esc(u), esc(p))
+        } else {
+            Ok(())
+        };
+        drop(input);
+        let response = bounded(child.stdout.take().unwrap(), cap + 4);
+        if response.is_err() || config_ok.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait()?;
+        drop(file);
+        config_ok?;
+        let mut b = response?;
+        if !status.success() || b.len() < 4 || b[b.len() - 4] != b'\n' {
+            return Err(bad("WebDAV transport failed"));
+        }
+        let code = std::str::from_utf8(&b[b.len() - 3..])
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| bad("invalid DAV response"))?;
+        b.truncate(b.len() - 4);
+        Ok((code, b))
+    }
+    fn init(&self) -> io::Result<()> {
+        for url in [self.root.clone(), self.url("data/")?, self.url("history/")?] {
+            let (status, _) = self.call("MKCOL", &url, &[], None, 65536)?;
+            if !matches!(status, 201 | 405) {
+                return Err(bad("WebDAV collection creation failed"));
+            }
+        }
+        Ok(())
+    }
+    fn get(&self, bucket: &str, key: &str, cap: usize) -> io::Result<Option<Vec<u8>>> {
+        // Many DAV servers send a small HTML error body with 404; it is not object data.
+        let (status, b) = self.call(
+            "GET",
+            &self.url(&format!("{bucket}/{key}"))?,
+            &[],
+            None,
+            cap.max(65536),
+        )?;
+        match status {
+            200 if b.len() <= cap => Ok(Some(b)),
+            404 => Ok(None),
+            _ => Err(bad("WebDAV object read failed")),
+        }
+    }
+    fn put(&self, bucket: &str, key: &str, data: &[u8]) -> io::Result<()> {
+        let dst = self.url(&format!("{bucket}/{key}"))?;
+        let tmp = self.url(&format!("{bucket}/.staging-{}", Uuid::new_v4()))?;
+        let (status, _) =
+            self.call("PUT", &tmp, &["If-None-Match: *".into()], Some(data), 65536)?;
+        if !matches!(status, 201 | 204) {
+            return Err(bad("WebDAV staging write failed"));
+        }
+        let (status, b) = self.call("GET", &tmp, &[], None, data.len().max(65536))?;
+        if status != 200 || b != data {
+            return Err(bad("WebDAV staging verification failed"));
+        }
+        let (status, _) = self.call(
+            "MOVE",
+            &tmp,
+            &["Overwrite: F".into(), format!("Destination: {dst}")],
+            None,
+            65536,
+        )?;
+        // 412 means a concurrent writer won; the caller must still verify those exact bytes.
+        if !matches!(status, 201 | 204 | 412) {
+            return Err(bad("WebDAV immutable commit failed"));
+        }
+        Ok(())
+    }
+    fn versions(&self) -> io::Result<Vec<Version>> {
+        let base = self.url("history/")?;
+        let (status, b) = self.call("PROPFIND", &base, &["Depth: 1".into()], None, META)?;
+        if status == 404 {
+            return Ok(vec![]);
+        }
+        if status != 207 {
+            return Err(bad("WebDAV history listing failed"));
+        }
+        let xml = std::str::from_utf8(&b).map_err(|_| bad("invalid DAV history XML"))?;
+        let opts = roxmltree::ParsingOptions {
+            nodes_limit: 500_000,
+            ..Default::default()
+        };
+        let doc = roxmltree::Document::parse_with_options(xml, opts)
+            .map_err(|_| bad("invalid DAV history XML"))?;
+        let root = doc.root_element();
+        if !root.has_tag_name(("DAV:", "multistatus")) {
+            return Err(bad("invalid DAV history listing"));
+        }
+        let mut v = Vec::new();
+        for entry in root
+            .children()
+            .filter(|n| n.has_tag_name(("DAV:", "response")))
+        {
+            let Some(h) = entry
+                .children()
+                .find(|n| n.has_tag_name(("DAV:", "href")))
+                .and_then(|n| n.text())
+            else {
+                continue;
+            };
+            let Ok(u) = base.join(h) else { continue };
+            if u.origin() != base.origin() || u.query().is_some() || u.fragment().is_some() {
+                continue;
+            }
+            if let Some(r) = u.path().strip_prefix(base.path()).and_then(Version::parse) {
+                v.push(r);
+                if v.len() > MAX_ITEMS {
+                    return Err(bad("remote history listing exceeds limit"));
+                }
+            }
+        }
+        Ok(v)
+    }
+}
+
+#[cfg(test)]
+#[path = "remote_tests.rs"]
+mod tests;
