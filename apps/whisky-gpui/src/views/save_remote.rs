@@ -422,3 +422,61 @@ impl WhiskyApp {
         section_card(t.title, None, b).into_any_element()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Drive the sheet handlers with a disconnected bridge. No HTTP request,
+    // game scan or repository open is needed to configure or list a destination.
+    #[gpui_kit::test]
+    fn folder_selection_and_listing_are_explicit_and_read_only(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|app| {
+            gpui_kit::init(app);
+            crate::bind_shortcuts(app);
+        });
+        let (_tx, rx) = smol::channel::unbounded();
+        let win = cx.add_window(|window, cx| {
+            WhiskyApp::new_with_bridge(
+                window,
+                cx,
+                crate::bridge::BridgeSupervisor::disconnected_for_tests(),
+                rx,
+                false,
+            )
+        });
+        let dir = std::env::temp_dir().join(format!("maltoria-remote-ui-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let selected = vec![dir.to_string_lossy().into_owned()];
+        win.update(cx, |this, _, cx| {
+            this.preview.sheet = None;
+            this.select_save_remote_directory(selected.clone(), cx);
+            assert!(
+                this.save_remote.destination.is_none(),
+                "stale chooser outside the sheet"
+            );
+            this.preview.sheet = Some(PreviewSheet::GlobalSaves);
+            this.select_save_remote_directory(selected.clone(), cx);
+            assert!(this.save_remote.destination.is_some());
+            assert!(!this.save_remote.busy);
+            let _ = this.save_remote_controls(cx);
+            this.run_remote(Job::List, cx);
+            assert!(this.save_remote.busy);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        win.update(cx, |this, window, cx| {
+            assert!(!this.save_remote.busy);
+            assert!(matches!(this.save_remote.notice, Some(Notice::Empty)));
+            this.edit_remote_dav(window, cx);
+            assert!(this.save_remote.destination.is_none());
+            this.accept_remote_dav(cx);
+            assert!(this.save_remote.destination.is_none());
+            assert!(matches!(this.save_remote.notice, Some(Notice::Failure)));
+            this.preview.sheet = None;
+        })
+        .unwrap();
+        // remove_dir, not remove_dir_all: fails if "browse" created even a namespace.
+        std::fs::remove_dir(dir).unwrap();
+    }
+}
