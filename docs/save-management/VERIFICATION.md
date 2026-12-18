@@ -5,6 +5,8 @@ contain no real saves. A test of a backend's path layout or Bridge response
 is not a test with a running commercial game. The old M0 macOS result in
 [PLAN.md](PLAN.md) applies only to its original commit.
 
+See also the [review decisions and additional acceptance checks](AUDIT.md).
+
 ## Reproduce
 
 On a disposable machine, after installing the repository's normal GPUI/Swift
