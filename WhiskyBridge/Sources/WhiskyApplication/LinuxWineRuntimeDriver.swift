@@ -168,7 +168,8 @@ public final class LinuxWineRuntimeDriver: LibraryRuntimeDriver {
                 executable: executable,
                 configuration: configuration,
                 host: context.host,
-                lease: context.lease
+                lease: context.lease,
+                lifetime: request.lifetime
             )
             heldLease = nil
             let process = started.process, run = started.history, exit = started.exit
@@ -271,7 +272,8 @@ public final class LinuxWineRuntimeDriver: LibraryRuntimeDriver {
         executable: URL,
         configuration: LinuxLaunchConfiguration,
         host: LinuxWineHost,
-        lease: LinuxWineEngineLease?
+        lease: LinuxWineEngineLease?,
+        lifetime: (any Sendable)?
     ) throws -> StartedWineProcess {
         let launchExecutable = ASCIILaunchPathBridge.resolve(
             executableURL: executable,
@@ -297,7 +299,9 @@ public final class LinuxWineRuntimeDriver: LibraryRuntimeDriver {
         process.standardError = log
         let id = entry.id
         let exit = ExitRecorder()
+        let retention = SaveProcessLifetime(lifetime)
         process.terminationHandler = { [weak self] finished in
+            defer { retention.finished() }
             exit.record(finished.terminationStatus)
             Task { @MainActor in self?.processDidTerminate(id: id, process: finished) }
         }
@@ -322,6 +326,10 @@ public final class LinuxWineRuntimeDriver: LibraryRuntimeDriver {
     }
 
     public func launchSteam(_ entry: LibraryEntry) {
+        launchSteam(entry, lifetime: nil)
+    }
+
+    public func launchSteam(_ entry: LibraryEntry, lifetime: (any Sendable)?) {
         guard let (client, game) = steamTarget(for: entry) else {
             channel.send(.failure("Steam game is no longer installed"))
             return
@@ -329,7 +337,7 @@ public final class LinuxWineRuntimeDriver: LibraryRuntimeDriver {
         for name in names[entry.id] ?? [] {
             selections[entry.bottleURL, default: [:]][name] = entry.id
         }
-        client.launch(game)
+        client.launch(game, lifetime: lifetime)
     }
 
     public func cancelSteamLaunch(_ entry: LibraryEntry) {

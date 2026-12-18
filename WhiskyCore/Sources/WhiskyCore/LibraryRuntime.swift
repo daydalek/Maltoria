@@ -27,10 +27,21 @@ public struct LibraryLaunchRequest: Equatable, Sendable {
     public let executableURL: URL?
     public let mode: Mode
 
-    public init(entry: LibraryEntry, executableURL: URL? = nil, mode: Mode = .standard) {
+    /// An opaque coordination token retained by preparation and any managed
+    /// subprocess that can outlive it. It is not part of the launch intent.
+    public let lifetime: (any Sendable)?
+
+    public init(
+        entry: LibraryEntry, executableURL: URL? = nil, mode: Mode = .standard, lifetime: (any Sendable)? = nil
+    ) {
         self.entry = entry
         self.executableURL = executableURL
         self.mode = mode
+        self.lifetime = lifetime
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.entry == rhs.entry && lhs.executableURL == rhs.executableURL && lhs.mode == rhs.mode
     }
 }
 
@@ -108,7 +119,14 @@ public protocol LibraryRuntimeDriver: AnyObject {
     ) async -> LaunchResult
     func programDidStart(_ request: LibraryLaunchRequest)
     func launchSteam(_ entry: LibraryEntry)
+    func launchSteam(_ entry: LibraryEntry, lifetime: (any Sendable)?)
     func cancelSteamLaunch(_ entry: LibraryEntry)
     func stop(_ entry: LibraryEntry) async
     func stopTracking()
+}
+
+public extension LibraryRuntimeDriver {
+    func launchSteam(_ entry: LibraryEntry, lifetime: (any Sendable)?) {
+        withExtendedLifetime(lifetime) { launchSteam(entry) }
+    }
 }

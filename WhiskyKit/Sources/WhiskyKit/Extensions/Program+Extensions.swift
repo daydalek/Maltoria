@@ -83,14 +83,14 @@ public extension Program {
     /// - Returns: LaunchResult indicating request delivery, terminal handoff, or failure.
     @MainActor
     func launchWithUserMode(
-        useTerminal: Bool, onStarted: (@MainActor () -> Void)? = nil
+        useTerminal: Bool, protectSaveRestore: Bool = false, onStarted: (@MainActor () -> Void)? = nil
     ) async -> LaunchResult {
         SettingsPersistence.shared.flush()
         // Check for terminal mode (typically shift-click)
         if useTerminal {
             do {
-                try await openInTerminal()
-                onStarted?()
+                try await openInTerminal(protectSaveRestore: protectSaveRestore)
+                if !protectSaveRestore { onStarted?() }
                 return .launchedInTerminal(programName: self.name)
             } catch {
                 return .launchFailed(programName: self.name, errorDescription: error.localizedDescription)

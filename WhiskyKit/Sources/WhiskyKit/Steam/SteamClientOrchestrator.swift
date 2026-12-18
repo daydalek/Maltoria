@@ -137,12 +137,15 @@ public final class SteamClientOrchestrator: ObservableObject {
     ///
     /// Owns the task rather than the caller so ``stop()`` can cancel a launch
     /// still inside its grace period.
-    public func launch(_ game: SteamGame) {
+    public func launch(_ game: SteamGame, lifetime: (any Sendable)? = nil) {
         guard phases[game.appId] == nil else { return }
         let requestID = UUID()
         launchIDs[game.appId] = requestID
         phases[game.appId] = .startingClient
-        launchTasks[game.appId] = Task { await performLaunch(game, requestID: requestID) }
+        launchTasks[game.appId] = Task {
+            defer { withExtendedLifetime(lifetime) {} }
+            await performLaunch(game, requestID: requestID)
+        }
     }
 
     /// Cancel only this request, never Steam or an already-running game.

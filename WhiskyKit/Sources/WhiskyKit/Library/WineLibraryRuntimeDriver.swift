@@ -98,6 +98,9 @@ public final class WineLibraryRuntimeDriver: LibraryRuntimeDriver {
               let executable = executable(for: request)
         else { return .launchFailed(programName: request.entry.name, errorDescription: "Launch target unavailable") }
         let program = bottle.programs.first { $0.url == executable } ?? Program(url: executable, bottle: bottle)
+        if request.mode == .terminal, request.lifetime != nil {
+            return await program.launchWithUserMode(useTerminal: true, protectSaveRestore: true)
+        }
         return await programRunner(program, request.mode == .terminal, onStarted)
     }
 
@@ -108,12 +111,16 @@ public final class WineLibraryRuntimeDriver: LibraryRuntimeDriver {
     }
 
     public func launchSteam(_ entry: LibraryEntry) {
+        launchSteam(entry, lifetime: nil)
+    }
+
+    public func launchSteam(_ entry: LibraryEntry, lifetime: (any Sendable)?) {
         guard let (client, game) = steamTarget(for: entry) else {
             channel.send(.failure(String(localized: "library.launch.steamGameMissing")))
             return
         }
         tracker.select(entry)
-        client.launch(game)
+        client.launch(game, lifetime: lifetime)
     }
 
     public func cancelSteamLaunch(_ entry: LibraryEntry) {

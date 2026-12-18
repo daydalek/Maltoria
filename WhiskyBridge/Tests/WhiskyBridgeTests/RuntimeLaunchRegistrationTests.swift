@@ -42,6 +42,8 @@ private final class RegistrationDriver: LibraryRuntimeDriver {
     let snapshot = LibraryRuntimeDriverSnapshot()
     var configurations: [[LibraryEntry]] = []
     let launches = AsyncStream<String>.makeStream()
+    var suspendLaunch = false
+    var releaseLaunch: CheckedContinuation<Void, Never>?
 
     func events() -> AsyncStream<LibraryRuntimeDriverEvent> {
         AsyncStream { $0.finish() }
@@ -59,8 +61,11 @@ private final class RegistrationDriver: LibraryRuntimeDriver {
     func launchProgram(
         _ request: LibraryLaunchRequest, onStarted: @escaping @MainActor () -> Void
     ) async -> LaunchResult {
-        launches.continuation.yield(request.entry.id)
         onStarted()
+        launches.continuation.yield(request.entry.id)
+        if suspendLaunch {
+            await withCheckedContinuation { releaseLaunch = $0 }
+        }
         return .launchedSuccessfully(programName: request.entry.name)
     }
 
@@ -209,6 +214,58 @@ struct RuntimeLaunchRegistrationTests {
         ]))
         #expect(status.error != nil)
         #expect(status.result == nil)
+    }
+
+    @Test(arguments: ["completed", "cancelled", "invalidated"])
+    @MainActor func launchLeaseFollowsPreparationInsteadOfLibraryTracking(disposition: String) async throws {
+        let fixture = try RegistrationFixture()
+        defer { fixture.remove() }
+        let driver = RegistrationDriver()
+        driver.suspendLaunch = true
+        let runtime = RuntimeService(driver: driver)
+        let service = ApplicationService(workspace: fixture.workspace, runtime: runtime)
+        let entry = try await fixture.addEntry("pinned")
+        let params: [String: JSONValue] = ["container": .string(fixture.container.path), "entryID": .string(entry.id)]
+        _ = try await service.call("runtime.launch", params: params)
+        var events = driver.launches.stream.makeAsyncIterator()
+        _ = await events.next()
+        defer { driver.releaseLaunch?.resume() }
+
+        if disposition == "cancelled" {
+            _ = try await service.call("runtime.cancel", params: params)
+        }
+        if disposition == "invalidated" {
+            runtime.invalidate(container: fixture.container)
+            runtime.stopTracking()
+        }
+        let descriptor = open(fixture.container.path, O_RDONLY | O_DIRECTORY)
+        try #require(descriptor >= 0)
+        defer { close(descriptor) }
+        #expect(flock(descriptor, LOCK_EX | LOCK_NB) != 0)
+
+        let continuation = try #require(driver.releaseLaunch)
+        driver.releaseLaunch = nil
+        continuation.resume()
+        for _ in 0 ..< 128 {
+            if flock(descriptor, LOCK_EX | LOCK_NB) == 0 { return }
+            await Task.yield()
+        }
+        Issue.record("A finished launch must not retain a save lease")
+    }
+
+    @Test @MainActor func emptyLibraryStillChecksTheStoppedContainer() async throws {
+        let fixture = try RegistrationFixture()
+        defer { fixture.remove() }
+        let probe = RestoreProcessProbe()
+        let service = ApplicationService(
+            workspace: fixture.workspace, runtime: RuntimeService(driver: RegistrationDriver()),
+            processes: ProcessService(host: probe)
+        )
+        let state = try await service.call("runtime.restoreStatus", params: [
+            "container": .string(fixture.container.path)
+        ])
+        #expect(state.object?["stopped"] == .bool(true))
+        #expect(probe.checked == 1)
     }
 
     @Test @MainActor func restoreStatusRequiresFreshContainerBoundEvidence() async throws {

@@ -318,7 +318,9 @@ public final class CompositeRuntimeDriver: LibraryRuntimeDriver {
 
         let entry = request.entry
         let entryID = entry.id
+        let retention = SaveProcessLifetime(request.lifetime)
         process.terminationHandler = { [weak self] terminated in
+            defer { retention.finished() }
             let exitCode = terminated.terminationStatus
             Task { @MainActor [weak self] in
                 self?.handleNativeExit(entryID: entryID, exitCode: exitCode)
@@ -357,6 +359,10 @@ public final class CompositeRuntimeDriver: LibraryRuntimeDriver {
 
     public func launchSteam(_ entry: LibraryEntry) {
         wineDriver.launchSteam(entry)
+    }
+
+    public func launchSteam(_ entry: LibraryEntry, lifetime: (any Sendable)?) {
+        wineDriver.launchSteam(entry, lifetime: lifetime)
     }
 
     public func cancelSteamLaunch(_ entry: LibraryEntry) {

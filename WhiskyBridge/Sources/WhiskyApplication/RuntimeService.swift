@@ -92,8 +92,6 @@ public final class RuntimeService {
     private var sequence: UInt64 = 0
     private var eventBuffer: [(UInt64, JSONValue)] = []
     private var observer: Task<Void, Never>?
-    private var launchLeases: [String: SaveLaunchLease] = [:]
-    private var observedLeaseActivity: Set<String> = []
     private var trackedActiveEntryIDs: Set<String> = []
 
     public init(
@@ -179,15 +177,6 @@ public final class RuntimeService {
     private func handleRuntimeEvent(_ event: LibraryRuntimeEvent) {
         switch event {
         case let .state(state):
-            for id in Array(launchLeases.keys) {
-                guard let entry = configured[id] else { continue }
-                if state.launch.state(for: entry) != .idle {
-                    observedLeaseActivity.insert(id)
-                } else if observedLeaseActivity.contains(id), runtime.state.launch.state(for: entry) == .idle {
-                    observedLeaseActivity.remove(id)
-                    launchLeases.removeValue(forKey: id)
-                }
-            }
             let currentActive = Set(
                 configured.values
                     .filter { state.launch.state(for: $0) != .idle }
@@ -204,10 +193,6 @@ public final class RuntimeService {
                 }
             }
         case let .launchResult(entryID, .launchFailed):
-            if let entry = configured[entryID], runtime.state.launch.state(for: entry) == .idle {
-                launchLeases.removeValue(forKey: entryID)
-                observedLeaseActivity.remove(entryID)
-            }
             trackedActiveEntryIDs.remove(entryID)
             if let entry = configured[entryID] {
                 onEntriesEnded?([(id: entryID, bottleURL: entry.bottleURL)])
@@ -292,7 +277,6 @@ public final class RuntimeService {
             return prompt
         }
         let lease = try SaveLaunchLease(container: entry.bottleURL)
-        launchLeases[entry.id] = lease
         beforeLaunch?(entry)
         if let executable {
             try? workspace.recordLastExecutable(executable, entry: entry)
@@ -300,13 +284,14 @@ public final class RuntimeService {
         // Resolve before the launch task pins an inherited backend, so a
         // Hitode 64-bit fallback is still visible on this reply.
         let notice = executionNotice?(entry, executable)
-        runtime.launch(.init(
+        let accepted = runtime.submitLaunch(.init(
             entry: entry,
             executableURL: executable,
-            mode: mode == "terminal" ? .terminal : .standard
+            mode: mode == "terminal" ? .terminal : .standard,
+            lifetime: lease
         ))
         var reply: [String: JSONValue] = [
-            "accepted": .bool(true),
+            "accepted": .bool(accepted),
             "entryID": .string(entry.id)
         ]
         if let nativeBackend {

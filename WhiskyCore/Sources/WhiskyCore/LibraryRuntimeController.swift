@@ -78,20 +78,26 @@ public final class LibraryRuntimeController: LibraryRuntime {
     }
 
     public func launch(_ request: LibraryLaunchRequest) {
+        _ = submitLaunch(request)
+    }
+
+    @discardableResult
+    public func submitLaunch(_ request: LibraryLaunchRequest) -> Bool {
         apply(driver.snapshot)
         let entry = request.entry
         guard capabilities(for: entry).contains(.launch),
               request.mode != .terminal || capabilities(for: entry).contains(.terminal)
         else {
             channel.send(.failure(.unavailable(entryID: entry.id)))
-            return
+            return false
         }
         let current = state.launch.state(for: entry)
-        guard current == .idle else { return }
+        guard current == .idle else { return false }
         switch entry.launch {
-        case .steam: driver.launchSteam(entry)
+        case .steam: driver.launchSteam(entry, lifetime: request.lifetime)
         case .program: launchProgram(request)
         }
+        return true
     }
 
     public func cancelLaunch(for entry: LibraryEntry) {
@@ -126,6 +132,7 @@ public final class LibraryRuntimeController: LibraryRuntime {
         publish()
         setDeadline(for: entry, token: token)
         preparations[id] = Task { [weak self, driver] in
+            defer { withExtendedLifetime(request.lifetime) {} }
             guard !Task.isCancelled else { return }
             let result = await driver.launchProgram(request) { [weak self] in
                 guard let self, self.requests[id] == token,
@@ -139,7 +146,8 @@ public final class LibraryRuntimeController: LibraryRuntime {
             }
             guard let self, requests[id] == token else { return }
             preparations[id] = nil
-            if result.errorDescription != nil, !state.launch.runningEntryIDs.contains(id) {
+            let terminalHandoff = if case .launchedInTerminal = result { true } else { false }
+            if !state.launch.runningEntryIDs.contains(id), result.errorDescription != nil || terminalHandoff {
                 clear(id, cancel: false)
                 publish()
             }

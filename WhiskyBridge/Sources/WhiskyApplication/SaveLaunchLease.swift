@@ -17,6 +17,7 @@
 //
 
 import Foundation
+import Synchronization
 import WhiskyBridgeProtocol
 import WhiskyCore
 #if os(Linux)
@@ -52,11 +53,10 @@ public final class SaveLaunchLease: Sendable {
     /// helper restart). Known Hitode launches run adv-run directly. Use the
     /// fixed host pgrep, not a command supplied by a manifest or a shell.
     @MainActor static func checkNativeBackends(entries: [LibraryEntry], container: URL) async throws {
-        guard !entries.isEmpty else {
-            throw BridgeFailure("capability_unavailable", "Cannot verify an unconfigured installation")
-        }
         let options = try LibraryLaunchOptions.load(bottleURL: container)
+        #if os(Linux)
         var needsHitode = false
+        #endif
         for entry in entries {
             var executables = options.resolvedExecutables(for: entry)
             if let selected = CompositeRuntimeDriver.targetExecutableURL(for: entry, override: nil) {
@@ -71,7 +71,12 @@ public final class SaveLaunchLease: Sendable {
                 )
                 switch settings.executionBackend {
                 case .wine: break
-                case .advRun: needsHitode = true
+                case .advRun:
+                    #if os(Linux)
+                    needsHitode = true
+                    #else
+                    break
+                    #endif
                 case .native:
                     // User engines can be shell wrappers with detached children.
                     throw BridgeFailure("capability_unavailable", "Cannot verify an arbitrary native engine is stopped")
@@ -83,16 +88,15 @@ public final class SaveLaunchLease: Sendable {
             guard installation.executableURL.resolvingSymlinksInPath().lastPathComponent == "adv-run" else {
                 throw BridgeFailure("capability_unavailable", "Cannot verify a renamed Hitode executable")
             }
-            needsHitode = true
         }
-        if needsHitode {
-            let probe = try await HostCommand.run(
-                executable: URL(fileURLWithPath: "/usr/bin/pgrep"),
-                arguments: ["-x", "adv-run"], environment: [:], timeout: 5
-            )
-            guard !probe.signalled, probe.status == 1 else {
-                throw BridgeFailure("container_busy", "Hitode is running or could not be checked")
-            }
+        // Installed game/engine records can disappear while a known Hitode
+        // process still exists. Query on macOS even for an empty library.
+        let probe = try await HostCommand.run(
+            executable: URL(fileURLWithPath: "/usr/bin/pgrep"),
+            arguments: ["-x", "adv-run"], environment: [:], timeout: 5
+        )
+        guard !probe.signalled, probe.status == 1 else {
+            throw BridgeFailure("container_busy", "Hitode is running or could not be checked")
         }
         #else
         guard !needsHitode else {
@@ -104,4 +108,14 @@ public final class SaveLaunchLease: Sendable {
     deinit {
         close(descriptor)
     }
+}
+
+/// Process may retain its exit handler even after termination. Release the
+/// token at the real exit callback, not when the Process object is discarded.
+final class SaveProcessLifetime: Sendable {
+    private let value: Mutex<(any Sendable)?>
+
+    init(_ lifetime: (any Sendable)?) { value = Mutex(lifetime) }
+
+    func finished() { value.withLock { $0 = nil } }
 }

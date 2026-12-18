@@ -44,9 +44,11 @@ public extension Program {
     ///
     /// - Throws: An error if the bottle cannot be prepared, the script cannot be
     ///   written, or the terminal cannot be opened.
-    func openInTerminal(using terminal: any TerminalLaunching = MacOSTerminalLauncher.shared) async throws {
+    func openInTerminal(
+        using terminal: any TerminalLaunching = MacOSTerminalLauncher.shared, protectSaveRestore: Bool = false
+    ) async throws {
         let arguments = settings.arguments.split { $0.isWhitespace }.map(String.init)
-        let scriptURL = try await writeTerminalScript(args: arguments)
+        let scriptURL = try await writeTerminalScript(args: arguments, protectSaveRestore: protectSaveRestore)
 
         // Give the terminal time to read the script before it goes away,
         // whichever way opening it turns out.
@@ -77,14 +79,24 @@ extension Program {
     /// - Throws: An error if the bottle cannot be prepared or the script cannot be written.
     func writeTerminalScript(
         args: [String],
+        protectSaveRestore: Bool = false,
         overrideWriter: Wine.DLLOverrideWriter = { try await Wine.syncDLLOverrides(bottle: $0, scopes: $1) },
         importer: Wine.RegistryImporter = { try await Wine.importRegistry(document: $0, bottle: $1) },
         bootstrapper: Wine.PrefixBootstrapper = { try await Wine.bootstrapPrefix(bottle: $0) }
     ) async throws -> URL {
         let launch = try await prepareLaunch(
-            args: args, overrideWriter: overrideWriter, importer: importer, bootstrapper: bootstrapper
+            args: args, wait: protectSaveRestore, overrideWriter: overrideWriter,
+            importer: importer, bootstrapper: bootstrapper
         )
-        let command = Wine.generateRunCommand(for: launch)
+        try Task.checkCancellation()
+        let command = if protectSaveRestore {
+            try TerminalScriptWriter.guardedWineCommand(
+                container: bottle.url, loader: launch.wineBinary, arguments: launch.arguments,
+                environment: launch.environment
+            )
+        } else {
+            Wine.generateRunCommand(for: launch)
+        }
 
         let scriptURL = try TerminalScriptWriter.write(command: command)
         TempFileTracker.shared.register(file: scriptURL)
