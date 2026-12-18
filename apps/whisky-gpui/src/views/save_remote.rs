@@ -425,7 +425,9 @@ impl WhiskyApp {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Job, Notice};
+    use crate::state::{PreviewSheet, WhiskyApp};
+    use gpui_kit::AppContext as _;
 
     // Drive the sheet handlers with a disconnected bridge. No HTTP request,
     // game scan or repository open is needed to configure or list a destination.
