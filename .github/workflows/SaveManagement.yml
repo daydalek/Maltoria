@@ -1,0 +1,143 @@
+name: Save management verification
+
+on:
+  push:
+    branches: [feature/save-management]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/feature/save-management'
+    name: Save management (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, ubuntu-24.04]
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode
+        if: runner.os == 'macOS'
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Install Linux development dependencies
+        if: runner.os == 'Linux'
+        run: sudo bash apps/whisky-gpui/tools/install-linux-deps.sh
+
+      - name: Install Linux Swift
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils git gnupg2 \
+            libc6-dev libcurl4-openssl-dev libedit2 libgcc-13-dev libpython3-dev \
+            libstdc++-13-dev libxml2-dev libz3-dev libncurses6 pkg-config \
+            tzdata unzip zlib1g-dev
+          curl -fsSLo "$RUNNER_TEMP/swift.tar.gz" \
+            https://download.swift.org/swift-6.4.0-release/ubuntu2404/swift-6.4.0-RELEASE/swift-6.4.0-RELEASE-ubuntu24.04.tar.gz
+          sudo tar -xzf "$RUNNER_TEMP/swift.tar.gz" -C /opt
+          echo /opt/swift-6.4.0-RELEASE-ubuntu24.04/usr/bin >> "$GITHUB_PATH"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify all nine locales
+        run: |
+          python3 scripts/i18n.py check
+          python3 -m unittest discover -s scripts -p 'test_i18n.py' -v
+
+      - name: Test save repository and fixture compatibility
+        run: cargo test --locked --manifest-path crates/maltoria-saves/Cargo.toml
+
+      - name: Produce a synthetic portable archive for the other platform
+        shell: bash
+        run: |
+          cargo run --locked --manifest-path crates/maltoria-saves/Cargo.toml \
+            --example platform_exchange -- export "$RUNNER_TEMP/platform-exchange.maltbackup"
+
+      - name: Store the synthetic archive for cross-platform verification
+        uses: actions/upload-artifact@v4
+        with:
+          name: save-exchange-${{ matrix.os }}
+          path: ${{ runner.temp }}/platform-exchange.maltbackup
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Test Swift packages and Bridge SDK with the real helper
+        run: python3 scripts/check-gpui-foundation.py --output "$RUNNER_TEMP/save-foundation"
+
+      - name: Export the verified helper
+        shell: bash
+        run: |
+          python3 - <<'PY' >> "$GITHUB_ENV"
+          import json
+          import os
+          from pathlib import Path
+
+          path = Path(os.environ["RUNNER_TEMP"]) / "save-foundation" / "report.json"
+          helper = Path(json.loads(path.read_text())["helper"])
+          if not helper.is_file() or not os.access(helper, os.X_OK):
+              raise SystemExit("The Bridge helper was not built")
+          print(f"WHISKY_BRIDGE_HELPER={helper}")
+          PY
+
+      - name: Test the GPUI application
+        shell: bash
+        run: |
+          args=(test --locked --manifest-path apps/whisky-gpui/Cargo.toml)
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a cargo "${args[@]}"
+          else
+            cargo "${args[@]}"
+          fi
+
+  exchange:
+    if: github.ref == 'refs/heads/feature/save-management'
+    name: Archive transfer (${{ matrix.source }} to ${{ matrix.destination }})
+    needs: verify
+    runs-on: ${{ matrix.destination }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - source: macos-26
+            destination: ubuntu-24.04
+          - source: ubuntu-24.04
+            destination: macos-26
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: save-exchange-${{ matrix.source }}
+          path: ${{ runner.temp }}/save-exchange
+
+      - name: Import and selectively restore the other platform's archive
+        shell: bash
+        run: |
+          cargo run --locked --manifest-path crates/maltoria-saves/Cargo.toml \
+            --example platform_exchange -- import "$RUNNER_TEMP/save-exchange/platform-exchange.maltbackup"
