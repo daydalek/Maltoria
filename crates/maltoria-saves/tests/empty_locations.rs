@@ -189,3 +189,52 @@ fn independently_opened_repositories_contend_for_the_same_lock_in_this_process()
     drop(held);
     assert!(second.lock().is_ok());
 }
+
+#[test]
+fn library_never_falls_back_to_another_account_or_the_previous_backend() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let repo = Repository::open(root.join("repo")).unwrap();
+    let mut current = game();
+    current.account = Some("10000".into());
+    let s = source(&root, "slots");
+    fs::write(s.physical.join("slot"), b"save").unwrap();
+    let before = repo
+        .lock()
+        .unwrap()
+        .capture(
+            &current,
+            std::slice::from_ref(&s),
+            Trigger::Manual,
+            false,
+            |_| Ok(()),
+        )
+        .unwrap();
+    let run = |game, sources| {
+        batch::run(
+            &repo,
+            &[Target { game, sources }],
+            &Options::default(),
+            &AtomicBool::new(false),
+            |_| Ok(()),
+            |_, _, _| {},
+        )
+    };
+    let mut other = current.clone();
+    other.account = Some("20000".into());
+    assert!(run(other, Err(Reason::Offline)).is_err());
+    assert!(batch::list(&repo).unwrap().is_empty());
+
+    // A catalog rebind can keep history from the old backend. That history
+    // must not prevent capturing the now-pinned backend or be used as fallback.
+    current.backend = "adv-run-shared".into();
+    let absent = run(current.clone(), Err(Reason::Offline)).unwrap();
+    assert_eq!(absent.items[0].status, Status::Skipped);
+    assert!(absent.items[0].snapshot_id.is_none());
+    let after = run(current, Ok(vec![s])).unwrap();
+    assert_eq!(after.items[0].status, Status::Captured);
+    assert_ne!(
+        after.items[0].snapshot_id.as_deref(),
+        Some(before.snapshot.id.as_str())
+    );
+}

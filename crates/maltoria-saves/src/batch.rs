@@ -409,17 +409,14 @@ pub fn run(
         return Err(invalid("invalid or repeated set"));
     }
     let mut latest = BTreeMap::<String, Snapshot>::new();
-    let owners: BTreeMap<_, _> = targets
-        .iter()
-        .map(|t| (&t.game.set_id, &t.game.install_id))
-        .collect();
+    let owners: BTreeMap<_, _> = targets.iter().map(|t| (&t.game.set_id, &t.game)).collect();
     let now = now_ms();
     let mut newest = BTreeMap::<String, i64>::new();
     for s in repo.list_snapshots()? {
-        if owners
-            .get(&s.game.set_id)
-            .is_some_and(|owner| **owner != s.game.install_id)
-        {
+        let owner = owners.get(&s.game.set_id);
+        if owner.is_some_and(|owner| {
+            owner.install_id != s.game.install_id || owner.account != s.game.account
+        }) {
             return Err(invalid(
                 "conflicting save set ownership; resolve before collecting",
             ));
@@ -434,7 +431,11 @@ pub fn run(
             .entry(key.clone())
             .and_modify(|n| *n = (*n).max(stamp))
             .or_insert(stamp);
-        if matches!(s.trigger, Trigger::Safety) {
+        // An explicitly rebound set can retain its old backend's history,
+        // but that history is not today's comparable baseline or fallback.
+        if matches!(s.trigger, Trigger::Safety)
+            || owner.is_some_and(|owner| owner.backend != s.game.backend)
+        {
             continue;
         }
         if latest
