@@ -65,6 +65,14 @@ impl Drop for Dir {
     }
 }
 pub(crate) fn names(fd: &File, max: usize) -> io::Result<Vec<String>> {
+    read_names(fd, max, true)
+}
+// Used by restore's exact-mode freshness validation; ordinary capture
+// intentionally uses the portable view above.
+pub(crate) fn names_native(fd: &File, max: usize) -> io::Result<Vec<String>> {
+    read_names(fd, max, false)
+}
+fn read_names(fd: &File, max: usize, portable: bool) -> io::Result<Vec<String>> {
     let independent = openat(fd, ".", libc::O_DIRECTORY)?.into_raw_fd();
     let p = unsafe { libc::fdopendir(independent) };
     if p.is_null() {
@@ -90,10 +98,10 @@ pub(crate) fn names(fd: &File, max: usize) -> io::Result<Vec<String>> {
         let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) }
             .to_str()
             .map_err(|_| invalid("non-UTF8 save filename"))?;
-        if matches!(name, "." | ".." | ".DS_Store") {
+        if matches!(name, "." | "..") || portable && name == ".DS_Store" {
             continue;
         }
-        if !safe_component(name) || files.len() >= max {
+        if (portable && !safe_component(name)) || files.len() >= max {
             return Err(invalid("nonportable name or too many entries"));
         }
         files.push(name.to_owned());
@@ -101,6 +109,79 @@ pub(crate) fn names(fd: &File, max: usize) -> io::Result<Vec<String>> {
     files.sort();
     Ok(files)
 }
+/// Identify the mount of an already opened descriptor. Linux's mount ID
+/// distinguishes bind mounts that share the original device number.
+#[cfg(target_os = "linux")]
+pub(crate) fn mount_id(fd: &File) -> io::Result<u64> {
+    use std::io::{BufRead, BufReader};
+
+    let mut stat = std::mem::MaybeUninit::<libc::statx>::zeroed();
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_statx,
+            fd.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC,
+            libc::STATX_MNT_ID,
+            stat.as_mut_ptr(),
+        )
+    };
+    if result == 0 {
+        // Successful statx initializes the requested struct; the mask tells
+        // whether this particular kernel supports mount IDs.
+        let stat = unsafe { stat.assume_init() };
+        if stat.stx_mask & libc::STATX_MNT_ID != 0 {
+            return Ok(stat.stx_mnt_id);
+        }
+    } else {
+        let e = io::Error::last_os_error();
+        if !matches!(
+            e.raw_os_error(),
+            Some(libc::ENOSYS | libc::EINVAL | libc::EPERM | libc::EACCES | libc::EOPNOTSUPP)
+        ) {
+            return Err(e);
+        }
+    }
+    // Keep the same check on older Linux kernels or under a statx-only
+    // restriction. If both interfaces are unavailable, fail closed.
+    let info = File::open(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))?;
+    for line in BufReader::new(info).lines() {
+        if let Some(value) = line?.strip_prefix("mnt_id:") {
+            return value
+                .trim()
+                .parse()
+                .map_err(|_| invalid("invalid mount ID"));
+        }
+    }
+    Err(invalid("cannot establish the mount of the save path"))
+}
+#[cfg(target_os = "macos")]
+pub(crate) fn mount_id(fd: &File) -> io::Result<u64> {
+    // The descriptor's device number detects distinct filesystem volumes.
+    // It does not identify separate mounts which expose the same st_dev.
+    Ok(fd.metadata()?.dev())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Scope {
+    device: u64,
+    mount: u64,
+}
+impl Scope {
+    fn of(node: &File, m: &Metadata) -> io::Result<Self> {
+        Ok(Self {
+            device: m.dev(),
+            mount: mount_id(node)?,
+        })
+    }
+    fn contains(self, child: Self) -> io::Result<()> {
+        if self != child {
+            return Err(invalid("save path crosses a nested mount or filesystem"));
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn fingerprint(m: &Metadata) -> (u64, u64, u64, i64, i64, i64, i64) {
     (
         m.dev(),
@@ -164,9 +245,13 @@ pub(crate) fn scan(
         if !roots.insert((ident.dev(), ident.ino())) {
             return Err(invalid("duplicate physical directory in set"));
         }
-        // Visit depth-first; simultaneous descriptors scale with bounded depth, not fan-out.
+        let scope = Scope::of(&d, &ident)?;
+        // An explicitly selected root may itself be a mount. Bounded descent
+        // starts at that descriptor; it does not inherit its parent's scope.
         walk(
             &d,
+            &ident,
+            scope,
             "",
             &src.location.id,
             &mut entries,
@@ -174,12 +259,22 @@ pub(crate) fn scan(
             observer,
             file,
         )?;
+        // The root may have been moved or over-mounted through an ancestor.
+        // Re-resolve its original absolute binding, still without symlinks.
+        let bound = open_abs(root, true)?;
+        let actual = bound.metadata()?;
+        scope.contains(Scope::of(&bound, &actual)?)?;
+        if fingerprint(&ident) != fingerprint(&actual) {
+            return Err(invalid("save root changed during capture"));
+        }
     }
     entries.sort_by(|a, b| (&a.location_id, &a.path).cmp(&(&b.location_id, &b.path)));
     Ok((entries, count))
 }
 fn walk(
     node: &File,
+    m: &Metadata,
+    scope: Scope,
     path: &str,
     location: &str,
     entries: &mut Vec<Entry>,
@@ -195,7 +290,6 @@ fn walk(
     if entries.len() >= MAX_ENTRIES || !portable_relative(path) {
         return Err(invalid("manifest limit exceeded"));
     }
-    let m = node.metadata()?;
     let files = entries.len() as u64;
     observer(Progress {
         stage: Stage::Enumerate,
@@ -203,6 +297,7 @@ fn walk(
         bytes: *count,
     })?;
     let (object, size) = if m.is_dir() {
+        unchanged_directory(node, m)?;
         entries.push(Entry {
             location_id: location.into(),
             path: path.into(),
@@ -211,8 +306,16 @@ fn walk(
         });
         for name in names(node, MAX_ENTRIES - entries.len())? {
             let child = openat(node, &name, libc::O_RDONLY)?;
+            let child_meta = child.metadata()?;
+            scope.contains(Scope::of(&child, &child_meta)?)?;
+            // If an entry is moved or replaced during lookup, do not visit it
+            // under the stale directory listing. Every child remains opened
+            // relative to the pinned parent, never via a reconstructed path.
+            unchanged_directory(node, m)?;
             walk(
                 &child,
+                &child_meta,
+                scope,
                 &if path.is_empty() {
                     name
                 } else {
@@ -225,7 +328,7 @@ fn walk(
                 file,
             )?
         }
-        return Ok(());
+        return unchanged_directory(node, m);
     } else if m.is_file() && m.len() <= MAX_FILE_BYTES {
         let mut reader = node.try_clone()?;
         let h = hash(&mut reader, m.len(), &mut |read| {
@@ -236,7 +339,7 @@ fn walk(
             })
         })?;
         file(&mut reader, &h, m.len(), observer)?;
-        if fingerprint(&reader.metadata()?) != fingerprint(&m) {
+        if fingerprint(&reader.metadata()?) != fingerprint(m) {
             return Err(invalid("save file changed during capture"));
         }
         *count = count
@@ -253,4 +356,92 @@ fn walk(
         size,
     });
     Ok(())
+}
+
+fn unchanged_directory(node: &File, start: &Metadata) -> io::Result<()> {
+    if fingerprint(&node.metadata()?) != fingerprint(start) {
+        return Err(invalid("save directory changed during capture"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn nested_mount_and_device_boundaries_are_rejected() {
+        let scope = Scope {
+            device: 1,
+            mount: 2,
+        };
+        assert!(scope.contains(scope).is_ok());
+        assert!(
+            scope
+                .contains(Scope {
+                    device: 1,
+                    mount: 3
+                })
+                .is_err()
+        );
+        assert!(
+            scope
+                .contains(Scope {
+                    device: 4,
+                    mount: 2
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn ordinary_capture_rejects_a_directory_listing_that_changed_during_enumeration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::create_dir(root.join("saves")).unwrap();
+        fs::write(root.join("saves/slot"), b"first slot").unwrap();
+        let src = Source {
+            location: crate::Location {
+                id: crate::new_id(),
+                ..Default::default()
+            },
+            physical: root.join("saves"),
+        };
+        let baseline = scan(
+            std::slice::from_ref(&src),
+            &root.join("repository"),
+            &mut |_| Ok(()),
+            &mut |_, _, _, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(baseline.1, b"first slot".len() as u64);
+        let mut hashes = 0;
+        let changed = scan(
+            std::slice::from_ref(&src),
+            &root.join("repository"),
+            &mut |p| {
+                if p.stage == Stage::Enumerate && p.files == 0 {
+                    fs::create_dir(src.physical.join("additional-slot-directory"))?;
+                }
+                Ok(())
+            },
+            &mut |_, _, _, _| {
+                hashes += 1;
+                Ok(())
+            },
+        );
+        assert!(changed.is_err());
+        assert_eq!(hashes, 0);
+    }
+
+    #[test]
+    fn native_names_keep_finder_metadata_while_capture_skips_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join(".DS_Store"), b"metadata").unwrap();
+        fs::write(tmp.path().join("save.bin"), b"save").unwrap();
+        let d = File::open(tmp.path()).unwrap();
+        assert_eq!(names(&d, 2).unwrap(), ["save.bin"]);
+        assert_eq!(names_native(&d, 2).unwrap(), [".DS_Store", "save.bin"]);
+    }
 }
