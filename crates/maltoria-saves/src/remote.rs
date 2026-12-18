@@ -730,14 +730,19 @@ fn child_dir(d: &File, name: &str, create: bool) -> io::Result<File> {
 }
 impl Folder {
     fn open(path: &Path) -> io::Result<Self> {
-        let root = fs::OpenOptions::new()
+        use std::os::unix::fs::MetadataExt;
+        let chosen = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(path)?;
-        Ok(Self {
-            root,
-            path: fs::canonicalize(path)?,
-        })
+        let path = fs::canonicalize(path)?;
+        let root = crate::scan::open_abs(&path, true)?;
+        let chosen = chosen.metadata()?;
+        let actual = root.metadata()?;
+        if (chosen.dev(), chosen.ino()) != (actual.dev(), actual.ino()) {
+            return Err(bad("external folder changed while opening"));
+        }
+        Ok(Self { root, path })
     }
     fn bucket(&self, name: &str, create: bool) -> io::Result<File> {
         child_dir(&child_dir(&self.root, NS, create)?, name, create)
@@ -851,6 +856,8 @@ impl Dav {
                 0
             };
         let mut cmd = Command::new("/usr/bin/curl");
+        // Do not let an inherited debugging environment expose TLS session keys.
+        cmd.env_remove("SSLKEYLOGFILE");
         cmd.arg("--disable").args([
             "--silent",
             "--globoff",
