@@ -12,6 +12,8 @@ struct Record {
     containers: Vec<PathBuf>,
     targets: Vec<(Uuid, PathBuf)>,
     anchors: Vec<(PathBuf, u64, u64)>,
+    #[serde(default)]
+    directories: Vec<DirectoryIds>,
     old: Vec<Tree>,
     new: Vec<Tree>,
 }
@@ -121,11 +123,18 @@ struct Target {
     dir: File,
     name: CString,
     parent: PathBuf,
+    mount: u64,
 }
 impl Target {
-    fn open(anchor: &(PathBuf, u64, u64), path: &Path) -> io::Result<Self> {
+    fn open(
+        anchor: &(PathBuf, u64, u64),
+        path: &Path,
+        ids: Option<&DirectoryIds>,
+    ) -> io::Result<Self> {
         let (base, dev, ino) = anchor;
         let mut dir = open_dir(base)?;
+        let mount = crate::scan::mount_id(&dir)?;
+        let mut traversed = base.clone();
         let meta = dir.metadata()?;
         if (meta.dev(), meta.ino()) != (*dev, *ino) {
             return Err(err("restore anchor changed"));
@@ -152,6 +161,13 @@ impl Target {
                 return Err(io::Error::last_os_error());
             }
             dir = unsafe { File::from_raw_fd(fd) };
+            traversed.push(c.as_os_str());
+            let m = dir.metadata()?;
+            if crate::scan::mount_id(&dir)? != mount
+                || ids.is_some_and(|ids| ids.get(&traversed) != Some(&(m.dev(), m.ino())))
+            {
+                return Err(err("directory differs from the approved restore tree"));
+            }
         }
         Ok(Self {
             dir,
@@ -159,12 +175,17 @@ impl Target {
                 path.file_name().ok_or_else(|| err("no target name"))?,
             ))?,
             parent: parent.into(),
+            mount,
         })
     }
     // Fail rather than knowingly mutating a now-detached directory.
     fn verify(&self) -> io::Result<()> {
         let m = self.dir.metadata()?;
-        let live = open_dir(&self.parent)?.metadata()?;
+        let bound = open_dir(&self.parent)?;
+        if crate::scan::mount_id(&bound)? != self.mount {
+            return Err(err("target parent mount changed"));
+        }
+        let live = bound.metadata()?;
         if (m.dev(), m.ino()) != (live.dev(), live.ino()) {
             return Err(err("target parent changed"));
         }
@@ -186,7 +207,11 @@ impl Target {
         }
     }
     fn open_named(&self, name: &CString) -> io::Result<File> {
-        crate::scan::openat(&self.dir, name.to_str().map_err(err)?, libc::O_RDONLY)
+        let file = crate::scan::openat(&self.dir, name.to_str().map_err(err)?, libc::O_RDONLY)?;
+        if crate::scan::mount_id(&file)? != self.mount {
+            return Err(err("target crosses an unapproved mount"));
+        }
+        Ok(file)
     }
     fn check_staged_identity(&self, name: &CString, expected: &File) -> io::Result<()> {
         let m = self.open_named(name)?.metadata()?;
@@ -578,11 +603,63 @@ fn finish(folder: &Path, rec: &Record, name: &str) -> io::Result<()> {
     rename_local(&folder.join("pending.json"), &folder.join(name))?;
     clear_markers(rec)
 }
+fn approved_dirs(rec: &Record) -> DirectoryIds {
+    rec.directories
+        .iter()
+        .enumerate()
+        .flat_map(|(i, dirs)| {
+            dirs.iter()
+                .map(move |(k, v)| (rec.targets[i].1.join(k), *v))
+        })
+        .collect()
+}
+fn created_dir_record(dir: &Path, idx: usize) -> PathBuf {
+    dir.join(format!("created-{idx}.json"))
+}
+fn prepare_directory(p: &Target, tmp: &CString, journal: &Path) -> io::Result<(u64, u64)> {
+    p.verify()?;
+    if unsafe { libc::mkdirat(p.dir.as_raw_fd(), tmp.as_ptr(), 0o700) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let staged = p.open_named(tmp)?;
+    let m = staged.metadata()?;
+    if !m.is_dir() {
+        return Err(err("new restore directory changed"));
+    }
+    let id = (m.dev(), m.ino());
+    staged.sync_all()?;
+    p.dir.sync_all()?;
+    // Persist the directory identity *before* it becomes visible. Recovery can
+    // distinguish its directory from an unrelated replacement, across a crash.
+    write_new(journal, &serde_json::to_vec(&id).map_err(err)?)?;
+    p.verify()?;
+    p.check_staged_identity(tmp, &staged)?;
+    publish_at(&p.dir, tmp, &p.name, true)?;
+    p.check_staged_identity(&p.name, &staged)?;
+    Ok(id)
+}
 fn rollback(dir: &Path, rec: &Record) -> io::Result<()> {
     verify_anchors(&rec.anchors)?;
-    for (idx, (i, k, old, new)) in operations(rec).into_iter().enumerate().rev() {
+    let ops = operations(rec);
+    let mut dirs = approved_dirs(rec);
+    if rec.version >= 3 {
+        for (idx, (i, k, old, new)) in ops.iter().enumerate() {
+            if old.is_none() && *new == Some(Node::Dir) {
+                let record = created_dir_record(dir, idx);
+                if !absent(&record)? {
+                    let f = anchored_open(&record)?;
+                    if !f.metadata()?.is_file() || f.metadata()?.len() > 128 {
+                        return Err(err("invalid created directory identity"));
+                    }
+                    let id: (u64, u64) = serde_json::from_reader(f).map_err(err)?;
+                    dirs.insert(rec.targets[*i].1.join(k), id);
+                }
+            }
+        }
+    }
+    for (idx, (i, k, old, new)) in ops.into_iter().enumerate().rev() {
         let path = rec.targets[i].1.join(&k);
-        let p = match Target::open(&rec.anchors[i], &path) {
+        let p = match Target::open(&rec.anchors[i], &path, (rec.version >= 3).then_some(&dirs)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound && old.is_none() => continue,
             result => result?,
         };
@@ -597,9 +674,15 @@ fn rollback(dir: &Path, rec: &Record) -> io::Result<()> {
                     p.parent.join(tmp.to_str().map_err(err)?).display()
                 )));
             }
-            unlink_at(&p.dir, &tmp, false)?;
+            unlink_at(&p.dir, &tmp, staged == Node::Dir)?;
         }
         let state = p.current()?;
+        if rec.version >= 3 && state == Some(Node::Dir) {
+            let m = p.open_named(&p.name)?.metadata()?;
+            if dirs.get(&path) != Some(&(m.dev(), m.ino())) {
+                return Err(err("unknown directory retained during recovery"));
+            }
+        }
         if state == old {
             continue;
         }
@@ -691,6 +774,10 @@ fn apply_inner(
     if log.len() > MAX_JOURNAL {
         return Err(err("restore inventory exceeds journal size limit"));
     }
+    write_new(
+        &dir.join("scope.json"),
+        &serde_json::to_vec(&Fence::from_record(&rec)).map_err(err)?,
+    )?;
     write_new(&dir.join("prepared.tmp"), &log)?;
     rename_local(&dir.join("prepared.tmp"), &dir.join("pending.json"))?;
     let start = install_markers(&rec).and_then(|()| write_new(&dir.join("apply.started"), b""));
@@ -700,9 +787,17 @@ fn apply_inner(
         return Err(e);
     }
     let changes = (|| {
+        let mut dirs = approved_dirs(&rec);
         for (idx, (i, k, old, new)) in operations(&rec).into_iter().enumerate() {
-            let p = Target::open(&rec.anchors[i], &rec.targets[i].1.join(&k))?;
+            let path = rec.targets[i].1.join(&k);
+            let p = Target::open(&rec.anchors[i], &path, Some(&dirs))?;
             let tmp = stage(id, idx);
+            if old.is_none() && new == Some(Node::Dir) {
+                let id = prepare_directory(&p, &tmp, &created_dir_record(&dir, idx))?;
+                dirs.insert(path, id);
+                after(idx)?;
+                continue;
+            }
             mutate(
                 &p,
                 &tmp,
@@ -713,7 +808,9 @@ fn apply_inner(
             after(idx)?;
         }
         for (i, (_, p)) in rec.targets.iter().enumerate() {
-            if scan(p)? != rec.new[i] {
+            let (actual, bound) = inventory(p)?;
+            if actual != rec.new[i] || bound.iter().any(|(k, id)| dirs.get(&p.join(k)) != Some(id))
+            {
                 return Err(err("post-restore verification failed"));
             }
         }
@@ -737,12 +834,13 @@ fn journal(r: &Request, v: &Preview, id: Uuid) -> Record {
         }
     }
     Record {
-        version: 2,
+        version: 3,
         txn: id,
         game: r.game,
         containers: scopes(r),
         targets: targets(r),
         anchors: v.anchors.clone(),
+        directories: v.directories.clone(),
         old: v.old.clone(),
         new,
     }
@@ -765,13 +863,53 @@ pub(super) fn preflight_journal(r: &Request, v: &Preview) -> io::Result<()> {
     }
     serde_json::to_writer(Counter(0), &journal(r, v, Uuid::nil())).map_err(err)
 }
+#[derive(Serialize, Deserialize)]
+struct Fence {
+    txn: Uuid,
+    game: Uuid,
+    targets: Vec<PathBuf>,
+    containers: Vec<PathBuf>,
+}
+impl Fence {
+    fn from_record(rec: &Record) -> Self {
+        Self {
+            txn: rec.txn,
+            game: rec.game,
+            targets: rec.targets.iter().map(|(_, p)| p.clone()).collect(),
+            containers: rec.containers.clone(),
+        }
+    }
+    fn independent(&self, r: &Request, id: Uuid) -> bool {
+        self.txn == id
+            && self.game != r.game
+            && !self.targets.is_empty()
+            && !self.containers.is_empty()
+            && self.targets.iter().all(|p| {
+                clean(p).is_ok() && r.locations.iter().all(|l| !targets_overlap(&l.target, p))
+            })
+            && self.containers.iter().all(|c| {
+                clean(c).is_ok() && r.containers.iter().all(|other| !targets_overlap(other, c))
+            })
+    }
+}
+fn read_fence(dir: &Path) -> io::Result<Option<Fence>> {
+    let f = match anchored_open(&dir.join("scope.json")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    if !f.metadata()?.is_file() || f.metadata()?.len() > MAX_JOURNAL as u64 {
+        return Err(err("invalid recovery scope record"));
+    }
+    serde_json::from_reader(f).map(Some).map_err(err)
+}
 fn read_record(path: &Path) -> io::Result<Record> {
     let f = anchored_open(path)?;
     if !f.metadata()?.is_file() || f.metadata()?.len() > MAX_JOURNAL as u64 {
         return Err(err("invalid restore journal"));
     }
     let r: Record = serde_json::from_reader(f).map_err(err)?;
-    if !matches!(r.version, 1 | 2)
+    if !matches!(r.version, 1..=3)
+        || (r.version >= 3 && r.directories.len() != r.targets.len())
         || r.old.len() != r.targets.len()
         || r.new.len() != r.targets.len()
         || r.anchors.len() != r.targets.len()
@@ -780,6 +918,14 @@ fn read_record(path: &Path) -> io::Result<Record> {
     }
     for (i, (_, target)) in r.targets.iter().enumerate() {
         clean(target)?;
+        if r.version >= 3
+            && (r.directories[i].len() != r.old[i].values().filter(|n| **n == Node::Dir).count()
+                || r.directories[i]
+                    .keys()
+                    .any(|k| r.old[i].get(k) != Some(&Node::Dir)))
+        {
+            return Err(err("invalid approved directory identity inventory"));
+        }
         let expected = if r.old[i].contains_key(Path::new("")) {
             target.as_path()
         } else {
@@ -840,8 +986,10 @@ pub fn recover(
     let _guard = repo.lock()?;
     verify_scopes(r)?;
     let mut ids = pending_transactions(&r.repository)?;
+    let mut marked = BTreeSet::new();
     for c in &r.containers {
         if let Some(id) = marker_value(&c.join(MARKER))? {
+            marked.insert(id);
             if !ids.contains(&id) {
                 ids.push(id)
             }
@@ -850,6 +998,15 @@ pub fn recover(
     let mut done = vec![];
     for id in ids {
         let dir = log_root(r).join(id.to_string());
+        // This sidecar can only exclude independent work. It never authorizes a
+        // write, supplies a target, ignores a selected container marker or
+        // clears a broken record. Missing legacy/corrupt hints fail closed.
+        if !marked.contains(&id)
+            && let Ok(Some(fence)) = read_fence(&dir)
+            && fence.independent(r, id)
+        {
+            continue;
+        }
         let name = ["pending.json", "committed.json", "rolled-back.json"]
             .into_iter()
             .find(|s| dir.join(s).is_file())
@@ -988,6 +1145,62 @@ mod tests {
     fn item_bound_is_inclusive_for_the_final_kept_union() {
         assert!(check_inventory_size(3, 3).is_ok());
         assert!(check_inventory_size(4, 3).is_err());
+    }
+    #[test]
+    fn unstarted_transaction_can_clear_its_own_marker_despite_independent_unreadable_journal() {
+        let f = fixture();
+        let v = preview(&f.r).unwrap();
+        let id = Uuid::new_v4();
+        let rec = journal(&f.r, &v, id);
+        let dir = log_root(&f.r).join(id.to_string());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("pending.json"), serde_json::to_vec(&rec).unwrap()).unwrap();
+        fs::write(f.r.containers[0].join(MARKER), id.to_string()).unwrap();
+        let independent_id = Uuid::new_v4();
+        let independent = log_root(&f.r).join(independent_id.to_string());
+        fs::create_dir(&independent).unwrap();
+        let other =
+            f.r.repository
+                .parent()
+                .unwrap()
+                .join("unused-other-container");
+        fs::create_dir(&other).unwrap();
+        fs::write(
+            independent.join("scope.json"),
+            serde_json::to_vec(&Fence {
+                txn: independent_id,
+                game: Uuid::new_v4(),
+                targets: vec![other.join("separate")],
+                containers: vec![other],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(independent.join("pending.json"), b"incomplete metadata").unwrap();
+        assert_eq!(recover(&f.r, |_| Ok(())).unwrap(), vec![id]);
+        assert!(!f.r.containers[0].join(MARKER).exists());
+        assert!(independent.join("pending.json").exists());
+        assert_eq!(
+            fs::read(f.r.locations[0].target.join("slot")).unwrap(),
+            b"old"
+        );
+    }
+    #[test]
+    fn a_preexisting_child_directory_is_part_of_approval_identity() {
+        let f = fixture();
+        let saved = f.r.locations[0].target.join("chapter");
+        fs::create_dir(&saved).unwrap();
+        let old = preview(&f.r).unwrap();
+        let retired = f.r.repository.parent().unwrap().join("old-chapter");
+        fs::rename(&saved, &retired).unwrap();
+        fs::create_dir(&saved).unwrap();
+        let fresh = preview(&f.r).unwrap();
+        assert_ne!(old, fresh);
+        assert!(apply(&f.r, &old, &f.a, |_| Ok(())).is_err());
+        assert_eq!(
+            fs::read(f.r.locations[0].target.join("slot")).unwrap(),
+            b"old"
+        );
     }
     #[test]
     fn approval_running_and_stale_previews_do_not_write() {

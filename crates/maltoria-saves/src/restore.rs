@@ -67,6 +67,7 @@ enum Node {
     File { size: u64, sha256: String },
 }
 type Tree = BTreeMap<PathBuf, Node>;
+type DirectoryIds = BTreeMap<PathBuf, (u64, u64)>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preview {
     request: Request,
@@ -75,6 +76,7 @@ pub struct Preview {
     new: Vec<Tree>,
     /// Bind user approval to the existing directory inodes, including the nearest existing parent.
     anchors: Vec<(PathBuf, u64, u64)>,
+    directories: Vec<DirectoryIds>,
 }
 impl Preview {
     pub fn changes(&self) -> &[Change] {
@@ -195,7 +197,7 @@ fn rel(p: &Path) -> io::Result<()> {
         || p.components().any(|c| match c {
             Component::Normal(n) => n
                 .to_str()
-                .is_none_or(|s| s.starts_with(".maltoria-restore-") || s.contains('\\')),
+                .is_none_or(|s| s.starts_with(".maltoria-restore-")),
             _ => true,
         })
     {
@@ -351,34 +353,45 @@ fn fingerprint(mut f: File) -> io::Result<Node> {
     })
 }
 fn scan(base: &Path) -> io::Result<Tree> {
-    let mut result = Tree::new();
+    inventory(base).map(|(tree, _)| tree)
+}
+fn inventory(base: &Path) -> io::Result<(Tree, DirectoryIds)> {
+    let mut tree = Tree::new();
+    let mut dirs = DirectoryIds::new();
     if nearest(base)? != base {
-        return Ok(result);
+        return Ok((tree, dirs));
     }
-    let mut stack = vec![PathBuf::new()];
-    while let Some(key) = stack.pop() {
-        rel(&key)?;
-        if result.len() >= MAX_ITEMS {
+    let root = open_dir(base)?;
+    let mount = crate::scan::mount_id(&root)?;
+    fn walk(
+        f: File,
+        k: &Path,
+        mount: u64,
+        tree: &mut Tree,
+        dirs: &mut DirectoryIds,
+    ) -> io::Result<()> {
+        rel(k)?;
+        if tree.len() >= MAX_ITEMS {
             return Err(err("restore item limit exceeded"));
         }
-        let path = base.join(&key);
-        let m = fs::symlink_metadata(&path)?;
-        let n = if m.is_dir() {
-            for child in fs::read_dir(&path)? {
-                if stack.len() + result.len() >= MAX_ITEMS {
-                    return Err(err("restore item limit exceeded"));
-                }
-                stack.push(key.join(child?.file_name()));
+        if crate::scan::mount_id(&f)? != mount {
+            return Err(err("nested mount is not an approved save folder"));
+        }
+        let m = f.metadata()?;
+        if m.is_dir() {
+            dirs.insert(k.into(), (m.dev(), m.ino()));
+            tree.insert(k.into(), Node::Dir);
+            for name in crate::scan::names_native(&f, MAX_ITEMS - tree.len())? {
+                let child = crate::scan::openat(&f, &name, libc::O_RDONLY)?;
+                walk(child, &k.join(name), mount, tree, dirs)?;
             }
-            Node::Dir
-        } else if m.is_file() {
-            fingerprint(anchored_open(&path)?)?
         } else {
-            return Err(err("links or special files cannot be restored"));
-        };
-        result.insert(key, n);
+            tree.insert(k.into(), fingerprint(f)?);
+        }
+        Ok(())
     }
-    Ok(result)
+    walk(root, Path::new(""), mount, &mut tree, &mut dirs)?;
+    Ok((tree, dirs))
 }
 /// Open every ancestor with O_NOFOLLOW. Mutations below use *at on the pinned
 /// parent directory, not a second path resolution following an attacker-changed link.
@@ -496,6 +509,7 @@ pub fn preview(r: &Request) -> io::Result<Preview> {
         old: vec![],
         new: vec![],
         anchors: vec![],
+        directories: vec![],
     };
     for l in &r.locations {
         let nearest = nearest(&l.target)?;
@@ -506,7 +520,8 @@ pub fn preview(r: &Request) -> io::Result<Preview> {
         }
         let m = open_dir(&nearest)?.metadata()?;
         v.anchors.push((nearest, m.dev(), m.ino()));
-        let old = scan(&l.target)?;
+        let (old, dirs) = inventory(&l.target)?;
+        v.directories.push(dirs);
         let new = desired(r, l)?;
         if new.is_empty() {
             return Err(err("missing snapshot source"));
