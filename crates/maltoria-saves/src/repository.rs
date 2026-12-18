@@ -10,6 +10,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use tempfile::{Builder, NamedTempFile};
+const MATERIALIZE_PREFIX: &str = ".malt-materialize-";
+const MATERIALIZE_SUFFIX_LEN: usize = 6;
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Header {
@@ -169,6 +172,21 @@ impl Repository {
                         || name.strip_prefix("record-").is_some_and(is_id);
                     if owned && entry.file_type()?.is_file() {
                         fs::remove_file(entry.path())?;
+                    } else if name.strip_prefix(MATERIALIZE_PREFIX).is_some_and(|s| {
+                        s.len() == MATERIALIZE_SUFFIX_LEN
+                            && s.bytes().all(|b| b.is_ascii_alphanumeric())
+                    }) && entry.file_type()?.is_dir()
+                    {
+                        // The producing operation holds this same lock for its entire
+                        // lifetime. Never traverse or delete unknown contents.
+                        let recovery = self.root.join("recovered-staging");
+                        directory(&recovery)?;
+                        let group = recovery.join(new_id());
+                        fs::DirBuilder::new().mode(0o700).create(&group)?;
+                        File::open(&recovery)?.sync_all()?;
+                        fs::rename(entry.path(), group.join(entry.file_name()))?;
+                        File::open(&group)?.sync_all()?;
+                        File::open(&staging)?.sync_all()?;
                     }
                 }
             }
@@ -258,6 +276,16 @@ impl Repository {
         if parent.starts_with(&self.root) && !parent.starts_with(self.root.join("staging")) {
             return Err(invalid("cannot materialize inside repository"));
         }
+        if parent == self.root.join("staging")
+            && dest
+                .file_name()
+                .and_then(|f| f.to_str())
+                .is_some_and(|f| f.starts_with(MATERIALIZE_PREFIX))
+        {
+            return Err(invalid(
+                "materialization destination uses a reserved staging name",
+            ));
+        }
         if fs::symlink_metadata(dest).is_ok() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -265,7 +293,8 @@ impl Repository {
             ));
         }
         let t = Builder::new()
-            .prefix(".malt-materialize-")
+            .prefix(MATERIALIZE_PREFIX)
+            .rand_bytes(MATERIALIZE_SUFFIX_LEN)
             .tempdir_in(&parent)?;
         let mut entries = s.entries.iter().collect::<Vec<_>>();
         entries.sort_by_key(|e| (e.path.matches('/').count(), e.object.is_some(), &e.path));

@@ -80,6 +80,7 @@ pub struct Review {
     pub quarantine_bytes: u64,
     pub purge_bytes: u64,
     expired: BTreeMap<String, BTreeMap<String, (u64, u64, u64)>>,
+    undated: BTreeMap<String, BTreeMap<String, (u64, u64, u64)>>,
 }
 fn id(s: &str) -> bool {
     Uuid::parse_str(s).is_ok_and(|v| v.to_string() == s)
@@ -122,11 +123,13 @@ fn review_locked(repo: &Repository, policy: &Policy, now: i64) -> io::Result<Rev
     if !crate::restore::pending_transactions(repo.root())?.is_empty() {
         return Err(bad("unfinished restore"));
     }
-    if children(&repo.root().join("snapshots"))?
-        .iter()
-        .any(|(n, _)| !n.strip_suffix(".json").is_some_and(id))
-    {
-        return Err(bad("unrecognized manifest entry"));
+    for (name, path) in children(&repo.root().join("snapshots"))? {
+        if name == ".DS_Store" && fs::symlink_metadata(&path)?.is_file() {
+            continue; // Finder metadata is not a manifest; never delete it.
+        }
+        if !name.strip_suffix(".json").is_some_and(id) {
+            return Err(bad("unrecognized manifest entry"));
+        }
     }
     let batches = batch::list(repo)?;
     let snapshots = repo.list_snapshots()?;
@@ -223,6 +226,7 @@ fn review_locked(repo: &Repository, policy: &Policy, now: i64) -> io::Result<Rev
     dead.sort();
     objects.sort();
     let mut expired = BTreeMap::new();
+    let mut undated = BTreeMap::new();
     let mut purge_bytes = 0u64;
     for (name, dir) in children(&repo.root().join("quarantine"))? {
         let (stamp, nonce) = name
@@ -231,7 +235,7 @@ fn review_locked(repo: &Repository, policy: &Policy, now: i64) -> io::Result<Rev
         let stamp = stamp
             .parse::<i64>()
             .map_err(|_| bad("invalid quarantine time"))?;
-        if !id(nonce) || stamp <= 0 {
+        if !id(nonce) || stamp < 0 {
             return Err(bad("invalid quarantine generation"));
         }
         let mut files = BTreeMap::new();
@@ -243,7 +247,11 @@ fn review_locked(repo: &Repository, policy: &Policy, now: i64) -> io::Result<Rev
             }
             files.insert(file, file_info(&p)?);
         }
-        if now.saturating_sub(stamp) >= QUARANTINE_MS {
+        if stamp == 0 {
+            // An unset clock has no meaningful age; never purge this generation
+            // until it has been re-dated and completed a full grace period.
+            undated.insert(name, files);
+        } else if now.saturating_sub(stamp) >= QUARANTINE_MS {
             purge_bytes = files
                 .values()
                 .fold(purge_bytes, |v, i| v.saturating_add(i.2));
@@ -257,6 +265,7 @@ fn review_locked(repo: &Repository, policy: &Policy, now: i64) -> io::Result<Rev
         quarantine_bytes,
         purge_bytes,
         expired,
+        undated,
     })
 }
 pub fn review(repo: &Repository, policy: Policy) -> io::Result<Review> {
@@ -294,6 +303,18 @@ pub fn apply(repo: &Repository, approved: &Review) -> io::Result<()> {
             File::open(dir)?.sync_all()?
         }
         File::open(&group)?.sync_all()?;
+    }
+    if now > 0 {
+        for name in actual.undated.keys() {
+            let nonce = name.split_once('_').expect("validated generation").1;
+            let target = q.join(format!("{now}_{nonce}"));
+            match fs::symlink_metadata(&target) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e),
+                Ok(_) => return Err(bad("quarantine generation collision")),
+            }
+            fs::rename(q.join(name), target)?;
+        }
     }
     for (name, files) in actual.expired {
         let group = q.join(name);
