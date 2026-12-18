@@ -377,6 +377,7 @@ pub(crate) enum BottleCreateUpdate {
 pub(crate) enum BridgeEvent {
     ShutdownFailed { reason: String },
     AppUpdateQuitAccepted,
+    AppUpdateProgress(crate::app_update::Stage),
     ImportCandidates { request: u64, candidates: Vec<crate::container_import::Candidate> },
     ImportCandidatesFailed { request: u64, reason: String },
     CandidatesImported { request: u64, paths: Vec<String>, count: usize },
@@ -2403,6 +2404,7 @@ fn run_with_spawner_and_backoff<F, B>(
         // At most one WhiskyWine update-check job.
         let mut update_check: Option<LiveUpdateCheck> = None;
         let mut app_update: Option<(crate::app_update::Action, LiveUpdateCheck)> = None;
+        let mut last_app_progress = None;
         // At most one bottle lifecycle job (move, duplicate, export, …).
         let mut bottle_op: Option<LiveBottleOperation> = None;
         // At most one diagnostics or audio job.
@@ -2996,7 +2998,7 @@ fn run_with_spawner_and_backoff<F, B>(
                     if let Some((action, job)) = app_update.as_mut()
                         && job.due <= Instant::now()
                     {
-                        match poll_app_update(&mut client, job) {
+                        match poll_app_update(&mut client, job, &events, &mut last_app_progress) {
                             Ok(Some(result)) => {
                                 emit_event(&events, BridgeEvent::AppUpdate { action: *action, result });
                                 app_update = None;
@@ -3170,6 +3172,7 @@ fn run_with_spawner_and_backoff<F, B>(
                 }
                 Some(Command::AppUpdate { action, params }) => {
                     if app_update.is_none() {
+                        last_app_progress = None;
                         match client.call(action.method(), params).map_err(classify) {
                             Ok(reply) if reply.get("skipped").and_then(serde_json::Value::as_bool) == Some(true) => {
                                 emit_event(&events, BridgeEvent::AppUpdate { action, result: Ok(reply) });
@@ -6830,13 +6833,23 @@ struct LiveUpdateCheck {
 fn poll_app_update(
     client: &mut Client,
     job: &mut LiveUpdateCheck,
+    events: &smol::channel::Sender<BridgeEvent>,
+    last: &mut Option<crate::app_update::Stage>,
 ) -> Result<Option<Result<serde_json::Value, String>>, CallFailure> {
     let reply = client.call("jobs.get", json!({ "jobID": job.job_id })).map_err(classify)?;
     let reply: JobDto = serde_json::from_value(reply)
         .map_err(|error| CallFailure::Remote(error.to_string()))?;
     job.due = Instant::now() + SCAN_POLL;
     match JobStatus::from_wire(&reply.status) {
-        Some(JobStatus::Queued | JobStatus::Running | JobStatus::Cancelling) => Ok(None),
+        Some(JobStatus::Queued | JobStatus::Running | JobStatus::Cancelling) => {
+            if let Some(stage) = crate::app_update::Stage::from_progress(&reply.progress)
+                && *last != Some(stage)
+            {
+                emit_event(events, BridgeEvent::AppUpdateProgress(stage));
+                *last = Some(stage);
+            }
+            Ok(None)
+        }
         Some(JobStatus::Completed) => Ok(Some(reply.result.ok_or_else(|| reply.status))),
         _ => Ok(Some(Err(reply.error.as_ref().map(BridgeFailureDto::reason).unwrap_or(reply.status)))),
     }

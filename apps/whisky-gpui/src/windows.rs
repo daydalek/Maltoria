@@ -3,6 +3,7 @@
 
 use gpui_kit::base::Presence;
 use gpui_kit::component::button::Button;
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::Sizable;
 use gpui_kit::{prelude::*, *};
 
@@ -397,6 +398,15 @@ impl Render for SettingsWindow {
                         badge_count,
                         selected,
                     )
+                    .when(section == SettingsSection::Network && !selected && !app.offline(), |nav| {
+                        if app.app_update.stage.is_some() {
+                            nav.child(Spinner::new().with_size(px(12.)))
+                        } else if app.app_update.version.is_some() {
+                            nav.child(div().size(px(7.)).rounded_full().bg(rgb(ACCENT)))
+                        } else {
+                            nav
+                        }
+                    })
                     .on_click(app_cx.listener(move |this, _, window, cx| {
                         this.open_settings_section(section, Some(window), cx);
                     }))

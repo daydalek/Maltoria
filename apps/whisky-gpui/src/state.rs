@@ -1771,7 +1771,8 @@ impl WhiskyApp {
                 }
                 if !connected {
                     self.update_preferences_loaded = false;
-                    self.app_update.busy = false;
+                    self.app_update.stage = None;
+                    self.app_update.prepared = None;
                     self.app_update.version = None;
                     self.app_update.downloaded = None;
                     self.service_methods.clear();
@@ -2464,7 +2465,8 @@ impl WhiskyApp {
             BridgeEvent::SystemInfo { info } => {
                 self.app_info = Some(info);
             }
-            BridgeEvent::AppUpdate { action, result } => self.app_update_reply(action, result),
+            BridgeEvent::AppUpdateProgress(stage) => self.app_update.stage = Some(stage),
+            BridgeEvent::AppUpdate { action, result } => self.app_update_reply(action, result, cx),
             BridgeEvent::AppUpdateQuitAccepted => {
                 if let Some(pending) = self.app_update.pending.take()
                     && let Err(error) = pending.authorize()
@@ -8081,7 +8083,7 @@ impl WhiskyApp {
     }
 
     pub(crate) fn can_check_app_update(&self) -> bool {
-        self.update_preferences_loaded && !self.offline() && !self.app_update.busy
+        self.update_preferences_loaded && !self.offline() && !self.quitting && self.app_update.stage.is_none()
             && self.service_available("appUpdate.check") && self.installed_app.is_some()
     }
 
@@ -8091,9 +8093,10 @@ impl WhiskyApp {
         }
         let Some(installed) = &self.installed_app else { return };
         self.app_update.checked = true;
-        self.app_update.busy = true;
-        self.app_update.version = None;
-        self.app_update.downloaded = None;
+        self.app_update.stage = Some(crate::app_update::Stage::Checking);
+        if self.app_update.downloaded.is_none() {
+            self.app_update.version = None;
+        }
         self.app_update.message = None;
         self.bridge.app_update(crate::app_update::Action::Check, json!({
             "currentVersion": installed.version, "format": installed.format.wire(), "automatic": automatic,
@@ -8101,20 +8104,25 @@ impl WhiskyApp {
     }
 
     pub(crate) fn download_app_update(&mut self) {
-        if self.offline() || self.app_update.busy || !self.service_available("appUpdate.download") {
+        if self.offline() || self.quitting || self.app_update.stage.is_some() || !self.service_available("appUpdate.download") {
             return;
         }
         if let Some(version) = &self.app_update.version {
-            self.app_update.busy = true;
+            self.app_update.stage = Some(crate::app_update::Stage::Checksums);
             self.app_update.message = None;
             self.bridge.app_update(crate::app_update::Action::Download, json!({ "version": version }));
         }
     }
 
-    fn app_update_reply(&mut self, action: crate::app_update::Action, result: Result<serde_json::Value, String>) {
+    fn app_update_reply(
+        &mut self,
+        action: crate::app_update::Action,
+        result: Result<serde_json::Value, String>,
+        cx: &mut Context<Self>,
+    ) {
         use crate::app_update::Action;
         let strings = &crate::i18n::s().settings;
-        self.app_update.busy = false;
+        self.app_update.stage = None;
         if self.offline() {
             return;
         }
@@ -8122,6 +8130,10 @@ impl WhiskyApp {
             (Action::Check, Ok(reply)) => {
                 self.app_update.version = reply.get("availableVersion")
                     .and_then(serde_json::Value::as_str).map(str::to_owned);
+                if self.app_update.downloaded.as_ref().map(|d| &d.version) != self.app_update.version.as_ref() {
+                    self.app_update.downloaded = None;
+                    self.app_update.prepared = None;
+                }
                 if self.app_update.version.is_none() && reply.get("skipped") != Some(&json!(true)) {
                     self.app_update.message = Some(strings.app_update_current.to_owned());
                 }
@@ -8130,6 +8142,8 @@ impl WhiskyApp {
                 self.app_update.downloaded = serde_json::from_value(reply).ok();
                 if self.app_update.downloaded.is_none() {
                     self.app_update.message = Some(strings.app_update_failed.to_owned());
+                } else {
+                    self.prepare_app_update(cx);
                 }
             }
             (_, Err(reason)) => {
@@ -8139,9 +8153,45 @@ impl WhiskyApp {
         }
     }
 
+    // Staging belongs to the app, not the settings window. Never arm a replacement
+    // or request shutdown from a background completion.
+    pub(crate) fn prepare_app_update(&mut self, cx: &mut Context<Self>) {
+        use crate::app_update::{Format, Stage};
+        let (Some(installed), Some(download)) = (self.installed_app.clone(), self.app_update.downloaded.clone()) else {
+            return;
+        };
+        if self.quitting || self.app_update.stage.is_some() || matches!(installed.format, Format::Deb | Format::Rpm) {
+            return;
+        }
+        self.app_update.stage = Some(Stage::Preparing);
+        self.app_update.message = None;
+        cx.notify();
+        let path = download.path.clone();
+        let prepare = cx.background_executor().spawn(async move { installed.prepare(&download) });
+        cx.spawn(async move |this, cx| {
+            let result = prepare.await;
+            let _ = this.update(cx, |this, cx| {
+                // A bridge reconnect can invalidate the package while staging.
+                let update = &mut this.app_update;
+                if update.downloaded.as_ref().map(|d| &d.path) != Some(&path) {
+                    return;
+                }
+                update.stage = None;
+                match result {
+                    Ok(prepared) => update.prepared = Some(prepared),
+                    Err(error) => {
+                        eprintln!("maltoria: could not stage app update: {error}");
+                        update.message = Some(crate::i18n::s().settings.app_update_failed.to_owned());
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
     pub(crate) fn install_app_update(&mut self, window: &Window, cx: &mut Context<Self>) {
         let strings = &crate::i18n::s().settings;
-        if self.offline() || self.quitting || self.app_update.busy {
+        if self.offline() || self.quitting || self.app_update.stage.is_some() || !self.service_available("bridge.shutdown") {
             return;
         }
         if self.app_update.reset_if_package_missing() {
@@ -8153,45 +8203,19 @@ impl WhiskyApp {
             cx.notify();
             return;
         }
-        let (Some(installed), Some(downloaded)) = (self.installed_app.clone(), self.app_update.downloaded.clone()) else {
-            return;
-        };
-        self.app_update.busy = true;
+        let Some(prepared) = self.app_update.prepared.take() else { return };
         self.app_update.message = None;
-        let window = window.window_handle();
-        let prepare = cx.background_executor().spawn(async move { installed.prepare(&downloaded) });
-        cx.spawn(async move |this, cx| {
-            let result = prepare.await;
-            let _ = this.update(cx, |this, cx| {
-                this.app_update.busy = false;
+        match prepared.arm() {
+            Ok(pending) => {
+                self.app_update.pending = Some(pending);
+                self.request_quit_with_update(window, cx, true);
+            }
+            Err(error) => {
+                eprintln!("maltoria: could not arm app update: {error}");
+                self.app_update.message = Some(strings.app_update_failed.to_owned());
                 cx.notify();
-            });
-            let _ = window.update(cx, |_, window, cx| {
-                let _ = this.update(cx, |this, cx| {
-                    if this.offline() || this.quitting || !this.service_available("bridge.shutdown") {
-                        return;
-                    }
-                    if this.setup_installing || this.runtime.any_active() {
-                        this.app_update.message = Some(strings.app_update_wine_busy.to_owned());
-                        cx.notify();
-                        return;
-                    }
-                    match result.and_then(crate::app_update::PreparedReplacement::arm) {
-                        Ok(pending) => {
-                            this.app_update.pending = Some(pending);
-                            this.request_quit_with_update(window, cx, true);
-                        }
-                        Err(error) => {
-                            eprintln!("maltoria: could not stage app update: {error}");
-                            if !this.app_update.reset_if_package_missing() {
-                                this.app_update.message = Some(strings.app_update_failed.to_owned());
-                            }
-                            cx.notify();
-                        }
-                    }
-                });
-            });
-        }).detach();
+            }
+        }
     }
 
     pub(crate) fn install_wine_runtime(&mut self, cx: &mut Context<Self>) {

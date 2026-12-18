@@ -65,12 +65,36 @@ pub(crate) struct Downloaded {
     pub(crate) sha256: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Stage {
+    Checking,
+    Checksums,
+    Downloading { received: u64, total: u64 },
+    Verifying,
+    Preparing,
+}
+
+impl Stage {
+    pub(crate) fn from_progress(value: &serde_json::Value) -> Option<Self> {
+        match value.get("stage")?.as_str()? {
+            "downloading" => {
+                let total = value["total"].as_u64().unwrap_or_default();
+                let received = value["received"].as_u64().unwrap_or_default().min(total);
+                Some(Self::Downloading { received, total })
+            }
+            "verifying" => Some(Self::Verifying),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     pub(crate) checked: bool,
-    pub(crate) busy: bool,
+    pub(crate) stage: Option<Stage>,
     pub(crate) version: Option<String>,
     pub(crate) downloaded: Option<Downloaded>,
+    pub(crate) prepared: Option<PreparedReplacement>,
     pub(crate) message: Option<String>,
     pub(crate) pending: Option<PendingReplacement>,
 }
@@ -79,6 +103,7 @@ impl State {
     pub(crate) fn reset_if_package_missing(&mut self) -> bool {
         if self.downloaded.as_ref().is_some_and(|package| !package.path.is_file()) {
             self.downloaded = None;
+            self.prepared = None;
             self.version = None;
             self.message = None;
             true
@@ -395,6 +420,57 @@ fi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_progress_handles_partial_and_legacy_bridge_reports() {
+        use serde_json::json;
+        let progress = |value| Stage::from_progress(&value);
+        assert_eq!(progress(json!({"stage": "checking"})), None);
+        assert_eq!(
+            progress(json!({"stage": "downloading"})),
+            Some(Stage::Downloading { received: 0, total: 0 })
+        );
+        assert_eq!(
+            progress(json!({"stage": "downloading", "received": 21, "total": 50})),
+            Some(Stage::Downloading { received: 21, total: 50 })
+        );
+        assert_eq!(
+            progress(json!({"stage": "downloading", "received": 51, "total": 50})),
+            Some(Stage::Downloading { received: 50, total: 50 })
+        );
+        assert_eq!(progress(json!({"stage": "verifying"})), Some(Stage::Verifying));
+    }
+
+    #[test]
+    fn preparing_and_deferring_does_not_replace_or_delete_the_download() -> io::Result<()> {
+        let root = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("maltoria-update-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root)?;
+        let destination = root.join("Maltoria.AppImage");
+        let path = root.join("download.AppImage");
+        let original = b"\x7fELF\0\0\0\0AI\x02old";
+        fs::write(&destination, original)?;
+        fs::write(&path, b"\x7fELF\0\0\0\0AI\x02new")?;
+        let installed = InstalledApp {
+            version: "1.0.0".into(),
+            format: Format::AppImage,
+            destination: Some(destination.clone()),
+        };
+        let update = Downloaded {
+            version: "1.0.1".into(),
+            sha256: sha256(&path)?,
+            path,
+        };
+        let prepared = installed.prepare(&update)?;
+        let scratch = prepared.pending.scratch.clone();
+        assert!(!scratch.join("approved").exists());
+        drop(prepared);
+        assert!(!scratch.exists());
+        assert_eq!(fs::read(destination)?, original);
+        assert_eq!(sha256(&update.path)?, update.sha256);
+        fs::remove_dir_all(root)
+    }
 
     #[test]
     fn missing_cached_package_returns_to_check_again() -> io::Result<()> {

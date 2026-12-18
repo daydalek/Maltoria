@@ -42,7 +42,7 @@ final class ContainerLifecycleService {
     ) async throws -> JSONValue {
         guard Self.methods.contains(method)
         else { throw BridgeFailure("method_unavailable", "Unknown lifecycle method") }
-        guard !jobs.hasActiveOperations else {
+        guard !jobs.hasActiveWorkspaceOperations else {
             throw BridgeFailure("busy", "Wait for the current workspace operation to finish", retryable: true)
         }
         if method == "bottle.rename" {

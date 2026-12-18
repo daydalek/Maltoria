@@ -61,7 +61,10 @@ struct AppUpdateTransport: Sendable {
         return Self()
     }
 
-    func fetch(_ url: URL, limit: Int64, expected: Int64? = nil) async throws -> URL {
+    func fetch(
+        _ url: URL, limit: Int64, expected: Int64? = nil,
+        progress: (@MainActor @Sendable (Int64) -> Void)? = nil
+    ) async throws -> URL {
         let delegate = DownloadPolicy(limit: limit, allowCDN: !loopback && url != releasesURL)
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForResource = 600
@@ -72,6 +75,27 @@ struct AppUpdateTransport: Sendable {
         if url == releasesURL {
             request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         }
+        // Async download tasks don't consistently deliver delegate progress on
+        // every Foundation implementation. Sample the single task at UI cadence.
+        let monitor = progress.map { report in
+            Task { @MainActor in
+                var last: Int64 = 0
+                while !Task.isCancelled {
+                    try await Task.sleep(for: .milliseconds(250))
+                    let received = await withCheckedContinuation { continuation in
+                        session.getAllTasks { tasks in
+                            continuation.resume(returning: tasks.first?.countOfBytesReceived ?? 0)
+                        }
+                    }
+                    guard !Task.isCancelled else { return }
+                    if received > last, received <= limit {
+                        report(received)
+                        last = received
+                    }
+                }
+            }
+        }
+        defer { monitor?.cancel() }
         let (file, response) = try await session.download(for: request)
         do {
             try Task.checkCancellation()

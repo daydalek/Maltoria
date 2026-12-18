@@ -106,6 +106,17 @@ struct AppUpdateTests {
         #expect(manager.fileExists(atPath: unrelated.path))
     }
 
+    @Test @MainActor func appUpdatesDoNotBlockWorkspaceChanges() async throws {
+        let jobs = BridgeJobStore()
+        for method in AppUpdateService.methods {
+            _ = try jobs.start(name: method, acquiresRegistryLease: false) { _ in .null }
+        }
+        #expect(!jobs.hasActiveWorkspaceOperations)
+        _ = try jobs.start(name: "programs.run") { _ in .null }
+        #expect(jobs.hasActiveWorkspaceOperations)
+        await jobs.shutdown()
+    }
+
     @Test @MainActor func automaticChecksRequireOptInButManualChecksDoNot() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("maltoria-update-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }

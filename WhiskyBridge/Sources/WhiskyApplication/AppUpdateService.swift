@@ -89,7 +89,7 @@ final class AppUpdateService {
     }
 
     private func start(_ method: String, operation: @escaping BridgeJobStore.Operation) throws -> JSONValue {
-        let response = try jobs.start(name: method) { progress in
+        let response = try jobs.start(name: method, acquiresRegistryLease: false) { progress in
             defer { self.job = nil }
             return try await operation(progress)
         }
@@ -106,7 +106,7 @@ final class AppUpdateService {
     }
 
     private func download(
-        _ candidate: AppUpdateRelease.Candidate, progress: BridgeJobStore.Progress
+        _ candidate: AppUpdateRelease.Candidate, progress: @escaping BridgeJobStore.Progress
     ) async throws -> JSONValue {
         progress(.object(["stage": .string("checking")]))
         _ = try requireNetwork()
@@ -117,9 +117,15 @@ final class AppUpdateService {
         try await AppUpdateTransport.verify(sums, asset: candidate.sums)
         try AppUpdateRelease.verifySums(Data(contentsOf: sums), asset: candidate.asset)
         _ = try requireNetwork()
-        progress(.object(["stage": .string("downloading")]))
+        let total = candidate.asset.size
+        let report: @MainActor @Sendable (Int64) -> Void = { received in
+            progress(.object([
+                "stage": .string("downloading"), "received": .integer(received), "total": .integer(total)
+            ]))
+        }
+        report(0)
         let package = try await transport.fetch(
-            candidate.asset.browserDownloadURL, limit: candidate.asset.size, expected: candidate.asset.size
+            candidate.asset.browserDownloadURL, limit: total, expected: total, progress: report
         )
         defer { try? FileManager.default.removeItem(at: package) }
         progress(.object(["stage": .string("verifying")]))

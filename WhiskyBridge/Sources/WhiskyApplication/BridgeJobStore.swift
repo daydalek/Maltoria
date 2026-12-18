@@ -36,8 +36,9 @@ public final class BridgeJobStore {
     private var order: [String] = []
     private var tasks: [String: Task<Void, Never>] = [:]
     var workspace: ApplicationWorkspace?
-    var hasActiveOperations: Bool {
-        !tasks.isEmpty
+    var hasActiveWorkspaceOperations: Bool {
+        // App updates only touch the release cache, never the bottle registry.
+        tasks.keys.contains { !AppUpdateService.methods.contains(records[$0]?.name ?? "") }
     }
 
     func isActive(_ id: String) -> Bool {

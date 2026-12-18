@@ -1629,8 +1629,54 @@ impl WhiskyApp {
         self.section("hitode-runtime", s.hitode_runtime_title, rows, cx)
     }
 
+    fn app_update_progress(&self, stage: crate::app_update::Stage) -> AnyElement {
+        use crate::app_update::{Format, Stage};
+        let strings = crate::i18n::s();
+        let s = &strings.settings;
+        let (step, label) = match stage {
+            Stage::Checking => (0, s.app_update_checking),
+            Stage::Checksums => (1, s.app_update_checksums),
+            Stage::Downloading { .. } => (2, s.app_update_downloading),
+            Stage::Verifying => (3, strings.dialogs.verifying_download),
+            Stage::Preparing => (4, s.app_update_preparing),
+        };
+        let mut header = row()
+            .gap(px(theme::SPACE_MD))
+            .child(Spinner::new().with_size(px(16.)))
+            .child(div().flex_1().typ(TypeRole::LabelLarge).font_weight(FontWeight::SEMIBOLD).child(label));
+        if step > 0 {
+            let steps = match self.installed_app.as_ref().map(|app| app.format) {
+                Some(Format::Deb | Format::Rpm) => 3,
+                _ => 4,
+            };
+            header = header.child(muted(format!("{step} / {steps}")));
+        }
+        let mut card = col()
+            .w_full()
+            .p(px(theme::SPACE_LG))
+            .gap(px(theme::SPACE_MD))
+            .rounded(px(theme::RADIUS_MD))
+            .bg(rgba(accent_subtle_bg()))
+            .child(header);
+        if let Stage::Downloading { received, total } = stage && total > 0 {
+            let fraction = received as f64 / total as f64;
+            let mb = |bytes: u64| bytes as f64 / 1_000_000.;
+            card = card
+                .child(
+                    div().w_full().h(px(6.)).rounded_full().bg(rgba(theme::hover_strong()))
+                        .child(div().h_full().w(relative(fraction as f32)).rounded_full().bg(rgb(ACCENT))),
+                )
+                .child(
+                    row().justify_between()
+                        .child(muted(format!("{:.1} / {:.1} MB", mb(received), mb(total))))
+                        .child(muted(format!("{}%", (fraction * 100.) as u64)).text_color(rgb(text()))),
+                );
+        }
+        card.child(muted(s.app_update_background)).into_any_element()
+    }
+
     fn network_section(&mut self, cx: &Context<Self>) -> AnyElement {
-        if !self.app_update.busy {
+        if self.app_update.stage.is_none() {
             self.app_update.reset_if_package_missing();
         }
         let s = &crate::i18n::s().settings;
@@ -1660,14 +1706,26 @@ impl WhiskyApp {
                 )
                 .into_any_element(),
         ];
-        if self.app_update.busy && !self.offline() {
-            content.push(self.info(s.app_update_title, s.app_update_working));
+        if let Some(stage) = self.app_update.stage && !self.offline() {
+            content.push(self.app_update_progress(stage));
         } else if !self.offline() {
             if let Some(version) = &self.app_update.version {
-                content.push(self.info(s.app_update_title, s.app_update_available(version)));
+                let ready = self.app_update.prepared.is_some();
+                let status = if ready { s.app_update_ready(version) } else { s.app_update_available(version) };
+                content.push(self.info(s.app_update_title, status));
                 if let Some(download) = &self.app_update.downloaded {
                     if let Some(command) = self.installed_app.as_ref().and_then(|app| app.format.package_command(&download.path)) {
                         content.push(self.info(s.app_update_package, command));
+                    } else if self.app_update.pending.is_some() {
+                        content.push(row().child(Spinner::new().with_size(px(16.))).into_any_element());
+                    } else if !ready {
+                        content.push(row().child(
+                            Button::new("retry-app-update")
+                                .label(crate::i18n::s().common.retry)
+                                .on_click(cx.listener(|this, _, _, cx| this.prepare_app_update(cx))),
+                        ).into_any_element());
+                    } else if self.setup_installing || self.runtime.any_active() {
+                        content.push(self.info(s.app_update_title, s.app_update_wine_busy));
                     } else {
                         content.push(row().child(
                             Button::new("install-app-update")
