@@ -26,6 +26,7 @@ Whisky 仓库的文档索引。语言说明：部分文档为英文、部分为�
 
 | Doc | 内容 |
 | --- | --- |
+| [save-management/PLAN.md](save-management/PLAN.md) | 存档管理开发计划、分阶段清单、验收条件和进度记录（中文） |
 | [game-metadata.md](game-metadata.md) | 游戏元数据刮削集成（English） |
 | [MetadataScraping.md](MetadataScraping.md) | 元数据与人物刮削细节（English） |
 | [steam-launch-readiness.md](steam-launch-readiness.md) | Steam 启动就绪编排（English） |
