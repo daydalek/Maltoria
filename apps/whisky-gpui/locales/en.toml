@@ -2538,6 +2538,7 @@ imported = "Imported into repository"
 changed = "This pack changed after preview. Open it again."
 
 [save_identity]
+folder_owned_elsewhere = "Another installation already uses this folder or part of it. Choose a separate folder that does not overlap it."
 launch_id = "Launch Steam ID: {id}"
 bindings = "Metadata IDs: {bindings}"
 account_scope = "Steam account {account} · {backend}"

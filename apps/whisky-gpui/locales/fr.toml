@@ -2538,6 +2538,7 @@ imported = "Importé dans le dépôt"
 changed = "L’archive a changé depuis l’aperçu. Rouvrez-la."
 
 [save_identity]
+folder_owned_elsewhere = "Une autre installation utilise tout ou partie de ce dossier. Choisissez un dossier distinct sans chevauchement."
 launch_id = "ID de lancement Steam : {id}"
 bindings = "Identifiants des métadonnées : {bindings}"
 account_scope = "Compte Steam {account} · {backend}"

@@ -89,6 +89,13 @@ pub(crate) enum Failure {
     Unstable,
     Io(String),
 }
+pub(crate) fn describe_error(error: &io::Error) -> String {
+    if error.get_ref().is_some_and(|e| e.is::<maltoria_saves::identity::ForeignLocation>()) {
+        crate::i18n::s().save_identity.folder_owned_elsewhere.to_owned()
+    } else {
+        error.to_string()
+    }
+}
 impl From<io::Error> for Failure {
     fn from(e: io::Error) -> Self {
         if e.kind() == io::ErrorKind::WouldBlock { return Self::RepositoryBusy; }
@@ -98,7 +105,7 @@ impl From<io::Error> for Failure {
             | "save file changed during capture"
             | "file size changed"
             | "file grew during capture" => Self::Unstable,
-            _ => Self::Io(e.to_string()),
+            _ => Self::Io(describe_error(&e)),
         }
     }
 }

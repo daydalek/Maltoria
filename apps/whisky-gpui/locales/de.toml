@@ -2538,6 +2538,7 @@ imported = "Ins Archiv importiert"
 changed = "Das Paket wurde seit der Vorschau geändert. Öffne es erneut."
 
 [save_identity]
+folder_owned_elsewhere = "Dieser Ordner wird ganz oder teilweise von einer anderen Installation verwendet. Wähle einen separaten, nicht überlappenden Ordner."
 launch_id = "Steam-Start-ID: {id}"
 bindings = "Metadaten-IDs: {bindings}"
 account_scope = "Steam-Konto {account} · {backend}"

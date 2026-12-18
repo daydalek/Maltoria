@@ -2538,6 +2538,7 @@ imported = "Importado al repositorio"
 changed = "El paquete cambió tras la vista previa. Ábrelo de nuevo."
 
 [save_identity]
+folder_owned_elsewhere = "Otra instalación utiliza esta carpeta o parte de ella. Elige una carpeta separada que no se solape."
 launch_id = "ID de inicio de Steam: {id}"
 bindings = "ID de metadatos: {bindings}"
 account_scope = "Cuenta de Steam {account} · {backend}"

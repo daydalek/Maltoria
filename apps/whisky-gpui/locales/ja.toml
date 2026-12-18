@@ -2538,6 +2538,7 @@ imported = "保管庫に読み込みました"
 changed = "プレビュー後にパックが変更されました。再度開いてください。"
 
 [save_identity]
+folder_owned_elsewhere = "このフォルダーの全部または一部は別のインストールで使用されています。重複しない別のフォルダーを選んでください。"
 launch_id = "起動用 Steam ID：{id}"
 bindings = "メタデータ ID：{bindings}"
 account_scope = "Steam アカウント {account} · {backend}"

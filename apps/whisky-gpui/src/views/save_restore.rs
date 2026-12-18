@@ -254,7 +254,7 @@ impl WhiskyApp {
                             )
                         })
                     }
-                    Err(e) => w.message = Some(e.to_string()),
+                    Err(e) => w.message = Some(crate::saves::describe_error(&e)),
                 }
                 cx.notify()
             });
@@ -306,7 +306,7 @@ impl WhiskyApp {
         let input = match w.request_input() {
             Ok(v) => v,
             Err(e) => {
-                w.message = Some(e.to_string());
+                w.message = Some(crate::saves::describe_error(&e));
                 cx.notify();
                 return;
             }
@@ -339,7 +339,7 @@ impl WhiskyApp {
                         w.preview = p;
                         w.message = message
                     }
-                    Err(e) => w.message = Some(e.to_string()),
+                    Err(e) => w.message = Some(crate::saves::describe_error(&e)),
                 }
                 cx.notify()
             });
@@ -384,7 +384,7 @@ impl WhiskyApp {
                 Ok(())
             })();
             if let Err(e) = preflight {
-                return (queue, e.to_string());
+                return (queue, crate::saves::describe_error(&e));
             }
             let mut results = vec![];
             let mut retry = vec![];
@@ -399,7 +399,7 @@ impl WhiskyApp {
                         .display()
                         .to_string(),
                     Err(e) => {
-                        results.push(format!("{}: {}: {e}", r.game, s().common.error));
+                        results.push(format!("{}: {}: {}", r.game, s().common.error, crate::saves::describe_error(&e)));
                         retry.push(entry);
                         continue;
                     }

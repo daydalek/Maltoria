@@ -2538,6 +2538,7 @@ imported = "Importato nel deposito"
 changed = "L’archivio è cambiato dopo l’anteprima. Riaprilo."
 
 [save_identity]
+folder_owned_elsewhere = "Un’altra installazione usa questa cartella o parte di essa. Scegli una cartella separata che non si sovrapponga."
 launch_id = "ID di avvio Steam: {id}"
 bindings = "ID dei metadati: {bindings}"
 account_scope = "Account Steam {account} · {backend}"

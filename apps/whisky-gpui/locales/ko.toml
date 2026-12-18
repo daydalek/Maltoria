@@ -2538,6 +2538,7 @@ imported = "보관소로 가져옴"
 changed = "미리 본 후 팩이 변경되었습니다. 다시 여세요."
 
 [save_identity]
+folder_owned_elsewhere = "다른 설치에서 이 폴더 또는 그 일부를 사용하고 있습니다. 경로가 겹치지 않는 별도 폴더를 선택하세요."
 launch_id = "실행용 Steam ID: {id}"
 bindings = "메타데이터 ID: {bindings}"
 account_scope = "Steam 계정 {account} · {backend}"

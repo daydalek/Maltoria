@@ -2538,6 +2538,7 @@ imported = "已导入仓库"
 changed = "预览后离线包发生变化，请重新打开。"
 
 [save_identity]
+folder_owned_elsewhere = "这个目录或其中的部分目录已由另一份游戏安装使用。请选择互不重叠的目录。"
 launch_id = "启动用 Steam ID：{id}"
 bindings = "元数据绑定：{bindings}"
 account_scope = "Steam 账户 {account} · {backend}"

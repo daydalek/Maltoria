@@ -97,7 +97,7 @@ impl WhiskyApp {
                         w.original = Some(i);
                         w.archived = a
                     }
-                    Err(e) => w.error = Some(e.to_string()),
+                    Err(e) => w.error = Some(crate::saves::describe_error(&e)),
                 }
                 cx.notify();
             });
@@ -215,7 +215,7 @@ impl WhiskyApp {
                         this.load_relink(next, cx);
                         this.refresh_global_saves(cx);
                     }
-                    Err(e) => this.save_relink.error = Some(e.to_string()),
+                    Err(e) => this.save_relink.error = Some(crate::saves::describe_error(&e)),
                 }
                 cx.notify();
             });
