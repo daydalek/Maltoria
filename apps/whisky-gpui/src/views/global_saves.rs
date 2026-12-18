@@ -231,6 +231,7 @@ fn reason(r: &Reason) -> &'static str {
         Reason::LowSpace => t.low_space,
         Reason::Unsafe => s().saves.too_large,
         Reason::ReadError => s().common.error,
+        Reason::EmptyLocation => s().saves.empty,
     }
 }
 fn status(s0: &Status) -> &'static str {

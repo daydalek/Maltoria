@@ -19,6 +19,20 @@ pub(crate) struct SavePage {
     report: Report,
     busy: bool,
     confirm_empty: bool,
+    confirmed_empty_ids: std::collections::BTreeSet<String>,
+}
+
+impl SavePage {
+    fn reviewed_empty(&self) -> Option<maltoria_saves::EmptyConfirmation> {
+        let ticket = self.report.empty_review.as_ref()?;
+        (self.confirm_empty
+            && !ticket.sources().is_empty()
+            && ticket
+                .sources()
+                .iter()
+                .all(|src| self.confirmed_empty_ids.contains(&src.location.id)))
+        .then(|| ticket.clone())
+    }
 }
 
 fn status_text(status: &Status) -> String {
@@ -58,6 +72,7 @@ impl WhiskyApp {
             report: Report::default(),
             busy: false,
             confirm_empty: false,
+            confirmed_empty_ids: Default::default(),
         });
         self.save_action(Action::Inspect, cx);
     }
@@ -100,6 +115,7 @@ impl WhiskyApp {
             return;
         }
         page.confirm_empty = false;
+        page.confirmed_empty_ids.clear();
         page.busy = true;
         let key = page.key.clone();
         self.save_job(key, action, cx);
@@ -117,9 +133,13 @@ impl WhiskyApp {
             if automatic && let Ok(ref path) = repo {
                 return saves::retry_contended_exit(
                     || saves::execute_for_game(Ok(path.clone()), Action::Exit, ctx.as_ref()),
-                    || probe(&container), async |delay| { smol::Timer::after(delay).await; },
+                    || probe(&container),
+                    async |delay| {
+                        smol::Timer::after(delay).await;
+                    },
                     std::time::Duration::from_secs(30 * 60),
-                ).await;
+                )
+                .await;
             }
             saves::execute_for_game(repo, action, ctx.as_ref())
         });
@@ -151,6 +171,7 @@ impl WhiskyApp {
                     // A new observation invalidates any confirmation attached to
                     // the previous report (including an automatic exit backup).
                     page.confirm_empty = false;
+                    page.confirmed_empty_ids.clear();
                     page.report = report;
                     page.busy = false;
                     cx.notify();
@@ -175,11 +196,8 @@ impl WhiskyApp {
             .entry(&page.key.id)
             .is_some_and(|e| e.state.is_active());
         let known_backend = self.service_available("library.saveContext");
-        let empty_history = matches!(report.state, Status::Empty)
-            && report
-                .history
-                .iter()
-                .any(|v| v.materializable && v.readable);
+        let confirmed_all = page.reviewed_empty().is_some();
+        let empty_history = report.empty_review.is_some() && matches!(report.state, Status::Empty);
         let error = matches!(report.state, Status::Failed(_));
         let status = if busy {
             c.processing.to_owned()
@@ -251,7 +269,10 @@ impl WhiskyApp {
                                 t.backup
                             })
                             .disabled(
-                                busy || !known_backend || active || settings.folders.is_empty(),
+                                busy || !known_backend
+                                    || active
+                                    || settings.folders.is_empty()
+                                    || (empty_history && page.confirm_empty && !confirmed_all),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if empty_history && let Some(page) = &mut this.save_page {
@@ -260,7 +281,9 @@ impl WhiskyApp {
                                         cx.notify();
                                         return;
                                     }
-                                    this.save_action(Action::BackupConfirmedEmpty, cx);
+                                    if let Some(ticket) = page.reviewed_empty() {
+                                        this.save_action(Action::BackupConfirmedEmpty(ticket), cx);
+                                    }
                                 } else {
                                     this.save_action(Action::Backup, cx);
                                 }
@@ -286,7 +309,45 @@ impl WhiskyApp {
                 d.child(muted(s().save_identity.helper_needed))
             })
             .when(page.confirm_empty && empty_history, |d| {
-                d.child(muted(s().save_identity.empty_hint))
+                let mut review = col()
+                    .gap(px(theme::SPACE_SM))
+                    .child(muted(s().save_identity.empty_hint));
+                if let Some(ticket) = &report.empty_review {
+                    for (i, src) in ticket.sources().iter().enumerate() {
+                        let id = src.location.id.clone();
+                        let active = page.confirmed_empty_ids.contains(&id);
+                        review = review.child(
+                            Button::new(("confirm-empty-location", i))
+                                .small()
+                                .label(src.physical.display().to_string())
+                                .when(active, |b| b.primary())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(page) = &mut this.save_page
+                                        && page.confirm_empty
+                                        && !page.confirmed_empty_ids.remove(&id)
+                                    {
+                                        page.confirmed_empty_ids.insert(id.clone());
+                                    }
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                }
+                d.child(
+                    review.child(
+                        Button::new("cancel-empty-review")
+                            .ghost()
+                            .small()
+                            .label(c.cancel)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(page) = &mut this.save_page {
+                                    page.confirm_empty = false;
+                                    page.confirmed_empty_ids.clear();
+                                }
+                                cx.notify();
+                            })),
+                    ),
+                )
             });
 
         let mut history = col().gap(px(theme::SPACE_MD));

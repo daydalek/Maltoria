@@ -69,6 +69,7 @@ pub(crate) struct Report {
     pub settings: Settings,
     pub history: Vec<Snapshot>,
     pub state: Status,
+    pub empty_review: Option<maltoria_saves::EmptyConfirmation>,
 }
 #[derive(Default, Debug, PartialEq)]
 pub(crate) enum Status {
@@ -107,7 +108,7 @@ pub(crate) enum Action {
     Unpin(PathBuf),
     Automatic(bool),
     Backup,
-    BackupConfirmedEmpty,
+    BackupConfirmedEmpty(maltoria_saves::EmptyConfirmation),
     Exit,
 }
 fn checked(p: &Path, repo: &Repository) -> Result<(), Failure> {
@@ -359,7 +360,7 @@ fn run(
             Ok(())
         }
     };
-    if matches!(action, Action::Backup | Action::BackupConfirmedEmpty)
+    if matches!(action, Action::Backup | Action::BackupConfirmedEmpty(_))
         || (matches!(action, Action::Exit)
             && report.settings.automatic
             && !identity::account_ambiguous(repo.root(), ctx)?)
@@ -369,16 +370,16 @@ fn run(
         } else {
             Trigger::Manual
         };
-        let result = repo.lock()?.capture(
-            &game,
-            &sources,
-            trigger,
-            matches!(action, Action::BackupConfirmedEmpty),
-            limit,
-        );
+        let guard = repo.lock()?;
+        let result = if let Action::BackupConfirmedEmpty(ticket) = action {
+            guard.capture_confirmed_empty(&game, &sources, ticket, limit)
+        } else {
+            // An automatic, batch or ordinary manual request has no approval.
+            guard.capture(&game, &sources, trigger, false, limit)
+        };
+        drop(guard);
         let update = match result {
-            Err(e) if e.to_string() == "empty save set requires confirmation" => Status::Empty,
-            Err(e) => return Err(e.into()),
+            Err(e) => record_empty_or_fail(report, e)?,
             Ok(o) => {
                 if o.created {
                     Status::Created
@@ -390,11 +391,21 @@ fn run(
         report.history = history(&repo, old, Some(&game))?;
         return Ok(update);
     }
-    Ok(match repo.inspect(&game, &sources, limit)? {
-        Inspection::Empty => Status::Empty,
-        Inspection::Changed => Status::Changed,
-        Inspection::Current => Status::Current,
-    })
+    match repo.inspect(&game, &sources, limit) {
+        Ok(Inspection::Empty) => Ok(Status::Empty),
+        Ok(Inspection::Changed) => Ok(Status::Changed),
+        Ok(Inspection::Current) => Ok(Status::Current),
+        Err(error) => record_empty_or_fail(report, error),
+    }
+}
+
+fn record_empty_or_fail(report: &mut Report, e: io::Error) -> Result<Status, Failure> {
+    if let Some(ticket) = e.get_ref().and_then(|v| v.downcast_ref::<maltoria_saves::EmptyConfirmation>()) {
+        report.empty_review = Some(ticket.clone());
+        Ok(Status::Empty)
+    } else {
+        Err(e.into())
+    }
 }
 pub(crate) fn execute_for_game(
     repo: io::Result<PathBuf>,
@@ -499,6 +510,49 @@ mod tests {
         }
     }
     #[test]
+    fn partial_empty_review_is_explicit_rechecked_and_never_used_on_exit() {
+        let root = std::env::temp_dir().canonicalize().unwrap()
+            .join(format!("maltoria-location-review-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let _cleanup = Sandbox(root.clone());
+        let bottle = root.join("bottle");
+        fs::create_dir(&bottle).unwrap();
+        let ctx = identity::CatalogEntry {
+            key: identity::EntryKey { container: bottle.display().to_string(), entry: "synth".into() },
+            work: identity::Work { title: "Synthetic fixture".into(), ..Default::default() },
+            container_name: "Scope".into(), executable: None, game_directory: Some(bottle.clone()),
+            backend: "wine".into(), scope_path: None, account: None,
+        };
+        let folders: Vec<_> = ["preferences", "slots", "progress"].iter().map(|name| bottle.join(name)).collect();
+        for folder in &folders {
+            fs::create_dir(folder).unwrap();
+            fs::write(folder.join("save.dat"), b"known-good").unwrap();
+        }
+        let old = root.join("backups").join(ctx.key.legacy_key());
+        let run = |action| execute_for_game(Ok(old.clone()), action, Some(&ctx));
+        assert_eq!(run(Action::Pin(folders.clone())).state, Status::Changed);
+        assert_eq!(run(Action::Backup).state, Status::Created);
+        assert!(run(Action::Automatic(true)).settings.automatic);
+        fs::remove_file(folders[0].join("save.dat")).unwrap();
+        let review = run(Action::Inspect);
+        assert_eq!(review.state, Status::Empty);
+        let first = review.empty_review.unwrap();
+        assert_eq!(first.sources().len(), 1);
+        assert_eq!(first.sources()[0].physical, folders[0]);
+        let auto = run(Action::Exit);
+        assert_eq!((auto.state, auto.history.len()), (Status::Empty, 1));
+        fs::remove_file(folders[1].join("save.dat")).unwrap();
+        let refreshed = run(Action::BackupConfirmedEmpty(first));
+        assert_eq!((refreshed.state, refreshed.history.len()), (Status::Empty, 1));
+        let second = refreshed.empty_review.unwrap();
+        let required: std::collections::BTreeSet<_> = second.sources().iter().map(|s| &s.physical).collect();
+        assert_eq!(required, folders[..2].iter().collect());
+        assert_eq!(run(Action::BackupConfirmedEmpty(second)).state, Status::Created);
+        let normal = run(Action::Exit);
+        assert_eq!((normal.state, normal.history.len()), (Status::Current, 2));
+        assert_eq!(fs::read(folders[2].join("save.dat")).unwrap(), b"known-good");
+    }
+    #[test]
     fn title_workflow_pin_backup_exit_inspect_and_unpin_preserves_history() {
         let root = std::env::temp_dir()
             .canonicalize()
@@ -541,7 +595,7 @@ mod tests {
         fs::remove_file(&p).unwrap();
         let empty = run(Action::Exit);
         assert_eq!((empty.state, empty.history.len()), (Status::Empty, 2));
-        assert_eq!(run(Action::BackupConfirmedEmpty).state, Status::Created);
+        assert_eq!(run(Action::BackupConfirmedEmpty(empty.empty_review.unwrap())).state, Status::Created);
         let no_helper = execute_for_game(Ok(old.clone()), Action::Backup, None);
         assert!(matches!(no_helper.state, Status::Failed(_)));
         let last = run(Action::Unpin(dir.clone()));
