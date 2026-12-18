@@ -50,9 +50,6 @@ fn exact_bytes(r: &mut impl Read, n: u64, limit: u64) -> Result<Vec<u8>> {
 fn safe_text(s: &str, max: usize) -> bool {
     !s.is_empty() && s.len() <= max && !s.chars().any(char::is_control)
 }
-fn portable_tag(s: &str, max: usize) -> bool {
-    safe_text(s, max) && !s.contains(['/', '\\', ':'])
-}
 fn safe_id(s: &str) -> bool {
     crate::is_id(s)
 }
@@ -162,7 +159,10 @@ impl PackReader {
             for v in &g.versions {
                 require(
                     safe_id(&v.snapshot_id)
-                        && portable_tag(&v.reason, 128)
+                        && matches!(
+                            v.reason.as_str(),
+                            "manual" | "legacy-manual" | "exit" | "legacy-exit" | "safety"
+                        )
                         && seen.insert(&v.snapshot_id),
                     "invalid or repeated version",
                 )?;
