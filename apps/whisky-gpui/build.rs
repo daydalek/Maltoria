@@ -303,7 +303,9 @@ fn rust_lit(s: &str) -> String {
 }
 
 fn main() {
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    // Cargo can reuse this executable across worktrees sharing a target dir.
+    // Inputs must come from the manifest directory of this invocation.
+    let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("Cargo manifest directory"));
     let locales_dir = manifest.join("locales");
     println!("cargo:rerun-if-changed={}", locales_dir.display());
     let mut stems: Vec<String> = Vec::new();
