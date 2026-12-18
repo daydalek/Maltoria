@@ -13,7 +13,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::*, *};
 use maltoria_saves::remote::{Remote, RemoteGame, Version, device_id};
-use std::{io, path::PathBuf};
+use std::{io, ops::Range, path::PathBuf};
+
+const IMPORT_REVIEW_PAGE_SIZE: usize = 20;
 
 #[derive(Clone)]
 enum Destination {
@@ -49,8 +51,18 @@ pub(crate) struct SaveRemote {
     notice: Option<Notice>,
     history: Vec<Version>,
     page: usize,
-    preview: Option<(Version, Vec<RemoteGame>)>,
+    preview: Option<ImportReview>,
     pending: Option<(Vec<String>, Option<String>)>,
+}
+struct ImportReview {
+    version: Version,
+    games: Vec<RemoteGame>,
+    page: usize,
+}
+fn review_range(total: usize, page: usize) -> Range<usize> {
+    let last_page = total.saturating_sub(1) / IMPORT_REVIEW_PAGE_SIZE;
+    let start = page.min(last_page) * IMPORT_REVIEW_PAGE_SIZE;
+    start..start.saturating_add(IMPORT_REVIEW_PAGE_SIZE).min(total)
 }
 enum Notice {
     Failure,
@@ -156,6 +168,16 @@ impl WhiskyApp {
         }
         cx.notify();
     }
+    fn import_reviewed_remote(&mut self, version: &Version, cx: &mut Context<Self>) {
+        if self
+            .save_remote
+            .preview
+            .as_ref()
+            .is_some_and(|review| &review.version == version && !review.games.is_empty())
+        {
+            self.run_remote(Job::Retrieve(version.clone()), cx);
+        }
+    }
     fn run_remote(&mut self, job: Job, cx: &mut Context<Self>) {
         if self.save_remote.busy {
             return;
@@ -166,6 +188,7 @@ impl WhiskyApp {
         self.save_remote.busy = true;
         self.save_remote.notice = None;
         self.save_remote.pending = None;
+        self.save_remote.preview = None;
         let limited = self.save_remote.limited;
         let task = cx.background_executor().spawn(async move {
             let remote = dst.open(limited)?;
@@ -214,7 +237,13 @@ impl WhiskyApp {
                         r.preview = None;
                         r.page = 0
                     }
-                    Ok(Answer::Preview(v, g)) => r.preview = Some((v, g)),
+                    Ok(Answer::Preview(version, games)) => {
+                        r.preview = Some(ImportReview {
+                            version,
+                            games,
+                            page: 0,
+                        })
+                    }
                     Ok(Answer::Imported) => {
                         r.notice = Some(Notice::Imported);
                         if matches!(this.preview.sheet, Some(PreviewSheet::GlobalSaves)) {
@@ -401,11 +430,16 @@ impl WhiskyApp {
                         ),
                 );
             }
-            if let Some((v, games)) = &r.preview {
+            if let Some(review) = &r.preview {
+                let total = review.games.len();
+                let shown = review_range(total, review.page);
                 b = b
-                    .child(muted(label_version(&v)))
-                    .child(muted(t.import_count(&games.len().to_string())));
-                for g in games.iter().take(20) {
+                    .child(muted(label_version(&review.version)))
+                    .child(muted(t.import_count(total)));
+                if total > IMPORT_REVIEW_PAGE_SIZE {
+                    b = b.child(muted(t.import_page(shown.start + 1, shown.end, total)));
+                }
+                for g in &review.games[shown.clone()] {
                     let time = chrono::DateTime::from_timestamp_millis(g.created_ms).map_or_else(
                         || c.unknown.to_owned(),
                         |x| {
@@ -416,13 +450,45 @@ impl WhiskyApp {
                     );
                     b = b.child(muted(format!("{} · {time}", g.title)));
                 }
-                let v = v.clone();
+                if total > IMPORT_REVIEW_PAGE_SIZE {
+                    b = b.child(
+                        row()
+                            .gap(px(theme::SPACE_SM))
+                            .child(
+                                Button::new("remote-review-prev")
+                                    .label(c.previous_page)
+                                    .disabled(r.busy || shown.start == 0)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(review) = &mut this.save_remote.preview {
+                                            review.page = review.page.saturating_sub(1);
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("remote-review-next")
+                                    .label(c.next_page)
+                                    .disabled(r.busy || shown.end == total)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(review) = &mut this.save_remote.preview {
+                                            if review_range(review.games.len(), review.page).end
+                                                < review.games.len()
+                                            {
+                                                review.page += 1;
+                                                cx.notify();
+                                            }
+                                        }
+                                    })),
+                            ),
+                    );
+                }
+                let version = review.version.clone();
                 b = b.child(
                     Button::new("remote-fetch")
-                        .label(t.fetch_button)
-                        .disabled(r.busy)
+                        .label(t.fetch_button(total))
+                        .disabled(r.busy || total == 0)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.run_remote(Job::Retrieve(v.clone()), cx)
+                            this.import_reviewed_remote(&version, cx)
                         })),
                 );
             }
@@ -444,9 +510,18 @@ impl WhiskyApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{Job, Notice};
+    use super::{Job, Notice, review_range};
     use crate::state::{PreviewSheet, WhiskyApp};
-    use gpui_kit::AppContext as _;
+
+    #[test]
+    fn remote_review_pagination_covers_all_versions() {
+        assert_eq!(review_range(0, 0), 0..0);
+        assert_eq!(review_range(20, 0), 0..20);
+        assert_eq!(review_range(21, 1), 20..21);
+        assert_eq!(review_range(41, usize::MAX), 40..41);
+        let actual: Vec<_> = (0..3).flat_map(|p| review_range(41, p)).collect();
+        assert_eq!(actual, (0..41).collect::<Vec<_>>());
+    }
 
     // Drive the sheet handlers with a disconnected bridge. No HTTP request,
     // game scan or repository open is needed to configure or list a destination.
