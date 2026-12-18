@@ -17,31 +17,49 @@ preferences reuse the SwiftUI `@AppStorage` key names (see
 
 ### Local save snapshots
 
-Open **Save Management** from a game's details or its context menu. Pin one
-or more dedicated save folders, exit the game and choose **Back Up Now**.
-Maltoria checks for changes when you open or refresh the sheet and when it
-observes a running game return to idle. Automatic backup on exit is opt-in.
-Keep Maltoria open until the backup finishes. A missed exit can be checked
-manually. Each changed snapshot is a full copy, with no automatic pruning.
+Open **Save Management** on a game, pin its dedicated save folders, close the
+game and choose **Back Up Now**. Only chosen folders are scanned; it is not a
+save-file discovery service. Automatic backup on exit is opt-in per profile.
+An unreadable or unverified runtime/Steam account does not grant permission to
+overwrite game files. A manual backup of an empty save set requires separate
+confirmation. Each snapshot is independently restorable, but file bytes are
+stored once by SHA-256. Pinning an entire prefix or home directory is not
+supported. The per-title safety limits remain 1 GiB and 10,000 entries;
+links and special files inside a pinned directory are not followed.
 
-Pinned paths resolve to their physical directories. Check them again after
-moving a game, changing backends or changing Wine and Hitode sharing. Avoid
-pinning a whole game installation or user profile. Each backup is limited
-to 1 GiB and 10,000 files and directories combined. Nested symlinks and
-special files block the backup.
+Use **Library Saves** for all configured installations, including temporarily
+uninstalled or offline ones. A partial batch is not an all-clear: inspect
+individual results and retry failed items after the source becomes accessible.
+You can pin and annotate a version, review retained references and quarantine
+eligible content ahead of its delayed purge. **Verify and rebuild index** only
+rebuilds derived information and reports damaged versions; it cannot recreate
+missing bytes.
 
-Snapshots live outside the bottle, grouped by bottle path and library entry ID.
-Moving or deleting the library entry can leave earlier snapshots accessible
-only through the file manager. Back up these locations before a full uninstall.
+- [Identities and explicit rebinding](../../docs/save-management/IDENTITY.md)
+- [Portable export and selective import](../../docs/save-management/PACK.md)
+- [Restore, safety snapshots and crash recovery](../../docs/save-management/RESTORE.md)
+- [Optional external directory and WebDAV history](../../docs/save-management/REMOTE.md)
 
-- macOS uses `~/Library/Application Support/com.daydalek.Maltoria/Saves/`.
-- Linux uses `$XDG_DATA_HOME/maltoria/saves/` or `~/.local/share/maltoria/saves/`.
+**Before uninstalling or moving machines:** stop games, take a current backup,
+review partial or missing items and export the desired versions as a
+self-contained `.maltsave` or `.maltbackup` to a **different location**.
+Open it in a fresh profile and verify a test restore before deleting the
+original. To preserve *all* local history and settings (including original
+v0 copies, annotations and local-only path mappings), close Maltoria and copy
+the complete **Saves** directory separately. Protect this directory and
+exported packs as private data; the archive is not encrypted.
 
-To recover files, close the game and back up its current state first. Open
-a snapshot and copy the desired files from each numbered folder back to
-the corresponding original folder. The ordered `folders` list in
-`manifest.json` records the original paths. Copying files leaves newer
-files in place. Unpinning a folder preserves its files and previous snapshots.
+- macOS: `~/Library/Application Support/com.daydalek.Maltoria/Saves/`
+- Linux: `$XDG_DATA_HOME/maltoria/saves/` or `~/.local/share/maltoria/saves/`
+
+**Upgrade and downgrade:** v1 lives in a separate `repository-v1` directory.
+Old numbered snapshot folders are validated in place and their verified
+contents are imported without modifying or deleting the originals. Damaged
+items remain available for inspection, not silently accepted. An old helper
+cannot identify a new writable target. Old app builds can still read their
+original M0 history but cannot read v1 manifests or v1 portable packs; keep
+your untouched copies and export/restore with a compatible build before
+downgrading. Never copy an individual object shard as a backup.
 
 ### Demo data
 

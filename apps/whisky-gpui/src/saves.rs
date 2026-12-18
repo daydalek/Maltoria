@@ -1,101 +1,398 @@
 //! GPUI adapter; all bulk disk I/O runs on the existing background executor.
-use maltoria_saves::{GameIdentity, Inspection, Repository, Trigger, identity::{self,CatalogEntry}, legacy};
-use serde::{Deserialize,Serialize};
-use sha2::{Digest,Sha256};
-use std::{fs::{self,File},io,os::unix::fs::DirBuilderExt,path::{Path,PathBuf}};
+use maltoria_saves::{
+    GameIdentity, Inspection, Repository, Trigger,
+    identity::{self, CatalogEntry},
+    legacy,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    io,
+    os::unix::fs::DirBuilderExt,
+    path::{Path, PathBuf},
+};
 use uuid::Uuid;
-const MAX_BYTES:u64=1<<30;
-const MAX_ITEMS:u64=10_000;
-#[derive(Clone,Debug,PartialEq,Eq)] pub(crate) struct GameKey {pub container:String,pub id:String}
-fn base()->io::Result<PathBuf>{
- let home=std::env::var_os("HOME").map(PathBuf::from).filter(|p|p.is_absolute()).ok_or(io::ErrorKind::NotFound)?;
- #[cfg(target_os="macos")] let dir=home.join("Library/Application Support/com.daydalek.Maltoria/Saves");
- #[cfg(not(target_os="macos"))] let dir=std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p|p.is_absolute()).unwrap_or_else(||home.join(".local/share")).join("maltoria/saves");
- Ok(dir)
+const MAX_BYTES: u64 = 1 << 30;
+const MAX_ITEMS: u64 = 10_000;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GameKey {
+    pub container: String,
+    pub id: String,
 }
-pub(crate) fn store_root()->io::Result<PathBuf>{Ok(base()?.join("repository-v1"))}
-pub(crate) fn store()->io::Result<Repository>{Repository::open(store_root()?)}
-impl GameKey {pub fn repository(&self)->io::Result<PathBuf>{let mut h=Sha256::new();h.update(self.container.as_bytes());h.update([0]);h.update(self.id.as_bytes());Ok(base()?.join(format!("{:x}",h.finalize())))}}
-#[derive(Default)] pub(crate) struct Settings{pub folders:Vec<PathBuf>,pub automatic:bool}
-pub(crate) struct Snapshot{pub directory:PathBuf,pub materializable:bool,pub bytes:u64,pub created_ms:i64,pub automatic:bool,pub readable:bool}
-#[derive(Default)]pub(crate) struct Report{pub settings:Settings,pub history:Vec<Snapshot>,pub state:Status}
-#[derive(Default,Debug,PartialEq)] pub(crate) enum Status{#[default]Unconfigured,Empty,Changed,Current,Created,Failed(Failure)}
-#[derive(Debug,PartialEq)] pub(crate) enum Failure{Unsafe,TooLarge,Unstable,Io(String)}
-impl From<io::Error> for Failure{fn from(e:io::Error)->Self{match e.to_string().as_str(){"per-title safety ceiling exceeded"=>Self::TooLarge,"save source changed before publication"|"save file changed during capture"|"file size changed"|"file grew during capture"=>Self::Unstable,_=>Self::Io(e.to_string())}}}
-pub(crate) enum Action {Inspect, Pin(Vec<PathBuf>), Unpin(PathBuf), Automatic(bool), Backup, BackupConfirmedEmpty,Exit}
-fn checked(p:&Path,repo:&Repository)->Result<(),Failure>{
- let f=p.canonicalize()?;let parent=repo.root().parent().ok_or(Failure::Unsafe)?;
- if !f.is_dir()||f==Path::new("/")||f.starts_with(parent)||parent.starts_with(&f){return Err(Failure::Unsafe)}
- for system in ["/System","/Library","/usr","/bin","/sbin","/etc","/proc","/sys","/dev","/run","/boot","/var/lib","/private/etc"]{if f.starts_with(system){return Err(Failure::Unsafe)}}
- if let Some(home)=std::env::var_os("HOME").and_then(|h|PathBuf::from(h).canonicalize().ok()) && (home.starts_with(&f)||["Documents","Downloads","Library","Desktop",".local"].iter().any(|s|home.join(s)==f)){return Err(Failure::Unsafe)}
- Ok(())
+fn base() -> io::Result<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or(io::ErrorKind::NotFound)?;
+    #[cfg(target_os = "macos")]
+    let dir = home.join("Library/Application Support/com.daydalek.Maltoria/Saves");
+    #[cfg(not(target_os = "macos"))]
+    let dir = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".local/share"))
+        .join("maltoria/saves");
+    Ok(dir)
 }
-#[derive(Serialize,Deserialize)]struct Preference{version:u32,automatic:bool}
-fn preference(repo:&Repository,set:&str,value:Option<bool>)->io::Result<bool>{
- if !maltoria_saves::is_id(set){return Err(io::Error::other("invalid save set"))}
- let dir=repo.root().join("preferences");let path=dir.join(format!("{set}.json"));
- if let Some(v)=value{
-   let _lock=repo.lock()?;if let Err(e)=fs::DirBuilder::new().mode(0o700).create(&dir) && e.kind()!=io::ErrorKind::AlreadyExists{return Err(e)}
-   if !fs::symlink_metadata(&dir)?.is_dir(){return Err(io::Error::other("invalid preference directory"))}
-   let tmp=dir.join(format!(".pending-{}",Uuid::new_v4()));let mut f=File::create_new(&tmp)?;serde_json::to_writer(&mut f,&Preference{version:1,automatic:v})?;f.sync_all()?;fs::rename(&tmp,&path)?;File::open(dir)?.sync_all()?;return Ok(v)
- }
- let f=match File::open(path){Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(false),r=>r?};
- if f.metadata()?.len()>4096{return Err(io::Error::other("invalid save preference"))}
- let p:Preference=serde_json::from_reader(f)?;if p.version!=1{return Err(io::Error::other("unsupported save preference"))}Ok(p.automatic)
+pub(crate) fn store_root() -> io::Result<PathBuf> {
+    Ok(base()?.join("repository-v1"))
+}
+pub(crate) fn store() -> io::Result<Repository> {
+    Repository::open(store_root()?)
+}
+impl GameKey {
+    pub fn repository(&self) -> io::Result<PathBuf> {
+        let mut h = Sha256::new();
+        h.update(self.container.as_bytes());
+        h.update([0]);
+        h.update(self.id.as_bytes());
+        Ok(base()?.join(format!("{:x}", h.finalize())))
+    }
+}
+#[derive(Default)]
+pub(crate) struct Settings {
+    pub folders: Vec<PathBuf>,
+    pub automatic: bool,
+}
+pub(crate) struct Snapshot {
+    pub directory: PathBuf,
+    pub materializable: bool,
+    pub bytes: u64,
+    pub created_ms: i64,
+    pub automatic: bool,
+    pub readable: bool,
+}
+#[derive(Default)]
+pub(crate) struct Report {
+    pub game: Option<GameIdentity>,
+    pub settings: Settings,
+    pub history: Vec<Snapshot>,
+    pub state: Status,
+}
+#[derive(Default, Debug, PartialEq)]
+pub(crate) enum Status {
+    #[default]
+    Unconfigured,
+    Empty,
+    Changed,
+    Current,
+    Created,
+    Failed(Failure),
+}
+#[derive(Debug, PartialEq)]
+pub(crate) enum Failure {
+    Unsafe,
+    TooLarge,
+    Unstable,
+    Io(String),
+}
+impl From<io::Error> for Failure {
+    fn from(e: io::Error) -> Self {
+        match e.to_string().as_str() {
+            "per-title safety ceiling exceeded" => Self::TooLarge,
+            "save source changed before publication"
+            | "save file changed during capture"
+            | "file size changed"
+            | "file grew during capture" => Self::Unstable,
+            _ => Self::Io(e.to_string()),
+        }
+    }
+}
+pub(crate) enum Action {
+    Inspect,
+    Pin(Vec<PathBuf>),
+    Unpin(PathBuf),
+    Automatic(bool),
+    Backup,
+    BackupConfirmedEmpty,
+    Exit,
+}
+fn checked(p: &Path, repo: &Repository) -> Result<(), Failure> {
+    let f = p.canonicalize()?;
+    let parent = repo.root().parent().ok_or(Failure::Unsafe)?;
+    if !f.is_dir() || f == Path::new("/") || f.starts_with(parent) || parent.starts_with(&f) {
+        return Err(Failure::Unsafe);
+    }
+    for system in [
+        "/System",
+        "/Library",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/etc",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/run",
+        "/boot",
+        "/var/lib",
+        "/private/etc",
+    ] {
+        if f.starts_with(system) {
+            return Err(Failure::Unsafe);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").and_then(|h| PathBuf::from(h).canonicalize().ok())
+        && (home.starts_with(&f)
+            || ["Documents", "Downloads", "Library", "Desktop", ".local"]
+                .iter()
+                .any(|s| home.join(s) == f))
+    {
+        return Err(Failure::Unsafe);
+    }
+    Ok(())
+}
+#[derive(Serialize, Deserialize)]
+struct Preference {
+    version: u32,
+    automatic: bool,
+}
+fn preference(repo: &Repository, set: &str, value: Option<bool>) -> io::Result<bool> {
+    if !maltoria_saves::is_id(set) {
+        return Err(io::Error::other("invalid save set"));
+    }
+    let dir = repo.root().join("preferences");
+    let path = dir.join(format!("{set}.json"));
+    if let Some(v) = value {
+        let _lock = repo.lock()?;
+        if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&dir)
+            && e.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(e);
+        }
+        if !fs::symlink_metadata(&dir)?.is_dir() {
+            return Err(io::Error::other("invalid preference directory"));
+        }
+        let tmp = dir.join(format!(".pending-{}", Uuid::new_v4()));
+        let mut f = File::create_new(&tmp)?;
+        serde_json::to_writer(
+            &mut f,
+            &Preference {
+                version: 1,
+                automatic: v,
+            },
+        )?;
+        f.sync_all()?;
+        fs::rename(&tmp, &path)?;
+        File::open(dir)?.sync_all()?;
+        return Ok(v);
+    }
+    let f = match File::open(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        r => r?,
+    };
+    if f.metadata()?.len() > 4096 {
+        return Err(io::Error::other("invalid save preference"));
+    }
+    let p: Preference = serde_json::from_reader(f)?;
+    if p.version != 1 {
+        return Err(io::Error::other("unsupported save preference"));
+    }
+    Ok(p.automatic)
 }
 /// Read paths from the v0 store only when explicitly viewing that title.
 /// It remains usable by older versions. Never update its settings or manifests.
-fn history(repo:&Repository,old:&Path,owner:Option<&GameIdentity>)->io::Result<Vec<Snapshot>>{
- let mut out=vec![];let mut old_ids=std::collections::BTreeSet::new();
- if old.try_exists()?{for entry in fs::read_dir(old)?{
-  let e=entry?;let n=e.file_name();let Some(s)=n.to_str().and_then(|x|x.strip_prefix("snapshot-"))else{continue};
-  if !e.file_type()?.is_dir(){continue}let Some((ms,id))=s.split_once('-')else{continue};let Ok(t)=ms.parse()else{continue};
-  let snap=repo.read_snapshot(id).ok().filter(|s|matches!(s.trigger,Trigger::LegacyExit|Trigger::LegacyManual));let readable=snap.is_some();
-  if readable{old_ids.insert(id.to_owned());}
-  out.push(Snapshot{directory:e.path(),materializable:false,bytes:snap.as_ref().map_or(0,|s|s.entries.iter().map(|e|e.size).sum()),created_ms:t,automatic:snap.is_some_and(|s|s.trigger==Trigger::LegacyExit),readable})
- }}
- for s in repo.list_snapshots()?{if !old_ids.contains(&s.id)&&owner.is_some_and(|g|g.set_id==s.game.set_id){out.push(Snapshot{directory:repo.root().join("snapshots").join(format!("{}.json",s.id)),materializable:true,bytes:s.entries.iter().map(|e|e.size).sum(),created_ms:s.created_ms,automatic:s.trigger==Trigger::Exit,readable:true})}}
- out.sort_by_key(|s|std::cmp::Reverse(s.created_ms));Ok(out)
+fn history(
+    repo: &Repository,
+    old: &Path,
+    owner: Option<&GameIdentity>,
+) -> io::Result<Vec<Snapshot>> {
+    let mut out = vec![];
+    let mut old_ids = std::collections::BTreeSet::new();
+    if old.try_exists()? {
+        for entry in fs::read_dir(old)? {
+            let e = entry?;
+            let n = e.file_name();
+            let Some(s) = n.to_str().and_then(|x| x.strip_prefix("snapshot-")) else {
+                continue;
+            };
+            if !e.file_type()?.is_dir() {
+                continue;
+            }
+            let Some((ms, id)) = s.split_once('-') else {
+                continue;
+            };
+            let Ok(t) = ms.parse() else { continue };
+            let snap = repo
+                .read_snapshot(id)
+                .ok()
+                .filter(|s| matches!(s.trigger, Trigger::LegacyExit | Trigger::LegacyManual));
+            let readable = snap.is_some();
+            if readable {
+                old_ids.insert(id.to_owned());
+            }
+            out.push(Snapshot {
+                directory: e.path(),
+                materializable: false,
+                bytes: snap
+                    .as_ref()
+                    .map_or(0, |s| s.entries.iter().map(|e| e.size).sum()),
+                created_ms: t,
+                automatic: snap.is_some_and(|s| s.trigger == Trigger::LegacyExit),
+                readable,
+            })
+        }
+    }
+    for s in repo.list_snapshots()? {
+        if !old_ids.contains(&s.id) && owner.is_some_and(|g| g.set_id == s.game.set_id) {
+            out.push(Snapshot {
+                directory: repo.root().join("snapshots").join(format!("{}.json", s.id)),
+                materializable: true,
+                bytes: s.entries.iter().map(|e| e.size).sum(),
+                created_ms: s.created_ms,
+                automatic: s.trigger == Trigger::Exit,
+                readable: true,
+            })
+        }
+    }
+    out.sort_by_key(|s| std::cmp::Reverse(s.created_ms));
+    Ok(out)
 }
-pub(crate) fn open_snapshot(manifest:&Path)->io::Result<PathBuf>{
- let id=manifest.file_stem().and_then(|s|s.to_str()).ok_or(io::ErrorKind::InvalidInput)?;
- let r=store()?;if manifest.parent()!=Some(r.root().join("snapshots").as_path()){return Err(io::Error::other("not a repository snapshot"))}
- let target=std::env::temp_dir().join(format!("Maltoria-save-{}",Uuid::new_v4()));r.materialize(&r.read_snapshot(id)?,&target)?;Ok(target)
+pub(crate) fn open_snapshot(manifest: &Path) -> io::Result<PathBuf> {
+    let id = manifest
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let r = store()?;
+    if manifest.parent() != Some(r.root().join("snapshots").as_path()) {
+        return Err(io::Error::other("not a repository snapshot"));
+    }
+    let target = std::env::temp_dir()
+        .canonicalize()?
+        .join(format!("Maltoria-save-{}", Uuid::new_v4()));
+    r.materialize(&r.read_snapshot(id)?, &target)?;
+    Ok(target)
 }
-fn run(old:&Path,ctx:Option<&CatalogEntry>,action:&Action,report:&mut Report)->Result<Status,Failure>{
- let parent=old.parent().ok_or(Failure::Unsafe)?;let root=parent.join("repository-v1");
- if !root.try_exists()?&&!old.try_exists()?&&!matches!(action,Action::Pin(_)){return Ok(Status::Unconfigured)}
- let repo=Repository::open(root)?;
- if old.is_dir(){let _=legacy::migrate_entry(&repo,old)?;}
- let info=ctx.map(|c|identity::current(repo.root(),c)).transpose()?.flatten();
- if let Some((game,folders))=&info{report.settings=Settings{folders:folders.clone(),automatic:preference(&repo,&game.set_id,None)?};}
- report.history=history(&repo,old,info.as_ref().map(|p|&p.0))?;
- let Some(ctx)=ctx.filter(|c|!matches!(c.backend.as_str(),""|"unknown"|"legacy"))else{
-    if matches!(action,Action::Inspect|Action::Exit){return Ok(Status::Unconfigured)}
-    return Err(Failure::Io("library.saveContext".into()))
- };
- if !matches!(action,Action::Pin(_)) && info.is_none(){return Ok(Status::Unconfigured)}
- let mut folders=report.settings.folders.clone();
- match action{
-  Action::Pin(new)=>for p in new{checked(p,&repo)?;if !folders.contains(p){folders.push(p.clone())}},
-  Action::Unpin(p)=>folders.retain(|f|f!=p),_=>{}
- }
- if matches!(action,Action::Exit) && !report.settings.automatic{return Ok(Status::Unconfigured)}
- for p in &folders{checked(p,&repo)?}
- let (game,sources)=identity::resolve_current(repo.root(),ctx,&folders)?;
- let opt=match action{Action::Automatic(v)=>Some(*v &&!sources.is_empty()),Action::Unpin(_) if sources.is_empty()=>Some(false),_=>None};
- report.settings=Settings{folders:identity::current(repo.root(),ctx)?.map_or(vec![],|p|p.1),automatic:preference(&repo,&game.set_id,opt)?};
- if sources.is_empty(){return Ok(Status::Unconfigured)}
- let limit=|p:maltoria_saves::Progress|if p.bytes>MAX_BYTES ||p.files>MAX_ITEMS {Err(io::Error::other("per-title safety ceiling exceeded"))}else{Ok(())};
- if matches!(action,Action::Backup|Action::BackupConfirmedEmpty|Action::Exit) {
-   let trigger=if matches!(action,Action::Exit){Trigger::Exit}else{Trigger::Manual};
-   let result=repo.lock()?.capture(&game,&sources,trigger,matches!(action,Action::BackupConfirmedEmpty),limit);
-   let update=match result{Err(e)if e.to_string()=="empty save set requires confirmation"=>Status::Empty,Err(e)=>return Err(e.into()),Ok(o)=>if o.created{Status::Created}else{Status::Current}};
-   report.history=history(&repo,old,Some(&game))?;return Ok(update)
- }
- Ok(match repo.inspect(&game,&sources,limit)?{Inspection::Empty=>Status::Empty,Inspection::Changed=>Status::Changed,Inspection::Current=>Status::Current})
+fn run(
+    old: &Path,
+    ctx: Option<&CatalogEntry>,
+    action: &Action,
+    report: &mut Report,
+) -> Result<Status, Failure> {
+    let parent = old.parent().ok_or(Failure::Unsafe)?;
+    let root = parent.join("repository-v1");
+    if !root.try_exists()? && !old.try_exists()? && !matches!(action, Action::Pin(_)) {
+        return Ok(Status::Unconfigured);
+    }
+    let repo = Repository::open(root)?;
+    if old.is_dir() {
+        let _ = legacy::migrate_entry(&repo, old)?;
+    }
+    let mut scoped = ctx.cloned();
+    if let (Some(c), Action::Pin(new)) = (&mut scoped, action) {
+        if let Some(account) = identity::account_for_selection(c, new)? {
+            c.account = Some(account);
+        }
+    }
+    let ctx = scoped.as_ref();
+    let info = ctx
+        .map(|c| identity::current(repo.root(), c))
+        .transpose()?
+        .flatten();
+    if let Some((game, folders)) = &info {
+        report.game = Some(game.clone());
+        report.settings = Settings {
+            folders: folders.clone(),
+            automatic: preference(&repo, &game.set_id, None)?,
+        };
+    }
+    report.history = history(&repo, old, info.as_ref().map(|p| &p.0))?;
+    let Some(ctx) = ctx.filter(|c| !matches!(c.backend.as_str(), "" | "unknown" | "legacy")) else {
+        if matches!(action, Action::Inspect | Action::Exit) {
+            return Ok(Status::Unconfigured);
+        }
+        return Err(Failure::Io("library.saveContext".into()));
+    };
+    if !matches!(action, Action::Pin(_)) && info.is_none() {
+        return Ok(Status::Unconfigured);
+    }
+    let mut folders = report.settings.folders.clone();
+    match action {
+        Action::Pin(new) => {
+            for p in new {
+                checked(p, &repo)?;
+                if !folders.contains(p) {
+                    folders.push(p.clone())
+                }
+            }
+        }
+        Action::Unpin(p) => folders.retain(|f| f != p),
+        _ => {}
+    }
+    for p in &folders {
+        checked(p, &repo)?
+    }
+    let (game, sources) = identity::resolve_current(repo.root(), ctx, &folders)?;
+    report.game = Some(game.clone());
+    let opt = match action {
+        Action::Automatic(v) => Some(*v && !sources.is_empty()),
+        Action::Unpin(_) if sources.is_empty() => Some(false),
+        _ => None,
+    };
+    report.settings = Settings {
+        folders: identity::current(repo.root(), ctx)?.map_or(vec![], |p| p.1),
+        automatic: preference(&repo, &game.set_id, opt)?,
+    };
+    if sources.is_empty() {
+        return Ok(Status::Unconfigured);
+    }
+    let limit = |p: maltoria_saves::Progress| {
+        if p.bytes > MAX_BYTES || p.files > MAX_ITEMS {
+            Err(io::Error::other("per-title safety ceiling exceeded"))
+        } else {
+            Ok(())
+        }
+    };
+    if matches!(action, Action::Backup | Action::BackupConfirmedEmpty)
+        || (matches!(action, Action::Exit)
+            && report.settings.automatic
+            && !identity::account_ambiguous(repo.root(), ctx)?)
+    {
+        let trigger = if matches!(action, Action::Exit) {
+            Trigger::Exit
+        } else {
+            Trigger::Manual
+        };
+        let result = repo.lock()?.capture(
+            &game,
+            &sources,
+            trigger,
+            matches!(action, Action::BackupConfirmedEmpty),
+            limit,
+        );
+        let update = match result {
+            Err(e) if e.to_string() == "empty save set requires confirmation" => Status::Empty,
+            Err(e) => return Err(e.into()),
+            Ok(o) => {
+                if o.created {
+                    Status::Created
+                } else {
+                    Status::Current
+                }
+            }
+        };
+        report.history = history(&repo, old, Some(&game))?;
+        return Ok(update);
+    }
+    Ok(match repo.inspect(&game, &sources, limit)? {
+        Inspection::Empty => Status::Empty,
+        Inspection::Changed => Status::Changed,
+        Inspection::Current => Status::Current,
+    })
 }
-pub(crate)fn execute_for_game(repo:io::Result<PathBuf>,action:Action,ctx:Option<&CatalogEntry>)->Report{let mut r=Report::default();r.state=repo.map_err(Failure::from).and_then(|p|run(&p,ctx,&action,&mut r)).unwrap_or_else(Status::Failed);r}
+pub(crate) fn execute_for_game(
+    repo: io::Result<PathBuf>,
+    action: Action,
+    ctx: Option<&CatalogEntry>,
+) -> Report {
+    let mut r = Report::default();
+    r.state = repo
+        .map_err(Failure::from)
+        .and_then(|p| run(&p, ctx, &action, &mut r))
+        .unwrap_or_else(Status::Failed);
+    r
+}
 
 // A runtime snapshot can cover multiple bottles, regardless of the selected
 // sidebar item. Remember the owner at launch and ignore failed process queries.
@@ -137,7 +434,67 @@ impl Sessions {
 }
 
 #[cfg(test)]
-mod tests {use super::*;
+mod tests {
+    use super::*;
+    struct Sandbox(PathBuf);
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    #[test]
+    fn title_workflow_pin_backup_exit_inspect_and_unpin_preserves_history() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("maltoria-save-test-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let _cleanup = Sandbox(root.clone());
+        let dir = root.join("game/save");
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("slot");
+        fs::write(&p, b"one").unwrap();
+        let ctx = identity::CatalogEntry {
+            key: identity::EntryKey {
+                container: root.join("bottle").display().to_string(),
+                entry: "one".into(),
+            },
+            work: identity::Work {
+                title: "Game".into(),
+                source: "manual".into(),
+                ..Default::default()
+            },
+            container_name: "Test".into(),
+            executable: None,
+            game_directory: Some(root.join("game")),
+            backend: "wine".into(),
+            scope_path: None,
+            account: None,
+        };
+        let old = root.join("backups").join(ctx.key.legacy_key());
+        let run = |a| execute_for_game(Ok(old.clone()), a, Some(&ctx));
+        assert_eq!(run(Action::Inspect).state, Status::Unconfigured);
+        assert_eq!(run(Action::Pin(vec![dir.clone()])).state, Status::Changed);
+        assert_eq!(run(Action::Backup).state, Status::Created);
+        assert_eq!(run(Action::Backup).state, Status::Current);
+        fs::write(&p, b"two").unwrap();
+        let check = run(Action::Exit);
+        assert_eq!((check.state, check.history.len()), (Status::Changed, 1));
+        assert!(run(Action::Automatic(true)).settings.automatic);
+        assert_eq!(run(Action::Exit).state, Status::Created);
+        fs::remove_file(&p).unwrap();
+        let empty = run(Action::Exit);
+        assert_eq!((empty.state, empty.history.len()), (Status::Empty, 2));
+        assert_eq!(run(Action::BackupConfirmedEmpty).state, Status::Created);
+        let no_helper = execute_for_game(Ok(old.clone()), Action::Backup, None);
+        assert!(matches!(no_helper.state, Status::Failed(_)));
+        let last = run(Action::Unpin(dir.clone()));
+        assert_eq!(
+            (last.state, last.history.len(), last.settings.automatic),
+            (Status::Unconfigured, 3, false)
+        );
+        assert!(dir.is_dir() && !p.exists());
+    }
     #[test]
     fn only_confirmed_running_to_idle_triggers_once_in_the_original_bottle() {
         use crate::runtime::RuntimeUpdate;

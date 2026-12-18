@@ -1,78 +1,193 @@
 //! Wire types shared by storage, offline transfer and restore.
 use serde::{Deserialize, Serialize};
-use std::{collections::{BTreeMap, BTreeSet}, io, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    path::PathBuf,
+};
 use unicode_casefold::UnicodeCaseFold;
 use unicode_normalization::UnicodeNormalization;
 
-pub const FORMAT_VERSION:u32 = 1;
-pub const MAX_ENTRIES:usize = 1_000_000;
-pub const MAX_LOCATIONS:usize = 1024;
-pub const MAX_MANIFEST_BYTES:u64 = 128 << 20;
-pub const MAX_FILE_BYTES:u64 = 1 << 40;
-pub fn invalid(message: impl Into<String>) -> io::Error { io::Error::new(io::ErrorKind::InvalidData,message.into()) }
-pub fn is_id(s:&str)->bool {
-    uuid::Uuid::parse_str(s).is_ok_and(|id| id.get_version_num()==4 && id.hyphenated().to_string()==s)
+pub const FORMAT_VERSION: u32 = 1;
+pub const MAX_ENTRIES: usize = 1_000_000;
+pub const MAX_LOCATIONS: usize = 1024;
+pub const MAX_MANIFEST_BYTES: u64 = 128 << 20;
+pub const MAX_FILE_BYTES: u64 = 1 << 40;
+pub fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
-pub fn is_hash(s:&str)->bool {s.len()==64 && s.bytes().all(|b| b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
-pub fn portable_relative(s:&str)->bool {
-    s.len()<=4096 && (s.is_empty() || (s.split('/').count()<=128 && s.split('/').all(safe_component)))
+pub fn is_id(s: &str) -> bool {
+    uuid::Uuid::parse_str(s)
+        .is_ok_and(|id| id.get_version_num() == 4 && id.hyphenated().to_string() == s)
 }
-pub fn safe_component(s:&str)->bool {
-    let stem=s.split('.').next().unwrap_or("").to_ascii_uppercase();
-    !s.is_empty() && s.len()<=255 && !matches!(s,"."|"..") && !s.ends_with([' ','.']) &&
-        !s.chars().any(|c| c.is_control() || matches!(c,'/'|'\\'|':'|'*'|'?'|'"'|'<'|'>'|'|')) &&
-        !matches!(stem.as_str(),"AUX"|"CON"|"PRN"|"NUL"|"CONIN$"|"CONOUT$") &&
-        !["LPT","COM"].iter().any(|p|stem.strip_prefix(p).is_some_and(|s|["1","2","3","4","5","6","7","8","9","¹","²","³"].contains(&s)))
+pub fn is_hash(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
-pub fn folded_path(s:&str)->String {s.nfc().case_fold().nfc().collect()}
-#[derive(Default,Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+pub fn portable_relative(s: &str) -> bool {
+    s.len() <= 4096
+        && (s.is_empty() || (s.split('/').count() <= 128 && s.split('/').all(safe_component)))
+}
+pub fn safe_component(s: &str) -> bool {
+    let stem = s.split('.').next().unwrap_or("").to_ascii_uppercase();
+    !s.is_empty()
+        && s.len() <= 255
+        && !matches!(s, "." | "..")
+        && !s.ends_with([' ', '.'])
+        && !s.chars().any(|c| {
+            c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+        && !matches!(
+            stem.as_str(),
+            "AUX" | "CON" | "PRN" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+        && !["LPT", "COM"].iter().any(|p| {
+            stem.strip_prefix(p).is_some_and(|s| {
+                ["1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"].contains(&s)
+            })
+        })
+}
+pub fn folded_path(s: &str) -> String {
+    s.nfc().case_fold().nfc().collect()
+}
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GameIdentity {
- pub install_id:String,pub set_id:String,pub title:String,pub original_title:Option<String>,pub developer:Option<String>,pub bindings:BTreeMap<String,String>,pub backend:String,pub account:Option<String>,pub source:String,pub steam_app_id:Option<String>,pub container_label:Option<String>
+    pub install_id: String,
+    pub set_id: String,
+    pub title: String,
+    pub original_title: Option<String>,
+    pub developer: Option<String>,
+    pub bindings: BTreeMap<String, String>,
+    pub backend: String,
+    pub account: Option<String>,
+    pub source: String,
+    pub steam_app_id: Option<String>,
+    pub container_label: Option<String>,
 }
-#[derive(Default,Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Location {pub id:String,pub root:String,pub relative:String,pub label:String}
-#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+pub struct Location {
+    pub id: String,
+    pub root: String,
+    pub relative: String,
+    pub label: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Entry {pub location_id:String,pub path:String,pub object:Option<String>,pub size:u64}
-#[derive(Copy,Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
-#[serde(rename_all="kebab-case")]
-pub enum Trigger {Manual,Exit,Safety,LegacyManual,LegacyExit}
-#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+pub struct Entry {
+    pub location_id: String,
+    pub path: String,
+    pub object: Option<String>,
+    pub size: u64,
+}
+#[derive(Copy, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Trigger {
+    Manual,
+    Exit,
+    Safety,
+    LegacyManual,
+    LegacyExit,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct Snapshot {pub version:u32,pub id:String,pub game:GameIdentity,pub created_ms:i64,pub trigger:Trigger,pub locations:Vec<Location>,pub entries:Vec<Entry>}
-#[derive(Clone,Debug,PartialEq,Eq)]
-pub struct Source {pub location:Location,pub physical:PathBuf}
-#[derive(Copy,Clone,Debug,PartialEq,Eq)] pub enum Stage {Enumerate,Hash,Write,Verify}
-#[derive(Copy,Clone,Debug,PartialEq,Eq)] pub struct Progress {pub stage:Stage,pub files:u64,pub bytes:u64}
-#[derive(Clone,Debug)] pub struct Outcome {pub snapshot:Snapshot,pub created:bool,pub scanned:u64,pub new_bytes:u64,pub new_objects:u64}
+pub struct Snapshot {
+    pub version: u32,
+    pub id: String,
+    pub game: GameIdentity,
+    pub created_ms: i64,
+    pub trigger: Trigger,
+    pub locations: Vec<Location>,
+    pub entries: Vec<Entry>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Source {
+    pub location: Location,
+    pub physical: PathBuf,
+}
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Enumerate,
+    Hash,
+    Write,
+    Verify,
+}
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Progress {
+    pub stage: Stage,
+    pub files: u64,
+    pub bytes: u64,
+}
+#[derive(Clone, Debug)]
+pub struct Outcome {
+    pub snapshot: Snapshot,
+    pub created: bool,
+    pub scanned: u64,
+    pub new_bytes: u64,
+    pub new_objects: u64,
+}
 impl Snapshot {
-    pub fn validate(&self)->io::Result<()>{
-        if self.version!=FORMAT_VERSION || !is_id(&self.id) || !is_id(&self.game.install_id)||!is_id(&self.game.set_id) {
+    pub fn validate(&self) -> io::Result<()> {
+        if self.version != FORMAT_VERSION
+            || !is_id(&self.id)
+            || !is_id(&self.game.install_id)
+            || !is_id(&self.game.set_id)
+        {
             return Err(invalid("unsupported manifest format or invalid UUID"));
         }
-        if self.locations.len()>MAX_LOCATIONS || self.entries.len()>MAX_ENTRIES || self.game.bindings.len()>256 {
+        if self.locations.len() > MAX_LOCATIONS
+            || self.entries.len() > MAX_ENTRIES
+            || self.game.bindings.len() > 256
+        {
             return Err(invalid("manifest exceeds limits"));
         }
-        let mut ids=BTreeSet::new();
+        let mut ids = BTreeSet::new();
         for l in &self.locations {
-            if !is_id(&l.id) || !ids.insert(&l.id) || l.root.is_empty() || !safe_component(&l.root) || !portable_relative(&l.relative) ||
-                (!l.label.is_empty()&&!safe_component(&l.label)) {return Err(invalid("invalid or duplicate logical location"))}
+            if !is_id(&l.id)
+                || !ids.insert(&l.id)
+                || l.root.is_empty()
+                || !safe_component(&l.root)
+                || !portable_relative(&l.relative)
+                || (!l.label.is_empty() && !safe_component(&l.label))
+            {
+                return Err(invalid("invalid or duplicate logical location"));
+            }
         }
-        let mut keys=BTreeMap::new();let mut folded=BTreeSet::new();let mut size=0u64;
+        let mut keys = BTreeMap::new();
+        let mut folded = BTreeSet::new();
+        let mut size = 0u64;
         for e in &self.entries {
-            if !ids.contains(&e.location_id)||!portable_relative(&e.path)||e.size>MAX_FILE_BYTES||
-                !folded.insert((&e.location_id,folded_path(&e.path))) ||
-                (e.object.is_none() && e.size!=0) || e.object.as_ref().is_some_and(|h| e.path.is_empty()||!is_hash(h)){
+            if !ids.contains(&e.location_id)
+                || !portable_relative(&e.path)
+                || e.size > MAX_FILE_BYTES
+                || !folded.insert((&e.location_id, folded_path(&e.path)))
+                || (e.object.is_none() && e.size != 0)
+                || e.object
+                    .as_ref()
+                    .is_some_and(|h| e.path.is_empty() || !is_hash(h))
+            {
                 return Err(invalid("invalid entry, digest or colliding path"));
             }
-            keys.insert((&e.location_id,e.path.as_str()),e.object.is_some());
-            size=size.checked_add(e.size).ok_or_else(||invalid("size overflow"))?;
+            keys.insert((&e.location_id, e.path.as_str()), e.object.is_some());
+            size = size
+                .checked_add(e.size)
+                .ok_or_else(|| invalid("size overflow"))?;
         }
-        for id in ids {if keys.get(&(id,""))!=Some(&false){return Err(invalid("missing root directory"))}}
-        for e in &self.entries {if !e.path.is_empty() && keys.get(&(&e.location_id,e.path.rsplit_once('/').map_or("",|x|x.0)))!=Some(&false){return Err(invalid("missing parent directory"))}}
+        for id in ids {
+            if keys.get(&(id, "")) != Some(&false) {
+                return Err(invalid("missing root directory"));
+            }
+        }
+        for e in &self.entries {
+            if !e.path.is_empty()
+                && keys.get(&(&e.location_id, e.path.rsplit_once('/').map_or("", |x| x.0)))
+                    != Some(&false)
+            {
+                return Err(invalid("missing parent directory"));
+            }
+        }
         Ok(())
     }
 }
-
