@@ -15,6 +15,16 @@ use uuid::Uuid;
 fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
+/// A save target could overlap another installation's writable footprint.
+#[derive(Debug)]
+pub struct ForeignLocation;
+impl std::fmt::Display for ForeignLocation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("save directory could overlap another installation's registered folder; choose a separate, non-overlapping folder")
+    }
+}
+impl std::error::Error for ForeignLocation {}
+
 fn missing() -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, "save association not found")
 }
@@ -461,13 +471,18 @@ impl Registry {
         folder: &Path,
         repo: &Path,
     ) -> io::Result<()> {
-        if !folder.is_absolute() {
-            return Err(invalid("expected absolute save directory"));
+        if !folder.is_absolute()
+            || folder
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return Err(invalid(
+                "expected absolute save directory without traversal",
+            ));
         }
         let p = folder.canonicalize()?;
         check_target(&p, repo)?;
-        let root = repo.canonicalize()?;
-        if !p.is_dir() || p.parent().is_none() || p.starts_with(&root) || root.starts_with(&p) {
+        if !p.is_dir() {
             return Err(invalid("unsafe save directory"));
         }
         let index = self
@@ -495,7 +510,7 @@ impl Registry {
             let (Some(selected), Some(physical)) = (&other.selected, &other.physical) else {
                 continue;
             };
-            if physical.starts_with(&p) || p.starts_with(physical) {
+            if crate::restore::overlap_or_uncertain(physical, &p) {
                 return Err(invalid("overlapping save directories"));
             }
             let other_account = verified_steam_account(
@@ -612,7 +627,7 @@ fn leaf(p: &Path) -> String {
 fn check_target(path: &Path, repo: &Path) -> io::Result<()> {
     let repo = repo.canonicalize()?;
     crate::restore::check_host_target(path)?;
-    if path.parent().is_none() || crate::restore::targets_overlap(path,&repo) {
+    if path.parent().is_none() || crate::restore::overlap_or_uncertain(path, &repo) {
         return Err(invalid("unsafe save directory"));
     }
     Ok(())
@@ -948,7 +963,7 @@ pub fn resolve_current(
             if next
                 .iter()
                 .filter_map(|l| l.physical.as_ref())
-                .any(|v| v.starts_with(&physical) || physical.starts_with(v))
+                .any(|previous| crate::restore::overlap_or_uncertain(previous, &physical))
             {
                 return Err(invalid("overlapping save directories"));
             }
@@ -1010,9 +1025,9 @@ pub(crate) fn reject_foreign_locations(
     let overlaps = |path: &Path| {
         targets
             .iter()
-            .any(|target| crate::restore::targets_overlap(path, target))
+            .any(|target| crate::restore::overlap_or_uncertain(path, target))
     };
-    let conflict = || invalid("save directory overlaps another installation's registered folder");
+    let conflict = || io::Error::new(io::ErrorKind::InvalidInput, ForeignLocation);
     for loc in registry
         .installations
         .iter()
@@ -1039,11 +1054,8 @@ pub(crate) fn reject_foreign_locations(
             {
                 return Err(invalid("invalid registered save directory"));
             }
-            if overlaps(path) {
-                return Err(conflict());
-            }
             let resolved = resolve_registry_claim(path)?;
-            if resolved != path && overlaps(&resolved) {
+            if overlaps(path) || (resolved != path && overlaps(&resolved)) {
                 return Err(conflict());
             }
         }

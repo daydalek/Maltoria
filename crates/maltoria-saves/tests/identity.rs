@@ -395,6 +395,8 @@ fn distinct_installs_require_disjoint_active_save_roots() {
     let prior = fs::read(repo.join("identity-v1.json")).unwrap();
     for candidate in [&outer, &inner, &alias] {
         let error = resolve_current(&repo, &two, std::slice::from_ref(candidate)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(error.get_ref().unwrap().is::<ForeignLocation>());
         assert!(error.to_string().contains("another installation"));
         assert_eq!(fs::read(repo.join("identity-v1.json")).unwrap(), prior);
     }
