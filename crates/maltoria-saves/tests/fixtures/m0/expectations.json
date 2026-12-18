@@ -1,0 +1,41 @@
+[
+  {
+    "title": "同一作品",
+    "container": "/fixture/容器一",
+    "entry": "steam:123",
+    "present": true,
+    "repo": "e240cbc2222e7bb75fc87005c19856d24f91f9697f299b746e7073027ede9152",
+    "snapshot": "snapshot-1700000000000-00000000-0000-4000-8000-000000000000",
+    "bytes_hex": {
+      "01-save/進度.dat": "736c6f742d300a",
+      "01-save/空.txt": "",
+      "02-save/游戏.dat": "616c7465726e617465"
+    }
+  },
+  {
+    "title": "同一作品",
+    "container": "/fixture/容器二",
+    "entry": "steam:123",
+    "present": true,
+    "repo": "5082d7dd11fc24a9b7f589e23c5c83df5a7ebc7da0cf8d0c2f193e1ac1e7f94c",
+    "snapshot": "snapshot-1700000000001-00000000-0000-4000-8000-000000000001",
+    "bytes_hex": {
+      "01-save/進度.dat": "736c6f742d310a",
+      "01-save/空.txt": "",
+      "02-save/游戏.dat": "616c7465726e617465"
+    }
+  },
+  {
+    "title": "同一作品",
+    "container": "/fixture/removed",
+    "entry": "steam:123",
+    "present": false,
+    "repo": "12de0c98c32257b8530545264b86946d6c7dbd9ec33d45585cd2672b7d597384",
+    "snapshot": "snapshot-1700000000002-00000000-0000-4000-8000-000000000002",
+    "bytes_hex": {
+      "01-save/進度.dat": "736c6f742d320a",
+      "01-save/空.txt": "",
+      "02-save/游戏.dat": "616c7465726e617465"
+    }
+  }
+]
