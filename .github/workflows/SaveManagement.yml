@@ -2,7 +2,7 @@ name: Save management verification
 
 on:
   push:
-    branches: [feature/save-management]
+    branches: [feature/save-management, feature/cloud-save-providers]
   workflow_dispatch:
 
 permissions:
@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   verify:
-    if: github.ref == 'refs/heads/feature/save-management'
+    if: github.ref == 'refs/heads/feature/save-management' || github.ref == 'refs/heads/feature/cloud-save-providers'
     name: Save management (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 80
@@ -125,7 +125,7 @@ jobs:
           grep -q '1 passed; 0 failed' "$isolated/result"
 
   portable:
-    if: github.ref == 'refs/heads/feature/save-management'
+    if: github.ref == 'refs/heads/feature/save-management' || github.ref == 'refs/heads/feature/cloud-save-providers'
     name: Portable save fixture (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
@@ -161,7 +161,7 @@ jobs:
           retention-days: 1
 
   exchange:
-    if: github.ref == 'refs/heads/feature/save-management'
+    if: github.ref == 'refs/heads/feature/save-management' || github.ref == 'refs/heads/feature/cloud-save-providers'
     name: Archive transfer (${{ matrix.source }} to ${{ matrix.destination }})
     needs: portable
     runs-on: ${{ matrix.destination }}

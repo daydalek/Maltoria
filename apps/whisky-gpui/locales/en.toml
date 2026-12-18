@@ -2484,6 +2484,13 @@ busy_notice = "Another Winetricks installation is already in progress."
 background_complete_notice = "{title} has been installed in {bottle}."
 
 [save_remote]
+cloud_callback_received = "Authorization response received. Return to Maltoria."
+google_drive_button = "Google Drive"
+onedrive_button = "OneDrive"
+cloud_wait_browser = "Sign in in your browser, then return to Maltoria."
+cloud_not_configured = "Cloud sign-in is not configured in this build."
+cloud_sign_in_failed = "Could not connect. Confirm browser authorization and available app storage, then retry."
+cloud_session_hint = "Use a personal Microsoft account for OneDrive. Cloud sessions stay in memory and end when you leave this tab."
 title = "External backups"
 privacy_hint = "Use a trusted destination. Save contents, relative names, titles, IDs, account and platform hints, backend and timestamps are readable there. Host paths and credentials are not included. Maltoria does not encrypt these copies. The WebDAV password stays in memory. Enter it again when you return to this tab."
 folder_button = "Choose external folder"

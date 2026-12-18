@@ -128,6 +128,12 @@ reason = "placeholder path literal"
 [identical."metadata.ymgal_name"]
 reason = "proper noun (YMGal); zh-Hans uses 月幕"
 
+[identical."save_remote.google_drive_button"]
+reason = "Google Drive product name"
+
+[identical."save_remote.onedrive_button"]
+reason = "Microsoft OneDrive product name"
+
 [identical."settings.default_backend_hitode"]
 reason = "product name"
 

@@ -13,6 +13,10 @@ use std::{
 use url::Url;
 use uuid::Uuid;
 
+pub mod cloud;
+mod google_drive;
+mod onedrive;
+
 const CHUNK: usize = 4 * 1024 * 1024;
 const META: usize = 16 * 1024 * 1024;
 const MAX_ITEMS: usize = 100_000;
@@ -111,8 +115,26 @@ pub struct Remote {
 enum Transport {
     Folder(Folder),
     Dav(Dav),
+    Google(google_drive::GoogleDrive),
+    OneDrive(onedrive::OneDrive),
 }
 impl Remote {
+    /// Connect only to a provider's app-owned backup namespace. This API never restores live saves.
+    pub fn cloud(session: cloud::Session, bytes_per_second: Option<u64>) -> io::Result<Self> {
+        if bytes_per_second == Some(0) {
+            return Err(bad("invalid cloud rate limit"));
+        }
+        let inner = match session.provider() {
+            cloud::Provider::GoogleDrive => {
+                Transport::Google(google_drive::GoogleDrive::new(session, bytes_per_second)?)
+            }
+            cloud::Provider::OneDrive => {
+                Transport::OneDrive(onedrive::OneDrive::new(session, bytes_per_second)?)
+            }
+        };
+        Ok(Self { inner })
+    }
+
     /// The destination must already exist; opening or listing does not create anything.
     pub fn folder(existing: &Path) -> io::Result<Self> {
         Ok(Self {
@@ -177,12 +199,16 @@ impl Remote {
                 Ok(())
             }
             Transport::Dav(d) => d.init(),
+            Transport::Google(d) => d.init(),
+            Transport::OneDrive(d) => d.init(),
         }
     }
     fn get(&self, bucket: &str, key: &str, cap: usize) -> io::Result<Option<Vec<u8>>> {
         match &self.inner {
             Transport::Folder(f) => f.get(bucket, key, cap),
             Transport::Dav(d) => d.get(bucket, key, cap),
+            Transport::Google(d) => d.get(bucket, key, cap),
+            Transport::OneDrive(d) => d.get(bucket, key, cap),
         }
     }
     fn put(&self, bucket: &str, key: &str, b: &[u8]) -> io::Result<()> {
@@ -196,6 +222,8 @@ impl Remote {
         match &self.inner {
             Transport::Folder(f) => f.put(bucket, key, b)?,
             Transport::Dav(d) => d.put(bucket, key, b)?,
+            Transport::Google(d) => d.put(bucket, key, b)?,
+            Transport::OneDrive(d) => d.put(bucket, key, b)?,
         }
         if self.get(bucket, key, b.len())?.as_deref() != Some(b) {
             return Err(bad("remote readback mismatch"));
@@ -215,6 +243,8 @@ impl Remote {
         let mut v = match &self.inner {
             Transport::Folder(f) => f.versions()?,
             Transport::Dav(d) => d.versions()?,
+            Transport::Google(d) => d.versions()?,
+            Transport::OneDrive(d) => d.versions()?,
         };
         v.sort_by(|a, b| {
             b.created_ms

@@ -2484,6 +2484,13 @@ busy_notice = "Eine andere Winetricks-Installation läuft bereits."
 background_complete_notice = "{title} wurde in {bottle} installiert."
 
 [save_remote]
+cloud_callback_received = "Autorisierungsantwort empfangen. Kehre zu Maltoria zurück."
+google_drive_button = "Google Drive"
+onedrive_button = "OneDrive"
+cloud_wait_browser = "Melde dich im Browser an und kehre dann zu Maltoria zurück."
+cloud_not_configured = "Die Cloud-Anmeldung ist in diesem Build nicht eingerichtet."
+cloud_sign_in_failed = "Verbindung fehlgeschlagen. Prüfe die Autorisierung im Browser und den App-Speicher und versuche es erneut."
+cloud_session_hint = "Verwende für OneDrive ein persönliches Microsoft-Konto. Die Sitzung bleibt im Arbeitsspeicher und endet beim Verlassen dieses Tabs."
 title = "Externe Sicherungen"
 privacy_hint = "Wähle ein vertrauenswürdiges Ziel. Dort sind Spielstände, relative Dateinamen, Titel, Kennungen, Konto- und Plattformangaben, Backend und Zeitstempel lesbar. Lokale Pfade und Zugangsdaten sind nicht enthalten. Maltoria verschlüsselt diese Kopien nicht. Das WebDAV-Passwort bleibt im Arbeitsspeicher. Gib es erneut ein, wenn du zu diesem Tab zurückkehrst."
 folder_button = "Externen Ordner wählen"

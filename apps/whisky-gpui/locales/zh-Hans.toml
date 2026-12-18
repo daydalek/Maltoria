@@ -2484,6 +2484,13 @@ busy_notice = "已有另一项 Winetricks 安装任务正在进行。"
 background_complete_notice = "「{title}」已安装到容器「{bottle}」。"
 
 [save_remote]
+cloud_callback_received = "已收到授权响应，请返回 Maltoria。"
+google_drive_button = "Google Drive"
+onedrive_button = "OneDrive"
+cloud_wait_browser = "请在浏览器中登录并授权，然后返回 Maltoria。"
+cloud_not_configured = "当前构建尚未配置此云盘的登录。"
+cloud_sign_in_failed = "连接失败。请确认浏览器授权成功、应用存储可用，然后重试。"
+cloud_session_hint = "OneDrive 仅支持个人 Microsoft 账户。云盘登录仅保留在内存中，离开此标签页即断开。"
 title = "外部备份"
 privacy_hint = "仅使用可信目标。目标方可读取存档内容、相对文件名、游戏标题、标识符、账户及平台信息、后端和时间。不包含本机路径或凭据。Maltoria 不加密这些副本，WebDAV 密码仅保存在内存中。离开此页签后，再次连接需重新输入密码。"
 folder_button = "选择外部目录"

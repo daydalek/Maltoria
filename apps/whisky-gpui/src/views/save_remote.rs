@@ -13,7 +13,11 @@ use gpui_kit::component::{
     switch::Switch,
 };
 use gpui_kit::{prelude::*, *};
-use maltoria_saves::remote::{Remote, RemoteGame, Version, device_id};
+use maltoria_saves::remote::{
+    Remote, RemoteGame, Version,
+    cloud::{CancelAuthorization, Provider, Registration, Session},
+    device_id,
+};
 use std::{io, ops::Range, path::PathBuf};
 
 const IMPORT_REVIEW_PAGE_SIZE: usize = 20;
@@ -21,6 +25,7 @@ const IMPORT_REVIEW_PAGE_SIZE: usize = 20;
 #[derive(Clone)]
 enum Destination {
     Folder(PathBuf),
+    Cloud(Session),
     Dav {
         endpoint: String,
         credentials: Option<(String, String)>,
@@ -30,6 +35,7 @@ impl Destination {
     fn open(&self, limited: bool) -> io::Result<Remote> {
         match self {
             Self::Folder(p) => Remote::folder(p),
+            Self::Cloud(session) => Remote::cloud(session.clone(), None),
             Self::Dav {
                 endpoint,
                 credentials,
@@ -39,6 +45,7 @@ impl Destination {
     fn label(&self) -> String {
         match self {
             Self::Folder(p) => p.display().to_string(),
+            Self::Cloud(session) => provider_label(session.provider()).to_owned(),
             Self::Dav { endpoint, .. } => endpoint.clone(),
         }
     }
@@ -46,7 +53,14 @@ impl Destination {
         match self {
             Self::Folder(_) => "folder",
             Self::Dav { .. } => "globe",
+            Self::Cloud(_) => "cloud-check",
         }
+    }
+}
+fn provider_label(provider: Provider) -> &'static str {
+    match provider {
+        Provider::GoogleDrive => s().save_remote.google_drive_button,
+        Provider::OneDrive => s().save_remote.onedrive_button,
     }
 }
 #[derive(Default)]
@@ -55,6 +69,7 @@ pub(crate) struct SaveRemote {
     form: Option<[Entity<InputState>; 3]>,
     limited: bool,
     busy: bool,
+    sign_in: Option<(uuid::Uuid, CancelAuthorization)>,
     notice: Option<Notice>,
     history: Vec<Version>,
     page: usize,
@@ -73,6 +88,8 @@ fn review_range(total: usize, page: usize) -> Range<usize> {
 }
 enum Notice {
     Failure,
+    NotConfigured,
+    SignInFailed,
     Imported,
     Published(Version),
     Empty,
@@ -112,8 +129,14 @@ impl WhiskyApp {
     // credential session. A previously confirmed background transfer may finish,
     // but its completion cannot repopulate a dismissed form or session.
     pub(crate) fn leave_remote_panel(&mut self) {
+        if self.cancel_cloud_sign_in() {
+            return;
+        }
         if self.save_remote.form.is_some()
-            || matches!(self.save_remote.destination, Some(Destination::Dav { .. }))
+            || matches!(
+                self.save_remote.destination,
+                Some(Destination::Dav { .. } | Destination::Cloud(_))
+            )
         {
             self.save_remote = SaveRemote {
                 busy: self.save_remote.busy,
@@ -121,6 +144,61 @@ impl WhiskyApp {
             };
         }
     }
+    fn cancel_cloud_sign_in(&mut self) -> bool {
+        if let Some((_, cancel)) = self.save_remote.sign_in.take() {
+            cancel.cancel();
+            self.save_remote = SaveRemote::default();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn connect_save_cloud(&mut self, provider: Provider, cx: &mut Context<Self>) {
+        if self.save_remote.busy {
+            return;
+        }
+        let Ok(registration) = Registration::configured(provider) else {
+            self.save_remote.notice = Some(Notice::NotConfigured);
+            cx.notify();
+            return;
+        };
+        let t = &s().save_remote;
+        let Ok(auth) = registration.start(t.cloud_callback_received, t.cloud_sign_in_failed) else {
+            self.save_remote.notice = Some(Notice::SignInFailed);
+            cx.notify();
+            return;
+        };
+        let id = uuid::Uuid::new_v4();
+        self.save_remote = SaveRemote {
+            busy: true,
+            sign_in: Some((id, auth.cancellation())),
+            ..Default::default()
+        };
+        cx.open_url(auth.url());
+        let task = cx
+            .background_executor()
+            .spawn(async move { auth.complete() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let r = &mut this.save_remote;
+                if r.sign_in.as_ref().map(|(id, _)| *id) != Some(id) {
+                    return;
+                }
+                r.sign_in = None;
+                r.busy = false;
+                match result {
+                    Ok(session) => r.destination = Some(Destination::Cloud(session)),
+                    Err(_) => r.notice = Some(Notice::SignInFailed),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(crate) fn select_save_remote_directory(
         &mut self,
         paths: Vec<String>,
@@ -314,6 +392,24 @@ impl WhiskyApp {
                         .disabled(r.busy)
                         .on_click(cx.listener(|this, _, w, cx| this.edit_remote_dav(w, cx))),
                 )
+                .child(
+                    Button::new("remote-google-drive")
+                        .icon(icon("cloud-upload", theme::ICON_SM))
+                        .label(t.google_drive_button)
+                        .disabled(r.busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.connect_save_cloud(Provider::GoogleDrive, cx)
+                        })),
+                )
+                .child(
+                    Button::new("remote-onedrive")
+                        .icon(icon("cloud-upload", theme::ICON_SM))
+                        .label(t.onedrive_button)
+                        .disabled(r.busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.connect_save_cloud(Provider::OneDrive, cx)
+                        })),
+                )
                 .when(r.form.is_some() || r.destination.is_some(), |d| {
                     d.child(div().flex_1()).child(
                         Button::new("remote-disconnect")
@@ -327,6 +423,11 @@ impl WhiskyApp {
                     )
                 }),
         );
+
+        if matches!(r.destination, Some(Destination::Cloud(_))) || r.sign_in.is_some() {
+            dest_body = dest_body
+                .child(muted(t.cloud_session_hint).typ_leading(theme::TypeRole::LabelLarge));
+        }
 
         if let Some(form) = &r.form {
             let mut form_box = col()
@@ -514,7 +615,9 @@ impl WhiskyApp {
                         .border_1()
                         .border_color(rgba(theme::card_border()))
                         .items_center()
-                        .child(icon("cloud-check", theme::ICON_SM).text_color(rgb(theme::subtext())))
+                        .child(
+                            icon("cloud-check", theme::ICON_SM).text_color(rgb(theme::subtext())),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -583,32 +686,30 @@ impl WhiskyApp {
         {
             let total = review.games.len();
             let shown = review_range(total, review.page);
-            let mut preview_body = col()
-                .gap(px(theme::SPACE_SM))
-                .child(
-                    row()
-                        .gap(px(theme::SPACE_SM))
-                        .flex_wrap()
-                        .items_center()
-                        .child(pill_badge(
-                            label_version(&review.version),
-                            theme::accent_subtle_bg(),
-                            theme::accent_fg(),
-                            Some(theme::accent_subtle_border()),
-                        ))
-                        .child(pill_badge(
-                            t.import_count(total),
-                            theme::badge_bg(),
-                            theme::badge_text(),
-                            None,
-                        ))
-                        .when(total > IMPORT_REVIEW_PAGE_SIZE, |r| {
-                            r.child(
-                                muted(t.import_page(shown.start + 1, shown.end, total))
-                                    .typ(theme::TypeRole::LabelMedium),
-                            )
-                        }),
-                );
+            let mut preview_body = col().gap(px(theme::SPACE_SM)).child(
+                row()
+                    .gap(px(theme::SPACE_SM))
+                    .flex_wrap()
+                    .items_center()
+                    .child(pill_badge(
+                        label_version(&review.version),
+                        theme::accent_subtle_bg(),
+                        theme::accent_fg(),
+                        Some(theme::accent_subtle_border()),
+                    ))
+                    .child(pill_badge(
+                        t.import_count(total),
+                        theme::badge_bg(),
+                        theme::badge_text(),
+                        None,
+                    ))
+                    .when(total > IMPORT_REVIEW_PAGE_SIZE, |r| {
+                        r.child(
+                            muted(t.import_page(shown.start + 1, shown.end, total))
+                                .typ(theme::TypeRole::LabelMedium),
+                        )
+                    }),
+            );
             for g in &review.games[shown.clone()] {
                 let time = chrono::DateTime::from_timestamp_millis(g.created_ms).map_or_else(
                     || c.unknown.to_owned(),
@@ -708,8 +809,23 @@ impl WhiskyApp {
                         div()
                             .typ(theme::TypeRole::BodyMedium)
                             .text_color(rgb(theme::accent_fg()))
-                            .child(c.processing),
-                    ),
+                            .child(if r.sign_in.is_some() {
+                                t.cloud_wait_browser
+                            } else {
+                                c.processing
+                            }),
+                    )
+                    .when(r.sign_in.is_some(), |bar| {
+                        bar.child(
+                            Button::new("remote-cloud-cancel")
+                                .ghost()
+                                .label(c.cancel)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_cloud_sign_in();
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             );
         }
         if let Some(n) = &r.notice {
@@ -720,6 +836,20 @@ impl WhiskyApp {
                     theme::danger_fg(),
                     "triangle-alert",
                     t.failed_hint.to_owned(),
+                ),
+                Notice::NotConfigured => (
+                    theme::card_bg_subtle(),
+                    theme::card_border(),
+                    theme::subtext(),
+                    "info",
+                    t.cloud_not_configured.to_owned(),
+                ),
+                Notice::SignInFailed => (
+                    theme::danger_bg(),
+                    theme::danger_border(),
+                    theme::danger_fg(),
+                    "triangle-alert",
+                    t.cloud_sign_in_failed.to_owned(),
                 ),
                 Notice::Imported => (
                     theme::installed_bg(),

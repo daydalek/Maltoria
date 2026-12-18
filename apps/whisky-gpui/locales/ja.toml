@@ -2484,6 +2484,13 @@ busy_notice = "別の Winetricks インストールがすでに進行中です�
 background_complete_notice = "「{title}」をボトル「{bottle}」にインストールしました。"
 
 [save_remote]
+cloud_callback_received = "認可応答を受け取りました。Maltoria に戻ってください。"
+google_drive_button = "Google Drive"
+onedrive_button = "OneDrive"
+cloud_wait_browser = "ブラウザーでサインインしてから Maltoria に戻ってください。"
+cloud_not_configured = "このビルドではクラウドのサインインが設定されていません。"
+cloud_sign_in_failed = "接続できませんでした。ブラウザーでの認可とアプリ用ストレージを確認して再試行してください。"
+cloud_session_hint = "OneDrive には個人用 Microsoft アカウントを使用してください。クラウドのセッションはメモリにのみ保持され、このタブを離れると終了します。"
 title = "外部バックアップ"
 privacy_hint = "信頼できる保存先を選んでください。保存先ではセーブ内容、相対ファイル名、作品名、ID、アカウント・プラットフォーム情報、バックエンド、日時を閲覧できます。ホストのパスと認証情報は含まれません。Maltoria はコピーを暗号化しません。WebDAV のパスワードはメモリ内のみに保持します。このタブに戻ったときは、パスワードを再入力してください。"
 folder_button = "外部フォルダを選択"
