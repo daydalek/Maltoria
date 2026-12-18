@@ -138,6 +138,9 @@ impl WhiskyApp {
                     && this.preview_sheet_generation == generation
                     && (!automatic || !page.busy)
                 {
+                    // A new observation invalidates any confirmation attached to
+                    // the previous report (including an automatic exit backup).
+                    page.confirm_empty = false;
                     page.report = report;
                     page.busy = false;
                     cx.notify();

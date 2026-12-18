@@ -19,6 +19,23 @@ use std::sync::mpsc::{
 };
 use std::time::{Duration, Instant};
 
+#[derive(Debug, PartialEq, Eq)]
+struct ProbeDirectory {
+    physical: PathBuf,
+    device: u64,
+    inode: u64,
+}
+impl ProbeDirectory {
+    fn resolve(selected: &Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        if !selected.is_absolute() { return Err(std::io::Error::other("expected an absolute container path")); }
+        let physical = selected.canonicalize()?;
+        let info = std::fs::metadata(&physical)?;
+        if !info.is_dir() { return Err(std::io::Error::other("container is not a directory")); }
+        Ok(Self {physical, device:info.dev(), inode:info.ino()})
+    }
+}
+
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::json;
@@ -1360,10 +1377,15 @@ impl BridgeSupervisor {
     pub(crate) fn restore_probe(&self) -> impl FnMut(&Path) -> std::io::Result<()> + Send + 'static {
         let commands = self.commands.clone();
         move |path| {
-            let container = path.to_str().ok_or_else(|| std::io::Error::other("invalid container path"))?.to_owned();
+            let before = ProbeDirectory::resolve(path)?;
+            let container = before.physical.to_str().ok_or_else(|| std::io::Error::other("invalid container path"))?.to_owned();
             let (reply, result) = mpsc::channel();
             commands.send(Command::RestoreProbe { container, reply }).map_err(|_| std::io::Error::other("helper unavailable"))?;
-            result.recv_timeout(Duration::from_secs(45)).map_err(std::io::Error::other)?.map_err(std::io::Error::other)
+            result.recv_timeout(Duration::from_secs(45)).map_err(std::io::Error::other)?.map_err(std::io::Error::other)?;
+            if ProbeDirectory::resolve(path)? != before {
+                return Err(std::io::Error::other("container changed during the runtime check"));
+            }
+            Ok(())
         }
     }
 
@@ -2527,7 +2549,10 @@ fn run_with_spawner_and_backoff<F, B>(
             match command {
                 Some(Command::RestoreProbe { container, reply }) => {
                     let result = client.call("runtime.restoreStatus", json!({"container": &container}))
-                        .map_err(|e| e.to_string())
+                        .map_err(|e| match classify(e) {
+                            CallFailure::Remote(reason) => reason,
+                            CallFailure::Session(reason) => { reconnect = Some(reason.clone()); reason }
+                        })
                         .and_then(|v| if v.get("stopped").and_then(|v| v.as_bool()) == Some(true)
                             && v.get("container").and_then(|v| v.as_str()) == Some(container.as_str()) {
                             Ok(())
@@ -9522,6 +9547,20 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    #[test]
+    fn save_probe_uses_the_same_physical_directory_for_registered_aliases() {
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!("maltoria-probe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+        let _cleanup = Cleanup(root.clone());
+        let bottle = root.join("Installed Bottle");
+        let alias = root.join("Local shortcut");
+        std::fs::create_dir(&bottle).unwrap();
+        std::os::unix::fs::symlink(&bottle, &alias).unwrap();
+        assert_eq!(ProbeDirectory::resolve(&bottle).unwrap(), ProbeDirectory::resolve(&alias).unwrap());
+        assert!(ProbeDirectory::resolve(&root.join("not registered")).is_err());
+    }
     #[cfg(target_os = "linux")]
     #[test]
     fn hud_runtime_snapshot_updates_shared_state_without_foreground_polling() {
