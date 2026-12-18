@@ -29,7 +29,16 @@ struct Export {
     selection: Vec<GameSelection>,
     batch: Option<Batch>,
 }
+#[derive(Clone, PartialEq, Eq)]
+struct ExportScope {
+    sets: BTreeSet<String>,
+    versions: Vec<String>,
+    missing: Vec<String>,
+    batch: Option<String>,
+    all_history: bool,
+}
 struct Prepared {
+    scope: ExportScope,
     export: Export,
     report: Preflight,
     skipped: Vec<String>,
@@ -84,6 +93,15 @@ fn fresh(opened: &Opened) -> io::Result<PackReader> {
     Ok(r)
 }
 impl WhiskyApp {
+    fn export_scope(&self) -> ExportScope {
+        ExportScope {
+            sets: self.global_saves.checked_sets().into_iter().collect(),
+            versions: self.global_saves.selected_snapshots(),
+            missing: self.global_saves.missing_selected(),
+            batch: self.global_saves.selected_batch.as_ref().map(|b| b.id.clone()),
+            all_history: self.save_packs.include_history,
+        }
+    }
     fn pack_job(
         &mut self,
         cx: &mut Context<Self>,
@@ -98,6 +116,7 @@ impl WhiskyApp {
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
+                let scope = this.export_scope();
                 let p = &mut this.save_packs;
                 p.busy = false;
                 match result {
@@ -110,7 +129,7 @@ impl WhiskyApp {
                         p.review = None;
                     }
                     Ok(ResultPage::Prepared(r)) => {
-                        p.review = Some(r);
+                        p.review = (r.scope == scope).then_some(r);
                     }
                     Ok(ResultPage::File(path)) => {
                         p.status = vec![format!("{} · {}", s().common.done, path.display())];
@@ -188,7 +207,8 @@ impl WhiskyApp {
         .detach()
     }
     fn preflight_pack(&mut self, cx: &mut Context<Self>) {
-        let ids = self.global_saves.selected_snapshots();
+        let scope = self.export_scope();
+        let ids = scope.versions.clone();
         let batch = self.global_saves.selected_batch.clone();
         let history = self.save_packs.include_history;
         self.save_packs.review = None;
@@ -231,6 +251,7 @@ impl WhiskyApp {
                 }
             }
             Ok(ResultPage::Prepared(Prepared {
+                scope,
                 export: Export { selection, batch },
                 skipped,
                 report,
@@ -244,7 +265,9 @@ impl WhiskyApp {
         }
         let original = self.save_packs.opened.clone();
         let member = self.save_packs.selected.iter().next().cloned();
-        let plan = self.save_packs.review.as_ref().map(|r| r.export.clone());
+        let scope = self.export_scope();
+        let plan = self.save_packs.review.as_ref().filter(|r| r.scope == scope).map(|r| r.export.clone());
+        if !extract && plan.is_none() { return; }
         let library = !extract
             && plan
                 .as_ref()
@@ -261,6 +284,15 @@ impl WhiskyApp {
         cx.spawn(async move |this, cx| {
             let picked = dialog.await;
             let _ = this.update(cx, |this, cx| match picked {
+                Ok(Ok(Some(_))) if (!extract && this.export_scope() != scope)
+                    || (extract && (this.save_packs.opened.as_ref().map(|o| &o.fingerprint)
+                                   != original.as_ref().map(|o| &o.fingerprint)
+                               || this.save_packs.selected.len() != 1
+                               || this.save_packs.selected.iter().next() != member.as_ref())) => {
+                    this.save_packs.review = None;
+                    this.save_packs.status = vec![s().save_packs.changed.to_owned()];
+                    cx.notify();
+                }
                 Ok(Ok(Some(dest))) => this.pack_job(cx, move || {
                     if extract {
                         let o = original.ok_or(io::ErrorKind::InvalidInput)?;
@@ -346,7 +378,7 @@ impl WhiskyApp {
                     )
                 }),
         );
-        if let Some(r) = &p.review {
+        if let Some(r) = p.review.as_ref().filter(|r| r.scope == self.export_scope()) {
             view = view.child(muted(t.estimate(&crate::translation::format_bytes_human(
                 r.report.estimated_bytes,
             ))));
