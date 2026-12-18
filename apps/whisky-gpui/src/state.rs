@@ -255,6 +255,7 @@ pub(crate) enum PreviewPage {
 pub(crate) enum PreviewSheet {
     RunSettings(usize),
     Saves(usize),
+    GlobalSaves,
     Scan,
     /// The folder's `.exe` files, for picking what a folder entry starts.
     Executable,
@@ -1251,6 +1252,11 @@ pub(crate) struct WhiskyApp {
     /// failures reuse the toast instead of introducing another surface.
     pub(crate) notice: Option<SharedString>,
     pub(crate) save_page: Option<crate::views::SavePage>,
+    pub(crate) save_relink: crate::views::save_relink::RelinkState,
+    pub(crate) global_saves: crate::views::global_saves::GlobalSaves,
+    pub(crate) save_packs: crate::views::save_packs::SavePacks,
+    pub(crate) save_remote: crate::views::save_remote::SaveRemote,
+    pub(crate) save_restore: crate::views::save_restore::SaveRestore,
     pub(crate) save_sessions: crate::saves::Sessions,
     /// Per-entry launch state, keyed by bridge entry id.
     pub(crate) runtime: RuntimeTable,
@@ -1622,6 +1628,11 @@ impl WhiskyApp {
             rendered_locale,
             notice: None,
             save_page: None,
+            global_saves: Default::default(),
+            save_relink: Default::default(),
+            save_packs: Default::default(),
+            save_remote: Default::default(),
+            save_restore: Default::default(),
             save_sessions: Default::default(),
             runtime: RuntimeTable::default(),
             active_backends: HashMap::new(),
@@ -2996,6 +3007,15 @@ impl WhiskyApp {
                         .insert(container, reason.clone());
                     self.show_notice(reason, cx);
                 }
+            }
+            BridgeEvent::FoldersChosen { purpose, paths } if purpose.starts_with("save-relink-") => {
+                self.finish_relink_picker(&purpose, paths, cx);
+            }
+            BridgeEvent::FoldersChosen { purpose, paths } if purpose.starts_with("save-restore-") => {
+                self.receive_restore_folder(&purpose, &paths, cx);
+            }
+            BridgeEvent::FoldersChosen { purpose, paths } if purpose == "maltoria-save-remote-v1" => {
+                self.select_save_remote_directory(paths, cx);
             }
             BridgeEvent::FoldersChosen { purpose, paths } if purpose.starts_with("save-folders-") => {
                 self.pin_save_folders(&purpose, paths, cx);
@@ -11455,6 +11475,7 @@ impl WhiskyApp {
         } else {
             self.preview_sheet_return_focus = None;
         }
+        if sheet == PreviewSheet::GlobalSaves { self.refresh_global_saves(cx); }
         if let PreviewSheet::Saves(index) = sheet {
             self.load_save_page(index, cx);
         }

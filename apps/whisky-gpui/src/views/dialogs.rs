@@ -5045,6 +5045,7 @@ impl WhiskyApp {
         let d = &crate::i18n::s().dialogs;
         let title = match sheet {
             PreviewSheet::RunSettings(_) => d.sheet_run_settings,
+            PreviewSheet::GlobalSaves => crate::i18n::s().global_saves.title,
             PreviewSheet::Saves(_) => crate::i18n::s().saves.title,
             PreviewSheet::Scan => d.sheet_scan,
             PreviewSheet::Executable => {
@@ -5080,6 +5081,7 @@ impl WhiskyApp {
             PreviewSheet::OpenFile => self.open_file_sheet(cx, OpenFileSheetMode::Run),
             PreviewSheet::InstallClient => self.open_file_sheet(cx, OpenFileSheetMode::InstallClient),
             PreviewSheet::AddClient => self.open_file_sheet(cx, OpenFileSheetMode::AddClient),
+            PreviewSheet::GlobalSaves => self.global_save_sheet(window, cx),
             PreviewSheet::Saves(_) => self.save_sheet(cx),
             PreviewSheet::Scan => self.scan_settings(window, cx),
             PreviewSheet::Executable => self.executable_picker(window, cx),

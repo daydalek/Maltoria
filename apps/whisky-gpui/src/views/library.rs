@@ -20,7 +20,7 @@ use crate::library_layout::{
 };
 use crate::model::{ambient, art};
 use crate::runtime::{RuntimeAction, RuntimeState};
-use crate::state::{PreviewPage, SidebarMode, WhiskyApp};
+use crate::state::{PreviewPage, PreviewSheet, SidebarMode, WhiskyApp};
 use crate::theme::*;
 use crate::views::{
     ConnectorPaint, connector_curve, fade_rgb, mix_rgb, mix_rgba, paint_connectors,
@@ -870,6 +870,12 @@ impl WhiskyApp {
             .tab_index(1),
         );
         entries = entries.child(
+            sidebar_icon("global-saves", "archive", false)
+                .tooltip(text_tip(crate::i18n::s().global_saves.title))
+                .on_click(cx.listener(|this, _, _, cx| this.open_preview_sheet(PreviewSheet::GlobalSaves, cx)))
+                .key_focus("sidebar-rail-global-saves").tab_index(1),
+        );
+        entries = entries.child(
             sidebar_icon(
                 "launchers",
                 "store",
@@ -1017,6 +1023,12 @@ impl WhiskyApp {
             }))
             .key_focus("sidebar-expanded-statistics")
             .tab_index(1),
+        );
+        entries = entries.child(
+            sidebar_row("global-saves", crate::i18n::s().global_saves.title, "archive",
+                self.global_saves.set_count(), false)
+                .on_click(cx.listener(|this, _, _, cx| this.open_preview_sheet(PreviewSheet::GlobalSaves, cx)))
+                .key_focus("sidebar-expanded-global-saves").tab_index(1),
         );
         entries = entries.child(
             sidebar_row(
