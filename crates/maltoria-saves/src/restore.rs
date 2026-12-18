@@ -321,11 +321,23 @@ fn check_request(r: &Request, check_sources: bool) -> io::Result<()> {
     }
     Ok(())
 }
+fn require_exclusive_targets(registry: &crate::identity::Registry, r: &Request) -> io::Result<()> {
+    let paths: Vec<_> = r.locations.iter().map(|l| l.target.clone()).collect();
+    crate::identity::reject_foreign_locations(registry, &r.game.to_string(), &paths)
+}
 pub fn validate_batch(requests: &[Request]) -> io::Result<()> {
     let mut paths = Vec::<&Path>::new();
     let mut games = BTreeSet::new();
+    let mut registries = BTreeMap::new();
     for r in requests {
         check_request(r, true)?;
+        let registry = match registries.entry(&r.repository) {
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(crate::identity::Registry::read(&r.repository)?)
+            }
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+        };
+        require_exclusive_targets(registry, r)?;
         if !games.insert(r.game) {
             return Err(err("duplicate game transaction"));
         }
@@ -510,6 +522,10 @@ pub fn preview(r: &Request) -> io::Result<Preview> {
 }
 fn preview_bounded(r: &Request, item_limit: usize) -> io::Result<Preview> {
     check_request(r, true)?;
+    let registry = crate::identity::Registry::read(&r.repository)?;
+    // Stop before enumerating another game's live files, even when that game
+    // is not running (or both installations use the same bottle).
+    require_exclusive_targets(&registry, r)?;
     let mut v = Preview {
         request: r.clone(),
         changes: vec![],
@@ -517,7 +533,7 @@ fn preview_bounded(r: &Request, item_limit: usize) -> io::Result<Preview> {
         new: vec![],
         anchors: vec![],
         directories: vec![],
-        binding: crate::identity::Registry::read(&r.repository)?
+        binding: registry
             .installations
             .into_iter()
             .find(|i| i.id == r.game.to_string()),

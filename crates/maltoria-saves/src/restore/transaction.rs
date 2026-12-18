@@ -365,10 +365,7 @@ pub(crate) fn check_capture(
     }
     Ok(())
 }
-fn verify_scopes(
-    r: &Request,
-    expected: Option<&Option<crate::identity::Installation>>,
-) -> io::Result<Lease> {
+fn lock_registry(r: &Request) -> io::Result<(Lease, crate::identity::Registry)> {
     // Repository -> identity is the same acquisition order used by import.
     // Do not allow the registry to gain a new shared owner between this
     // verification and the last mutation/marker cleanup.
@@ -388,6 +385,13 @@ fn verify_scopes(
         .map_err(|_| err("save bindings are being updated; retry after the update"))?;
     let lease = Lease(f);
     let registry = crate::identity::Registry::read(&r.repository)?;
+    Ok((lease, registry))
+}
+fn verify_scopes(
+    r: &Request,
+    registry: &crate::identity::Registry,
+    expected: Option<&Option<crate::identity::Installation>>,
+) -> io::Result<()> {
     if let Some(binding) = expected
         && registry
             .installations
@@ -400,13 +404,13 @@ fn verify_scopes(
         ));
     }
     let paths: Vec<_> = r.locations.iter().map(|l| l.target.clone()).collect();
-    let required = required_containers(&registry, r.game, &r.containers, &paths)?;
+    let required = required_containers(registry, r.game, &r.containers, &paths)?;
     if required.iter().any(|c| !r.containers.contains(c)) {
         return Err(err(
             "restore scope changed; review container ownership again",
         ));
     }
-    Ok(lease)
+    Ok(())
 }
 fn absent(p: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(p) {
@@ -772,13 +776,17 @@ fn apply_inner(
         }
         stopped(c)?;
     }
+    let repo = crate::Repository::open(&r.repository)?;
+    let _guard = repo.lock()?;
+    let (_identity_lease, registry) = lock_registry(r)?;
+    // Runtime exclusion alone is not ownership. Even with a valid stale
+    // Preview and every runtime stopped, only this game may own these roots.
+    require_exclusive_targets(&registry, r)?;
+    verify_scopes(r, &registry, Some(&v.binding))?;
     if preview(r)? != *v {
         return Err(err("restore preview is stale"));
     }
     space(r, v)?;
-    let repo = crate::Repository::open(&r.repository)?;
-    let _guard = repo.lock()?;
-    let _identity_lease = verify_scopes(r, Some(&v.binding))?;
     for id in pending_transactions(&r.repository)? {
         let f = log_root(r).join(id.to_string()).join("pending.json");
         let pending = read_record(&f)?;
@@ -1031,7 +1039,8 @@ pub fn recover(
     }
     let repo = crate::Repository::open(&r.repository)?;
     let _guard = repo.lock()?;
-    let _identity_lease = verify_scopes(r, None)?;
+    let (_identity_lease, registry) = lock_registry(r)?;
+    verify_scopes(r, &registry, None)?;
     let mut ids = pending_transactions(&r.repository)?;
     let mut marked = BTreeSet::new();
     for c in &r.containers {
@@ -1073,6 +1082,13 @@ pub fn recover(
             return Err(err("journal differs from trusted local bindings"));
         }
         if name == "pending.json" {
+            let started = rec.version < 2 || !absent(&dir.join("apply.started"))?;
+            if started {
+                // Journal replay is a write just like a forward restore.
+                // Keep both protective fences and preimages if the destination
+                // is now claimed by another installation.
+                require_exclusive_targets(&registry, r)?;
+            }
             if rec.containers != eligible {
                 // A pre-fix journal may lack a second physical owner. Keep
                 // the widened marker list durable before resuming rollback.
@@ -1092,7 +1108,7 @@ pub fn recover(
                     rename_local(&tmp, &dir.join(name))?;
                 }
             }
-            if rec.version >= 2 && absent(&dir.join("apply.started"))? {
+            if !started {
                 // v2 never mutates a save until every marker and the start
                 // sentinel are durable. No need to recreate partial markers.
                 finish(&dir, &rec, "rolled-back.json")?;
@@ -1154,6 +1170,154 @@ mod tests {
             a.sensitive.insert(id);
         }
         Fixture { _temp: t, r, a }
+    }
+    /// Insert a pre-upgrade active binding without invoking the new pin flow.
+    /// The fixture's ordinary save files and logical profile names are synthetic.
+    fn record_existing_claim(f: &Fixture, dir: &Path) -> io::Result<()> {
+        use crate::identity::{
+            EntryKey, Installation, Location as Binding, LogicalPath, Registry, SaveSet,
+        };
+        Registry::update(&f.r.repository, |reg| {
+            reg.installations.push(Installation {
+                id: crate::new_id(),
+                key: Some(EntryKey {
+                    container: f.r.containers[0].display().to_string(),
+                    entry: "another-game".into(),
+                }),
+                work: Default::default(),
+                container_name: "fixture".into(),
+                executable: None,
+                sets: vec![SaveSet {
+                    id: crate::new_id(),
+                    backend: "wine".into(),
+                    imported_only: false,
+                    account: None,
+                    scope_path: None,
+                    retired: vec![],
+                    locations: vec![Binding {
+                        id: crate::new_id(),
+                        logical: LogicalPath {
+                            root: "custom".into(),
+                            relative: String::new(),
+                            label: "Existing pin".into(),
+                        },
+                        selected: Some(dir.to_owned()),
+                        physical: Some(dir.canonicalize()?),
+                    }],
+                }],
+                legacy_keys: vec![],
+                selected_set: None,
+            });
+            Ok(())
+        })
+    }
+    #[test]
+    fn preview_rejects_existing_cross_install_ancestor_descendant_and_equal_roots() {
+        for relation in 0..3 {
+            let mut f = fixture();
+            f.r.locations.truncate(1);
+            let base = f.r.locations[0].target.clone();
+            let child = base.join("chapter-save");
+            fs::create_dir(&child).unwrap();
+            fs::write(child.join("slot"), b"other installation").unwrap();
+            let claim = match relation {
+                0 => child.clone(),
+                1 => {
+                    f.r.locations[0].target = child.clone();
+                    base.clone()
+                }
+                _ => base.clone(),
+            };
+            record_existing_claim(&f, &claim).unwrap();
+            let view_error = preview(&f.r).unwrap_err();
+            let batch_error = validate_batch(std::slice::from_ref(&f.r)).unwrap_err();
+            assert!(view_error.to_string().contains("another installation"));
+            assert_eq!(view_error.to_string(), batch_error.to_string());
+            assert_eq!(fs::read(child.join("slot")).unwrap(), b"other installation");
+            assert!(!log_root(&f.r).exists());
+        }
+    }
+    #[test]
+    fn actual_apply_rechecks_other_owners_after_preview_and_runtime_stop() {
+        let mut f = fixture();
+        f.r.locations.truncate(1);
+        let target = f.r.locations[0].target.clone();
+        let nested = target.join("another-save");
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join("slot"), b"other installation").unwrap();
+        let preview = preview(&f.r).unwrap();
+        let mut probe_ran = false;
+        let error = apply(&f.r, &preview, &f.a, |_| {
+            record_existing_claim(&f, &nested)?;
+            probe_ran = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("another installation"));
+        assert!(probe_ran);
+        assert!(!log_root(&f.r).exists());
+        assert!(!f.r.containers[0].join(MARKER).exists());
+        assert_eq!(fs::read(target.join("slot")).unwrap(), b"old");
+        assert_eq!(
+            fs::read(nested.join("slot")).unwrap(),
+            b"other installation"
+        );
+    }
+    #[test]
+    fn a_started_restore_cannot_roll_back_across_a_foreign_claim() {
+        let mut f = fixture();
+        f.r.locations.truncate(1);
+        let target = f.r.locations[0].target.clone();
+        let nested = target.join("another-save");
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join("slot"), b"other installation").unwrap();
+        let view = preview(&f.r).unwrap();
+        let interrupted = std::panic::catch_unwind(|| {
+            apply_inner(
+                &f.r,
+                &view,
+                &f.a,
+                |_| Ok(()),
+                |i| {
+                    if i == 1 {
+                        panic!("simulated worker exit");
+                    }
+                    Ok(())
+                },
+            )
+        });
+        assert!(interrupted.is_err());
+        assert_eq!(fs::read(target.join("slot")).unwrap(), b"new");
+        record_existing_claim(&f, &nested).unwrap();
+        let error = recover(&f.r, |_| Ok(())).unwrap_err();
+        assert!(error.to_string().contains("another installation"));
+        assert_eq!(fs::read(target.join("slot")).unwrap(), b"new");
+        assert_eq!(
+            fs::read(nested.join("slot")).unwrap(),
+            b"other installation"
+        );
+        assert_eq!(pending_transactions(&f.r.repository).unwrap().len(), 1);
+        assert!(f.r.containers[0].join(MARKER).exists());
+    }
+    #[test]
+    fn disjoint_claim_in_the_same_container_does_not_block_restore() {
+        let mut f = fixture();
+        f.r.locations.truncate(1);
+        let sibling = f.r.containers[0].join("separate-game");
+        fs::create_dir(&sibling).unwrap();
+        fs::write(sibling.join("slot"), b"other installation").unwrap();
+        record_existing_claim(&f, &sibling).unwrap();
+        validate_batch(std::slice::from_ref(&f.r)).unwrap();
+        let v = preview(&f.r).unwrap();
+        apply(&f.r, &v, &f.a, |_| Ok(())).unwrap();
+        assert_eq!(
+            fs::read(f.r.locations[0].target.join("slot")).unwrap(),
+            b"new"
+        );
+        assert_eq!(
+            fs::read(sibling.join("slot")).unwrap(),
+            b"other installation"
+        );
     }
     #[test]
     fn custom_folder_also_requires_unpinned_physical_container() {
