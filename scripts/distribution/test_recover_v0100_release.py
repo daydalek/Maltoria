@@ -45,6 +45,7 @@ class GitHubFixture:
         self.peeled = recovery.OLD_COMMIT
         self.public = self.draft = None
         self.bad_assets = False
+        self.immutable_on_publish = False
         self.events = []
 
     def api(self, path, missing=False):
@@ -105,6 +106,7 @@ class GitHubFixture:
             self.events.append('publish')
             self.public = self.draft
             self.public['draft'] = False
+            self.public['immutable'] = self.immutable_on_publish
             self.draft = None
             return json.dumps(self.public)
         else:
@@ -216,21 +218,35 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(result['body'], user_notes)
         self.no_remote_mutations()
 
+    def test_immutability_on_publish_is_verified_and_retry_is_read_only(self):
+        self.fixture.immutable_on_publish = True
+        result = self.run_recover()
+        self.assertTrue(result['immutable'])
+        self.assertFalse(result['draft'])
+        self.assertIn('publish', self.fixture.events)
+
+        self.fixture.events.clear()
+        self.assertEqual(self.run_recover(), result)
+        self.no_remote_mutations()
+
     def test_unmanaged_immutable_or_divergent_release_refuses(self):
-        for case in ('unmanaged', 'immutable', 'unexpected', 'divergent', 'public-incomplete', 'old-notes'):
+        for case in ('unmanaged', 'immutable-draft', 'immutable-public-incomplete',
+                     'unexpected', 'divergent', 'public-incomplete', 'old-notes'):
             with self.subTest(case=case):
                 self.fixture = GitHubFixture()
                 self.managed_draft(asset('first.zip'))
                 if case == 'unmanaged':
                     self.fixture.draft['body'] = 'Not ours'
+                if case == 'immutable-draft':
+                    self.fixture.draft['immutable'] = True
                 if case == 'unexpected':
                     self.fixture.draft['assets'].append(asset('elsewhere.exe'))
                 if case == 'divergent':
                     self.fixture.draft['assets'][0]['digest'] = 'sha256:' + '0' * 64
-                if case in ('immutable', 'public-incomplete', 'old-notes'):
+                if case in ('immutable-public-incomplete', 'public-incomplete', 'old-notes'):
                     self.fixture.public, self.fixture.draft = self.fixture.draft, None
                     self.fixture.public['draft'] = False
-                    if case == 'immutable':
+                    if case == 'immutable-public-incomplete':
                         self.fixture.public['immutable'] = True
                     if case == 'old-notes':
                         self.fixture.public['body'] = recovery.OLD_COMMIT

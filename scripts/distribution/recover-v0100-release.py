@@ -132,16 +132,17 @@ def current_release(trusted, notes, assets, inventory, ref_at_target):
         return None
     if release.get('tag_name') != TAG or not isinstance(release.get('id'), int):
         raise ValueError('The release lookup did not identify the intended Release object')
-    if release.get('immutable'):
-        raise ValueError('Refusing to modify an immutable release')
     if not ref_at_target:
         raise ValueError('A Release object unexpectedly exists before the approved tag move')
     if not release['draft']:
         if OLD_COMMIT in (release.get('body') or '') or OLD_REF in (release.get('body') or ''):
             raise ValueError('Published release notes use old provenance; review them separately')
-        # The only accepted public Release is the already-complete result.
+        # An already-complete public Release is read-only, including when
+        # repository policy made it immutable at publication.
         trusted.validate_uploaded_assets(release['assets'], assets, inventory)
         return release
+    if release.get('immutable'):
+        raise ValueError('Refusing to modify an immutable draft')
     if not release.get('prerelease') or release.get('body') != notes:
         raise ValueError('A draft not owned by this recovery already exists')
     names = [item['name'] for item in release['assets']]
