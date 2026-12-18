@@ -464,15 +464,22 @@ impl<'a> Guard<'a> {
                 self.repo.verify_object(h, e.size)?
             }
         }
-        if p.try_exists()? {
-            if self.repo.read_snapshot(&s.id)? == *s {
-                return Ok(());
-            }
+        let existing = p.try_exists()?;
+        if existing && self.repo.read_snapshot(&s.id)? != *s {
             return Err(invalid("immutable snapshot collision"));
         }
-        // Also cover a shard left behind by an interrupted publisher that
-        // created a directory but never established the parent fsync barrier.
-        File::open(self.repo.root.join("objects"))?.sync_all()?;
+        // Also cover entries visible after a writer was stopped between
+        // rename/mkdir and fsync. Persist referenced shards, then their parent,
+        // before committing a manifest that makes those objects reachable.
+        let base = self.repo.root.join("objects");
+        let shards: BTreeSet<_> = objects.iter().map(|(h, _)| &h[..2]).collect();
+        for shard in shards {
+            File::open(base.join(shard))?.sync_all()?;
+        }
+        File::open(base)?.sync_all()?;
+        if existing {
+            return File::open(self.repo.root.join("snapshots"))?.sync_all();
+        }
         let stage = Builder::new()
             .prefix(".cas-manifest-")
             .tempfile_in(self.repo.root.join("staging"))?;
