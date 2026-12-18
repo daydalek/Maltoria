@@ -24,7 +24,7 @@ locales on Linux and macOS. Its exchange jobs transfer one two-game
 `.maltbackup` in each direction: on the receiving OS, import just one game,
 verify it initially has no local owner or target, bind a new installation and
 different physical directory, inspect a read-only preview, restore its Unicode
-filename and empty directory, and verify unrelated bytes survive. No real
+filename, >260-byte nested Unicode path and empty directory, and verify unrelated bytes survive. No real
 game ever starts in that specific test. The offline producer and consumer
 entry points can also be run separately:
 
@@ -97,6 +97,13 @@ object. Measured with the integration test `abc_full_manifests_are_independent`.
 
 The hard limits remain conservative. These figures are for the fixture process,
 not total GUI memory, a large production library or a hardware benchmark.
+
+The Linux desktop suite ran with isolated HOME/XDG, the headless Swift helper
+and no live Wine: 489 application tests and 5 CLI tests passed, 22 existing
+optional renderer/RealCUGAN checks ignored. Additional direct regressions
+verified the native picker handlers, the restore wizard refusing an unavailable
+helper, and safe read-only degradation with an old helper. Locale validation
+reported zero warnings; all 31 localization tool tests passed.
 
 ## Release gates not proven by Linux fixtures
 

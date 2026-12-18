@@ -8,6 +8,16 @@ use std::{collections::BTreeSet, error::Error, fs, io, path::Path};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const TARGET: &str = "星の軌跡";
 const ORIGINAL: &[u8] = b"synthetic slot\0\xfe\x10";
+fn deep_dir() -> std::path::PathBuf {
+    // > 260 bytes to exercise longer-than-Win32-legacy paths on both hosts,
+    // without approaching macOS's kernel absolute-path limit.
+    let mut p = std::path::PathBuf::new();
+    for i in 0..5 {
+        p.push(format!("{i}-{}", "長い道".repeat(7)));
+    }
+    assert!(p.as_os_str().len() > 260);
+    p
+}
 fn export(root: &Path, dest: &Path) -> Result<()> {
     let repo = Repository::open(root.join("source-store"))?;
     let mut ids = vec![];
@@ -18,6 +28,11 @@ fn export(root: &Path, dest: &Path) -> Result<()> {
             physical.join("記録.sav"),
             if idx == 1 { ORIGINAL } else { b"not selected" },
         )?;
+        if idx == 1 {
+            let deep = physical.join(deep_dir());
+            fs::create_dir_all(&deep)?;
+            fs::write(deep.join("長い保存.sav"), b"long path fixture")?;
+        }
         let game = GameIdentity {
             install_id: new_id(),
             set_id: new_id(),
@@ -122,6 +137,10 @@ fn import(root: &Path, file: &Path) -> Result<()> {
     assert_eq!(fs::read(dest.join("記録.sav"))?, ORIGINAL);
     assert_eq!(fs::read(dest.join("unrelated.txt"))?, b"remain");
     assert!(dest.join("空").is_dir());
+    assert_eq!(
+        fs::read(dest.join(deep_dir()).join("長い保存.sav"))?,
+        b"long path fixture"
+    );
     assert!(repo.audit()?.is_empty());
     Ok(())
 }
