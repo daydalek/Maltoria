@@ -325,7 +325,7 @@ impl WhiskyApp {
         }
         self.global_saves.busy = true;
         self.global_saves.error = None;
-        let job = smol::unblock(task);
+        let job = cx.background_executor().spawn(async move { task() });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {

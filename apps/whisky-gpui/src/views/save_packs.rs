@@ -120,7 +120,7 @@ impl WhiskyApp {
         }
         self.save_packs.busy = true;
         self.save_packs.status.clear();
-        let job = smol::unblock(work);
+        let job = cx.background_executor().spawn(async move { work() });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
