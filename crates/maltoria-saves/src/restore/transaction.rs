@@ -488,7 +488,7 @@ fn apply_inner(
     install_markers(&rec)?;
     let changes = (|| {
         for (idx, (i, k, old, new)) in operations(&rec).into_iter().enumerate() {
-            verify_anchors(&rec.anchors)?;
+            verify_anchors(std::slice::from_ref(&rec.anchors[i]))?;
             let p = rec.targets[i].1.join(&k);
             let tmp = stage(&p, id, idx);
             mutate(

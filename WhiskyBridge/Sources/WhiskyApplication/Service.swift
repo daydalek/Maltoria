@@ -357,7 +357,8 @@ extension ApplicationService {
         if method == "runtime.restoreStatus" {
             let container = try workspace.resolve(params)
             guard let runtime, let processes, !jobs.isRunningProgram, !jobs.hasLifecycleOperation,
-                  !runtime.containerIsBusy(container) else {
+                  !runtime.containerIsBusy(container)
+            else {
                 throw BridgeFailure("container_busy", "A stopped container cannot be verified")
             }
             let entries = try await workspace.entries(in: container)

@@ -126,7 +126,7 @@ impl SaveRestore {
                     .iter()
                     .flat_map(|s| s.locations.iter())
                     .filter_map(|l| l.physical.as_ref())
-                    .any(|o| p.starts_with(o) || o.starts_with(p));
+                    .any(|o| restore::targets_overlap(p, o));
                 if overlaps {
                     containers.insert(
                         PathBuf::from(
@@ -335,7 +335,7 @@ impl WhiskyApp {
                         .any(|p| {
                             r.locations
                                 .iter()
-                                .any(|l| p.starts_with(&l.target) || l.target.starts_with(p))
+                                .any(|l| restore::targets_overlap(p, &l.target))
                         })
                     {
                         let c = Path::new(
@@ -718,5 +718,126 @@ impl WhiskyApp {
             );
         }
         body.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Approval, PathBuf, Registry, Uuid, WhiskyApp, restore};
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use maltoria_saves::{GameIdentity, Repository, Source, Trigger, identity::EntryKey};
+    use std::fs;
+
+    // Drive the real GPUI background action, including its helper callback.
+    // A reviewed, legitimate plan is still not authority to overwrite a game
+    // when the connected helper disappears between preview and Apply.
+    #[gpui_kit::test]
+    fn reviewed_restore_wizard_fails_closed_if_helper_disconnects(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("maltoria-wizard-test-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let bottle = root.join("bottle");
+        let target = bottle.join("slotdir");
+        fs::create_dir_all(&target).unwrap();
+        let repo = Repository::open(root.join("repo")).unwrap();
+        let game = GameIdentity {
+            install_id: Uuid::new_v4().to_string(),
+            set_id: Uuid::new_v4().to_string(),
+            title: "Synthetic".into(),
+            backend: "wine".into(),
+            ..Default::default()
+        };
+        let loc = maltoria_saves::Location {
+            id: Uuid::new_v4().to_string(),
+            root: "game".into(),
+            label: "slot".into(),
+            relative: "slotdir".into(),
+        };
+        Registry::update(repo.root(), |r| {
+            r.remember_import(&game, std::slice::from_ref(&loc))?;
+            r.rebind(
+                &game.install_id,
+                EntryKey {
+                    container: bottle.display().to_string(),
+                    entry: "synthetic".into(),
+                },
+            )?;
+            r.bind_folder(&game.set_id, &loc.id, &target, repo.root())
+        })
+        .unwrap();
+        fs::write(target.join("slot"), b"archived").unwrap();
+        let snap = repo
+            .lock()
+            .unwrap()
+            .capture(
+                &game,
+                &[Source {
+                    location: loc,
+                    physical: target.clone(),
+                }],
+                Trigger::Manual,
+                false,
+                |_| Ok(()),
+            )
+            .unwrap()
+            .snapshot;
+        fs::write(target.join("slot"), b"live").unwrap();
+        cx.update(|app| {
+            gpui_kit::init(app);
+            crate::bind_shortcuts(app);
+        });
+        let (_events, rx) = smol::channel::unbounded();
+        let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
+        let window =
+            cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false));
+        window
+            .update(cx, |app, _, cx| {
+                let w = &mut app.save_restore;
+                w.root = repo.root().into();
+                w.registry = Registry::read(repo.root()).unwrap();
+                w.versions = vec![snap];
+                w.select_version(0);
+                assert!(w.request().is_err());
+                w.select_target(0, 0);
+                let req = w.request().unwrap();
+                let preview = restore::preview(&req).unwrap();
+                let id = req.locations[0].id;
+                w.queued.push((
+                    req,
+                    preview,
+                    Approval {
+                        confirmed: [id].into(),
+                        sensitive: [id].into(),
+                        ..Default::default()
+                    },
+                    w.registry.installations[0].clone(),
+                ));
+                app.apply_restore_queue(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |app, _, _| {
+                assert!(!app.save_restore.busy);
+                assert!(
+                    app.save_restore
+                        .message
+                        .as_ref()
+                        .unwrap()
+                        .contains("helper unavailable")
+                );
+            })
+            .unwrap();
+        assert_eq!(fs::read(target.join("slot")).unwrap(), b"live");
+        assert!(!repo.root().join("restores").exists());
     }
 }

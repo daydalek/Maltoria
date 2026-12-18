@@ -138,6 +138,7 @@ private final class RestoreProcessProbe: ProcessSnapshotProviding {
         checked += 1
         if !stopped { throw BridgeFailure("container_busy", "Synthetic active process") }
     }
+
     func listProcesses(in container: URL) async throws -> [ProcessRecord] { [] }
     func terminateProcess(in container: URL, pid: Int32, force: Bool) async throws {}
     func terminateAllProcesses(in container: URL) async throws {}
@@ -190,16 +191,16 @@ struct RuntimeLaunchRegistrationTests {
         let service = ApplicationService(workspace: fixture.workspace, runtime: runtime)
         defer { runtime.stopTracking() }
         let entry = try await fixture.addEntry("folder")
-        let fd = open(fixture.container.path, O_RDONLY | O_DIRECTORY)
-        try #require(fd >= 0)
-        defer { close(fd) }
-        try #require(flock(fd, LOCK_EX | LOCK_NB) == 0)
+        let descriptor = open(fixture.container.path, O_RDONLY | O_DIRECTORY)
+        try #require(descriptor >= 0)
+        defer { close(descriptor) }
+        try #require(flock(descriptor, LOCK_EX | LOCK_NB) == 0)
         let request = BridgeRequest(id: "launch", method: "runtime.launch", params: [
             "container": .string(fixture.container.path), "entryID": .string(entry.id)
         ])
         let locked = await service.respond(request)
         #expect(locked.error?.code == "container_busy")
-        try #require(flock(fd, LOCK_UN) == 0)
+        try #require(flock(descriptor, LOCK_UN) == 0)
         try Data("interrupted".utf8).write(to: fixture.container.appendingPathComponent(".maltoria-restore-pending"))
         let pending = await service.respond(request)
         #expect(pending.error?.code == "recovery_pending")
