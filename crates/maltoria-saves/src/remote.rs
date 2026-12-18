@@ -17,6 +17,7 @@ const CHUNK: usize = 4 * 1024 * 1024;
 const META: usize = 16 * 1024 * 1024;
 const MAX_ITEMS: usize = 100_000;
 const MAX_GAMES: usize = 2048;
+const MAX_REFERENCES: usize = 1_000_000;
 const MAX_OBJECT: u64 = 16 << 30;
 const MAX_TOTAL: u64 = 128 << 30;
 const NS: &str = "maltoria-remote-v1";
@@ -306,9 +307,14 @@ impl Remote {
         let mut games = Vec::new();
         let mut known = BTreeMap::<String, (u64, Vec<String>)>::new();
         let mut total = 0u64;
+        let mut references = 0usize;
         self.init()?;
         for id in ids {
             let snapshot = repo.read_snapshot(id)?;
+            references = references
+                .checked_add(snapshot.entries.len())
+                .filter(|v| *v <= MAX_REFERENCES)
+                .ok_or_else(|| bad("remote selection exceeds total entry limit"))?;
             privacy_check(&snapshot)?;
             if snapshot.entries.len() > MAX_ITEMS || snapshot.game.title.len() > 8192 {
                 return Err(bad("game manifest exceeds remote limit"));
@@ -467,6 +473,7 @@ impl Remote {
         }
         let mut done = Vec::new();
         let mut total = 0u64;
+        let mut references = 0usize;
         let mut checked = BTreeSet::new();
         for g in games {
             let game = g.digest;
@@ -478,6 +485,10 @@ impl Remote {
             if s.id != g.snapshot_id || s.created_ms != g.created_ms || s.game.title != g.title {
                 return Err(bad("remote game summary mismatch"));
             }
+            references = references
+                .checked_add(s.entries.len())
+                .filter(|v| *v <= MAX_REFERENCES)
+                .ok_or_else(|| bad("remote history exceeds total entry limit"))?;
             privacy_check(&s)?;
             let who = owner(&s.game);
             if owners
@@ -511,6 +522,12 @@ impl Remote {
                     .ok_or_else(|| bad("retrieval exceeds safety limit"))?;
                 if repo.verify_object(h, e.size).is_ok() {
                     continue;
+                }
+                if batch::available_bytes(repo.root())? < e.size.saturating_add(4 << 20) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::StorageFull,
+                        "insufficient space for remote object",
+                    ));
                 }
                 let mut reader = ChunkReader {
                     remote: self,
