@@ -31,6 +31,23 @@ pub(crate) fn openat(parent: &File, name: &str, flags: i32) -> io::Result<File> 
     }
     Ok(unsafe { File::from_raw_fd(fd) })
 }
+fn entry_identity(parent: &File, name: &str) -> io::Result<(u64, u64)> {
+    let name = cstr(name)?;
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    let status = unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let stat = unsafe { stat.assume_init() };
+    Ok((stat.st_dev as u64, stat.st_ino as u64))
+}
 pub(crate) fn open_abs(path: &Path, directory: bool) -> io::Result<File> {
     if !path.is_absolute() {
         return Err(invalid("expected absolute physical path"));
@@ -305,12 +322,16 @@ fn walk(
             size: 0,
         });
         for name in names(node, MAX_ENTRIES - entries.len())? {
+            let expected = entry_identity(node, &name)?;
             let child = openat(node, &name, libc::O_RDONLY)?;
             let child_meta = child.metadata()?;
             scope.contains(Scope::of(&child, &child_meta)?)?;
-            // If an entry is moved or replaced during lookup, do not visit it
-            // under the stale directory listing. Every child remains opened
-            // relative to the pinned parent, never via a reconstructed path.
+            // Tie the lookup to the opened node even on filesystems with
+            // coarse directory timestamps. Use stat, not readdir's d_ino,
+            // because not all filesystems report equivalent inode numbers.
+            if expected != (child_meta.dev(), child_meta.ino()) {
+                return Err(invalid("save entry changed during lookup"));
+            }
             unchanged_directory(node, m)?;
             walk(
                 &child,

@@ -23,7 +23,8 @@ stops rather than weakening the check. macOS checks the device of each opened
 descriptor; aliases that preserve the same device number are not distinguishable
 by this check.
 
-A directory whose listing changes during the scan is rejected, and the root's
+A child's device and inode at lookup must match the opened descriptor. A directory
+whose listing changes during the scan is rejected, and the root's
 original path binding and identity are checked again before accepting the scan.
 This is not an atomic filesystem snapshot; active games should be stopped before
 backing up or restoring their saves.
