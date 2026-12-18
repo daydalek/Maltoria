@@ -30,7 +30,12 @@ pub fn portable_relative(s: &str) -> bool {
         && (s.is_empty() || (s.split('/').count() <= 128 && s.split('/').all(safe_component)))
 }
 pub fn safe_component(s: &str) -> bool {
-    let stem = s.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let stem = s
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
     !s.is_empty()
         && s.len() <= 255
         && !matches!(s, "." | "..")

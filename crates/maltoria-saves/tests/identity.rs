@@ -257,10 +257,8 @@ fn pinning_another_account_does_not_reconfigure_the_first_or_assume_who_exited()
     assert!(
         account_for_selection(&base, &[a.clone(), base.game_directory.clone().unwrap()]).is_err()
     );
-    assert_eq!(
-        account_for_selection(&base, &[u.join("111/124/remote")]).unwrap(),
-        None
-    );
+    // The scraper's Steam ID is not the launch ID and cannot acquire its profile.
+    assert!(account_for_selection(&base, &[dir(u.join("111/124/remote"))]).is_err());
     let mut ga = None;
     for p in [a.clone(), b.clone()] {
         let mut ctx = base.clone();
@@ -296,4 +294,86 @@ fn unbound_new_set_from_same_installation_never_adopts_local_paths() {
     assert!(r.installations[0].sets[1].sources().is_err());
     assert_eq!(current(&repo, &c).unwrap().unwrap().0.set_id, g.set_id);
     assert!(Registry::update(&repo, |r| r.bind_catalog(&foreign.set_id, &c, None)).is_err());
+}
+
+#[test]
+fn a_new_pin_uses_only_its_own_verified_account() {
+    let (t, repo, c) = fixture();
+    let owned = dir(Path::new(&c.key.container).join("Steam/userdata/101/007/remote"));
+    let unscoped = dir(t.path().join("local-game/save"));
+    let (a, _) = resolve_current(&repo, &c, std::slice::from_ref(&owned)).unwrap();
+    assert_eq!(current(&repo, &c).unwrap().unwrap().0.set_id, a.set_id);
+    // A newly opened picker must not silently reuse the displayed profile.
+    assert!(current_for_pin(&repo, &c).unwrap().is_none());
+    let (b, _) = resolve_current(&repo, &c, std::slice::from_ref(&unscoped)).unwrap();
+    assert_eq!(b.account, None);
+    assert_ne!(a.set_id, b.set_id);
+    let mut scoped = c.clone();
+    scoped.account = a.account;
+    assert_eq!(
+        current_for_pin(&repo, &scoped).unwrap().unwrap().1,
+        vec![owned.clone()]
+    );
+    let before = fs::read(repo.join("identity-v1.json")).unwrap();
+    assert!(resolve_current(&repo, &c, &[owned, unscoped]).is_err());
+    assert_eq!(before, fs::read(repo.join("identity-v1.json")).unwrap());
+}
+
+#[test]
+fn external_shortcut_uses_verified_steam_owner_and_root() {
+    let (t, repo, c) = fixture();
+    let owned = dir(Path::new(&c.key.container).join("Steam/userdata/222/007/remote"));
+    let shortcut = t.path().join("My saves");
+    symlink(&owned, &shortcut).unwrap();
+    let (g, dirs) = resolve_current(&repo, &c, &[shortcut]).unwrap();
+    assert_eq!(g.account.as_deref(), Some("222"));
+    assert_eq!(dirs[0].physical, owned);
+    assert_eq!(dirs[0].location.root, "steam_userdata");
+    assert_eq!(dirs[0].location.relative, "remote");
+    let registry = Registry::read(&repo).unwrap();
+    let set = &registry.installations[0].sets[0];
+    assert!(set.sources_for_app(Some("007")).is_ok());
+    assert!(set.sources_for_app(Some("008")).is_err());
+}
+
+#[test]
+fn the_selected_profile_and_portable_manifest_agree_before_registry_publication() {
+    let (t, repo, c) = fixture();
+    let save = dir(t.path().join("save"));
+    let (game, sources) = resolve_current(&repo, &c, &[save.clone()]).unwrap();
+    assert_eq!(sources.len(), 1);
+    let before = fs::read(repo.join("identity-v1.json")).unwrap();
+    for bad_name in ["CON", "CON .txt", "save."] {
+        let folder = dir(t.path().join(bad_name));
+        assert!(!maltoria_saves::safe_component(bad_name));
+        assert!(resolve_current(&repo, &c, &[folder]).is_err());
+        assert_eq!(before, fs::read(repo.join("identity-v1.json")).unwrap());
+    }
+    let alias_a = t.path().join("A");
+    symlink(&save, &alias_a).unwrap();
+    let (same, aliased) = resolve_current(&repo, &c, &[save.clone(), alias_a]).unwrap();
+    assert_eq!(same.set_id, game.set_id);
+    assert_eq!(aliased.len(), 1);
+    assert_eq!(aliased[0].location.id, sources[0].location.id);
+}
+
+#[test]
+fn resolving_prior_selections_does_not_consume_another_locations_binding() {
+    let (t, repo, c) = fixture();
+    let a = dir(t.path().join("current"));
+    let b = dir(t.path().join("previous"));
+    let (_, initial) = resolve_current(&repo, &c, &[a.clone(), b.clone()]).unwrap();
+    // Simulate a restored local registry with an obsolete recorded physical
+    // location. The pin transaction must revalidate *all* retained associations
+    // even if another pin already accounts for a target.
+    Registry::update(&repo, |reg| {
+        let locs = &mut reg.installations[0].sets[0].locations;
+        locs[1].physical = Some(a.clone());
+        Ok(())
+    })
+    .unwrap();
+    let before = fs::read(repo.join("identity-v1.json")).unwrap();
+    assert!(resolve_current(&repo, &c, &[a, b]).is_err());
+    assert_eq!(before, fs::read(repo.join("identity-v1.json")).unwrap());
+    assert_ne!(initial[0].location.id, initial[1].location.id);
 }

@@ -101,9 +101,14 @@ pub struct SaveSet {
 }
 impl SaveSet {
     pub fn sources(&self) -> io::Result<Vec<Source>> {
+        self.sources_for_app(None)
+    }
+    pub fn sources_for_app(&self, expected_app: Option<&str>) -> io::Result<Vec<Source>> {
         if self.imported_only {
             return Err(missing());
         }
+        let mut saw_account = false;
+        let mut saw_unscoped = false;
         self.locations
             .iter()
             .map(|l| {
@@ -111,6 +116,19 @@ impl SaveSet {
                 let selected = l.selected.as_ref().ok_or_else(missing)?;
                 if selected.canonicalize()? != *p || !p.is_dir() {
                     return Err(invalid("save directory was redirected"));
+                }
+                let account = verified_steam_account(selected, p, expected_app)?;
+                if account.is_some() && account != self.account {
+                    return Err(invalid(
+                        "save directory does not match the bound Steam account",
+                    ));
+                }
+                saw_account |= account.is_some();
+                saw_unscoped |= account.is_none();
+                if saw_account && saw_unscoped {
+                    return Err(invalid(
+                        "account-scoped and other locations require separate pins",
+                    ));
                 }
                 Ok(Source {
                     location: l.portable(),
@@ -148,15 +166,12 @@ impl Installation {
             container_label: (!self.container_name.is_empty()).then(|| self.container_name.clone()),
         }
     }
-    fn select(&self, ctx: &CatalogEntry) -> Option<&SaveSet> {
+    fn select(&self, ctx: &CatalogEntry, exact_account: bool) -> Option<&SaveSet> {
         let matches = |s: &SaveSet| {
             !s.imported_only
                 && s.backend == ctx.backend
                 && s.scope_path == ctx.scope_path
-                && ctx
-                    .account
-                    .as_ref()
-                    .is_none_or(|a| s.account.as_ref() == Some(a))
+                && ((!exact_account && ctx.account.is_none()) || s.account == ctx.account)
         };
         self.sets
             .iter()
@@ -390,6 +405,13 @@ impl Registry {
             .iter()
             .find(|s| s.id == set_id)
             .and_then(|s| s.account.clone());
+        if ctx
+            .account
+            .as_ref()
+            .is_some_and(|a| selected_account.as_ref().is_some_and(|old| old != a))
+        {
+            return Err(invalid("target belongs to a different Steam account"));
+        }
         if i.sets.iter().any(|s| {
             s.id != set_id
                 && !s.imported_only
@@ -448,19 +470,36 @@ impl Registry {
         if !p.is_dir() || p.parent().is_none() || p.starts_with(&root) || root.starts_with(&p) {
             return Err(invalid("unsafe save directory"));
         }
-        let s = self
+        let owner = self
             .installations
             .iter_mut()
-            .flat_map(|i| &mut i.sets)
+            .find(|i| i.sets.iter().any(|s| s.id == set_id))
+            .ok_or_else(missing)?;
+        let account =
+            verified_steam_account(folder, &p, owner.work.launch_steam_app_id.as_deref())?;
+        let s = owner
+            .sets
+            .iter_mut()
             .find(|s| s.id == set_id)
             .ok_or_else(missing)?;
-        if s.locations
-            .iter()
-            .filter(|l| l.id != loc_id)
-            .filter_map(|l| l.physical.as_ref())
-            .any(|x| x.starts_with(&p) || p.starts_with(x))
-        {
-            return Err(invalid("overlapping save directories"));
+        if account.is_some() && account != s.account {
+            return Err(invalid("target belongs to a different Steam account"));
+        }
+        for other in s.locations.iter().filter(|l| l.id != loc_id) {
+            let (Some(selected), Some(physical)) = (&other.selected, &other.physical) else {
+                continue;
+            };
+            if physical.starts_with(&p) || p.starts_with(physical) {
+                return Err(invalid("overlapping save directories"));
+            }
+            let other_account = verified_steam_account(
+                selected,
+                physical,
+                owner.work.launch_steam_app_id.as_deref(),
+            )?;
+            if account != other_account {
+                return Err(invalid("pin account-scoped and other locations separately"));
+            }
         }
         let l = s
             .locations
@@ -612,29 +651,53 @@ const PROFILES: [(&str, &str); 5] = [
     ("Saved Games", "saved_games"),
     ("Documents", "documents"),
 ];
-fn steam_scope<'a>(p: &'a Path, app: Option<&str>) -> Option<(&'a str, PathBuf)> {
-    let app = app?;
-    for parent in p.ancestors() {
-        let account = parent.parent()?;
-        if parent.file_name().and_then(|s| s.to_str()) == Some(app)
+/// A Steam user-data owner is identified by the actual install's app ID, not
+/// a metadata binding. Detect the account and app together so a different app
+/// can't accidentally be treated as an ordinary unscoped directory.
+fn steam_scope(path: &Path) -> Option<(&str, &str, &Path)> {
+    for base in path.ancestors() {
+        let account = base.parent()?;
+        let app = base.file_name()?.to_str()?;
+        if !app.is_empty()
+            && app.bytes().all(|b| b.is_ascii_digit())
             && account
                 .parent()?
-                .file_name()?
-                .eq_ignore_ascii_case("userdata")
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("userdata"))
             && account
                 .parent()?
                 .parent()?
-                .file_name()?
-                .eq_ignore_ascii_case("steam")
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("steam"))
             && let Some(a) = account
                 .file_name()
                 .and_then(|s| s.to_str())
                 .filter(|a| !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit()))
         {
-            return Some((a, parent.to_path_buf()));
+            return Some((a, app, base));
         }
     }
     None
+}
+fn verified_steam_account(
+    selected: &Path,
+    physical: &Path,
+    expected_app: Option<&str>,
+) -> io::Result<Option<String>> {
+    let lexical = steam_scope(selected).map(|(a, g, _)| (a, g));
+    let resolved = steam_scope(physical).map(|(a, g, _)| (a, g));
+    if lexical.is_some() && lexical != resolved {
+        return Err(invalid(
+            "Steam save directory changed account or app; choose its verified location",
+        ));
+    }
+    if let Some((account, app)) = resolved {
+        if expected_app.is_some_and(|expected| expected != app) {
+            return Err(invalid("save directory belongs to a different Steam app"));
+        }
+        return Ok(Some(account.to_owned()));
+    }
+    Ok(None)
 }
 fn logical(ctx: &CatalogEntry, path: &Path, canonical: &Path) -> LogicalPath {
     let label = leaf(path);
@@ -642,8 +705,8 @@ fn logical(ctx: &CatalogEntry, path: &Path, canonical: &Path) -> LogicalPath {
     if let Some(game) = &ctx.game_directory {
         roots.push(("game", game.clone()));
     }
-    if let Some((_, base)) = steam_scope(path, ctx.work.launch_steam_app_id.as_deref()) {
-        roots.push(("steam_userdata", base));
+    if let Some((_, _, base)) = steam_scope(canonical) {
+        roots.push(("steam_userdata", base.to_owned()));
     }
     let bottle = Path::new(&ctx.key.container);
     for prefix in [
@@ -717,16 +780,39 @@ pub fn account_for_selection(
     ctx: &CatalogEntry,
     folders: &[PathBuf],
 ) -> io::Result<Option<String>> {
+    let verified = verified_folders(folders)?;
+    selection_account(ctx, &verified)
+}
+fn verified_folders(folders: &[PathBuf]) -> io::Result<Vec<(&PathBuf, PathBuf)>> {
+    folders
+        .iter()
+        .map(|p| {
+            if !p.is_absolute()
+                || p.components()
+                    .any(|x| matches!(x, std::path::Component::ParentDir))
+            {
+                return Err(invalid("invalid selected directory"));
+            }
+            Ok((p, p.canonicalize()?))
+        })
+        .collect()
+}
+fn selection_account(
+    ctx: &CatalogEntry,
+    verified: &[(&PathBuf, PathBuf)],
+) -> io::Result<Option<String>> {
     let mut account: Option<String> = None;
     let mut unscoped = false;
-    for p in folders {
-        if let Some((a, _)) = steam_scope(p, ctx.work.launch_steam_app_id.as_deref()) {
-            if account.as_deref().is_some_and(|old| old != a)
-                || ctx.account.as_deref().is_some_and(|old| old != a)
+    for (selected, physical) in verified {
+        if let Some(a) =
+            verified_steam_account(selected, physical, ctx.work.launch_steam_app_id.as_deref())?
+        {
+            if account.as_ref().is_some_and(|old| old != &a)
+                || ctx.account.as_ref().is_some_and(|old| old != &a)
             {
                 return Err(invalid("mixed Steam accounts"));
             }
-            account = Some(a.into());
+            account = Some(a);
         } else {
             unscoped = true;
         }
@@ -738,7 +824,7 @@ pub fn account_for_selection(
 }
 /// A manual profile choice is not evidence of which account just exited.
 pub fn account_ambiguous(root: &Path, ctx: &CatalogEntry) -> io::Result<bool> {
-    if ctx.account.is_some() || ctx.work.launch_steam_app_id.is_none() {
+    if ctx.account.is_some() {
         return Ok(false);
     }
     let registry = Registry::read(root)?;
@@ -756,11 +842,26 @@ pub fn current(
     root: &Path,
     ctx: &CatalogEntry,
 ) -> io::Result<Option<(GameIdentity, Vec<PathBuf>)>> {
+    current_profile(root, ctx, false)
+}
+/// Starting a pin is not the same as displaying a previously selected profile:
+/// a picker with no account evidence must start from the unscoped set.
+pub fn current_for_pin(
+    root: &Path,
+    ctx: &CatalogEntry,
+) -> io::Result<Option<(GameIdentity, Vec<PathBuf>)>> {
+    current_profile(root, ctx, true)
+}
+fn current_profile(
+    root: &Path,
+    ctx: &CatalogEntry,
+    exact_account: bool,
+) -> io::Result<Option<(GameIdentity, Vec<PathBuf>)>> {
     let r = Registry::read(root)?;
     let Some(i) = current_install(&r, ctx) else {
         return Ok(None);
     };
-    let Some(s) = i.select(ctx) else {
+    let Some(s) = i.select(ctx, exact_account) else {
         return Ok(None);
     };
     let paths = s
@@ -806,19 +907,28 @@ pub fn resolve_current(
         i.work = ctx.work.clone();
         i.container_name = ctx.container_name.clone();
         i.executable = ctx.executable.clone();
-        let mut account = ctx.account.clone();
-        for p in folders {
-            if let Some((a, _)) = steam_scope(p, ctx.work.launch_steam_app_id.as_deref()) {
-                if account.as_ref().is_some_and(|x| x != a) {
-                    return Err(invalid(
-                        "multiple Steam accounts; select separate save profiles",
-                    ));
-                }
-                account = Some(a.into());
+        let verified = verified_folders(folders)?;
+        let account = selection_account(ctx, &verified)?.or_else(|| ctx.account.clone());
+        // Verify every previously bound selected spelling before deduplicating
+        // physical aliases or selecting an account. A later choice must not
+        // consume another record just because it now has the same destination.
+        let selections: BTreeMap<_, _> = verified
+            .iter()
+            .map(|(p, physical)| (p.as_path(), physical.as_path()))
+            .collect();
+        for previous in i
+            .sets
+            .iter()
+            .filter(|s| s.backend == ctx.backend && s.scope_path == ctx.scope_path)
+            .flat_map(|s| s.locations.iter().chain(&s.retired))
+        {
+            if let (Some(selected), Some(original)) = (&previous.selected, &previous.physical)
+                && selections
+                    .get(selected.as_path())
+                    .is_some_and(|physical| *physical != original.as_path())
+            {
+                return Err(invalid("save directory was redirected"));
             }
-        }
-        if account.is_none() {
-            account = i.select(ctx).and_then(|s| s.account.clone())
         }
         let index = if let Some(x) = i.sets.iter().position(|s| {
             !s.imported_only
@@ -836,14 +946,7 @@ pub fn resolve_current(
         let mut next = Vec::<Location>::new();
         let mut pool = std::mem::take(&mut s.locations);
         pool.append(&mut s.retired);
-        for p in folders {
-            if !p.is_absolute()
-                || p.components()
-                    .any(|x| matches!(x, std::path::Component::ParentDir))
-            {
-                return Err(invalid("invalid selected directory"));
-            }
-            let physical = p.canonicalize()?;
+        for (p, physical) in verified {
             check_target(&physical, root)?;
             if !physical.is_dir() {
                 return Err(invalid("not a save directory"));
@@ -859,9 +962,20 @@ pub fn resolve_current(
                 return Err(invalid("overlapping save directories"));
             }
             let logical = logical(ctx, p, &physical);
-            let found = pool.iter().position(|l| {
-                l.selected.as_ref() == Some(p) || l.physical.as_ref() == Some(&physical)
-            });
+            if !crate::safe_component(&logical.label)
+                || !crate::portable_relative(&logical.relative)
+            {
+                return Err(invalid(
+                    "save directory name or relative path is not portable",
+                ));
+            }
+            let found = pool
+                .iter()
+                .position(|l| l.selected.as_ref() == Some(p))
+                .or_else(|| {
+                    pool.iter()
+                        .position(|l| l.physical.as_ref() == Some(&physical))
+                });
             let mut l = if let Some(n) = found {
                 pool.remove(n)
             } else {
@@ -884,7 +998,7 @@ pub fn resolve_current(
         s.locations = next;
         s.retired = pool;
         i.selected_set = Some(s.id.clone());
-        let sources = s.sources()?;
+        let sources = s.sources_for_app(ctx.work.launch_steam_app_id.as_deref())?;
         Ok((i.game(&i.sets[index]), sources))
     })
 }
@@ -948,7 +1062,14 @@ pub fn resolve_legacy(
                     logical: LogicalPath {
                         root: "custom".into(),
                         relative: String::new(),
-                        label: leaf(folder),
+                        label: {
+                            let name = leaf(folder);
+                            if crate::safe_component(&name) {
+                                name
+                            } else {
+                                "save".into()
+                            }
+                        },
                     },
                     selected: Some(folder.clone()),
                     physical: None,

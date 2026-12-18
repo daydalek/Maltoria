@@ -289,7 +289,13 @@ fn run(
     }
     let ctx = scoped.as_ref();
     let info = ctx
-        .map(|c| identity::current(repo.root(), c))
+        .map(|c| {
+            if matches!(action, Action::Pin(_)) {
+                identity::current_for_pin(repo.root(), c)
+            } else {
+                identity::current(repo.root(), c)
+            }
+        })
         .transpose()?
         .flatten();
     if let Some((game, folders)) = &info {
@@ -325,7 +331,14 @@ fn run(
     for p in &folders {
         checked(p, &repo)?
     }
-    let (game, sources) = identity::resolve_current(repo.root(), ctx, &folders)?;
+    // Context for the operation already being displayed may identify an
+    // explicitly selected set even when the runtime cannot report an account.
+    // Never use that remembered choice as evidence for a *new pin* or exit.
+    let mut write_ctx = ctx.clone();
+    if !matches!(action, Action::Pin(_)) && write_ctx.account.is_none() {
+        write_ctx.account = info.as_ref().and_then(|(g, _)| g.account.clone());
+    }
+    let (game, sources) = identity::resolve_current(repo.root(), &write_ctx, &folders)?;
     report.game = Some(game.clone());
     let opt = match action {
         Action::Automatic(v) => Some(*v && !sources.is_empty()),
@@ -537,6 +550,58 @@ mod tests {
             (Status::Unconfigured, 3, false)
         );
         assert!(dir.is_dir() && !p.exists());
+    }
+    #[test]
+    fn pinning_an_unscoped_folder_keeps_the_previously_displayed_account_intact() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("maltoria-save-test-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let _cleanup = Sandbox(root.clone());
+        let steam = root.join("Steam/userdata/101/007/remote");
+        let plain = root.join("game/save");
+        for dir in [&steam, &plain] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("slot"), b"one").unwrap();
+        }
+        let mut ctx = identity::CatalogEntry {
+            key: identity::EntryKey {
+                container: root.join("bottle").display().to_string(),
+                entry: "one".into(),
+            },
+            work: identity::Work {
+                title: "Game".into(),
+                source: "manual".into(),
+                launch_steam_app_id: Some("007".into()),
+                ..Default::default()
+            },
+            container_name: "Test".into(),
+            executable: None,
+            game_directory: Some(root.join("game")),
+            backend: "wine".into(),
+            scope_path: None,
+            account: None,
+        };
+        let old = root.join("backups").join(ctx.key.legacy_key());
+        let run = |a, c: &identity::CatalogEntry| execute_for_game(Ok(old.clone()), a, Some(c));
+        let one = run(Action::Pin(vec![steam.clone()]), &ctx);
+        assert_eq!(one.state, Status::Changed);
+        assert_eq!(one.game.as_ref().unwrap().account.as_deref(), Some("101"));
+        let plain_report = run(Action::Pin(vec![plain.clone()]), &ctx);
+        assert_eq!(plain_report.state, Status::Changed);
+        assert_eq!(plain_report.game.unwrap().account, None);
+        assert_eq!(plain_report.settings.folders, [plain.clone()]);
+        ctx.account = Some("101".into());
+        let account = run(Action::Inspect, &ctx);
+        assert_eq!(account.settings.folders, [steam.clone()]);
+        assert_eq!(account.game.unwrap().set_id, one.game.unwrap().set_id);
+        ctx.account = None;
+        let removed = run(Action::Unpin(steam), &ctx);
+        assert_eq!(removed.state, Status::Unconfigured);
+        let unscoped = run(Action::Pin(vec![plain.clone()]), &ctx);
+        assert_eq!(unscoped.settings.folders, [plain]);
+        assert_eq!(unscoped.game.unwrap().account, None);
     }
     #[test]
     fn only_confirmed_running_to_idle_triggers_once_in_the_original_bottle() {
