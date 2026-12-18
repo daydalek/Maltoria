@@ -20,4 +20,6 @@ The review baseline was [181f86d](https://github.com/daydalek/Maltoria/commit/18
 
 The hosted Linux/macOS suite on [01a765f](https://github.com/daydalek/Maltoria/actions/runs/50300561217) passed both full platform checks and macOS-to-Linux transfer. The reverse job was cancelled before getting a runner, so this is **not** a two-way exchange result. That run predates the fixes in this document. Test the audit revision itself; do not attribute earlier CI results to it.
 
+The Linux cross-layer gate opens the real GPUI restore queue, consults the actual Swift helper through its supervisor, and verifies that archived bytes replace the reviewed synthetic save. The test-only Wine status adapter records the container and responds to the normal non-starting query; no actual Wine game is involved. The companion disconnect test leaves the live bytes and queued request untouched.
+
 A helper's test fixture, a filename layout, or a hosted macOS build does not establish retail-game compatibility. External Wine/Hitode/native processes and sync clients that do not participate in Maltoria's leases cannot be assumed to have stopped. Pause sync before a restore. A rejected destination or changed file needs renewed review; uncertain recovery data should be kept rather than silently cleaned. M6.3's real-game matrix remains a separate acceptance gate.

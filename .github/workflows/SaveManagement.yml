@@ -107,6 +107,23 @@ jobs:
             cargo "${args[@]}"
           fi
 
+      - name: Verify GPUI restore through the actual Swift helper with an idle synthetic Wine status adapter
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          isolated=$(mktemp -d)
+          mkdir -p "$isolated/home" "$isolated/runtime"
+          chmod 700 "$isolated/runtime"
+          # Keep the installed compiler and dependencies; isolate all app state.
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          HOME="$isolated/home" XDG_CONFIG_HOME="$isolated/config" XDG_DATA_HOME="$isolated/data" \
+            XDG_CACHE_HOME="$isolated/cache" XDG_RUNTIME_DIR="$isolated/runtime" LIBGL_ALWAYS_SOFTWARE=1 \
+            xvfb-run -a cargo test --locked --manifest-path apps/whisky-gpui/Cargo.toml --bin whisky-gpui -- \
+              --ignored --exact views::save_restore::tests::reviewed_restore_wizard_applies_through_real_swift_helper |
+            tee "$isolated/result"
+          grep -q '1 passed; 0 failed' "$isolated/result"
+
   portable:
     if: github.ref == 'refs/heads/feature/save-management'
     name: Portable save fixture (${{ matrix.os }})

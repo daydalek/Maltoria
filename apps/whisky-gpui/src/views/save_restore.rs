@@ -766,7 +766,7 @@ impl WhiskyApp {
 #[cfg(test)]
 mod tests {
     use super::{Approval, PathBuf, Registry, Uuid, WhiskyApp, restore};
-    use gpui_kit::{AppContext as _, TestAppContext};
+    use gpui_kit::TestAppContext;
     use maltoria_saves::{GameIdentity, Repository, Source, Trigger, identity::EntryKey};
     use std::fs;
 
@@ -775,6 +775,17 @@ mod tests {
     // when the connected helper disappears between preview and Apply.
     #[gpui_kit::test]
     fn reviewed_restore_wizard_fails_closed_if_helper_disconnects(cx: &mut TestAppContext) {
+        wizard_fixture(cx, false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui_kit::test]
+    #[ignore = "requires the current real Swift helper and an isolated test home"]
+    fn reviewed_restore_wizard_applies_through_real_swift_helper(cx: &mut TestAppContext) {
+        wizard_fixture(cx, true);
+    }
+
+    fn wizard_fixture(cx: &mut TestAppContext, real_helper: bool) {
         let root = std::env::temp_dir()
             .canonicalize()
             .unwrap()
@@ -838,7 +849,59 @@ mod tests {
             crate::bind_shortcuts(app);
         });
         let (_events, rx) = smol::channel::unbounded();
-        let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
+        let fixture_probe = root.join("runtime/bin/wineserver.seen");
+        let bridge = if real_helper {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            let helper = std::env::var_os("WHISKY_BRIDGE_HELPER")
+                .map(PathBuf::from)
+                .expect("build the real Swift helper before running this test")
+                .canonicalize()
+                .unwrap();
+            let runtime = root.join("runtime");
+            let bin = runtime.join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            // A host-native ELF suffices to detect the architecture. No game or Wine is run.
+            fs::copy("/bin/false", bin.join("wine")).unwrap();
+            let server = bin.join("wineserver");
+            fs::write(&server, b"#!/bin/sh\n[ \"$#\" = 1 ] && [ \"$1\" = -k0 ] || exit 42\nprintf '%s\\n' \"$WINEPREFIX\" >> \"$0.seen\"\nexit 1\n").unwrap();
+            fs::set_permissions(&server, fs::Permissions::from_mode(0o700)).unwrap();
+            let alias = root.join("registered-bottle");
+            symlink(&bottle, &alias).unwrap();
+            let mut args = vec!["-u".to_owned(), "WHISKY_BRIDGE_NO_WINE".into()];
+            for (key, relative) in [
+                ("HOME", "home"),
+                ("XDG_DATA_HOME", "data"),
+                ("XDG_CONFIG_HOME", "config"),
+                ("XDG_CACHE_HOME", "cache"),
+                ("XDG_RUNTIME_DIR", "run"),
+            ] {
+                let path = root.join(relative);
+                fs::create_dir(&path).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+                args.push(format!("{key}={}", path.display()));
+            }
+            args.extend([
+                helper.display().to_string(),
+                "--container".into(),
+                alias.display().to_string(),
+                "--registry".into(),
+                root.join("registry.json").display().to_string(),
+                "--wine-runtime".into(),
+                runtime.display().to_string(),
+            ]);
+            let (bridge, _events) =
+                crate::bridge::BridgeSupervisor::start_with_spawner(move || {
+                    whisky_bridge::Client::spawn(
+                        std::path::Path::new("/usr/bin/env"),
+                        &args,
+                        std::time::Duration::from_secs(8),
+                    )
+                    .map_err(|e| e.to_string())
+                });
+            bridge
+        } else {
+            crate::bridge::BridgeSupervisor::disconnected_for_tests()
+        };
         let window =
             cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false));
         window
@@ -870,16 +933,30 @@ mod tests {
         window
             .update(cx, |app, _, _| {
                 assert!(!app.save_restore.busy);
-                assert!(
-                    app.save_restore
-                        .message
-                        .as_ref()
-                        .unwrap()
-                        .contains("helper unavailable")
-                );
+                let message = app.save_restore.message.as_deref().unwrap();
+                if real_helper {
+                    assert!(app.save_restore.queued.is_empty(), "{message}");
+                    assert!(message.contains("/before"), "{message}");
+                } else {
+                    assert!(message.contains("helper unavailable"), "{message}");
+                    assert_eq!(app.save_restore.queued.len(), 1);
+                }
             })
             .unwrap();
-        assert_eq!(fs::read(target.join("slot")).unwrap(), b"live");
-        assert!(!repo.root().join("restores").exists());
+        if real_helper {
+            assert_eq!(fs::read(target.join("slot")).unwrap(), b"archived");
+            assert!(repo.root().join("restores").is_dir());
+            let checked = fs::read_to_string(fixture_probe)
+                .expect("real helper must invoke its non-starting runtime status provider");
+            assert!(
+                checked
+                    .lines()
+                    .any(|p| std::path::Path::new(p).canonicalize().ok().as_ref() == Some(&bottle)),
+                "{checked}"
+            );
+        } else {
+            assert_eq!(fs::read(target.join("slot")).unwrap(), b"live");
+            assert!(!repo.root().join("restores").exists());
+        }
     }
 }
