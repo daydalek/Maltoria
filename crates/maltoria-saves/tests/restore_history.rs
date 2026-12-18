@@ -93,3 +93,29 @@ fn committed_safety_version_is_readable_and_restorable_through_history() {
     );
     assert_eq!(fs::read(target.join("notes")).unwrap(), b"unmanaged");
 }
+
+#[test]
+fn overlapping_physical_ancestors_and_missing_leaves_are_detected_before_writes() {
+    use std::os::unix::fs::symlink;
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let actual = root.join("actual");
+    let alias = root.join("alias");
+    fs::create_dir(&actual).unwrap();
+    symlink(&actual, &alias).unwrap();
+    // A symlink destination would separately be rejected by restore. Here it
+    // models two names pointing at the same existing directory inode, including
+    // filesystems that expose that situation via mounts rather than symlinks.
+    assert!(restore::targets_overlap(
+        &actual.join("Saves"),
+        &alias.join("saves/sub")
+    ));
+    assert!(restore::targets_overlap(
+        &actual.join("Café"),
+        &alias.join("cafe\u{301}")
+    ));
+    assert!(!restore::targets_overlap(
+        &actual.join("alpha"),
+        &alias.join("beta")
+    ));
+}

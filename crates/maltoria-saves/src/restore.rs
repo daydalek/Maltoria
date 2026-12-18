@@ -90,11 +90,37 @@ impl Preview {
     }
 }
 
-fn overlaps(a: &Path, b: &Path) -> bool {
-    let a = PathBuf::from(crate::folded_path(&a.to_string_lossy()));
-    let b = PathBuf::from(crate::folded_path(&b.to_string_lossy()));
-    a.starts_with(&b) || b.starts_with(&a)
+/// Physical/portable containment for local bindings. Directory identities catch
+/// bind-mounted aliases on Linux even when both paths canonicalize differently.
+/// Comparison of suffixes below a shared inode handles a not-yet-created leaf.
+fn covers(a: &Path, b: &Path) -> bool {
+    let fold = |p: &Path| PathBuf::from(crate::folded_path(&p.to_string_lossy()));
+    if fold(b).starts_with(fold(a)) {
+        return true;
+    }
+    let mut aliases = BTreeMap::new();
+    for x in a.ancestors() {
+        if let Ok(m) = fs::metadata(x)
+            && m.is_dir()
+        {
+            aliases.insert((m.dev(), m.ino()), fold(a.strip_prefix(x).unwrap()));
+        }
+    }
+    for y in b.ancestors() {
+        if let Ok(m) = fs::metadata(y)
+            && m.is_dir()
+            && let Some(suffix) = aliases.get(&(m.dev(), m.ino()))
+            && fold(b.strip_prefix(y).unwrap()).starts_with(suffix)
+        {
+            return true;
+        }
+    }
+    false
 }
+pub fn targets_overlap(a: &Path, b: &Path) -> bool {
+    covers(a, b) || covers(b, a)
+}
+use targets_overlap as overlaps;
 fn clean(p: &Path) -> io::Result<()> {
     if !p.is_absolute()
         || p.components()
@@ -146,7 +172,7 @@ fn check_target(r: &Request, p: &Path) -> io::Result<()> {
     if p.components().count() < 4
         || overlaps(p, &r.repository)
         || r.containers.iter().any(|c| {
-            if c.starts_with(p) {
+            if covers(p, c) {
                 return true;
             }
             let Ok(under) = p.strip_prefix(c) else {
