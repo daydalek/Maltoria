@@ -1,4 +1,21 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+//
+//  Service+SaveContext.swift
+//  WhiskyBridge
+//
+//  This file is part of Whisky.
+//
+//  Whisky is free software: you can redistribute it and/or modify it under the terms
+//  of the GNU General Public License as published by the Free Software Foundation,
+//  either version 3 of the License, or (at your option) any later version.
+//
+//  Whisky is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+//  without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//  See the GNU General Public License for more details.
+//
+//  You should have received a copy of the GNU General Public License along with Whisky.
+//  If not, see https://www.gnu.org/licenses/.
+//
+
 import Foundation
 import WhiskyBridgeProtocol
 import WhiskyCore
@@ -28,34 +45,14 @@ extension ApplicationService {
         }
         let bottle = try ProgramSettingsService.load(entry.bottleURL.appendingPathComponent("Metadata.plist"))
         let containerName = (bottle["info"] as? [String: Any])?["name"] as? String
-        var backend = "wine"
-        var scope: String?
-        if let settings {
-            backend = settings.executionBackend.rawValue
-            if settings.executionBackend == .native {
-                backend = "native:" + (settings.nativeEngineID ?? "unknown")
-            } else if settings.executionBackend == .advRun {
-                if let custom = settings.advRunSettings.dataDirectory, !custom.isEmpty {
-                    scope = URL(fileURLWithPath: (custom as NSString).expandingTildeInPath).standardizedFileURL.path
-                    backend = "adv-run-custom"
-                } else {
-                    scope = AdvRunCommandBuilder.defaultDataDirectory(
-                        containerURL: entry.bottleURL,
-                        entryID: entry.id
-                    ).path
-                    if (bottle["wineConfig"] as? [String: Any])?["shareHitodeUserData"] as? Bool == true {
-                        // Describes configured sharing, not proof of a physical link.
-                        backend = "adv-run-shared"
-                    }
-                }
-            }
-        } else if entry.source == .folder {
-            backend = "unknown"
-        }
+        let (backend, scope) = try Self.saveScope(
+            for: entry, settings: settings,
+            sharing: (bottle["wineConfig"] as? [String: Any])?["shareHitodeUserData"] as? Bool == true
+        )
         let steamID: String? = if case let .steam(appID) = entry.launch { String(appID) } else { nil }
-        func optional(_ s: String?) -> JSONValue {
-            guard let s, !s.isEmpty else { return .null }
-            return .string(s)
+        func optional(_ value: String?) -> JSONValue {
+            guard let value, !value.isEmpty else { return .null }
+            return .string(value)
         }
         return .object([
             "key": .object(["container": .string(entry.bottleURL.path), "entry": .string(entry.id)]),
@@ -70,6 +67,32 @@ extension ApplicationService {
             "executable": optional(executable?.path), "game_directory": optional(entry.gameDirectoryURL?.path),
             "backend": .string(backend), "scope_path": optional(scope), "account": .null
         ])
+    }
+
+    private static func saveScope(
+        for entry: LibraryEntry,
+        settings: ProgramSettingsService.NativeLaunchSettings?,
+        sharing: Bool
+    ) throws -> (String, String?) {
+        guard let settings else { return (entry.source == .folder ? "unknown" : "wine", nil) }
+        switch settings.executionBackend {
+        case .wine: return ("wine", nil)
+        case .native:
+            guard let engine = settings.nativeEngineID,
+                  DefaultExecutionBackend.isValidPreference("native:" + engine)
+            else {
+                throw BridgeFailure("invalid_settings", "Unknown native save engine")
+            }
+            return ("native:" + engine, nil)
+        case .advRun:
+            if let custom = settings.advRunSettings.dataDirectory, !custom.isEmpty {
+                let path = URL(fileURLWithPath: (custom as NSString).expandingTildeInPath).standardizedFileURL.path
+                return ("adv-run-custom", path)
+            }
+            // Describes configured sharing, not proof of a physical link.
+            let path = AdvRunCommandBuilder.defaultDataDirectory(containerURL: entry.bottleURL, entryID: entry.id)
+            return (sharing ? "adv-run-shared" : "adv-run", path.path)
+        }
     }
 }
 

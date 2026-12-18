@@ -16,7 +16,7 @@ use gpui_kit::{
 };
 use maltoria_saves::{
     Snapshot,
-    identity::{CatalogEntry, Installation, Registry},
+    identity::{CatalogEntry, Installation, Registry, Work},
 };
 use std::{io, path::PathBuf};
 
@@ -34,6 +34,29 @@ pub(crate) struct RelinkState {
     generation: u64,
     busy: bool,
 }
+fn work_hint(work: &Work) -> String {
+    let mut details = vec![work.source.clone()];
+    if let Some(title) = &work.original_title {
+        details.push(title.clone());
+    }
+    if let Some(developer) = &work.developer {
+        details.push(developer.clone());
+    }
+    if let Some(app) = &work.launch_steam_app_id {
+        details.push(s().save_identity.launch_id(app));
+    }
+    if !work.bindings.is_empty() {
+        let ids = work
+            .bindings
+            .iter()
+            .map(|(p, id)| format!("{p}: {id}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        details.push(s().save_identity.bindings(&ids));
+    }
+    details.join(" · ")
+}
+
 impl WhiskyApp {
     fn load_relink(&mut self, set: String, cx: &mut Context<Self>) {
         let generation = self.save_relink.generation.wrapping_add(1);
@@ -237,6 +260,7 @@ impl WhiskyApp {
             set.account.as_deref().unwrap_or("—"),
             i.id
         )));
+        body = body.child(muted(work_hint(&i.work)));
         if let Some(e) = &w.error {
             body = body.child(muted(e.clone()))
         }
@@ -259,7 +283,33 @@ impl WhiskyApp {
         );
         if w.list {
             let mut candidates: Vec<_> = self.bottle_entries.values().flatten().collect();
-            candidates.sort_by_key(|g| (g.title != i.work.title, &g.title, &g.container, &g.id));
+            candidates.sort_by_key(|g| {
+                let current = i
+                    .key
+                    .as_ref()
+                    .is_some_and(|k| k.container == g.container && k.entry == g.id);
+                // Catalog identities are bottle-relative (steam:NNN) even
+                // when the UI entry ID also contains the full bottle path.
+                let steam = i
+                    .work
+                    .launch_steam_app_id
+                    .as_deref()
+                    .is_some_and(|id| g.identity.strip_prefix("steam:") == Some(id));
+                let binding = i
+                    .work
+                    .bindings
+                    .get("bangumi")
+                    .is_some_and(|id| g.bangumi_subject_id.as_ref() == Some(id));
+                (
+                    !current,
+                    !steam,
+                    !binding,
+                    g.title != i.work.title,
+                    &g.title,
+                    &g.container,
+                    &g.id,
+                )
+            });
             for (idx, g) in candidates.iter().enumerate().skip(w.page * 15).take(15) {
                 let key = g.id.clone();
                 let bottle = g.container.clone();
@@ -303,6 +353,7 @@ impl WhiskyApp {
                     "{} · {} · {} · {}",
                     target.work.title, target.key.container, target.key.entry, target.backend
                 )))
+                .child(muted(work_hint(&target.work)))
                 .child(muted(t.target_hint))
                 .child(muted(t.moved_hint));
         }
