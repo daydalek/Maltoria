@@ -105,9 +105,13 @@ impl WhiskyApp {
         let automatic = matches!(action, Action::Exit);
         let generation = self.preview_sheet_generation;
         let repo = key.repository();
+        let context = self.bridge.save_context(&key.container, &key.id);
         let job = cx
             .background_executor()
-            .spawn(async move { saves::execute(repo, action) });
+            .spawn(async move {
+                let ctx = context.recv().await.ok();
+                saves::execute_for_game(repo, action, ctx.as_ref())
+            });
         cx.spawn(async move |this, cx| {
             let report = job.await;
             let _ = this.update(cx, |this, cx| {

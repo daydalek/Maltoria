@@ -424,7 +424,7 @@ public final class CompositeRuntimeDriver: LibraryRuntimeDriver {
         )
     }
 
-    private static func targetExecutableURL(for entry: LibraryEntry, override: URL?) -> URL? {
+    static func targetExecutableURL(for entry: LibraryEntry, override: URL?) -> URL? {
         if let override { return override }
         guard case let .program(target) = entry.launch else { return nil }
         guard entry.source == .folder else {

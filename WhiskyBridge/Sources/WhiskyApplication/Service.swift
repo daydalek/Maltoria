@@ -128,7 +128,7 @@ public final class ApplicationService {
         let core: [String] = [
             "bridge.describe", "bridge.shutdown", "jobs.get", "jobs.cancel", "library.scan", "library.page",
             "workspace.containers", "system.info",
-            "library.entries",
+            "library.entries", "library.saveContext",
             "folders.read",
             "folders.addRoot",
             "folders.addRoots",
@@ -485,6 +485,7 @@ extension ApplicationService {
         case "library.scan": return try scanLibrary(params)
         case "library.page": return try pageLibrary(params)
         case "library.entries": return try await listEntries(params)
+        case "library.saveContext": return try await saveContext(params)
         case "library.tags.rename": return try renameLibraryTag(params)
         case "library.tags.delete": return try deleteLibraryTag(params)
         case "workspace.import", "workspace.discover":

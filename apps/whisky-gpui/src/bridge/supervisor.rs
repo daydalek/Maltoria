@@ -867,6 +867,11 @@ pub(crate) enum BridgeEvent {
 }
 
 enum Command {
+    SaveContext {
+        container: String,
+        entry_id: String,
+        reply: smol::channel::Sender<maltoria_saves::identity::CatalogEntry>,
+    },
     DiscoverContainers { request: u64, root: Option<String> },
     ImportCandidates { request: u64, candidates: Vec<crate::container_import::Candidate> },
     Retry,
@@ -1288,6 +1293,17 @@ pub(crate) struct BridgeSupervisor {
 }
 
 impl BridgeSupervisor {
+    /// Point lookup, not a metadata fetch or a fallback to the displayed source.
+    /// Dropping the sender (old helper, offline, stale library) yields None.
+    pub(crate) fn save_context(&self, container: &str, entry_id: &str)
+        -> smol::channel::Receiver<maltoria_saves::identity::CatalogEntry>
+    {
+        let (reply, rx) = smol::channel::bounded(1);
+        let _ = self.commands.send(Command::SaveContext {
+            container: container.to_owned(), entry_id: entry_id.to_owned(), reply,
+        });
+        rx
+    }
     pub(crate) fn start() -> (Self, smol::channel::Receiver<BridgeEvent>) {
         Self::start_with_spawner(default_spawner)
     }
@@ -3209,6 +3225,13 @@ fn run_with_spawner_and_backoff<F, B>(
                             emit_event(&events, BridgeEvent::TranslationReply { request, method, result: Err(reason.clone()) });
                             reconnect = Some(reason);
                         }
+                    }
+                }
+                Some(Command::SaveContext { container, entry_id, reply }) => {
+                    match read_save_context(&mut client, &container, &entry_id) {
+                        Ok(Some(ctx)) => { let _ = reply.try_send(ctx); }
+                        Ok(None) | Err(CallFailure::Remote(_)) => {}
+                        Err(CallFailure::Session(reason)) => reconnect = Some(reason),
                     }
                 }
                 Some(Command::LoadEntries(container)) => {
@@ -7565,6 +7588,21 @@ enum WinetricksTerminal {
     Failed { status: JobStatus, reason: String },
 }
 
+fn read_save_context(
+    client: &mut Client,
+    container: &str,
+    entry: &str,
+) -> Result<Option<maltoria_saves::identity::CatalogEntry>, CallFailure> {
+    if !client.capabilities().methods.iter().any(|m| m == "library.saveContext") {
+        return Ok(None);
+    }
+    let value = client.call("library.saveContext", json!({"container": container, "entryID": entry}))
+        .map_err(classify)?;
+    let ctx: maltoria_saves::identity::CatalogEntry = serde_json::from_value(value)
+        .map_err(|err| CallFailure::Remote(err.to_string()))?;
+    Ok((ctx.key.container == container && ctx.key.entry == entry).then_some(ctx))
+}
+
 fn read_program_settings(
     client: &mut Client,
     container: &str,
@@ -9557,6 +9595,15 @@ mod tests {
 
         assert_eq!(backoff_delay(0), Duration::from_millis(500));
         assert_eq!(backoff_delay(4), Duration::from_millis(8000));
+    }
+
+    #[test]
+    fn old_helper_never_guesses_a_writable_save_context() {
+        let server = whisky_bridge::MockBridgeServer::new_arc();
+        let mut client = Client::new_mock(server.clone()).unwrap();
+        let before = server.recorded_calls();
+        assert!(matches!(read_save_context(&mut client, "/fixture", "test"), Ok(None)));
+        assert_eq!(before, server.recorded_calls());
     }
 
     #[test]
