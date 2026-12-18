@@ -13,6 +13,7 @@ serde_json = "=1.0.154"
 sha2 = "=0.10.9"
 smol = "=2.0.2"
 whisky-bridge = { path = "../../crates/whisky-bridge" }
+maltoria-saves = { path = "../../crates/maltoria-saves" }
 uuid = { version = "=1.28.0", features = ["v4"] }
 
 [build-dependencies]
