@@ -1,6 +1,6 @@
 //! Explicit remote copies only; no background traffic or startup credentials.
 use crate::{
-    controls::{col, muted, row, section_card},
+    controls::{TypeExt, col, divider_line, icon, muted, pill_badge, row, section_card},
     i18n::s,
     state::{PreviewSheet, WhiskyApp},
     theme,
@@ -9,6 +9,7 @@ use gpui_kit::component::{
     Disableable, Sizable,
     button::{Button, ButtonVariants},
     input::{Input, InputState},
+    spinner::Spinner,
     switch::Switch,
 };
 use gpui_kit::{prelude::*, *};
@@ -41,6 +42,12 @@ impl Destination {
             Self::Dav { endpoint, .. } => endpoint.clone(),
         }
     }
+    fn icon_name(&self) -> &'static str {
+        match self {
+            Self::Folder(_) => "folder",
+            Self::Dav { .. } => "globe",
+        }
+    }
 }
 #[derive(Default)]
 pub(crate) struct SaveRemote {
@@ -70,16 +77,23 @@ enum Notice {
     Published(Version),
     Empty,
 }
-fn label_version(v: &Version) -> String {
-    let when = chrono::DateTime::from_timestamp_millis(v.created_ms).map_or_else(
+fn version_time(v: &Version) -> String {
+    chrono::DateTime::from_timestamp_millis(v.created_ms).map_or_else(
         || s().common.unknown.to_owned(),
         |d| {
             d.with_timezone(&chrono::Local)
                 .format("%Y-%m-%d %H:%M")
                 .to_string()
         },
-    );
-    format!("{} · {} · {}", when, &v.device[..8], &v.digest[..12])
+    )
+}
+fn label_version(v: &Version) -> String {
+    format!(
+        "{} · {} · {}",
+        version_time(v),
+        v.device.get(..8).unwrap_or(&v.device),
+        v.digest.get(..12).unwrap_or(&v.digest)
+    )
 }
 enum Job {
     Publish(Vec<String>, Option<String>),
@@ -261,54 +275,121 @@ impl WhiskyApp {
         let t = &s().save_remote;
         let c = &s().common;
         let r = &self.save_remote;
-        let mut b = col().gap(px(theme::SPACE_MD)).child(muted(t.privacy_hint));
-        let choices = row()
-            .flex_wrap()
-            .gap(px(theme::SPACE_SM))
+
+        let privacy_banner = row()
+            .gap(px(theme::SPACE_MD))
+            .px(px(theme::SPACE_LG))
+            .py(px(theme::SPACE_MD))
+            .rounded(px(theme::RADIUS_SM))
+            .bg(rgba(theme::card_bg_subtle()))
+            .border_1()
+            .border_color(rgba(theme::card_border()))
+            .items_center()
+            .child(icon("info", theme::ICON_SM).text_color(rgb(theme::subtext())))
             .child(
-                Button::new("remote-folder")
-                    .label(t.folder_button)
-                    .disabled(r.busy || !self.service_available("system.chooseFolders"))
-                    .on_click(cx.listener(|this, _, _, _| {
-                        this.bridge.choose_folders("maltoria-save-remote-v1", "")
-                    })),
-            )
-            .child(
-                Button::new("remote-dav")
-                    .label(t.dav_button)
-                    .disabled(r.busy)
-                    .on_click(cx.listener(|this, _, w, cx| this.edit_remote_dav(w, cx))),
-            )
-            .when(r.form.is_some() || r.destination.is_some(), |d| {
-                d.child(
-                    Button::new("remote-disconnect")
-                        .label(t.forget_button)
-                        .disabled(r.busy)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.save_remote = SaveRemote::default();
-                            cx.notify()
+                muted(t.privacy_hint)
+                    .flex_1()
+                    .min_w_0()
+                    .typ_leading(theme::TypeRole::LabelLarge),
+            );
+
+        let mut dest_body = col().gap(px(theme::SPACE_MD)).child(
+            row()
+                .flex_wrap()
+                .gap(px(theme::SPACE_SM))
+                .items_center()
+                .child(
+                    Button::new("remote-folder")
+                        .icon(icon("folder", theme::ICON_SM))
+                        .label(t.folder_button)
+                        .disabled(r.busy || !self.service_available("system.chooseFolders"))
+                        .on_click(cx.listener(|this, _, _, _| {
+                            this.bridge.choose_folders("maltoria-save-remote-v1", "")
                         })),
                 )
-            });
-        b = b.child(choices);
+                .child(
+                    Button::new("remote-dav")
+                        .icon(icon("globe", theme::ICON_SM))
+                        .label(t.dav_button)
+                        .disabled(r.busy)
+                        .on_click(cx.listener(|this, _, w, cx| this.edit_remote_dav(w, cx))),
+                )
+                .when(r.form.is_some() || r.destination.is_some(), |d| {
+                    d.child(div().flex_1()).child(
+                        Button::new("remote-disconnect")
+                            .ghost()
+                            .label(t.forget_button)
+                            .disabled(r.busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_remote = SaveRemote::default();
+                                cx.notify()
+                            })),
+                    )
+                }),
+        );
+
         if let Some(form) = &r.form {
+            let mut form_box = col()
+                .gap(px(theme::SPACE_SM))
+                .p(px(theme::SPACE_LG))
+                .rounded(px(theme::RADIUS_SM))
+                .bg(rgba(theme::card_bg_subtle()))
+                .border_1()
+                .border_color(rgba(theme::card_border()));
             for f in form {
-                b = b.child(Input::new(f));
+                form_box = form_box.child(Input::new(f));
             }
-            b = b.child(
-                Button::new("remote-dav-accept")
-                    .label(c.apply)
-                    .on_click(cx.listener(|this, _, _, cx| this.accept_remote_dav(cx))),
+            form_box = form_box.child(
+                row().pt(px(theme::SPACE_XS)).justify_end().child(
+                    Button::new("remote-dav-accept")
+                        .primary()
+                        .label(c.apply)
+                        .on_click(cx.listener(|this, _, _, cx| this.accept_remote_dav(cx))),
+                ),
             );
+            dest_body = dest_body.child(form_box);
         }
+
         if let Some(dst) = &r.destination {
-            b = b.child(muted(dst.label()));
+            dest_body = dest_body.child(
+                row()
+                    .gap(px(theme::SPACE_MD))
+                    .px(px(theme::SPACE_LG))
+                    .py(px(theme::SPACE_MD))
+                    .rounded(px(theme::RADIUS_SM))
+                    .bg(rgba(theme::installed_bg()))
+                    .border_1()
+                    .border_color(rgba(theme::card_border()))
+                    .items_center()
+                    .child(
+                        icon(dst.icon_name(), theme::ICON_SM)
+                            .text_color(rgb(theme::installed_fg())),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family("monospace")
+                            .typ(theme::TypeRole::LabelLarge)
+                            .text_color(rgb(theme::installed_fg()))
+                            .truncate()
+                            .child(dst.label()),
+                    ),
+            );
             if matches!(dst, Destination::Dav { .. }) {
-                b = b.child(
+                dest_body = dest_body.child(
                     row()
                         .items_center()
-                        .gap(px(theme::SPACE_SM))
-                        .child(muted(t.limit_hint))
+                        .gap(px(theme::SPACE_MD))
+                        .py(px(theme::SPACE_XS))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .typ(theme::TypeRole::BodyMedium)
+                                .text_color(rgb(theme::text()))
+                                .child(t.limit_hint),
+                        )
                         .child(
                             Switch::new("remote-limit")
                                 .checked(r.limited)
@@ -320,6 +401,8 @@ impl WhiskyApp {
                         ),
                 );
             }
+            dest_body = dest_body.child(divider_line());
+
             let batch = self
                 .global_saves
                 .selected_batch
@@ -337,12 +420,13 @@ impl WhiskyApp {
                 .pending
                 .as_ref()
                 .is_some_and(|(s, b)| *s == ids && *b == batch);
-            b = b.child(
+            dest_body = dest_body.child(
                 row()
                     .flex_wrap()
                     .gap(px(theme::SPACE_SM))
                     .child(
                         Button::new("remote-publish")
+                            .icon(icon("cloud-upload", theme::ICON_SM))
                             .label(t.prepare_button)
                             .disabled(r.busy || ids.is_empty())
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -353,6 +437,7 @@ impl WhiskyApp {
                     )
                     .child(
                         Button::new("remote-list")
+                            .icon(icon("clock-3", theme::ICON_SM))
                             .label(t.list_button)
                             .disabled(r.busy)
                             .on_click(cx.listener(|this, _, _, cx| this.run_remote(Job::List, cx))),
@@ -363,38 +448,95 @@ impl WhiskyApp {
             {
                 let selected = ids.clone();
                 let batch = batch.clone();
-                b = b
-                    .child(muted(t.upload_count(&selected.len().to_string())))
-                    .child(
-                        row()
-                            .gap(px(theme::SPACE_SM))
-                            .child(
-                                Button::new("remote-confirm")
-                                    .primary()
-                                    .label(t.publish_button)
-                                    .disabled(r.busy)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.run_remote(
-                                            Job::Publish(selected.clone(), batch.clone()),
-                                            cx,
-                                        )
-                                    })),
-                            )
-                            .child(Button::new("remote-cancel").label(c.cancel).on_click(
-                                cx.listener(|this, _, _, cx| {
+                dest_body = dest_body.child(
+                    row()
+                        .gap(px(theme::SPACE_MD))
+                        .p(px(theme::SPACE_LG))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(rgba(theme::accent_subtle_bg()))
+                        .border_1()
+                        .border_color(rgba(theme::accent_subtle_border()))
+                        .items_center()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .typ(theme::TypeRole::BodyMedium)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme::accent_fg()))
+                                .child(t.upload_count(&selected.len().to_string())),
+                        )
+                        .child(
+                            Button::new("remote-cancel")
+                                .small()
+                                .ghost()
+                                .label(c.cancel)
+                                .on_click(cx.listener(|this, _, _, cx| {
                                     this.save_remote.pending = None;
                                     cx.notify()
-                                }),
-                            )),
-                    );
+                                })),
+                        )
+                        .child(
+                            Button::new("remote-confirm")
+                                .small()
+                                .primary()
+                                .icon(icon("cloud-upload", theme::ICON_SM))
+                                .label(t.publish_button)
+                                .disabled(r.busy)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.run_remote(
+                                        Job::Publish(selected.clone(), batch.clone()),
+                                        cx,
+                                    )
+                                })),
+                        ),
+                );
             }
+        }
+
+        let mut root = col()
+            .gap(px(theme::SPACE_XL))
+            .child(privacy_banner)
+            .child(section_card(t.title, None, dest_body));
+
+        if r.destination.is_some() && !r.history.is_empty() {
+            let mut history_body = col().gap(px(theme::SPACE_SM));
             for (i, v) in r.history.iter().enumerate().skip(r.page * 10).take(10) {
                 let v = v.clone();
-                b = b.child(
+                history_body = history_body.child(
                     row()
-                        .gap(px(theme::SPACE_SM))
+                        .gap(px(theme::SPACE_MD))
+                        .px(px(theme::SPACE_LG))
+                        .py(px(theme::SPACE_MD))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(rgba(theme::card_bg_subtle()))
+                        .border_1()
+                        .border_color(rgba(theme::card_border()))
                         .items_center()
-                        .child(muted(label_version(&v)))
+                        .child(icon("cloud-check", theme::ICON_SM).text_color(rgb(theme::subtext())))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .typ(theme::TypeRole::BodyMedium)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme::text()))
+                                .truncate()
+                                .child(version_time(&v)),
+                        )
+                        .child(pill_badge(
+                            v.device.get(..8).unwrap_or(&v.device).to_owned(),
+                            theme::badge_bg(),
+                            theme::badge_text(),
+                            None,
+                        ))
+                        .child(pill_badge(
+                            v.digest.get(..12).unwrap_or(&v.digest).to_owned(),
+                            theme::card_bg(),
+                            theme::muted_color(),
+                            Some(theme::card_border()),
+                        ))
                         .child(
                             Button::new(("remote-version", i))
                                 .small()
@@ -407,11 +549,13 @@ impl WhiskyApp {
                 );
             }
             if r.history.len() > 10 {
-                b = b.child(
+                history_body = history_body.child(
                     row()
                         .gap(px(theme::SPACE_SM))
+                        .justify_end()
                         .child(
                             Button::new("remote-prev")
+                                .small()
                                 .label(c.previous_page)
                                 .disabled(r.busy || r.page == 0)
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -421,6 +565,7 @@ impl WhiskyApp {
                         )
                         .child(
                             Button::new("remote-next")
+                                .small()
                                 .label(c.next_page)
                                 .disabled(r.busy || (r.page + 1) * 10 >= r.history.len())
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -430,32 +575,82 @@ impl WhiskyApp {
                         ),
                 );
             }
-            if let Some(review) = &r.preview {
-                let total = review.games.len();
-                let shown = review_range(total, review.page);
-                b = b
-                    .child(muted(label_version(&review.version)))
-                    .child(muted(t.import_count(total)));
-                if total > IMPORT_REVIEW_PAGE_SIZE {
-                    b = b.child(muted(t.import_page(shown.start + 1, shown.end, total)));
-                }
-                for g in &review.games[shown.clone()] {
-                    let time = chrono::DateTime::from_timestamp_millis(g.created_ms).map_or_else(
-                        || c.unknown.to_owned(),
-                        |x| {
-                            x.with_timezone(&chrono::Local)
-                                .format("%Y-%m-%d %H:%M")
-                                .to_string()
-                        },
-                    );
-                    b = b.child(muted(format!("{} · {time}", g.title)));
-                }
-                if total > IMPORT_REVIEW_PAGE_SIZE {
-                    b = b.child(
-                        row()
-                            .gap(px(theme::SPACE_SM))
+            root = root.child(section_card(s().saves.history, None, history_body));
+        }
+
+        if r.destination.is_some()
+            && let Some(review) = &r.preview
+        {
+            let total = review.games.len();
+            let shown = review_range(total, review.page);
+            let mut preview_body = col()
+                .gap(px(theme::SPACE_SM))
+                .child(
+                    row()
+                        .gap(px(theme::SPACE_SM))
+                        .flex_wrap()
+                        .items_center()
+                        .child(pill_badge(
+                            label_version(&review.version),
+                            theme::accent_subtle_bg(),
+                            theme::accent_fg(),
+                            Some(theme::accent_subtle_border()),
+                        ))
+                        .child(pill_badge(
+                            t.import_count(total),
+                            theme::badge_bg(),
+                            theme::badge_text(),
+                            None,
+                        ))
+                        .when(total > IMPORT_REVIEW_PAGE_SIZE, |r| {
+                            r.child(
+                                muted(t.import_page(shown.start + 1, shown.end, total))
+                                    .typ(theme::TypeRole::LabelMedium),
+                            )
+                        }),
+                );
+            for g in &review.games[shown.clone()] {
+                let time = chrono::DateTime::from_timestamp_millis(g.created_ms).map_or_else(
+                    || c.unknown.to_owned(),
+                    |x| {
+                        x.with_timezone(&chrono::Local)
+                            .format("%Y-%m-%d %H:%M")
+                            .to_string()
+                    },
+                );
+                preview_body = preview_body.child(
+                    row()
+                        .gap(px(theme::SPACE_MD))
+                        .px(px(theme::SPACE_MD))
+                        .py(px(theme::SPACE_SM))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(rgba(theme::card_bg_subtle()))
+                        .border_1()
+                        .border_color(rgba(theme::card_border()))
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .typ(theme::TypeRole::BodyMedium)
+                                .text_color(rgb(theme::text()))
+                                .truncate()
+                                .child(g.title.clone()),
+                        )
+                        .child(muted(time).typ(theme::TypeRole::LabelMedium)),
+                );
+            }
+            let version = review.version.clone();
+            preview_body = preview_body.child(
+                row()
+                    .gap(px(theme::SPACE_SM))
+                    .pt(px(theme::SPACE_XS))
+                    .items_center()
+                    .when(total > IMPORT_REVIEW_PAGE_SIZE, |row_el| {
+                        row_el
                             .child(
                                 Button::new("remote-review-prev")
+                                    .small()
                                     .label(c.previous_page)
                                     .disabled(r.busy || shown.start == 0)
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -467,6 +662,7 @@ impl WhiskyApp {
                             )
                             .child(
                                 Button::new("remote-review-next")
+                                    .small()
                                     .label(c.next_page)
                                     .disabled(r.busy || shown.end == total)
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -479,32 +675,97 @@ impl WhiskyApp {
                                             }
                                         }
                                     })),
-                            ),
-                    );
-                }
-                let version = review.version.clone();
-                b = b.child(
-                    Button::new("remote-fetch")
-                        .label(t.fetch_button(total))
-                        .disabled(r.busy || total == 0)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.import_reviewed_remote(&version, cx)
-                        })),
-                );
-            }
+                            )
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("remote-fetch")
+                            .primary()
+                            .icon(icon("download", theme::ICON_SM))
+                            .label(t.fetch_button(total))
+                            .disabled(r.busy || total == 0)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.import_reviewed_remote(&version, cx)
+                            })),
+                    ),
+            );
+            root = root.child(section_card(c.details, None, preview_body));
         }
+
         if r.busy {
-            b = b.child(muted(c.processing));
+            root = root.child(
+                row()
+                    .gap(px(theme::SPACE_MD))
+                    .px(px(theme::SPACE_LG))
+                    .py(px(theme::SPACE_MD))
+                    .rounded(px(theme::RADIUS_SM))
+                    .bg(rgba(theme::accent_subtle_bg()))
+                    .border_1()
+                    .border_color(rgba(theme::accent_subtle_border()))
+                    .items_center()
+                    .child(Spinner::new().with_size(px(14.)))
+                    .child(
+                        div()
+                            .typ(theme::TypeRole::BodyMedium)
+                            .text_color(rgb(theme::accent_fg()))
+                            .child(c.processing),
+                    ),
+            );
         }
         if let Some(n) = &r.notice {
-            b = b.child(muted(match n {
-                Notice::Failure => t.failed_hint.to_owned(),
-                Notice::Imported => t.imported_hint.to_owned(),
-                Notice::Published(v) => t.published_hint(&v.digest[..16]),
-                Notice::Empty => t.empty_hint.to_owned(),
-            }));
+            let (bg, border, fg, icon_name, text) = match n {
+                Notice::Failure => (
+                    theme::danger_bg(),
+                    theme::danger_border(),
+                    theme::danger_fg(),
+                    "triangle-alert",
+                    t.failed_hint.to_owned(),
+                ),
+                Notice::Imported => (
+                    theme::installed_bg(),
+                    theme::card_border(),
+                    theme::installed_fg(),
+                    "circle-check",
+                    t.imported_hint.to_owned(),
+                ),
+                Notice::Published(v) => (
+                    theme::installed_bg(),
+                    theme::card_border(),
+                    theme::installed_fg(),
+                    "cloud-check",
+                    t.published_hint(v.digest.get(..16).unwrap_or(&v.digest)),
+                ),
+                Notice::Empty => (
+                    theme::card_bg_subtle(),
+                    theme::card_border(),
+                    theme::subtext(),
+                    "info",
+                    t.empty_hint.to_owned(),
+                ),
+            };
+            root = root.child(
+                row()
+                    .gap(px(theme::SPACE_MD))
+                    .px(px(theme::SPACE_LG))
+                    .py(px(theme::SPACE_MD))
+                    .rounded(px(theme::RADIUS_SM))
+                    .bg(rgba(bg))
+                    .border_1()
+                    .border_color(rgba(border))
+                    .items_center()
+                    .child(icon(icon_name, theme::ICON_SM).text_color(rgb(fg)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .typ_leading(theme::TypeRole::BodyMedium)
+                            .text_color(rgb(fg))
+                            .child(text),
+                    ),
+            );
         }
-        section_card(t.title, None, b).into_any_element()
+
+        root.into_any_element()
     }
 }
 

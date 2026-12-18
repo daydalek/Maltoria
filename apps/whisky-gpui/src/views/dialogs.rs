@@ -5464,6 +5464,10 @@ impl WhiskyApp {
                     .when(matches!(sheet, PreviewSheet::GameInfo(_)), |d| {
                         d.child(energy_ribbon(3., true))
                     })
+                    .when(
+                        matches!(sheet, PreviewSheet::GlobalSaves | PreviewSheet::Saves(_)),
+                        |d| d.child(energy_ribbon(3., false)),
+                    )
                     .child(
                         dialog_header(title)
                             .when(!self.preview.sheet_history.is_empty(), |d| {

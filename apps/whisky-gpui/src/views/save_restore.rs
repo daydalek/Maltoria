@@ -1,7 +1,7 @@
 //! Local bindings, user approvals and archive metadata are intentionally separate.
 //! A pack can suggest a label, never a physical target or a deletion.
 use crate::{
-    controls::{col, muted, row},
+    controls::{TypeExt, col, divider_line, icon, muted, pill_badge, row, section_card},
     i18n::s,
     state::WhiskyApp,
     theme,
@@ -9,6 +9,7 @@ use crate::{
 use gpui_kit::component::{
     Disableable, Sizable,
     button::{Button, ButtonVariants},
+    spinner::Spinner,
 };
 use gpui_kit::{prelude::*, *};
 use maltoria_saves::{
@@ -52,6 +53,9 @@ fn date(ms: i64) -> String {
                 .to_string()
         })
         .unwrap_or_default()
+}
+fn short_id(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
 }
 impl SaveRestore {
     fn invalidate(&mut self) {
@@ -399,7 +403,12 @@ impl WhiskyApp {
                         .display()
                         .to_string(),
                     Err(e) => {
-                        results.push(format!("{}: {}: {}", r.game, s().common.error, crate::saves::describe_error(&e)));
+                        results.push(format!(
+                            "{}: {}: {}",
+                            r.game,
+                            s().common.error,
+                            crate::saves::describe_error(&e)
+                        ));
                         retry.push(entry);
                         continue;
                     }
@@ -426,49 +435,195 @@ impl WhiskyApp {
         let w = &self.save_restore;
         let t = &s().save_restore;
         let c = &s().common;
-        let mut body = col()
-            .gap(px(theme::SPACE_SM))
-            .child(muted(t.warning))
+
+        let warning_header = row()
+            .gap(px(theme::SPACE_MD))
+            .px(px(theme::SPACE_LG))
+            .py(px(theme::SPACE_MD))
+            .rounded(px(theme::RADIUS_SM))
+            .bg(rgba(theme::warning_bg()))
+            .border_1()
+            .border_color(rgba(theme::warning_border()))
+            .items_center()
+            .child(icon("triangle-alert", theme::ICON_MD).text_color(rgb(theme::warning_fg())))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .typ_leading(theme::TypeRole::LabelLarge)
+                    .text_color(rgb(theme::warning_fg()))
+                    .child(t.warning),
+            )
             .child(
                 Button::new("restore-open")
+                    .primary()
+                    .small()
+                    .icon(icon("refresh-cw", theme::ICON_SM))
                     .label(t.choose_version)
                     .disabled(w.busy)
                     .on_click(cx.listener(|this, _, _, cx| this.restore_load(cx))),
             );
+
+        let mut body = col().gap(px(theme::SPACE_XL)).child(warning_header);
+
         if w.busy {
-            return body.child(muted(c.processing)).into_any_element();
+            return body
+                .child(
+                    row()
+                        .gap(px(theme::SPACE_MD))
+                        .px(px(theme::SPACE_LG))
+                        .py(px(theme::SPACE_MD))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(rgba(theme::accent_subtle_bg()))
+                        .border_1()
+                        .border_color(rgba(theme::accent_subtle_border()))
+                        .items_center()
+                        .child(Spinner::new().with_size(px(14.)))
+                        .child(
+                            div()
+                                .typ(theme::TypeRole::BodyMedium)
+                                .text_color(rgb(theme::accent_fg()))
+                                .child(c.processing),
+                        ),
+                )
+                .into_any_element();
         }
+
         if let Some(m) = &w.message {
-            body = body.child(muted(m.clone()))
-        }
-        for (i, snap) in w.versions.iter().enumerate() {
-            let label = format!(
-                "{} · {} · {} · {}",
-                snap.game.title,
-                date(snap.created_ms),
-                snap.game.backend,
-                snap.id
-            );
             body = body.child(
-                Button::new(("restore-ver", i))
-                    .small()
-                    .label(label)
-                    .when(w.version == Some(i), |b| b.primary())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.save_restore.select_version(i);
-                        cx.notify()
-                    })),
+                row()
+                    .gap(px(theme::SPACE_MD))
+                    .px(px(theme::SPACE_LG))
+                    .py(px(theme::SPACE_MD))
+                    .rounded(px(theme::RADIUS_SM))
+                    .bg(rgba(theme::card_bg_subtle()))
+                    .border_1()
+                    .border_color(rgba(theme::card_border()))
+                    .items_start()
+                    .child(icon("info", theme::ICON_SM).text_color(rgb(theme::subtext())))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family("monospace")
+                            .typ_leading(theme::TypeRole::LabelLarge)
+                            .text_color(rgb(theme::text()))
+                            .child(m.clone()),
+                    ),
             );
         }
+
+        // Step 1: Version list
+        if !w.versions.is_empty() {
+            let mut ver_list = col().gap(px(theme::SPACE_SM));
+            for (i, snap) in w.versions.iter().enumerate() {
+                let selected = w.version == Some(i);
+                ver_list = ver_list.child(
+                    row()
+                        .id(("restore-ver", i))
+                        .w_full()
+                        .gap(px(theme::SPACE_MD))
+                        .px(px(theme::SPACE_LG))
+                        .py(px(theme::SPACE_MD))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(rgba(if selected {
+                            theme::accent_subtle_bg()
+                        } else {
+                            theme::card_bg_subtle()
+                        }))
+                        .border_1()
+                        .border_color(rgba(if selected {
+                            theme::accent_subtle_border()
+                        } else {
+                            theme::card_border()
+                        }))
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(|d| d.bg(rgba(theme::hover())))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.save_restore.select_version(i);
+                            cx.notify()
+                        }))
+                        .child(
+                            icon("clock-3", theme::ICON_SM).text_color(rgb(if selected {
+                                theme::accent_fg()
+                            } else {
+                                theme::muted_color()
+                            })),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(theme::SPACE_XXS))
+                                .child(
+                                    div()
+                                        .typ(theme::TypeRole::BodyMedium)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(theme::text()))
+                                        .truncate()
+                                        .child(snap.game.title.clone()),
+                                )
+                                .child(
+                                    muted(date(snap.created_ms))
+                                        .typ(theme::TypeRole::LabelMedium),
+                                ),
+                        )
+                        .child(pill_badge(
+                            snap.game.backend.clone(),
+                            theme::badge_bg(),
+                            theme::badge_text(),
+                            None,
+                        ))
+                        .child(pill_badge(
+                            short_id(&snap.id).to_owned(),
+                            theme::card_bg(),
+                            theme::muted_color(),
+                            Some(theme::card_border()),
+                        )),
+                );
+            }
+            body = body.child(section_card(t.choose_version, None, ver_list));
+        }
+
+        // Step 2: Target installation & account
         if let Some(snap) = w.version.and_then(|i| w.versions.get(i)) {
-            body = body.child(muted(format!(
-                "{} · {} · {} · {} · {}",
-                snap.game.title,
-                snap.game.container_label.as_deref().unwrap_or(c.unknown),
-                snap.game.backend,
-                snap.game.account.as_deref().unwrap_or(c.unknown),
-                snap.game.set_id
-            )));
+            let snap_summary = row()
+                .gap(px(theme::SPACE_XS))
+                .flex_wrap()
+                .items_center()
+                .px(px(theme::SPACE_MD))
+                .py(px(theme::SPACE_SM))
+                .rounded(px(theme::RADIUS_SM))
+                .bg(rgba(theme::accent_subtle_bg()))
+                .border_1()
+                .border_color(rgba(theme::accent_subtle_border()))
+                .child(
+                    div()
+                        .typ(theme::TypeRole::BodyMedium)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::accent_fg()))
+                        .child(snap.game.title.clone()),
+                )
+                .child(pill_badge(
+                    snap.game.container_label.as_deref().unwrap_or(c.unknown),
+                    theme::card_bg(),
+                    theme::subtext(),
+                    Some(theme::card_border()),
+                ))
+                .child(pill_badge(
+                    snap.game.backend.clone(),
+                    theme::card_bg(),
+                    theme::subtext(),
+                    Some(theme::card_border()),
+                ))
+                .child(pill_badge(
+                    snap.game.account.as_deref().unwrap_or(c.unknown),
+                    theme::card_bg(),
+                    theme::subtext(),
+                    Some(theme::card_border()),
+                ));
+
             let mut choices = vec![];
             for (i, install) in w.registry.installations.iter().enumerate() {
                 if install.key.is_none() {
@@ -495,43 +650,77 @@ impl WhiskyApp {
                 }
             }
             choices.sort();
-            body = body.child(muted(t.choose_install));
+
+            let mut target_col = col().gap(px(theme::SPACE_SM)).child(snap_summary);
             for (idx, (_, i, j)) in choices.into_iter().enumerate() {
                 let install = &w.registry.installations[i];
                 let set = &install.sets[j];
-                let label = format!(
-                    "{} · {} · {} · {} · {}",
-                    install.work.title,
-                    install.container_name,
-                    set.backend,
-                    set.account.as_deref().unwrap_or(c.unknown),
-                    set.id
-                );
-                body = body.child(
-                    Button::new(("restore-bind", idx))
-                        .small()
-                        .label(label)
-                        .when(w.target == Some((i, j)), |b| b.primary())
+                let selected = w.target == Some((i, j));
+                target_col = target_col.child(
+                    row()
+                        .id(("restore-bind", idx))
+                        .w_full()
+                        .gap(px(theme::SPACE_MD))
+                        .px(px(theme::SPACE_LG))
+                        .py(px(theme::SPACE_MD))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(rgba(if selected {
+                            theme::accent_subtle_bg()
+                        } else {
+                            theme::card_bg_subtle()
+                        }))
+                        .border_1()
+                        .border_color(rgba(if selected {
+                            theme::accent_subtle_border()
+                        } else {
+                            theme::card_border()
+                        }))
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(|d| d.bg(rgba(theme::hover())))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.save_restore.select_target(i, j);
                             cx.notify()
-                        })),
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .typ(theme::TypeRole::BodyMedium)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme::text()))
+                                .truncate()
+                                .child(install.work.title.clone()),
+                        )
+                        .child(pill_badge(
+                            install.container_name.clone(),
+                            theme::badge_bg(),
+                            theme::badge_text(),
+                            None,
+                        ))
+                        .child(pill_badge(
+                            set.backend.clone(),
+                            theme::card_bg(),
+                            theme::subtext(),
+                            Some(theme::card_border()),
+                        ))
+                        .child(pill_badge(
+                            set.account.as_deref().unwrap_or(c.unknown),
+                            theme::card_bg(),
+                            theme::muted_color(),
+                            Some(theme::card_border()),
+                        )),
                 );
             }
+            body = body.child(section_card(t.choose_install, None, target_col));
+
+            // Step 3: Folder mapping
             if w.target.is_some() {
+                let mut map_col = col().gap(px(theme::SPACE_SM));
                 for (i, l) in snap.locations.iter().enumerate() {
                     let id = l.id.clone();
                     let skip = id.clone();
-                    body = body.child(muted(format!(
-                        "{} · {}/{} → {}",
-                        l.label,
-                        l.root,
-                        l.relative,
-                        w.paths
-                            .get(&id)
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| c.skipped.into())
-                    )));
+                    let mapped = w.paths.get(&id).map(|p| p.display().to_string());
                     let mut buttons = row().gap(px(theme::SPACE_SM)).flex_wrap();
                     for (create, label) in [(false, t.choose_folder), (true, t.create_folder)] {
                         let id = id.clone();
@@ -562,71 +751,162 @@ impl WhiskyApp {
                             )),
                         );
                     }
-                    body = body.child(
-                        buttons.child(
-                            Button::new(("restore-skip", i))
-                                .small()
-                                .label(t.keep_in_repo)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.save_restore.paths.remove(&skip);
-                                    this.save_restore.invalidate();
-                                    cx.notify()
-                                })),
-                        ),
+                    buttons = buttons.child(
+                        Button::new(("restore-skip", i))
+                            .small()
+                            .ghost()
+                            .label(t.keep_in_repo)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.save_restore.paths.remove(&skip);
+                                this.save_restore.invalidate();
+                                cx.notify()
+                            })),
                     );
-                }
-                body =
-                    body.child(
-                        row()
+                    map_col = map_col.child(
+                        col()
                             .gap(px(theme::SPACE_SM))
+                            .p(px(theme::SPACE_LG))
+                            .rounded(px(theme::RADIUS_SM))
+                            .bg(rgba(theme::card_bg_subtle()))
+                            .border_1()
+                            .border_color(rgba(theme::card_border()))
                             .child(
-                                Button::new("restore-diff")
-                                    .label(t.preview)
-                                    .disabled(w.paths.is_empty())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.restore_preview_job(false, cx)
-                                    })),
+                                row()
+                                    .gap(px(theme::SPACE_SM))
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .typ(theme::TypeRole::BodyMedium)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme::text()))
+                                            .child(l.label.clone()),
+                                    )
+                                    .child(pill_badge(
+                                        format!("{}/{}", l.root, l.relative),
+                                        theme::badge_bg(),
+                                        theme::badge_text(),
+                                        None,
+                                    )),
                             )
                             .child(
-                                Button::new("restore-recover")
-                                    .label(t.recover)
-                                    .disabled(w.paths.is_empty())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.restore_preview_job(true, cx)
-                                    })),
-                            ),
+                                row()
+                                    .gap(px(theme::SPACE_SM))
+                                    .items_center()
+                                    .child(
+                                        icon("arrow-right", theme::ICON_XS)
+                                            .text_color(rgb(theme::muted_color())),
+                                    )
+                                    .child(match mapped {
+                                        Some(path) => div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .font_family("monospace")
+                                            .typ(theme::TypeRole::LabelLarge)
+                                            .text_color(rgb(theme::text()))
+                                            .truncate()
+                                            .child(path)
+                                            .into_any_element(),
+                                        None => pill_badge(
+                                            c.skipped,
+                                            theme::warning_bg(),
+                                            theme::warning_fg(),
+                                            Some(theme::warning_border()),
+                                        )
+                                        .into_any_element(),
+                                    }),
+                            )
+                            .child(buttons),
                     );
+                }
+                map_col = map_col.child(divider_line()).child(
+                    row()
+                        .gap(px(theme::SPACE_SM))
+                        .child(
+                            Button::new("restore-diff")
+                                .primary()
+                                .label(t.preview)
+                                .disabled(w.paths.is_empty())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.restore_preview_job(false, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("restore-recover")
+                                .label(t.recover)
+                                .disabled(w.paths.is_empty())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.restore_preview_job(true, cx)
+                                })),
+                        ),
+                );
+                body = body.child(section_card(t.choose_folder, None, map_col));
             }
         }
+
+        // Step 4: Diff Preview & Approval
         if let Some((r, p)) = &w.preview {
+            let mut diff_col = col().gap(px(theme::SPACE_SM));
             for (idx, change) in p.changes().iter().enumerate().skip(w.page * 40).take(40) {
-                let kind = match change.kind {
-                    Kind::Add => c.add,
-                    Kind::Replace => t.replace,
-                    Kind::Keep => t.keep,
-                    Kind::Remove => c.remove,
+                let (kind, k_bg, k_fg, k_border) = match change.kind {
+                    Kind::Add => (c.add, theme::installed_bg(), theme::installed_fg(), None),
+                    Kind::Replace => (
+                        t.replace,
+                        theme::accent_subtle_bg(),
+                        theme::accent_fg(),
+                        Some(theme::accent_subtle_border()),
+                    ),
+                    Kind::Keep => (t.keep, theme::badge_bg(), theme::badge_text(), None),
+                    Kind::Remove => (
+                        c.remove,
+                        theme::danger_bg(),
+                        theme::danger_fg(),
+                        Some(theme::danger_border()),
+                    ),
                 };
+                let mut change_box = col()
+                    .gap(px(theme::SPACE_XS))
+                    .px(px(theme::SPACE_MD))
+                    .py(px(theme::SPACE_SM))
+                    .rounded(px(theme::RADIUS_SM))
+                    .bg(rgba(theme::card_bg_subtle()))
+                    .border_1()
+                    .border_color(rgba(theme::card_border()));
                 if let Some(l) = r.locations.iter().find(|l| l.id == change.location) {
-                    body = body.child(muted(format!(
-                        "{kind} · {}",
-                        l.target.join(&change.path).display()
-                    )))
+                    change_box = change_box.child(
+                        row()
+                            .gap(px(theme::SPACE_SM))
+                            .items_center()
+                            .child(pill_badge(kind, k_bg, k_fg, k_border))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family("monospace")
+                                    .typ(theme::TypeRole::LabelMedium)
+                                    .text_color(rgb(theme::text()))
+                                    .truncate()
+                                    .child(l.target.join(&change.path).display().to_string()),
+                            ),
+                    );
                 }
                 if p.live_extra_file(change) {
                     let own = (change.location, change.path.clone());
                     if change.kind == Kind::Keep {
-                        body = body.child(
-                            Button::new(("restore-owned", idx))
-                                .small()
-                                .label(t.own_file)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.save_restore.owned.insert(own.clone());
-                                    this.restore_preview_job(false, cx);
-                                })),
+                        change_box = change_box.child(
+                            row().child(
+                                Button::new(("restore-owned", idx))
+                                    .small()
+                                    .label(t.own_file)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.save_restore.owned.insert(own.clone());
+                                        this.restore_preview_job(false, cx);
+                                    })),
+                            ),
                         );
                     } else if change.kind == Kind::Remove {
                         let undo = own.clone();
-                        body = body.child(
+                        change_box = change_box.child(
                             row()
                                 .gap(px(theme::SPACE_SM))
                                 .child(
@@ -651,36 +931,69 @@ impl WhiskyApp {
                         );
                     }
                 }
+                diff_col = diff_col.child(change_box);
             }
-            body = body.child(
-                row()
-                    .gap(px(theme::SPACE_SM))
-                    .child(
-                        Button::new("restore-prev")
-                            .label(c.previous_page)
-                            .disabled(w.page == 0)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.save_restore.page = this.save_restore.page.saturating_sub(1);
-                                cx.notify()
-                            })),
-                    )
-                    .child(
-                        Button::new("restore-next")
-                            .label(c.next_page)
-                            .disabled((w.page + 1) * 40 >= p.changes().len())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.save_restore.page += 1;
-                                cx.notify()
-                            })),
-                    ),
-            );
+
+            if p.changes().len() > 40 {
+                diff_col = diff_col.child(
+                    row()
+                        .gap(px(theme::SPACE_SM))
+                        .justify_end()
+                        .child(
+                            Button::new("restore-prev")
+                                .small()
+                                .label(c.previous_page)
+                                .disabled(w.page == 0)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.save_restore.page =
+                                        this.save_restore.page.saturating_sub(1);
+                                    cx.notify()
+                                })),
+                        )
+                        .child(
+                            Button::new("restore-next")
+                                .small()
+                                .label(c.next_page)
+                                .disabled((w.page + 1) * 40 >= p.changes().len())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.save_restore.page += 1;
+                                    cx.notify()
+                                })),
+                        ),
+                );
+            }
+
+            diff_col = diff_col.child(divider_line());
+
             for (i, l) in r.locations.iter().enumerate() {
                 let id = l.id;
                 let accepted = w.approval.confirmed.contains(&id);
-                body = body.child(
+                let risk_accepted = w.approval.sensitive.contains(&id);
+                diff_col = diff_col.child(
                     row()
                         .gap(px(theme::SPACE_SM))
-                        .child(muted(l.target.display().to_string()))
+                        .px(px(theme::SPACE_MD))
+                        .py(px(theme::SPACE_SM))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(rgba(if risk_accepted {
+                            theme::installed_bg()
+                        } else {
+                            theme::card_bg()
+                        }))
+                        .border_1()
+                        .border_color(rgba(theme::card_border()))
+                        .items_center()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family("monospace")
+                                .typ(theme::TypeRole::LabelMedium)
+                                .text_color(rgb(theme::text()))
+                                .truncate()
+                                .child(l.target.display().to_string()),
+                        )
                         .child(
                             Button::new(("restore-approve", i))
                                 .small()
@@ -695,7 +1008,7 @@ impl WhiskyApp {
                             Button::new(("restore-risk", i))
                                 .small()
                                 .label(t.confirm_risk)
-                                .disabled(!accepted || w.approval.sensitive.contains(&id))
+                                .disabled(!accepted || risk_accepted)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.save_restore.approval.sensitive.insert(id);
                                     cx.notify()
@@ -703,48 +1016,86 @@ impl WhiskyApp {
                         ),
                 );
             }
-            body = body.child(
-                Button::new("restore-queue")
-                    .label(t.queue)
-                    .disabled(
-                        !r.locations
-                            .iter()
-                            .all(|l| w.approval.sensitive.contains(&l.id))
-                            || p.changes().iter().any(|c| {
-                                c.kind == Kind::Remove
-                                    && !w.approval.remove.contains(&(c.location, c.path.clone()))
-                            }),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let w = &mut this.save_restore;
-                        if let Some((r, p)) = w.preview.take() {
-                            if let Some((i, _)) = w.target {
-                                w.queued.push((
-                                    r,
-                                    p,
-                                    std::mem::take(&mut w.approval),
-                                    w.registry.installations[i].clone(),
-                                ));
+
+            diff_col = diff_col.child(
+                row().pt(px(theme::SPACE_XS)).justify_end().child(
+                    Button::new("restore-queue")
+                        .primary()
+                        .label(t.queue)
+                        .disabled(
+                            !r.locations
+                                .iter()
+                                .all(|l| w.approval.sensitive.contains(&l.id))
+                                || p.changes().iter().any(|c| {
+                                    c.kind == Kind::Remove
+                                        && !w
+                                            .approval
+                                            .remove
+                                            .contains(&(c.location, c.path.clone()))
+                                }),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let w = &mut this.save_restore;
+                            if let Some((r, p)) = w.preview.take() {
+                                if let Some((i, _)) = w.target {
+                                    w.queued.push((
+                                        r,
+                                        p,
+                                        std::mem::take(&mut w.approval),
+                                        w.registry.installations[i].clone(),
+                                    ));
+                                }
+                                w.target = None;
+                                w.version = None;
+                                w.paths.clear();
                             }
-                            w.target = None;
-                            w.version = None;
-                            w.paths.clear();
-                        }
-                        cx.notify()
-                    })),
+                            cx.notify()
+                        })),
+                ),
             );
+            body = body.child(section_card(t.preview, None, diff_col));
         }
+
+        // Step 5: Queued restores
         if !w.queued.is_empty() {
+            let mut queue_col = col().gap(px(theme::SPACE_SM));
             for (r, _, _, _) in &w.queued {
                 for l in &r.locations {
-                    body = body.child(muted(format!("{} · {}", r.game, l.target.display())))
+                    queue_col = queue_col.child(
+                        row()
+                            .gap(px(theme::SPACE_SM))
+                            .px(px(theme::SPACE_MD))
+                            .py(px(theme::SPACE_SM))
+                            .rounded(px(theme::RADIUS_SM))
+                            .bg(rgba(theme::accent_subtle_bg()))
+                            .border_1()
+                            .border_color(rgba(theme::accent_subtle_border()))
+                            .items_center()
+                            .child(
+                                icon("shield-check", theme::ICON_SM)
+                                    .text_color(rgb(theme::accent_fg())),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family("monospace")
+                                    .typ(theme::TypeRole::LabelLarge)
+                                    .text_color(rgb(theme::text()))
+                                    .truncate()
+                                    .child(format!("{} · {}", r.game, l.target.display())),
+                            ),
+                    );
                 }
             }
-            body = body.child(
+            queue_col = queue_col.child(
                 row()
                     .gap(px(theme::SPACE_SM))
+                    .pt(px(theme::SPACE_XS))
+                    .justify_end()
                     .child(
                         Button::new("restore-clear")
+                            .ghost()
                             .label(c.cancel)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.save_restore.queued.clear();
@@ -754,11 +1105,14 @@ impl WhiskyApp {
                     .child(
                         Button::new("restore-apply")
                             .primary()
+                            .icon(icon("check", theme::ICON_SM))
                             .label(t.apply)
                             .on_click(cx.listener(|this, _, _, cx| this.apply_restore_queue(cx))),
                     ),
             );
+            body = body.child(section_card(t.apply, None, queue_col));
         }
+
         body.into_any_element()
     }
 }

@@ -1,7 +1,7 @@
 //! Reassociating a moved installation only edits local ownership hints. It
 //! never writes game files and never derives a writable path from an archive.
 use crate::{
-    controls::{col, muted, row},
+    controls::{TypeExt, col, divider_line, icon, muted, pill_badge, row, section_card},
     i18n::s,
     state::WhiskyApp,
     theme,
@@ -223,64 +223,163 @@ impl WhiskyApp {
         .detach();
         cx.notify()
     }
-    pub(super) fn save_relink_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn save_relink_controls(&self, cx: &Context<Self>) -> AnyElement {
         let t = &s().save_identity;
         let c = &s().common;
         let keys = self.global_saves.checked_sets();
         let [key] = keys.as_slice() else {
-            return muted(t.choose_single).into_any_element();
+            return section_card(
+                t.relink,
+                None,
+                row()
+                    .gap(px(theme::SPACE_SM))
+                    .items_center()
+                    .child(icon("info", theme::ICON_SM).text_color(rgb(theme::muted_color())))
+                    .child(muted(t.choose_single).typ(theme::TypeRole::BodyMedium)),
+            )
+            .into_any_element();
         };
-        let mut body = col().gap(px(theme::SPACE_SM));
+
+        let mut body = col().gap(px(theme::SPACE_MD));
         let w = &self.save_relink;
         if &w.set != key || w.original.is_none() {
             let key = key.clone();
             body = body.child(
-                Button::new("relink-load")
-                    .small()
-                    .label(t.relink)
-                    .disabled(w.busy)
-                    .on_click(cx.listener(move |this, _, _, cx| this.load_relink(key.clone(), cx))),
+                row().child(
+                    Button::new("relink-load")
+                        .small()
+                        .icon(icon("refresh-cw", theme::ICON_SM))
+                        .label(t.relink)
+                        .disabled(w.busy)
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.load_relink(key.clone(), cx)),
+                        ),
+                ),
             );
             if w.set == keys[0]
                 && let Some(e) = &w.error
             {
-                body = body.child(muted(e.clone()))
+                body = body.child(
+                    row()
+                        .gap(px(theme::SPACE_SM))
+                        .px(px(theme::SPACE_MD))
+                        .py(px(theme::SPACE_SM))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(rgba(theme::danger_bg()))
+                        .border_1()
+                        .border_color(rgba(theme::danger_border()))
+                        .items_center()
+                        .child(
+                            icon("triangle-alert", theme::ICON_SM)
+                                .text_color(rgb(theme::danger_fg())),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .typ(theme::TypeRole::LabelLarge)
+                                .text_color(rgb(theme::danger_fg()))
+                                .child(e.clone()),
+                        ),
+                );
             }
-            return body.into_any_element();
+            return section_card(t.relink, Some(t.relink_hint.into()), body).into_any_element();
         }
+
         let i = w.original.as_ref().unwrap();
         let Some(set) = i.sets.iter().find(|v| v.id == *key) else {
-            return body.into_any_element();
+            return section_card(t.relink, Some(t.relink_hint.into()), body).into_any_element();
         };
-        body = body.child(muted(t.relink_hint)).child(muted(format!(
-            "{} · {} · {} · {} · {}",
-            i.work.title,
-            i.container_name,
-            set.backend,
-            set.account.as_deref().unwrap_or("—"),
-            i.id
-        )));
-        body = body.child(muted(work_hint(&i.work)));
-        if let Some(e) = &w.error {
-            body = body.child(muted(e.clone()))
-        }
+
+        // Current binding summary card
+        let mut current_box = col()
+            .gap(px(theme::SPACE_XS))
+            .p(px(theme::SPACE_LG))
+            .rounded(px(theme::RADIUS_SM))
+            .bg(rgba(theme::card_bg_subtle()))
+            .border_1()
+            .border_color(rgba(theme::card_border()))
+            .child(
+                row()
+                    .gap(px(theme::SPACE_XS))
+                    .flex_wrap()
+                    .items_center()
+                    .child(
+                        div()
+                            .typ(theme::TypeRole::BodyMedium)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::text()))
+                            .child(i.work.title.clone()),
+                    )
+                    .child(pill_badge(
+                        i.container_name.clone(),
+                        theme::badge_bg(),
+                        theme::badge_text(),
+                        None,
+                    ))
+                    .child(pill_badge(
+                        set.backend.clone(),
+                        theme::card_bg(),
+                        theme::subtext(),
+                        Some(theme::card_border()),
+                    ))
+                    .child(pill_badge(
+                        set.account.as_deref().unwrap_or("—"),
+                        theme::card_bg(),
+                        theme::muted_color(),
+                        Some(theme::card_border()),
+                    )),
+            )
+            .child(muted(work_hint(&i.work)).typ(theme::TypeRole::LabelMedium));
         if let Some(k) = &i.key {
-            body = body.child(muted(format!("{} · {}", k.container, k.entry)))
+            current_box = current_box.child(
+                muted(format!("{} · {}", k.container, k.entry))
+                    .font_family("monospace")
+                    .typ(theme::TypeRole::LabelMedium)
+                    .truncate(),
+            );
         }
+        body = body.child(current_box);
+
+        if let Some(e) = &w.error {
+            body = body.child(
+                row()
+                    .gap(px(theme::SPACE_SM))
+                    .px(px(theme::SPACE_MD))
+                    .py(px(theme::SPACE_SM))
+                    .rounded(px(theme::RADIUS_SM))
+                    .bg(rgba(theme::danger_bg()))
+                    .border_1()
+                    .border_color(rgba(theme::danger_border()))
+                    .items_center()
+                    .child(icon("triangle-alert", theme::ICON_SM).text_color(rgb(theme::danger_fg())))
+                    .child(
+                        div()
+                            .flex_1()
+                            .typ(theme::TypeRole::LabelLarge)
+                            .text_color(rgb(theme::danger_fg()))
+                            .child(e.clone()),
+                    ),
+            );
+        }
+
         body = body.child(
-            Button::new("relink-show")
-                .small()
-                .label(t.search_candidates)
-                .disabled(w.busy || !self.service_available("library.saveContext"))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let w = &mut this.save_relink;
-                    w.list = !w.list;
-                    w.page = 0;
-                    w.candidate = None;
-                    w.folder = None;
-                    cx.notify()
-                })),
+            row().child(
+                Button::new("relink-show")
+                    .small()
+                    .icon(icon("search", theme::ICON_SM))
+                    .label(t.search_candidates)
+                    .disabled(w.busy || !self.service_available("library.saveContext"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let w = &mut this.save_relink;
+                        w.list = !w.list;
+                        w.page = 0;
+                        w.candidate = None;
+                        w.folder = None;
+                        cx.notify()
+                    })),
+            ),
         );
+
         if w.list {
             let mut candidates: Vec<_> = self.bottle_entries.values().flatten().collect();
             candidates.sort_by_key(|g| {
@@ -310,24 +409,59 @@ impl WhiskyApp {
                     &g.id,
                 )
             });
+            let mut cand_list = col().gap(px(theme::SPACE_XS));
             for (idx, g) in candidates.iter().enumerate().skip(w.page * 15).take(15) {
                 let key = g.id.clone();
                 let bottle = g.container.clone();
-                body = body.child(
-                    Button::new(("relink-item", idx))
-                        .small()
-                        .label(format!("{} · {} · {}", g.title, bottle, key))
-                        .disabled(w.busy)
+                cand_list = cand_list.child(
+                    row()
+                        .id(("relink-item", idx))
+                        .w_full()
+                        .gap(px(theme::SPACE_MD))
+                        .px(px(theme::SPACE_MD))
+                        .py(px(theme::SPACE_SM))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(rgba(theme::card_bg_subtle()))
+                        .border_1()
+                        .border_color(rgba(theme::card_border()))
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(|d| d.bg(rgba(theme::hover())))
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.save_relink.busy {
+                                return;
+                            }
                             this.choose_relink(bottle.clone(), key.clone(), cx)
-                        })),
+                        }))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(theme::SPACE_XXS))
+                                .child(
+                                    div()
+                                        .typ(theme::TypeRole::BodyMedium)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(theme::text()))
+                                        .truncate()
+                                        .child(g.title.clone()),
+                                )
+                                .child(
+                                    muted(format!("{} · {}", g.container, g.id))
+                                        .font_family("monospace")
+                                        .typ(theme::TypeRole::LabelMedium)
+                                        .truncate(),
+                                ),
+                        ),
                 );
             }
-            body = body.child(
+            cand_list = cand_list.child(
                 row()
                     .gap(px(theme::SPACE_SM))
+                    .justify_end()
                     .child(
                         Button::new("relink-prev")
+                            .small()
                             .label("‹")
                             .disabled(w.page == 0 || w.busy)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -337,6 +471,7 @@ impl WhiskyApp {
                     )
                     .child(
                         Button::new("relink-next")
+                            .small()
                             .label("›")
                             .disabled((w.page + 1) * 15 >= candidates.len() || w.busy)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -345,36 +480,116 @@ impl WhiskyApp {
                             })),
                     ),
             );
+            body = body.child(cand_list);
         }
+
         if let Some(target) = &w.candidate {
-            body = body
-                .child(muted(t.choose_target))
-                .child(muted(format!(
-                    "{} · {} · {} · {}",
-                    target.work.title, target.key.container, target.key.entry, target.backend
-                )))
-                .child(muted(work_hint(&target.work)))
-                .child(muted(t.target_hint))
-                .child(muted(t.moved_hint));
+            body = body.child(
+                col()
+                    .gap(px(theme::SPACE_XS))
+                    .p(px(theme::SPACE_LG))
+                    .rounded(px(theme::RADIUS_SM))
+                    .bg(rgba(theme::warning_bg()))
+                    .border_1()
+                    .border_color(rgba(theme::warning_border()))
+                    .child(
+                        row()
+                            .gap(px(theme::SPACE_SM))
+                            .items_center()
+                            .child(
+                                icon("triangle-alert", theme::ICON_SM)
+                                    .text_color(rgb(theme::warning_fg())),
+                            )
+                            .child(
+                                div()
+                                    .typ(theme::TypeRole::LabelLarge)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::warning_fg()))
+                                    .child(t.choose_target),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .typ(theme::TypeRole::BodyMedium)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme::text()))
+                            .child(format!(
+                                "{} · {} · {}",
+                                target.work.title, target.key.container, target.backend
+                            )),
+                    )
+                    .child(muted(work_hint(&target.work)).typ(theme::TypeRole::LabelMedium))
+                    .child(
+                        div()
+                            .typ_leading(theme::TypeRole::LabelMedium)
+                            .text_color(rgb(theme::warning_fg()))
+                            .child(t.target_hint),
+                    )
+                    .child(
+                        div()
+                            .typ_leading(theme::TypeRole::LabelMedium)
+                            .text_color(rgb(theme::warning_fg()))
+                            .child(t.moved_hint),
+                    ),
+            );
         }
+
         if i.key.is_some() {
-            body = body.child(muted(t.assign_folders));
+            body = body.child(divider_line()).child(
+                div()
+                    .typ(theme::TypeRole::LabelLarge)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::subtext()))
+                    .child(t.assign_folders),
+            );
             for (n, loc) in set.locations.iter().enumerate() {
                 let loc_id = loc.id.clone();
                 let start = i.key.as_ref().unwrap().container.clone();
                 body = body.child(
                     row()
-                        .gap(px(theme::SPACE_SM))
-                        .child(muted(format!(
-                            "{} · {} / {} → {}",
-                            loc.logical.label,
-                            loc.logical.root,
-                            loc.logical.relative,
-                            loc.physical
-                                .as_ref()
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_else(|| c.unknown.into())
-                        )))
+                        .gap(px(theme::SPACE_MD))
+                        .px(px(theme::SPACE_MD))
+                        .py(px(theme::SPACE_SM))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(rgba(theme::card_bg_subtle()))
+                        .border_1()
+                        .border_color(rgba(theme::card_border()))
+                        .items_center()
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(theme::SPACE_XXS))
+                                .child(
+                                    row()
+                                        .gap(px(theme::SPACE_XS))
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .typ(theme::TypeRole::BodyMedium)
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(theme::text()))
+                                                .child(loc.logical.label.clone()),
+                                        )
+                                        .child(pill_badge(
+                                            format!("{}/{}", loc.logical.root, loc.logical.relative),
+                                            theme::badge_bg(),
+                                            theme::badge_text(),
+                                            None,
+                                        )),
+                                )
+                                .child(
+                                    muted(
+                                        loc.physical
+                                            .as_ref()
+                                            .map(|p| p.display().to_string())
+                                            .unwrap_or_else(|| c.unknown.into()),
+                                    )
+                                    .font_family("monospace")
+                                    .typ(theme::TypeRole::LabelMedium)
+                                    .truncate(),
+                                ),
+                        )
                         .child(
                             Button::new(("relink-folder", n))
                                 .small()
@@ -389,22 +604,40 @@ impl WhiskyApp {
                 );
             }
         }
+
         if let Some((id, path)) = &w.folder {
-            body = body.child(muted(format!("{} → {}", id, path.display())))
+            body = body.child(
+                row()
+                    .gap(px(theme::SPACE_SM))
+                    .px(px(theme::SPACE_MD))
+                    .py(px(theme::SPACE_SM))
+                    .rounded(px(theme::RADIUS_SM))
+                    .bg(rgba(theme::accent_subtle_bg()))
+                    .border_1()
+                    .border_color(rgba(theme::accent_subtle_border()))
+                    .items_center()
+                    .child(icon("folder", theme::ICON_SM).text_color(rgb(theme::accent_fg())))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family("monospace")
+                            .typ(theme::TypeRole::LabelLarge)
+                            .text_color(rgb(theme::accent_fg()))
+                            .truncate()
+                            .child(format!("{} → {}", id, path.display())),
+                    ),
+            );
         }
+
         if w.folder.is_some() || w.candidate.is_some() {
             body = body.child(
                 row()
                     .gap(px(theme::SPACE_SM))
-                    .child(
-                        Button::new("relink-confirm")
-                            .primary()
-                            .label(c.confirm)
-                            .disabled(w.busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.commit_relink(cx))),
-                    )
+                    .justify_end()
                     .child(
                         Button::new("relink-cancel")
+                            .ghost()
                             .label(c.cancel)
                             .disabled(w.busy)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -412,9 +645,17 @@ impl WhiskyApp {
                                 this.save_relink.candidate = None;
                                 cx.notify()
                             })),
+                    )
+                    .child(
+                        Button::new("relink-confirm")
+                            .primary()
+                            .label(c.confirm)
+                            .disabled(w.busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.commit_relink(cx))),
                     ),
             );
         }
-        body.into_any_element()
+
+        section_card(t.relink, Some(t.relink_hint.into()), body).into_any_element()
     }
 }

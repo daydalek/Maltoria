@@ -1,7 +1,10 @@
 //! The save catalog outlives the visible library, and imported snapshots may
 //! have no installation at all. Never derive the inventory from visible cards.
 use crate::{
-    controls::{col, muted, row},
+    controls::{
+        SegmentedStyle, TypeExt, col, divider_line, filter_chip, icon, muted, pill_badge, row,
+        section_card, segmented_item, segmented_track,
+    },
     i18n::s,
     state::WhiskyApp,
     theme,
@@ -10,6 +13,7 @@ use gpui_kit::component::{
     Disableable, Sizable,
     button::{Button, ButtonVariants},
     input::{Input, InputState},
+    spinner::Spinner,
 };
 use gpui_kit::{prelude::*, *};
 use maltoria_saves::{
@@ -243,6 +247,22 @@ fn status(s0: &Status) -> &'static str {
         Status::Failed => s().common.error,
     }
 }
+fn status_colors(s0: &Status) -> (u32, u32, Option<u32>) {
+    match s0 {
+        Status::Captured | Status::Unchanged => (theme::installed_bg(), theme::installed_fg(), None),
+        Status::Previous => (theme::badge_bg(), theme::badge_text(), None),
+        Status::Skipped => (
+            theme::warning_bg(),
+            theme::warning_fg(),
+            Some(theme::warning_border()),
+        ),
+        Status::Failed => (
+            theme::danger_bg(),
+            theme::danger_fg(),
+            Some(theme::danger_border()),
+        ),
+    }
+}
 fn stage(p: Stage) -> &'static str {
     let t = &s().global_saves;
     match p {
@@ -251,6 +271,9 @@ fn stage(p: Stage) -> &'static str {
         Stage::Write => t.write,
         Stage::Verify => t.verify,
     }
+}
+fn short_id(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
 }
 impl WhiskyApp {
     fn global_job(
@@ -489,59 +512,232 @@ impl WhiskyApp {
     ) -> AnyElement {
         let t = &s().global_saves;
         let c = &s().common;
-        let mut tabs = row().gap(px(theme::SPACE_SM)).flex_wrap();
-        for (i, (tab, title)) in [
-            (Tab::Library, t.title),
-            (Tab::History, s().saves.history),
-            (Tab::Clean, t.clean),
-            (Tab::Packs, t.pack_tab),
-            (Tab::Restore, t.restore_tab),
-            (Tab::Remote, t.remote_tab),
+        if self.demo {
+            return col()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .p(px(theme::SPACE_3XL))
+                .child(muted(c.unavailable))
+                .into_any_element();
+        }
+
+        // Fixed summary header band (matching GameInfo sheet).
+        let set_count = self.global_saves.data.sets.len();
+        let version_count = self.global_saves.data.versions.len();
+        let damaged = self.global_saves.data.damaged;
+        let free_label = t.free_space(&bytes(self.global_saves.data.free));
+        let header_band = row()
+            .flex_shrink_0()
+            .gap(px(theme::SPACE_XL))
+            .px(px(theme::SPACE_3XL))
+            .py(px(theme::SPACE_XL))
+            .items_center()
+            .bg(rgb(theme::surface_container()))
+            .border_b_1()
+            .border_color(rgba(theme::divider()))
+            .child(
+                div()
+                    .size(px(38.))
+                    .flex_shrink_0()
+                    .rounded(px(theme::RADIUS_MD))
+                    .bg(rgba(theme::accent_subtle_bg()))
+                    .border_1()
+                    .border_color(rgba(theme::accent_subtle_border()))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        icon("archive", theme::ICON_LG)
+                            .text_color(rgb(theme::accent_fg())),
+                    ),
+            )
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(theme::SPACE_XS))
+                    .child(
+                        row()
+                            .gap(px(theme::SPACE_SM))
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .typ(theme::TypeRole::TitleLarge)
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(theme::text()))
+                                    .child(t.title),
+                            )
+                            .child(pill_badge(
+                                format!("{set_count} / {version_count}"),
+                                theme::badge_bg(),
+                                theme::badge_text(),
+                                None,
+                            )),
+                    )
+                    .child(
+                        row()
+                            .gap(px(theme::SPACE_SM))
+                            .items_center()
+                            .flex_wrap()
+                            .child(pill_badge(
+                                free_label,
+                                theme::card_bg_subtle(),
+                                theme::subtext(),
+                                Some(theme::card_border()),
+                            ))
+                            .when(damaged > 0, |r| {
+                                r.child(pill_badge(
+                                    t.legacy_damaged(damaged),
+                                    theme::warning_bg(),
+                                    theme::warning_fg(),
+                                    Some(theme::warning_border()),
+                                ))
+                            }),
+                    ),
+            );
+
+        // Fixed centered M3 segmented tab bar.
+        let mut segmented = segmented_track()
+            .border_1()
+            .border_color(rgba(theme::card_border()));
+        for (i, (tab, title, icon_name)) in [
+            (Tab::Library, t.title, "archive"),
+            (Tab::History, s().saves.history, "clock-3"),
+            (Tab::Clean, t.clean, "sliders-horizontal"),
+            (Tab::Packs, t.pack_tab, "package"),
+            (Tab::Restore, t.restore_tab, "refresh-cw"),
+            (Tab::Remote, t.remote_tab, "cloud-upload"),
         ]
         .into_iter()
         .enumerate()
         {
-            tabs = tabs.child(
-                Button::new(("global-save-tab", i))
-                    .small()
-                    .label(title)
-                    .when(self.global_saves.tab == tab, |b| b.primary())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if tab != Tab::Remote {
-                            this.leave_remote_panel();
-                        }
-                        this.global_saves.tab = tab;
-                        this.global_saves.page = 0;
-                        cx.notify()
-                    })),
+            let active = self.global_saves.tab == tab;
+            segmented = segmented.child(
+                segmented_item(
+                    ("global-save-tab", i),
+                    title,
+                    active,
+                    SegmentedStyle::Accent,
+                    Some(icon_name),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if tab != Tab::Remote {
+                        this.leave_remote_panel();
+                    }
+                    this.global_saves.tab = tab;
+                    this.global_saves.page = 0;
+                    cx.notify()
+                })),
             );
         }
-        let mut body = col().gap(px(theme::SPACE_MD));
-        if self.demo {
-            return body.child(muted(c.unavailable)).into_any_element();
-        }
+        let tab_bar = row()
+            .flex_shrink_0()
+            .justify_center()
+            .px(px(theme::SPACE_2XL))
+            .py(px(theme::SPACE_MD))
+            .border_b_1()
+            .border_color(rgba(theme::divider()))
+            .child(segmented);
+
         let busy = self.global_saves.busy;
         let selected_version = self.global_saves.selected_version.clone();
+
+        // Shared progress & error banners.
+        let mut banners: Vec<AnyElement> = Vec::new();
         if busy {
-            body = body.child(muted(c.processing));
-            if let Some(cancel) = self.global_saves.cancel.clone() {
-                let p = self.global_saves.progress.lock().ok().and_then(|p| *p);
-                if let Some((i, n, p)) = p {
-                    body = body.child(muted(format!(
+            let cancel = self.global_saves.cancel.clone();
+            let progress_detail = self
+                .global_saves
+                .progress
+                .lock()
+                .ok()
+                .and_then(|p| *p)
+                .map(|(i, n, p)| {
+                    format!(
                         "{i}/{n} · {} · {} · {}",
                         stage(p.stage),
                         p.files,
                         bytes(p.bytes)
-                    )))
-                }
-                body = body.child(Button::new("global-stop").label(c.cancel).on_click(
-                    cx.listener(move |_, _, _, _| cancel.store(true, Ordering::Release)),
-                ));
-            }
+                    )
+                });
+            banners.push(
+                row()
+                    .flex_shrink_0()
+                    .gap(px(theme::SPACE_MD))
+                    .mx(px(theme::SPACE_3XL))
+                    .mt(px(theme::SPACE_LG))
+                    .px(px(theme::SPACE_LG))
+                    .py(px(theme::SPACE_MD))
+                    .rounded(px(theme::RADIUS_SM))
+                    .bg(rgba(theme::accent_subtle_bg()))
+                    .border_1()
+                    .border_color(rgba(theme::accent_subtle_border()))
+                    .items_center()
+                    .child(Spinner::new().with_size(px(14.)))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(theme::SPACE_XXS))
+                            .child(
+                                div()
+                                    .typ(theme::TypeRole::BodyMedium)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme::accent_fg()))
+                                    .child(c.processing),
+                            )
+                            .when_some(progress_detail, |col, detail| {
+                                col.child(
+                                    muted(detail)
+                                        .font_family("monospace")
+                                        .typ(theme::TypeRole::LabelLarge),
+                                )
+                            }),
+                    )
+                    .when_some(cancel, |r, cancel| {
+                        r.child(Button::new("global-stop").small().label(c.cancel).on_click(
+                            cx.listener(move |_, _, _, _| {
+                                cancel.store(true, Ordering::Release)
+                            }),
+                        ))
+                    })
+                    .into_any_element(),
+            );
         }
         if let Some(e) = &self.global_saves.error {
-            body = body.child(muted(e.clone()))
+            banners.push(
+                row()
+                    .flex_shrink_0()
+                    .gap(px(theme::SPACE_MD))
+                    .mx(px(theme::SPACE_3XL))
+                    .mt(px(theme::SPACE_LG))
+                    .px(px(theme::SPACE_LG))
+                    .py(px(theme::SPACE_MD))
+                    .rounded(px(theme::RADIUS_SM))
+                    .bg(rgba(theme::danger_bg()))
+                    .border_1()
+                    .border_color(rgba(theme::danger_border()))
+                    .items_center()
+                    .child(icon("triangle-alert", theme::ICON_SM).text_color(rgb(theme::danger_fg())))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .typ_leading(theme::TypeRole::BodyMedium)
+                            .text_color(rgb(theme::danger_fg()))
+                            .child(e.clone()),
+                    )
+                    .into_any_element(),
+            );
         }
+
+        let mut body = col()
+            .w_full()
+            .p(px(theme::SPACE_3XL))
+            .gap(px(theme::SPACE_XL));
+
         match self.global_saves.tab {
             Tab::Packs => body = body.child(self.save_pack_controls(cx)),
             Tab::Restore => body = body.child(self.save_restore_controls(cx)),
@@ -554,99 +750,141 @@ impl WhiskyApp {
                         cx.new(|cx| InputState::new(window, cx).placeholder(c.search))
                     })
                     .clone();
-                body =
-                    body.child(
+                let field_enter = field.clone();
+                let field_click = field.clone();
+
+                let eta_label = {
+                    let ids = &self.global_saves.checked;
+                    if !ids.is_empty()
+                        && let Some(b) = self.global_saves.data.batches.iter().find(|b| {
+                            b.complete()
+                                && b.elapsed_ms >= 1000
+                                && ids.iter().all(|id| {
+                                    b.items
+                                        .iter()
+                                        .any(|i| i.game.set_id == *id && i.scanned > 0)
+                                })
+                        })
+                    {
+                        let total: u128 = b.items.iter().map(|i| i.scanned as u128).sum();
+                        let selected: u128 = b
+                            .items
+                            .iter()
+                            .filter(|i| ids.contains(&i.game.set_id))
+                            .map(|i| i.scanned as u128)
+                            .sum();
+                        (total > 0).then(|| {
+                            t.eta((selected * b.elapsed_ms as u128).div_ceil(total * 1000))
+                        })
+                    } else {
+                        None
+                    }
+                };
+
+                let toolbar = col()
+                    .gap(px(theme::SPACE_MD))
+                    .p(px(theme::SPACE_XL))
+                    .rounded(px(theme::RADIUS_MD))
+                    .bg(rgb(theme::surface_container_low()))
+                    .border_1()
+                    .border_color(rgba(theme::section_border()))
+                    .child(
                         row()
+                            .id("global-search-row")
                             .gap(px(theme::SPACE_SM))
-                            .child(div().flex_1().child(Input::new(&field)))
+                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                if event.keystroke.key == "enter" {
+                                    this.global_saves.filter =
+                                        field_enter.read(cx).value().trim().to_lowercase();
+                                    this.global_saves.page = 0;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&field)
+                                        .prefix(
+                                            icon("search", theme::ICON_SM)
+                                                .text_color(rgb(theme::muted_color())),
+                                        )
+                                        .cleanable(true),
+                                ),
+                            )
                             .child(Button::new("global-find").label(c.search).on_click(
                                 cx.listener(move |this, _, _, cx| {
                                     this.global_saves.filter =
-                                        field.read(cx).value().trim().to_lowercase();
+                                        field_click.read(cx).value().trim().to_lowercase();
                                     this.global_saves.page = 0;
                                     cx.notify()
                                 }),
                             )),
-                    );
-                body = body.child(
-                    row()
-                        .gap(px(theme::SPACE_SM))
-                        .flex_wrap()
-                        .child(
-                            Button::new("global-reload")
-                                .label(c.refresh)
-                                .disabled(busy)
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.refresh_global_saves(cx)),
-                                ),
-                        )
-                        .child(
-                            Button::new("global-selected")
-                                .label(t.backup_selected)
-                                .disabled(busy || self.global_saves.checked.is_empty())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.run_global_batch(
-                                        this.global_saves.checked.clone(),
-                                        false,
-                                        cx,
-                                    )
-                                })),
-                        )
-                        .child(
-                            Button::new("global-all")
-                                .label(t.backup_all)
-                                .primary()
-                                .disabled(busy || self.global_saves.data.sets.is_empty())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.run_global_batch(
-                                        this.global_saves.data.sets.keys().cloned().collect(),
-                                        false,
-                                        cx,
-                                    )
-                                })),
-                        ),
-                );
-                body = body.child(muted(t.free_space(&bytes(self.global_saves.data.free))));
-                if self.global_saves.data.damaged > 0 {
-                    body = body.child(muted(t.legacy_damaged(self.global_saves.data.damaged)))
-                }
-                let ids = &self.global_saves.checked;
-                if !ids.is_empty()
-                    && let Some(b) = self.global_saves.data.batches.iter().find(|b| {
-                        b.complete()
-                            && b.elapsed_ms >= 1000
-                            && ids.iter().all(|id| {
-                                b.items
-                                    .iter()
-                                    .any(|i| i.game.set_id == *id && i.scanned > 0)
+                    )
+                    .child(
+                        row()
+                            .gap(px(theme::SPACE_SM))
+                            .flex_wrap()
+                            .items_center()
+                            .child(
+                                Button::new("global-reload")
+                                    .icon(icon("refresh-cw", theme::ICON_SM))
+                                    .label(c.refresh)
+                                    .disabled(busy)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.refresh_global_saves(cx)),
+                                    ),
+                            )
+                            .child(
+                                Button::new("global-selected")
+                                    .label(t.backup_selected)
+                                    .disabled(busy || self.global_saves.checked.is_empty())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_global_batch(
+                                            this.global_saves.checked.clone(),
+                                            false,
+                                            cx,
+                                        )
+                                    })),
+                            )
+                            .child(div().flex_1())
+                            .when_some(eta_label, |r, eta| {
+                                r.child(pill_badge(
+                                    eta,
+                                    theme::accent_subtle_bg(),
+                                    theme::accent_fg(),
+                                    Some(theme::accent_subtle_border()),
+                                ))
                             })
-                    })
-                {
-                    let total: u128 = b.items.iter().map(|i| i.scanned as u128).sum();
-                    let selected: u128 = b
-                        .items
-                        .iter()
-                        .filter(|i| ids.contains(&i.game.set_id))
-                        .map(|i| i.scanned as u128)
-                        .sum();
-                    if total > 0 {
-                        body = body.child(muted(
-                            t.eta((selected * b.elapsed_ms as u128).div_ceil(total * 1000)),
-                        ))
-                    }
-                }
+                            .child(
+                                Button::new("global-all")
+                                    .icon(icon("shield-check", theme::ICON_SM))
+                                    .label(t.backup_all)
+                                    .primary()
+                                    .disabled(busy || self.global_saves.data.sets.is_empty())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_global_batch(
+                                            this.global_saves.data.sets.keys().cloned().collect(),
+                                            false,
+                                            cx,
+                                        )
+                                    })),
+                            ),
+                    );
+                body = body.child(toolbar);
+
                 let f = &self.global_saves.filter;
                 let mut total = 0;
+                let mut list = col().gap(px(theme::SPACE_SM));
                 for (key, v) in &self.global_saves.data.sets {
                     let g = &v.target.game;
-                    let label = format!(
+                    let container_label = g.container_label.as_deref().unwrap_or(t.unbound);
+                    let search_blob = format!(
                         "{} · {} · {} · {}",
                         g.title,
-                        g.container_label.as_deref().unwrap_or(t.unbound),
+                        container_label,
                         g.backend,
-                        &key[..8]
+                        short_id(key)
                     );
-                    if !label.to_lowercase().contains(f.as_str()) {
+                    if !search_blob.to_lowercase().contains(f.as_str()) {
                         continue;
                     }
                     let n = total;
@@ -655,32 +893,156 @@ impl WhiskyApp {
                         continue;
                     }
                     let id = key.clone();
-                    let b = Button::new(("global-set", n))
-                        .label(label)
-                        .when(self.global_saves.checked.contains(key), |b| b.primary())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let g = &mut this.global_saves;
-                            if !g.checked.remove(&id) {
-                                g.checked.insert(id.clone());
-                            }
-                            g.selected_version = None;
-                            g.selected_batch = None;
-                            cx.notify()
-                        }));
-                    let mut line = col().child(b);
-                    if let Err(r) = &v.target.sources {
-                        line = line.child(muted(reason(r)))
-                    }
+                    let checked = self.global_saves.checked.contains(key);
+                    let mut card_col = col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(theme::SPACE_XS))
+                        .child(
+                            div()
+                                .typ(theme::TypeRole::BodyLarge)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme::text()))
+                                .truncate()
+                                .child(g.title.clone()),
+                        )
+                        .child(
+                            row()
+                                .gap(px(theme::SPACE_XS))
+                                .flex_wrap()
+                                .items_center()
+                                .child(pill_badge(
+                                    container_label,
+                                    theme::badge_bg(),
+                                    theme::badge_text(),
+                                    None,
+                                ))
+                                .child(pill_badge(
+                                    g.backend.clone(),
+                                    theme::card_bg(),
+                                    theme::subtext(),
+                                    Some(theme::card_border()),
+                                ))
+                                .child(pill_badge(
+                                    short_id(key).to_owned(),
+                                    theme::card_bg(),
+                                    theme::muted_color(),
+                                    Some(theme::card_border()),
+                                ))
+                                .when_some(v.target.sources.as_ref().err(), |r, err| {
+                                    r.child(pill_badge(
+                                        reason(err),
+                                        theme::warning_bg(),
+                                        theme::warning_fg(),
+                                        Some(theme::warning_border()),
+                                    ))
+                                }),
+                        );
                     for path in &v.paths {
-                        line = line.child(muted(path.clone()))
+                        card_col = card_col.child(
+                            row()
+                                .gap(px(theme::SPACE_XS))
+                                .items_center()
+                                .child(
+                                    icon("folder", theme::ICON_XS)
+                                        .text_color(rgb(theme::muted_color())),
+                                )
+                                .child(
+                                    muted(path.clone())
+                                        .flex_1()
+                                        .min_w_0()
+                                        .font_family("monospace")
+                                        .typ(theme::TypeRole::LabelMedium)
+                                        .truncate(),
+                                ),
+                        );
                     }
-                    body = body.child(line);
+
+                    list = list.child(
+                        row()
+                            .id(("global-set", n))
+                            .w_full()
+                            .gap(px(theme::SPACE_MD))
+                            .p(px(theme::SPACE_LG))
+                            .rounded(px(theme::RADIUS_SM))
+                            .bg(rgba(if checked {
+                                theme::accent_subtle_bg()
+                            } else {
+                                theme::card_bg_subtle()
+                            }))
+                            .border_1()
+                            .border_color(rgba(if checked {
+                                theme::accent_subtle_border()
+                            } else {
+                                theme::card_border()
+                            }))
+                            .items_start()
+                            .cursor_pointer()
+                            .hover(|d| {
+                                d.bg(rgba(if checked {
+                                    theme::accent_subtle_hover()
+                                } else {
+                                    theme::hover()
+                                }))
+                                .border_color(rgba(if checked {
+                                    theme::accent_subtle_border()
+                                } else {
+                                    theme::hover_strong()
+                                }))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let g = &mut this.global_saves;
+                                if !g.checked.remove(&id) {
+                                    g.checked.insert(id.clone());
+                                }
+                                g.selected_version = None;
+                                g.selected_batch = None;
+                                cx.notify()
+                            }))
+                            .child(
+                                div()
+                                    .mt(px(2.))
+                                    .size(px(18.))
+                                    .flex_shrink_0()
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .border_1()
+                                    .border_color(rgba(if checked {
+                                        theme::accent_subtle_border()
+                                    } else {
+                                        theme::surface_border()
+                                    }))
+                                    .bg(rgba(if checked {
+                                        theme::accent_subtle_hover()
+                                    } else {
+                                        theme::card_bg()
+                                    }))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(checked, |b| {
+                                        b.child(
+                                            icon("check", theme::ICON_SM)
+                                                .text_color(rgb(theme::accent_fg())),
+                                        )
+                                    }),
+                            )
+                            .child(card_col),
+                    );
                 }
+
                 body = body
+                    .child(list)
                     .child(self.save_pager(total, cx))
                     .child(self.save_relink_controls(cx));
             }
             Tab::History => {
+                // 1. Batches section
+                let mut batches_body = col().gap(px(theme::SPACE_SM));
+                let selected_batch_id = self
+                    .global_saves
+                    .selected_batch
+                    .as_ref()
+                    .map(|b| b.id.clone());
                 for (i, b) in self
                     .global_saves
                     .data
@@ -691,31 +1053,108 @@ impl WhiskyApp {
                     .take(50)
                 {
                     let batch = b.clone();
-                    body = body.child(
-                        Button::new(("global-batch", i))
-                            .label(format!(
-                                "{} · {} · {}",
-                                date(b.created_ms),
-                                b.items.len(),
-                                if b.complete() { c.done } else { t.partial }
-                            ))
+                    let active = selected_batch_id.as_deref() == Some(b.id.as_str());
+                    let complete = b.complete();
+                    batches_body = batches_body.child(
+                        row()
+                            .id(("global-batch", i))
+                            .w_full()
+                            .gap(px(theme::SPACE_MD))
+                            .px(px(theme::SPACE_LG))
+                            .py(px(theme::SPACE_MD))
+                            .rounded(px(theme::RADIUS_SM))
+                            .bg(rgba(if active {
+                                theme::accent_subtle_bg()
+                            } else {
+                                theme::card_bg_subtle()
+                            }))
+                            .border_1()
+                            .border_color(rgba(if active {
+                                theme::accent_subtle_border()
+                            } else {
+                                theme::card_border()
+                            }))
+                            .items_center()
+                            .cursor_pointer()
+                            .hover(|d| d.bg(rgba(theme::hover())))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.global_saves.selected_batch = Some(batch.clone());
                                 this.global_saves.selected_version = None;
                                 cx.notify()
-                            })),
+                            }))
+                            .child(
+                                icon("clock-3", theme::ICON_SM).text_color(rgb(if active {
+                                    theme::accent_fg()
+                                } else {
+                                    theme::muted_color()
+                                })),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .typ(theme::TypeRole::BodyMedium)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme::text()))
+                                    .truncate()
+                                    .child(date(b.created_ms)),
+                            )
+                            .child(pill_badge(
+                                b.items.len().to_string(),
+                                theme::badge_bg(),
+                                theme::badge_text(),
+                                None,
+                            ))
+                            .child(pill_badge(
+                                if complete { c.done } else { t.partial },
+                                if complete {
+                                    theme::installed_bg()
+                                } else {
+                                    theme::warning_bg()
+                                },
+                                if complete {
+                                    theme::installed_fg()
+                                } else {
+                                    theme::warning_fg()
+                                },
+                                (!complete).then_some(theme::warning_border()),
+                            )),
                     );
                 }
+
                 if let Some(b) = &self.global_saves.selected_batch {
                     let retry: HashSet<_> = b.retry_sets().into_iter().collect();
-                    body = body.child(
-                        Button::new("global-retry")
-                            .label(c.retry)
-                            .disabled(busy || retry.is_empty())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.run_global_batch(retry.clone(), false, cx)
-                            })),
-                    );
+                    let mut detail_col = col()
+                        .gap(px(theme::SPACE_SM))
+                        .p(px(theme::SPACE_LG))
+                        .mt(px(theme::SPACE_XS))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(rgba(theme::card_bg()))
+                        .border_1()
+                        .border_color(rgba(theme::accent_subtle_border()))
+                        .child(
+                            row()
+                                .gap(px(theme::SPACE_MD))
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .typ(theme::TypeRole::TitleSmall)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::text()))
+                                        .child(date(b.created_ms)),
+                                )
+                                .child(
+                                    Button::new("global-retry")
+                                        .small()
+                                        .icon(icon("refresh-cw", theme::ICON_SM))
+                                        .label(c.retry)
+                                        .disabled(busy || retry.is_empty())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.run_global_batch(retry.clone(), false, cx)
+                                        })),
+                                ),
+                        );
                     for (i, item) in b
                         .items
                         .iter()
@@ -724,34 +1163,102 @@ impl WhiskyApp {
                         .take(50)
                     {
                         let id = item.game.set_id.clone();
-                        let label = format!(
-                            "{} · {} · {} · {} · {} / {}",
-                            item.game.title,
-                            status(&item.status),
-                            item.reason.as_ref().map_or("", reason),
-                            item.snapshot_ms.map(date).unwrap_or_default(),
-                            bytes(item.scanned),
-                            bytes(item.new_bytes)
-                        );
-                        let mut line = col().child(muted(label));
+                        let (s_bg, s_fg, s_border) = status_colors(&item.status);
+                        let mut item_box = col()
+                            .gap(px(theme::SPACE_XS))
+                            .p(px(theme::SPACE_MD))
+                            .rounded(px(theme::RADIUS_SM))
+                            .bg(rgba(theme::card_bg_subtle()))
+                            .border_1()
+                            .border_color(rgba(theme::card_border()))
+                            .child(
+                                row()
+                                    .gap(px(theme::SPACE_SM))
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .typ(theme::TypeRole::BodyMedium)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme::text()))
+                                            .truncate()
+                                            .child(item.game.title.clone()),
+                                    )
+                                    .child(pill_badge(status(&item.status), s_bg, s_fg, s_border))
+                                    .when_some(item.reason.as_ref(), |r, err| {
+                                        r.child(pill_badge(
+                                            reason(err),
+                                            theme::warning_bg(),
+                                            theme::warning_fg(),
+                                            Some(theme::warning_border()),
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                row()
+                                    .gap(px(theme::SPACE_MD))
+                                    .items_center()
+                                    .flex_wrap()
+                                    .when_some(item.snapshot_ms, |r, ts| {
+                                        r.child(muted(date(ts)).typ(theme::TypeRole::LabelMedium))
+                                    })
+                                    .child(
+                                        muted(format!(
+                                            "{} / {}",
+                                            bytes(item.scanned),
+                                            bytes(item.new_bytes)
+                                        ))
+                                        .font_family("monospace")
+                                        .typ(theme::TypeRole::LabelMedium),
+                                    ),
+                            );
                         if matches!(item.reason, Some(Reason::Large | Reason::Growth)) {
-                            if let Some(row) = self.global_saves.data.sets.get(&id) {
-                                for p in &row.paths {
-                                    line = line.child(muted(p.clone()))
+                            let mut approve_box = col()
+                                .gap(px(theme::SPACE_XS))
+                                .mt(px(theme::SPACE_XS))
+                                .p(px(theme::SPACE_MD))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(rgba(theme::warning_bg()))
+                                .border_1()
+                                .border_color(rgba(theme::warning_border()));
+                            if let Some(row_data) = self.global_saves.data.sets.get(&id) {
+                                for p in &row_data.paths {
+                                    approve_box = approve_box.child(
+                                        muted(p.clone())
+                                            .font_family("monospace")
+                                            .typ(theme::TypeRole::LabelMedium)
+                                            .truncate(),
+                                    );
                                 }
                             }
-                            line = line.child(
-                                Button::new(("global-approve", i))
-                                    .label(t.confirm_large)
-                                    .disabled(busy)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.run_global_batch([id.clone()].into(), true, cx)
-                                    })),
+                            approve_box = approve_box.child(
+                                row().pt(px(theme::SPACE_XS)).child(
+                                    Button::new(("global-approve", i))
+                                        .small()
+                                        .primary()
+                                        .label(t.confirm_large)
+                                        .disabled(busy)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.run_global_batch([id.clone()].into(), true, cx)
+                                        })),
+                                ),
                             );
+                            item_box = item_box.child(approve_box);
                         }
-                        body = body.child(line);
+                        detail_col = detail_col.child(item_box);
                     }
+                    batches_body = batches_body.child(detail_col);
                 }
+
+                if !self.global_saves.data.batches.is_empty()
+                    || self.global_saves.selected_batch.is_some()
+                {
+                    body = body.child(section_card(s().saves.backup, None, batches_body));
+                }
+
+                // 2. Versions section
                 let versions = self
                     .global_saves
                     .data
@@ -771,6 +1278,25 @@ impl WhiskyApp {
                             .as_ref()
                             .map_or(0, |b| b.items.len()),
                     );
+                let mut versions_body = col().gap(px(theme::SPACE_SM));
+                if versions.is_empty() {
+                    versions_body = versions_body.child(
+                        col()
+                            .w_full()
+                            .py(px(theme::SPACE_2XL))
+                            .items_center()
+                            .gap(px(theme::SPACE_SM))
+                            .rounded(px(theme::RADIUS_SM))
+                            .bg(rgba(theme::card_bg_subtle()))
+                            .border_1()
+                            .border_color(rgba(theme::card_border()))
+                            .child(
+                                icon("clock-3", theme::ICON_LG)
+                                    .text_color(rgb(theme::muted_color())),
+                            )
+                            .child(muted(s().saves.no_history)),
+                    );
+                }
                 for (i, v) in versions
                     .into_iter()
                     .enumerate()
@@ -778,18 +1304,91 @@ impl WhiskyApp {
                     .take(50)
                 {
                     let id = v.id.clone();
-                    body = body.child(
-                        Button::new(("global-version", i))
-                            .label(format!("{} · {} · {}", v.title, date(v.date), &v.id[..8]))
-                            .when(selected_version.as_ref() == Some(&id), |b| b.primary())
+                    let active = selected_version.as_ref() == Some(&id);
+                    let mark = self.global_saves.data.marks.get(&id);
+                    let pinned = mark.is_some_and(|m| m.pinned);
+                    let note = mark
+                        .map(|m| m.note.trim())
+                        .filter(|n| !n.is_empty())
+                        .map(str::to_owned);
+                    versions_body = versions_body.child(
+                        row()
+                            .id(("global-version", i))
+                            .w_full()
+                            .gap(px(theme::SPACE_MD))
+                            .px(px(theme::SPACE_LG))
+                            .py(px(theme::SPACE_MD))
+                            .rounded(px(theme::RADIUS_SM))
+                            .bg(rgba(if active {
+                                theme::accent_subtle_bg()
+                            } else {
+                                theme::card_bg_subtle()
+                            }))
+                            .border_1()
+                            .border_color(rgba(if active {
+                                theme::accent_subtle_border()
+                            } else {
+                                theme::card_border()
+                            }))
+                            .items_center()
+                            .cursor_pointer()
+                            .hover(|d| d.bg(rgba(theme::hover())))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.global_saves.selected_version = Some(id.clone());
                                 this.global_saves.selected_batch = None;
                                 this.global_saves.note_input = None;
                                 cx.notify()
-                            })),
+                            }))
+                            .child(
+                                icon(
+                                    if pinned { "star" } else { "clock-3" },
+                                    theme::ICON_SM,
+                                )
+                                .text_color(rgb(if pinned || active {
+                                    theme::accent_fg()
+                                } else {
+                                    theme::muted_color()
+                                })),
+                            )
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(theme::SPACE_XXS))
+                                    .child(
+                                        div()
+                                            .typ(theme::TypeRole::BodyMedium)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme::text()))
+                                            .truncate()
+                                            .child(v.title.clone()),
+                                    )
+                                    .child(
+                                        row()
+                                            .gap(px(theme::SPACE_SM))
+                                            .items_center()
+                                            .child(
+                                                muted(date(v.date))
+                                                    .typ(theme::TypeRole::LabelMedium),
+                                            )
+                                            .when_some(note, |r, note_text| {
+                                                r.child(
+                                                    muted(note_text)
+                                                        .typ(theme::TypeRole::LabelMedium)
+                                                        .truncate(),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(pill_badge(
+                                short_id(&v.id).to_owned(),
+                                theme::badge_bg(),
+                                theme::badge_text(),
+                                None,
+                            )),
                     );
                 }
+
                 if let Some(id) = selected_version {
                     let mark = self
                         .global_saves
@@ -801,18 +1400,6 @@ impl WhiskyApp {
                     let key = id.clone();
                     let mut pin = mark.clone();
                     pin.pinned = !pin.pinned;
-                    body = body.child(
-                        Button::new("global-mark")
-                            .label(if mark.pinned {
-                                s().saves.unpin
-                            } else {
-                                t.pin_version
-                            })
-                            .disabled(busy)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.mark_global_version(key.clone(), pin.clone(), cx)
-                            })),
-                    );
                     let field = self
                         .global_saves
                         .note_input
@@ -824,39 +1411,81 @@ impl WhiskyApp {
                             })
                         })
                         .clone();
-                    body = body.child(
-                        row().child(div().flex_1().child(Input::new(&field))).child(
-                            Button::new("global-note")
-                                .label(c.save)
-                                .disabled(busy)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.mark_global_version(
-                                        id.clone(),
-                                        Mark {
-                                            pinned: mark.pinned,
-                                            note: field.read(cx).value().to_string(),
-                                        },
-                                        cx,
+                    versions_body = versions_body.child(
+                        col()
+                            .gap(px(theme::SPACE_MD))
+                            .mt(px(theme::SPACE_XS))
+                            .p(px(theme::SPACE_LG))
+                            .rounded(px(theme::RADIUS_SM))
+                            .bg(rgba(theme::card_bg()))
+                            .border_1()
+                            .border_color(rgba(theme::accent_subtle_border()))
+                            .child(
+                                row()
+                                    .gap(px(theme::SPACE_SM))
+                                    .items_center()
+                                    .child(
+                                        Button::new("global-mark")
+                                            .small()
+                                            .icon(icon("star", theme::ICON_SM))
+                                            .label(if mark.pinned {
+                                                s().saves.unpin
+                                            } else {
+                                                t.pin_version
+                                            })
+                                            .when(mark.pinned, |b| b.primary())
+                                            .disabled(busy)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.mark_global_version(
+                                                    key.clone(),
+                                                    pin.clone(),
+                                                    cx,
+                                                )
+                                            })),
                                     )
-                                })),
-                        ),
+                                    .child(div().flex_1().min_w_0().child(Input::new(&field)))
+                                    .child(
+                                        Button::new("global-note")
+                                            .small()
+                                            .primary()
+                                            .label(c.save)
+                                            .disabled(busy)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.mark_global_version(
+                                                    id.clone(),
+                                                    Mark {
+                                                        pinned: mark.pinned,
+                                                        note: field.read(cx).value().to_string(),
+                                                    },
+                                                    cx,
+                                                )
+                                            })),
+                                    ),
+                            ),
                     );
                 }
-                body = body.child(self.save_pager(count, cx));
+
+                body = body
+                    .child(section_card(s().saves.history, None, versions_body))
+                    .child(self.save_pager(count, cx));
             }
             Tab::Clean => {
-                body = body.child(
-                    Button::new("global-integrity")
-                        .label(t.audit_action)
-                        .disabled(busy)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let root = this.global_store_root();
-                            this.global_job(cx, move || {
-                                Ok(ResultPage::Audited(
-                                    Repository::open(root?)?.rebuild_index()?,
-                                ))
-                            })
-                        })),
+                // 1. Integrity Audit card
+                let mut audit_body = col().gap(px(theme::SPACE_MD)).child(
+                    row().child(
+                        Button::new("global-integrity")
+                            .icon(icon("shield-check", theme::ICON_SM))
+                            .label(t.audit_action)
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let root = this.global_store_root();
+                                this.global_job(cx, move || {
+                                    Ok(ResultPage::Audited(
+                                        Repository::open(root?)?.rebuild_index()?,
+                                    ))
+                                })
+                            })),
+                    ),
                 );
                 if let Some(a) = &self.global_saves.audit {
                     let mut ids = a
@@ -867,89 +1496,189 @@ impl WhiskyApp {
                     for members in a.damaged_objects.values() {
                         ids.extend(members.iter().cloned())
                     }
-                    body = body.child(muted(
-                        t.audit_result(a.damaged_manifests.len(), a.damaged_objects.len()),
-                    ));
+                    let ok = ids.is_empty();
+                    audit_body = audit_body.child(
+                        row()
+                            .gap(px(theme::SPACE_MD))
+                            .px(px(theme::SPACE_LG))
+                            .py(px(theme::SPACE_MD))
+                            .rounded(px(theme::RADIUS_SM))
+                            .bg(rgba(if ok {
+                                theme::installed_bg()
+                            } else {
+                                theme::warning_bg()
+                            }))
+                            .border_1()
+                            .border_color(rgba(if ok {
+                                theme::card_border()
+                            } else {
+                                theme::warning_border()
+                            }))
+                            .items_center()
+                            .child(
+                                icon(
+                                    if ok { "circle-check" } else { "triangle-alert" },
+                                    theme::ICON_SM,
+                                )
+                                .text_color(rgb(if ok {
+                                    theme::installed_fg()
+                                } else {
+                                    theme::warning_fg()
+                                })),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .typ(theme::TypeRole::BodyMedium)
+                                    .text_color(rgb(if ok {
+                                        theme::installed_fg()
+                                    } else {
+                                        theme::warning_fg()
+                                    }))
+                                    .child(t.audit_result(
+                                        a.damaged_manifests.len(),
+                                        a.damaged_objects.len(),
+                                    )),
+                            ),
+                    );
                     let count = ids.len();
-                    for id in ids.into_iter().skip(self.global_saves.page * 50).take(50) {
-                        body = body.child(muted(id))
+                    if count > 0 {
+                        let mut id_box = col()
+                            .gap(px(theme::SPACE_XS))
+                            .p(px(theme::SPACE_LG))
+                            .rounded(px(theme::RADIUS_SM))
+                            .bg(rgba(theme::code_bg()))
+                            .border_1()
+                            .border_color(rgba(theme::card_border()));
+                        for id in ids.into_iter().skip(self.global_saves.page * 50).take(50) {
+                            id_box = id_box.child(
+                                muted(id)
+                                    .font_family("monospace")
+                                    .typ(theme::TypeRole::LabelMedium),
+                            );
+                        }
+                        audit_body = audit_body
+                            .child(id_box)
+                            .child(self.save_pager(count, cx));
                     }
-                    body = body.child(self.save_pager(count, cx));
                 }
+                body = body.child(section_card(t.audit_action, None, audit_body));
+
+                // 2. Retention / GC card
                 let keep = self.global_saves.keep_automatic.unwrap_or(10);
                 let mut choices = row().flex_wrap().gap(px(theme::SPACE_SM));
                 for n in [3usize, 10, 30] {
                     choices = choices.child(
-                        Button::new(("global-keep", n))
-                            .small()
-                            .label(t.keep_auto(n))
-                            .when(keep == n, |b| b.primary())
-                            .disabled(busy)
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                        filter_chip(("global-keep", n), t.keep_auto(n), keep == n).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                if this.global_saves.busy {
+                                    return;
+                                }
                                 this.global_saves.keep_automatic = Some(n);
                                 this.global_saves.review = None;
                                 cx.notify()
-                            })),
+                            }),
+                        ),
                     );
                 }
-                body = body.child(muted(t.retention_hint)).child(choices).child(
-                    Button::new("global-gc-review")
-                        .label(t.estimate)
-                        .disabled(busy)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let root = this.global_store_root();
-                            this.global_job(cx, move || {
-                                Ok(ResultPage::Reviewed(retention::review(
-                                    &Repository::open(root?)?,
-                                    Policy {
-                                        keep_automatic: keep,
-                                    },
-                                )?))
-                            })
-                        })),
-                );
-                if let Some(r) = self.global_saves.review.clone() {
-                    body = body
-                        .child(muted(t.cleanup_estimate(
-                            &bytes(r.purge_bytes),
-                            &bytes(r.quarantine_bytes),
-                            r.snapshot_ids.len().to_string().as_str(),
-                        )))
-                        .child(
-                            Button::new("global-gc-apply")
-                                .label(c.confirm)
+                let mut gc_body = col()
+                    .gap(px(theme::SPACE_MD))
+                    .child(choices)
+                    .child(divider_line())
+                    .child(
+                        row().child(
+                            Button::new("global-gc-review")
+                                .icon(icon("sliders-horizontal", theme::ICON_SM))
+                                .label(t.estimate)
                                 .disabled(busy)
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    let r = r.clone();
                                     let root = this.global_store_root();
                                     this.global_job(cx, move || {
-                                        let repo = Repository::open(root?)?;
-                                        retention::apply(&repo, &r)?;
-                                        Ok(ResultPage::Data(inventory(&repo)?))
+                                        Ok(ResultPage::Reviewed(retention::review(
+                                            &Repository::open(root?)?,
+                                            Policy {
+                                                keep_automatic: keep,
+                                            },
+                                        )?))
                                     })
                                 })),
-                        );
+                        ),
+                    );
+                if let Some(r) = self.global_saves.review.clone() {
+                    gc_body = gc_body.child(
+                        col()
+                            .gap(px(theme::SPACE_MD))
+                            .p(px(theme::SPACE_LG))
+                            .rounded(px(theme::RADIUS_SM))
+                            .bg(rgba(theme::warning_bg()))
+                            .border_1()
+                            .border_color(rgba(theme::warning_border()))
+                            .child(
+                                row()
+                                    .gap(px(theme::SPACE_SM))
+                                    .items_center()
+                                    .child(
+                                        icon("triangle-alert", theme::ICON_SM)
+                                            .text_color(rgb(theme::warning_fg())),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .typ_leading(theme::TypeRole::BodyMedium)
+                                            .text_color(rgb(theme::warning_fg()))
+                                            .child(t.cleanup_estimate(
+                                                &bytes(r.purge_bytes),
+                                                &bytes(r.quarantine_bytes),
+                                                r.snapshot_ids.len().to_string().as_str(),
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                row().child(
+                                    Button::new("global-gc-apply")
+                                        .primary()
+                                        .label(c.confirm)
+                                        .disabled(busy)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let r = r.clone();
+                                            let root = this.global_store_root();
+                                            this.global_job(cx, move || {
+                                                let repo = Repository::open(root?)?;
+                                                retention::apply(&repo, &r)?;
+                                                Ok(ResultPage::Data(inventory(&repo)?))
+                                            })
+                                        })),
+                                ),
+                            ),
+                    );
                 }
+                body = body.child(section_card(t.clean, Some(t.retention_hint.into()), gc_body));
             }
         }
+
         col()
             .size_full()
-            .id("global-saves-scroll")
-            .overflow_y_scroll()
-            .restrict_scroll_to_axis()
-            .gap(px(theme::SPACE_LG))
-            .p(px(theme::SPACE_XL))
-            .child(tabs)
-            .child(body)
+            .min_h_0()
+            .child(header_band)
+            .child(tab_bar)
+            .children(banners)
+            .child(self.flex_scroll("global-saves-scroll", body, cx))
             .into_any_element()
     }
     fn save_pager(&self, count: usize, cx: &Context<Self>) -> AnyElement {
         let p = self.global_saves.page;
+        let has_prev = p > 0;
+        let has_next = (p + 1) * 50 < count;
+        if !has_prev && !has_next {
+            return div().into_any_element();
+        }
         row()
             .gap(px(theme::SPACE_SM))
-            .when(p > 0, |r| {
+            .justify_end()
+            .when(has_prev, |r| {
                 r.child(
                     Button::new("save-global-prev")
+                        .small()
                         .label(s().common.previous_page)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.global_saves.page = this.global_saves.page.saturating_sub(1);
@@ -957,9 +1686,10 @@ impl WhiskyApp {
                         })),
                 )
             })
-            .when((p + 1) * 50 < count, |r| {
+            .when(has_next, |r| {
                 r.child(
                     Button::new("save-global-next")
+                        .small()
                         .label(s().common.next_page)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.global_saves.page += 1;
