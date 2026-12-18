@@ -445,7 +445,10 @@ mod tests {
                 false,
             )
         });
-        let dir = std::env::temp_dir().join(format!("maltoria-remote-ui-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("maltoria-remote-ui-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let selected = vec![dir.to_string_lossy().into_owned()];
         win.update(cx, |this, _, cx| {

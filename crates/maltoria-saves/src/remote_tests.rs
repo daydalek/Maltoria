@@ -7,6 +7,10 @@ use std::{
     thread,
     time::Duration,
 };
+fn scratch() -> tempfile::TempDir {
+    // Darwin TMPDIR typically begins with the /var -> /private/var alias.
+    tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
+}
 fn id() -> String {
     Uuid::new_v4().to_string()
 }
@@ -57,7 +61,7 @@ fn game() -> GameIdentity {
 }
 #[test]
 fn folder_divergence_corruption_and_opt_in() {
-    let t = tempfile::tempdir().unwrap();
+    let t = scratch();
     let dest = t.path().join("external");
     fs::create_dir(&dest).unwrap();
     let a = Repository::open(t.path().join("a")).unwrap();
@@ -110,7 +114,7 @@ fn folder_divergence_corruption_and_opt_in() {
 }
 #[test]
 fn external_namespace_rejects_symlink_redirect() {
-    let t = tempfile::tempdir().unwrap();
+    let t = scratch();
     let victim = t.path().join("victim");
     let dest = t.path().join("dest");
     fs::create_dir(&victim).unwrap();
@@ -279,7 +283,7 @@ fn serve(mut stream: TcpStream, state: &mut State) {
 #[test]
 fn loopback_dav_lost_history_commit_retries_verified_chunks_and_keeps_previous() {
     let srv = Server::start();
-    let t = tempfile::tempdir().unwrap();
+    let t = scratch();
     let a = Repository::open(t.path().join("a")).unwrap();
     let b = Repository::open(t.path().join("b")).unwrap();
     let r = Remote::dav(
@@ -313,7 +317,7 @@ fn loopback_dav_lost_history_commit_retries_verified_chunks_and_keeps_previous()
 #[test]
 fn loopback_small_file_request_cost() {
     let srv = Server::start();
-    let t = tempfile::tempdir().unwrap();
+    let t = scratch();
     let repo = Repository::open(t.path().join("a")).unwrap();
     let r = Remote::dav(&srv.url, Some(("u".into(), "p".into())), None, true).unwrap();
     let s0 = snapshot(&repo, &game(), b"0");
@@ -360,7 +364,7 @@ fn loopback_small_file_request_cost() {
 
 #[test]
 fn historical_batch_preserves_unavailable_items_and_reimports_idempotently() {
-    let t = tempfile::tempdir().unwrap();
+    let t = scratch();
     let a = Repository::open(t.path().join("a")).unwrap();
     let dst = t.path().join("remote");
     fs::create_dir(&dst).unwrap();
@@ -414,7 +418,7 @@ fn historical_batch_preserves_unavailable_items_and_reimports_idempotently() {
 
 #[test]
 fn corrupt_source_object_never_leaks_replacement_to_remote() {
-    let t = tempfile::tempdir().unwrap();
+    let t = scratch();
     let a = Repository::open(t.path().join("a")).unwrap();
     let s = snapshot(&a, &game(), b"aaa");
     fs::write(a.object_path(&sha(b"aaa")).unwrap(), b"bbb").unwrap();
@@ -429,7 +433,7 @@ fn corrupt_source_object_never_leaks_replacement_to_remote() {
 #[test]
 fn loopback_disconnect_during_second_chunk_does_not_reupload_first() {
     let srv = Server::start();
-    let t = tempfile::tempdir().unwrap();
+    let t = scratch();
     let a = Repository::open(t.path().join("a")).unwrap();
     let r = Remote::dav(&srv.url, Some(("u".into(), "p".into())), None, true).unwrap();
     let mut data = vec![b'z'; CHUNK];
@@ -449,7 +453,7 @@ fn loopback_disconnect_during_second_chunk_does_not_reupload_first() {
 
 #[test]
 fn retrieval_refuses_reused_set_uuid_with_different_owner() {
-    let t = tempfile::tempdir().unwrap();
+    let t = scratch();
     let a = Repository::open(t.path().join("a")).unwrap();
     let b = Repository::open(t.path().join("b")).unwrap();
     let g = game();
