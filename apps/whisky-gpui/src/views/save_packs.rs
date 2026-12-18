@@ -98,7 +98,11 @@ impl WhiskyApp {
             sets: self.global_saves.checked_sets().into_iter().collect(),
             versions: self.global_saves.selected_snapshots(),
             missing: self.global_saves.missing_selected(),
-            batch: self.global_saves.selected_batch.as_ref().map(|b| b.id.clone()),
+            batch: self
+                .global_saves
+                .selected_batch
+                .as_ref()
+                .map(|b| b.id.clone()),
             all_history: self.save_packs.include_history,
         }
     }
@@ -266,8 +270,15 @@ impl WhiskyApp {
         let original = self.save_packs.opened.clone();
         let member = self.save_packs.selected.iter().next().cloned();
         let scope = self.export_scope();
-        let plan = self.save_packs.review.as_ref().filter(|r| r.scope == scope).map(|r| r.export.clone());
-        if !extract && plan.is_none() { return; }
+        let plan = self
+            .save_packs
+            .review
+            .as_ref()
+            .filter(|r| r.scope == scope)
+            .map(|r| r.export.clone());
+        if !extract && plan.is_none() {
+            return;
+        }
         let library = !extract
             && plan
                 .as_ref()
@@ -284,11 +295,14 @@ impl WhiskyApp {
         cx.spawn(async move |this, cx| {
             let picked = dialog.await;
             let _ = this.update(cx, |this, cx| match picked {
-                Ok(Ok(Some(_))) if (!extract && this.export_scope() != scope)
-                    || (extract && (this.save_packs.opened.as_ref().map(|o| &o.fingerprint)
-                                   != original.as_ref().map(|o| &o.fingerprint)
-                               || this.save_packs.selected.len() != 1
-                               || this.save_packs.selected.iter().next() != member.as_ref())) => {
+                Ok(Ok(Some(_)))
+                    if (!extract && this.export_scope() != scope)
+                        || (extract
+                            && (this.save_packs.opened.as_ref().map(|o| &o.fingerprint)
+                                != original.as_ref().map(|o| &o.fingerprint)
+                                || this.save_packs.selected.len() != 1
+                                || this.save_packs.selected.iter().next() != member.as_ref())) =>
+                {
                     this.save_packs.review = None;
                     this.save_packs.status = vec![s().save_packs.changed.to_owned()];
                     cx.notify();
@@ -522,7 +536,63 @@ impl WhiskyApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{PackReader, WhiskyApp};
+    use super::{Export, PackReader, Preflight, Prepared, WhiskyApp};
+
+    #[gpui_kit::test]
+    fn export_uses_only_the_scope_reviewed_before_and_after_the_native_picker(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let dest =
+            std::env::temp_dir().join(format!("malt-review-{}.maltsave", uuid::Uuid::new_v4()));
+        cx.update(|app| {
+            gpui_kit::init(app);
+            crate::bind_shortcuts(app);
+        });
+        let (_tx, rx) = smol::channel::unbounded();
+        let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
+        let view =
+            cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false));
+        view.update(cx, |app, _, cx| {
+            app.save_packs.review = Some(Prepared {
+                scope: app.export_scope(),
+                export: Export {
+                    selection: vec![],
+                    batch: None,
+                },
+                report: Preflight::default(),
+                skipped: vec![],
+                titles: vec![],
+            });
+            app.save_packs.include_history = true;
+            app.save_pack_picker(false, cx);
+        })
+        .unwrap();
+        assert!(
+            !cx.did_prompt_for_new_path(),
+            "a changed review cannot open the native picker"
+        );
+
+        view.update(cx, |app, _, cx| {
+            app.save_packs.include_history = false;
+            app.save_pack_picker(false, cx);
+        })
+        .unwrap();
+        assert!(
+            cx.did_prompt_for_new_path(),
+            "an unchanged review can choose a destination"
+        );
+        view.update(cx, |app, _, _| app.save_packs.include_history = true)
+            .unwrap();
+        cx.simulate_new_path_selection(|_| Some(dest.clone()));
+        cx.run_until_parked();
+        view.update(cx, |app, _, _| {
+            assert!(app.save_packs.review.is_none());
+            assert_eq!(app.save_packs.status, [crate::i18n::s().save_packs.changed]);
+            assert!(!app.save_packs.busy);
+        })
+        .unwrap();
+        assert!(!dest.exists());
+    }
 
     #[gpui_kit::test]
     fn native_picker_preview_and_extract_do_not_require_an_install(
