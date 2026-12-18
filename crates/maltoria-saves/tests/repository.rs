@@ -318,6 +318,11 @@ fn capture_restart_reaps_only_abandoned_staging_and_preserves_last_generation() 
     assert_eq!(status.code(), Some(73));
     assert_eq!(r.list_snapshots().unwrap(), [first.snapshot.clone()]);
     assert_eq!(fs::read_dir(r.root().join("staging")).unwrap().count(), 2);
+    // Interrupted metadata publications use the same exclusive lock and live
+    // in staging, never among the snapshots or objects walked by retention.
+    let staging = r.root().join("staging");
+    fs::write(staging.join(".cas-manifest-unpublished"), b"{").unwrap();
+    fs::write(staging.join(format!("record-{}", new_id())), b"{").unwrap();
     let restarted = Repository::open(r.root()).unwrap();
     let dest = tmp.path().canonicalize().unwrap().join("last-good");
     restarted.materialize(&first.snapshot, &dest).unwrap();

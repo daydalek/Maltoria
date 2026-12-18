@@ -63,7 +63,10 @@ pub(crate) fn load<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
 }
 pub(crate) fn publish_json<T: Serialize>(path: &Path, obj: &T) -> io::Result<()> {
     let d = path.parent().ok_or_else(|| invalid("missing parent"))?;
-    let mut t = NamedTempFile::new_in(d)?;
+    publish_json_from(path, obj, NamedTempFile::new_in(d)?)
+}
+fn publish_json_from<T: Serialize>(path: &Path, obj: &T, mut t: NamedTempFile) -> io::Result<()> {
+    let d = path.parent().ok_or_else(|| invalid("missing parent"))?;
     {
         let mut w = io::BufWriter::new(t.as_file_mut());
         serde_json::to_writer(&mut w, obj)?;
@@ -148,19 +151,19 @@ impl Repository {
             repo: self,
             _lock: lock,
         };
-        // Only a repository writer can own a cas-object staging file. Clear
-        // abandoned scratch files under the same lock, never other staging jobs.
+        // These private names belong only to repository writers. Clear aborted
+        // object/manifest/record staging under the same lock, never other jobs.
         let staging = self.root.join("staging");
         match fs::symlink_metadata(&staging) {
             Ok(meta) if meta.is_dir() => {
                 for entry in fs::read_dir(&staging)? {
                     let entry = entry?;
-                    if entry
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with(".cas-object-")
-                        && entry.file_type()?.is_file()
-                    {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    let owned = name.starts_with(".cas-object-")
+                        || name.starts_with(".cas-manifest-")
+                        || name.strip_prefix("record-").is_some_and(is_id);
+                    if owned && entry.file_type()?.is_file() {
                         fs::remove_file(entry.path())?;
                     }
                 }
@@ -428,7 +431,10 @@ impl<'a> Guard<'a> {
             }
             return Err(invalid("immutable snapshot collision"));
         }
-        publish_json(&p, s)
+        let stage = Builder::new()
+            .prefix(".cas-manifest-")
+            .tempfile_in(self.repo.root.join("staging"))?;
+        publish_json_from(&p, s, stage)
     }
     pub fn capture(
         &self,
