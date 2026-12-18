@@ -13,6 +13,7 @@ use std::{
 };
 use uuid::Uuid;
 mod transaction;
+pub(crate) use transaction::check_capture;
 pub use transaction::{apply, pending_transactions, recover};
 const MARKER: &str = ".maltoria-restore-pending";
 const MAX_ITEMS: usize = 100_000;
@@ -119,6 +120,63 @@ fn covers(a: &Path, b: &Path) -> bool {
 }
 pub fn targets_overlap(a: &Path, b: &Path) -> bool {
     covers(a, b) || covers(b, a)
+}
+/// Determine leases from the physical container containing a target AND from
+/// explicitly registered shared folders. Imported metadata is never a source
+/// of authority. A container need not have any pinned saves to own a target.
+pub fn required_containers(
+    registry: &crate::identity::Registry,
+    game: Uuid,
+    known: &[PathBuf],
+    targets: &[PathBuf],
+) -> io::Result<BTreeSet<PathBuf>> {
+    let mut candidates = BTreeMap::<PathBuf, bool>::new();
+    for c in known {
+        candidates.entry(c.clone()).or_default();
+    }
+    for i in &registry.installations {
+        let owner = i.id == game.to_string()
+            || i.sets
+                .iter()
+                .flat_map(|s| &s.locations)
+                .filter_map(|l| l.physical.as_deref())
+                .any(|l| targets.iter().any(|t| targets_overlap(l, t)));
+        if let Some(key) = &i.key {
+            *candidates.entry(PathBuf::from(&key.container)).or_default() |= owner;
+        } else if owner {
+            return Err(err("restore target has an unbound owner"));
+        }
+    }
+    let mut result = BTreeSet::new();
+    for (c, owner) in candidates {
+        clean(&c)?;
+        // A fully missing, unrelated offline container cannot contain an
+        // existing target. Resolve its existing prefix rather than guessing.
+        let real = match fs::canonicalize(&c) {
+            Ok(p) => p,
+            Err(e) if !owner && e.kind() == io::ErrorKind::NotFound => {
+                let mut prefix = c.as_path();
+                while matches!(fs::symlink_metadata(prefix), Err(ref e) if e.kind() == io::ErrorKind::NotFound)
+                {
+                    prefix = prefix
+                        .parent()
+                        .ok_or_else(|| err("unknown container path"))?;
+                }
+                let candidate =
+                    fs::canonicalize(prefix)?.join(c.strip_prefix(prefix).map_err(err)?);
+                if targets.iter().any(|t| targets_overlap(&candidate, t)) {
+                    return Err(err("restore target overlaps an offline container"));
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        if owner || targets.iter().any(|t| targets_overlap(&real, t)) {
+            canonical_existing(&real)?;
+            result.insert(real);
+        }
+    }
+    Ok(result)
 }
 use targets_overlap as overlaps;
 fn clean(p: &Path) -> io::Result<()> {

@@ -19,7 +19,7 @@ use maltoria_saves::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 use uuid::Uuid;
 
@@ -31,6 +31,7 @@ pub(crate) struct SaveRestore {
     version: Option<usize>,
     target: Option<(usize, usize)>,
     paths: BTreeMap<String, PathBuf>,
+    automatic: BTreeMap<String, PathBuf>,
     picker: Option<(String, String, bool)>,
     owned: BTreeSet<(Uuid, PathBuf)>,
     preview: Option<(Request, Preview)>,
@@ -63,12 +64,14 @@ impl SaveRestore {
     fn select_version(&mut self, i: usize) {
         self.invalidate();
         self.paths.clear();
+        self.automatic.clear();
         self.target = None;
         self.version = Some(i);
     }
     fn select_target(&mut self, i: usize, j: usize) {
         self.invalidate();
         self.paths.clear();
+        self.automatic.clear();
         self.target = Some((i, j));
         let Some(s) = self.version.and_then(|v| self.versions.get(v)) else {
             return;
@@ -77,14 +80,15 @@ impl SaveRestore {
         for loc in &s.locations {
             if let Some(l) = set.locations.iter().find(|x| x.id == loc.id)
                 && let (Some(p), Some(selected)) = (&l.physical, &l.selected)
-                && (selected.canonicalize().ok().as_ref() == Some(p)
-                    || (selected == p && !p.exists()))
             {
+                self.automatic.insert(loc.id.clone(), selected.clone());
                 self.paths.insert(loc.id.clone(), p.clone());
             }
         }
     }
-    fn request(&self) -> io::Result<Request> {
+    // Only copy UI selections/identities here. Filesystem access, including
+    // canonicalization on potentially offline mounts, belongs on the worker.
+    fn request_input(&self) -> io::Result<RestoreInput> {
         let s = self
             .versions
             .get(self.version.ok_or_else(|| invalid("choose a snapshot"))?)
@@ -92,8 +96,40 @@ impl SaveRestore {
         let (i, j) = self
             .target
             .ok_or_else(|| invalid("choose the target installation and account"))?;
-        let install = &self.registry.installations[i];
-        let set = &install.sets[j];
+        let install = self
+            .registry
+            .installations
+            .get(i)
+            .ok_or_else(|| invalid("invalid installation"))?;
+        install
+            .sets
+            .get(j)
+            .ok_or_else(|| invalid("invalid save set"))?;
+        Ok(RestoreInput {
+            registry: self.registry.clone(),
+            install_index: i,
+            root: self.root.clone(),
+            version: s.id.clone(),
+            ids: s.locations.iter().map(|l| l.id.clone()).collect(),
+            paths: self.paths.clone(),
+            automatic: self.automatic.clone(),
+            owned: self.owned.clone(),
+        })
+    }
+}
+struct RestoreInput {
+    registry: Registry,
+    install_index: usize,
+    root: PathBuf,
+    version: String,
+    ids: Vec<String>,
+    paths: BTreeMap<String, PathBuf>,
+    automatic: BTreeMap<String, PathBuf>,
+    owned: BTreeSet<(Uuid, PathBuf)>,
+}
+impl RestoreInput {
+    fn build(&self, known: &[PathBuf]) -> io::Result<Request> {
+        let install = &self.registry.installations[self.install_index];
         let container = PathBuf::from(
             &install
                 .key
@@ -102,13 +138,30 @@ impl SaveRestore {
                 .container,
         )
         .canonicalize()?;
-        let mut containers: BTreeSet<_> = [container.clone()].into();
+        let game = Uuid::parse_str(&install.id).map_err(io::Error::other)?;
         let mut roots = BTreeSet::new();
         let mut locations = vec![];
-        for l in &s.locations {
-            let Some(p) = self.paths.get(&l.id) else {
+        for id in &self.ids {
+            let Some(p) = self.paths.get(id) else {
                 continue;
             };
+            if let Some(selected) = self.automatic.get(id) {
+                match selected.canonicalize() {
+                    Ok(real) if &real == p => (),
+                    Err(e)
+                        if e.kind() == io::ErrorKind::NotFound
+                            && selected == p
+                            && matches!(p.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound) =>
+                    {
+                        ()
+                    }
+                    _ => {
+                        return Err(invalid(
+                            "bound save directory was redirected; reselect the target",
+                        ));
+                    }
+                }
+            }
             let parent = p
                 .parent()
                 .ok_or_else(|| invalid("unsafe restore target"))?
@@ -120,36 +173,19 @@ impl SaveRestore {
                 ));
             }
             roots.insert(parent);
-            for other in &self.registry.installations {
-                let overlaps = other
-                    .sets
-                    .iter()
-                    .flat_map(|s| s.locations.iter())
-                    .filter_map(|l| l.physical.as_ref())
-                    .any(|o| restore::targets_overlap(p, o));
-                if overlaps {
-                    containers.insert(
-                        PathBuf::from(
-                            &other
-                                .key
-                                .as_ref()
-                                .ok_or_else(|| invalid("shared target has an unbound owner"))?
-                                .container,
-                        )
-                        .canonicalize()?,
-                    );
-                }
-            }
             // An imported manifest is never sufficient evidence of deletion ownership.
             // Only per-file ownership declarations in this live preview may opt in.
             locations.push(Location {
-                id: Uuid::parse_str(&l.id).map_err(io::Error::other)?,
-                source: self.root.join("snapshots").join(format!("{}.json", s.id)),
+                id: Uuid::parse_str(id).map_err(io::Error::other)?,
+                source: self
+                    .root
+                    .join("snapshots")
+                    .join(format!("{}.json", self.version)),
                 target: p.clone(),
                 owned_files: self
                     .owned
                     .iter()
-                    .filter(|(id, _)| id.to_string() == l.id)
+                    .filter(|(owned, _)| owned.to_string() == *id)
                     .map(|(_, p)| p.clone())
                     .collect(),
                 sensitive: true,
@@ -158,9 +194,11 @@ impl SaveRestore {
         if locations.is_empty() {
             return Err(invalid("no restore location selected"));
         }
-        let _ = set;
+        let paths: Vec<_> = locations.iter().map(|l| l.target.clone()).collect();
+        let mut containers = restore::required_containers(&self.registry, game, known, &paths)?;
+        containers.insert(container);
         Ok(Request {
-            game: Uuid::parse_str(&install.id).map_err(io::Error::other)?,
+            game,
             containers: containers.into_iter().collect(),
             repository: self.root.clone(),
             allowed_roots: roots.into_iter().collect(),
@@ -254,6 +292,7 @@ impl WhiskyApp {
             // canonical path before authorizing creation. UUID avoids label collisions.
             p = p.join(format!("save-{}", loc.id));
         }
+        w.automatic.remove(&id);
         w.paths.insert(id, p);
         w.invalidate();
         cx.notify()
@@ -264,7 +303,7 @@ impl WhiskyApp {
             return;
         }
         let mut probe = self.bridge.restore_probe();
-        let request = match w.request() {
+        let input = match w.request_input() {
             Ok(v) => v,
             Err(e) => {
                 w.message = Some(e.to_string());
@@ -276,7 +315,13 @@ impl WhiskyApp {
         w.preview = None;
         w.approval = Approval::default();
         w.message = None;
+        let known: Vec<_> = self
+            .bottles
+            .iter()
+            .map(|b| PathBuf::from(&b.path))
+            .collect();
         let job = cx.background_executor().spawn(async move {
+            let request = input.build(&known)?;
             if recover {
                 return restore::recover(&request, &mut probe)
                     .map(|ids| (None, Some(format!("{}: {}", s().common.done, ids.len()))));
@@ -311,50 +356,41 @@ impl WhiskyApp {
         w.busy = true;
         w.message = None;
         let mut probe = self.bridge.restore_probe();
+        let known: Vec<_> = self
+            .bottles
+            .iter()
+            .map(|b| PathBuf::from(&b.path))
+            .collect();
         let job = cx.background_executor().spawn(async move {
-            let requests = queue
-                .iter()
-                .map(|(r, _, _, _)| r.clone())
-                .collect::<Vec<_>>();
-            restore::validate_batch(&requests)?;
-            // Re-read local ownership. If another game now shares a target but its
-            // launch scope was not in the approved plan, do not run the stale plan.
-            for (r, _, _, owner) in &queue {
-                let registry = Registry::read(&r.repository)?;
-                if !registry.installations.iter().any(|i| i == owner) {
-                    return Err(invalid(
-                        "installation or account binding changed; review again",
-                    ));
-                }
-                for install in registry.installations {
-                    if install
-                        .sets
-                        .iter()
-                        .flat_map(|s| &s.locations)
-                        .filter_map(|l| l.physical.as_ref())
-                        .any(|p| {
-                            r.locations
-                                .iter()
-                                .any(|l| restore::targets_overlap(p, &l.target))
-                        })
-                    {
-                        let c = Path::new(
-                            &install
-                                .key
-                                .as_ref()
-                                .ok_or_else(|| invalid("shared target no longer bound"))?
-                                .container,
-                        )
-                        .canonicalize()?;
-                        if !r.containers.contains(&c) {
-                            return Err(invalid("shared target scope changed"));
-                        }
+            let preflight = (|| -> io::Result<()> {
+                let requests = queue
+                    .iter()
+                    .map(|(r, _, _, _)| r.clone())
+                    .collect::<Vec<_>>();
+                restore::validate_batch(&requests)?;
+                for (r, _, _, owner) in &queue {
+                    let registry = Registry::read(&r.repository)?;
+                    if !registry.installations.iter().any(|i| i == owner) {
+                        return Err(invalid(
+                            "installation or account binding changed; review again",
+                        ));
+                    }
+                    let paths: Vec<_> = r.locations.iter().map(|l| l.target.clone()).collect();
+                    let required = restore::required_containers(&registry, r.game, &known, &paths)?;
+                    if required.iter().any(|c| !r.containers.contains(c)) {
+                        return Err(invalid("shared target scope changed; review again"));
                     }
                 }
+                Ok(())
+            })();
+            if let Err(e) = preflight {
+                return (queue, e.to_string());
             }
             let mut results = vec![];
-            for (r, v, a, _) in queue {
-                let msg = match restore::apply(&r, &v, &a, &mut probe) {
+            let mut retry = vec![];
+            for entry in queue {
+                let (r, v, a, _) = &entry;
+                let msg = match restore::apply(r, v, a, &mut probe) {
                     Ok(id) => r
                         .repository
                         .join("restores")
@@ -362,18 +398,24 @@ impl WhiskyApp {
                         .join("before")
                         .display()
                         .to_string(),
-                    Err(e) => format!("{}: {e}", s().common.error),
+                    Err(e) => {
+                        results.push(format!("{}: {}: {e}", r.game, s().common.error));
+                        retry.push(entry);
+                        continue;
+                    }
                 };
                 results.push(format!("{}: {msg}", r.game))
             }
-            Ok::<_, io::Error>(results.join("\n"))
+            (retry, results.join("\n"))
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
                 let w = &mut this.save_restore;
                 w.busy = false;
-                w.message = Some(result.unwrap_or_else(|e| e.to_string()));
+                let (retry, message) = result;
+                w.queued = retry;
+                w.message = Some(message);
                 cx.notify()
             });
         })
@@ -806,9 +848,9 @@ mod tests {
                 w.registry = Registry::read(repo.root()).unwrap();
                 w.versions = vec![snap];
                 w.select_version(0);
-                assert!(w.request().is_err());
+                assert!(w.request_input().is_err());
                 w.select_target(0, 0);
-                let req = w.request().unwrap();
+                let req = w.request_input().unwrap().build(&[]).unwrap();
                 let preview = restore::preview(&req).unwrap();
                 let id = req.locations[0].id;
                 w.queued.push((

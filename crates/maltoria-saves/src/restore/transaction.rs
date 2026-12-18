@@ -180,6 +180,53 @@ fn targets(r: &Request) -> Vec<(Uuid, PathBuf)> {
 fn log_root(r: &Request) -> PathBuf {
     r.repository.join("restores")
 }
+/// Called under the same repository lock as restore publication. A dead
+/// writer no longer holds flock, but its durable journal still fences the
+/// affected installation and *any* other installation sharing those roots.
+pub(crate) fn check_capture(
+    repo: &Path,
+    game: &crate::GameIdentity,
+    sources: &[crate::Source],
+) -> io::Result<()> {
+    for id in pending_transactions(repo)? {
+        let rec = read_record(
+            &repo
+                .join("restores")
+                .join(id.to_string())
+                .join("pending.json"),
+        )?;
+        if rec.txn != id
+            || rec.game.to_string() == game.install_id
+            || rec
+                .targets
+                .iter()
+                .any(|(_, dest)| sources.iter().any(|s| targets_overlap(&s.physical, dest)))
+        {
+            return Err(err("recover interrupted restore before taking a snapshot"));
+        }
+    }
+    for s in sources {
+        for parent in s.physical.ancestors() {
+            if !absent(&parent.join(MARKER))? {
+                return Err(err(
+                    "save location belongs to a container with pending restore",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+fn verify_scopes(r: &Request) -> io::Result<()> {
+    let registry = crate::identity::Registry::read(&r.repository)?;
+    let paths: Vec<_> = r.locations.iter().map(|l| l.target.clone()).collect();
+    let required = required_containers(&registry, r.game, &r.containers, &paths)?;
+    if required.iter().any(|c| !r.containers.contains(c)) {
+        return Err(err(
+            "restore scope changed; review container ownership again",
+        ));
+    }
+    Ok(())
+}
 fn absent(p: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(p) {
         Ok(_) => Ok(false),
@@ -438,6 +485,7 @@ fn apply_inner(
     space(r, v)?;
     let repo = crate::Repository::open(&r.repository)?;
     let _guard = repo.lock()?;
+    verify_scopes(r)?;
     for id in pending_transactions(&r.repository)? {
         let f = log_root(r).join(id.to_string()).join("pending.json");
         let pending = read_record(&f)?;
@@ -574,6 +622,7 @@ pub fn recover(
     }
     let repo = crate::Repository::open(&r.repository)?;
     let _guard = repo.lock()?;
+    verify_scopes(r)?;
     let mut ids = pending_transactions(&r.repository)?;
     for c in &r.containers {
         if let Some(id) = marker_value(&c.join(MARKER))? {
@@ -655,6 +704,43 @@ mod tests {
         Fixture { _temp: t, r, a }
     }
     #[test]
+    fn custom_folder_also_requires_unpinned_physical_container() {
+        use crate::identity::{EntryKey, Installation, Registry};
+        let f = fixture();
+        let other = f.r.repository.parent().unwrap().join("other");
+        fs::create_dir(&other).unwrap();
+        let targets = [other.join("custom-folder")];
+        let mut registry = Registry::default();
+        let other_id = crate::new_id();
+        for (id, c) in [
+            (f.r.game.to_string(), &f.r.containers[0]),
+            (other_id, &other),
+        ] {
+            registry.installations.push(Installation {
+                id,
+                key: Some(EntryKey {
+                    container: c.to_str().unwrap().into(),
+                    entry: "app".into(),
+                }),
+                work: Default::default(),
+                container_name: "fixture".into(),
+                executable: None,
+                sets: vec![],
+                legacy_keys: vec![],
+                selected_set: None,
+            });
+        }
+        assert_eq!(
+            required_containers(&registry, f.r.game, &[], &targets).unwrap(),
+            [f.r.containers[0].clone(), other.clone()].into()
+        );
+        assert_eq!(
+            required_containers(&Registry::default(), f.r.game, &[other.clone()], &targets)
+                .unwrap(),
+            [other].into()
+        );
+    }
+    #[test]
     fn approval_running_and_stale_previews_do_not_write() {
         let f = fixture();
         let v = preview(&f.r).unwrap();
@@ -717,7 +803,51 @@ mod tests {
         let unselected = f.r.containers[0].join("unselected");
         fs::create_dir(&unselected).unwrap();
         fs::write(unselected.join("slot"), b"untouched").unwrap();
+        let repo = crate::Repository::open(&f.r.repository).unwrap();
+        let mut game = crate::GameIdentity {
+            install_id: f.r.game.to_string(),
+            set_id: crate::new_id(),
+            ..Default::default()
+        };
+        let source = crate::Source {
+            physical: f.r.locations[0].target.clone(),
+            location: crate::Location {
+                id: f.r.locations[0].id.to_string(),
+                root: "custom".into(),
+                relative: String::new(),
+                label: "slot".into(),
+            },
+        };
+        let capture = |identity: &crate::GameIdentity| {
+            repo.lock().unwrap().capture(
+                identity,
+                std::slice::from_ref(&source),
+                crate::Trigger::Manual,
+                false,
+                |_| Ok(()),
+            )
+        };
+        assert!(
+            capture(&game)
+                .unwrap_err()
+                .to_string()
+                .contains("recover interrupted restore")
+        );
+        game.install_id = crate::new_id();
+        assert!(
+            capture(&game)
+                .unwrap_err()
+                .to_string()
+                .contains("recover interrupted restore")
+        );
+        assert_eq!(
+            fs::read_dir(f.r.repository.join("snapshots"))
+                .unwrap()
+                .count(),
+            0
+        );
         let ids = recover(&f.r, |_| Ok(())).unwrap();
+        assert!(capture(&game).is_ok());
         assert_eq!(ids.len(), 1);
         assert_eq!(
             fs::read(f.r.locations[0].target.join("slot")).unwrap(),

@@ -523,6 +523,7 @@ impl<'a> Guard<'a> {
         mut observer: impl FnMut(Progress) -> io::Result<()>,
         validate: impl FnOnce(&Snapshot) -> io::Result<()>,
     ) -> io::Result<Outcome> {
+        crate::restore::check_capture(&self.repo.root, game, sources)?;
         let mut added = 0u64;
         let mut bytes = 0u64;
         let mut seen = BTreeSet::new();

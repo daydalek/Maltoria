@@ -468,6 +468,7 @@ pub fn run(
         let mut job = || {
             let roots = target.sources.as_ref().map_err(Clone::clone)?;
             readiness(&target.game)?;
+            crate::restore::check_capture(repo.root(), &target.game, roots).map_err(|_| Reason::ReadError)?;
             let key = group(roots);
             let count = groups.get_mut(&key).ok_or(Reason::Unsafe)?;
             *count -= 1;
