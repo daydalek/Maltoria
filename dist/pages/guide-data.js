@@ -5,41 +5,46 @@ const GUIDE_DATA = {
     meta_desc: 'Maltoria 完整使用说明：涵盖安装与首次启动、容器管理、五大数据源刮削、LunaHook 与本地模型实时翻译、画面超分、快捷键与故障排查。',
     ui: {
       nav_home: '首页', nav_start: '快速上手', nav_trans: '实时翻译', nav_runtime: '运行调校', nav_trouble: '排障',
-      nav_cta: '下载 v0.9.0', kicker: 'MANUAL · v0.9.0 · macOS & Linux',
+      nav_cta: '下载 v0.10.0', kicker: 'MANUAL · v0.10.0 · macOS & Linux',
       title: 'Maltoria 使用说明',
       lead: '结合 Maltoria 实际功能整理的完整操作手册：涵盖首次安装、容器与游戏入库、五大数据源刮削、LunaHook 与本地模型实时翻译、画面超分、快捷键以及常见故障排查。',
-      plat_all: '全部平台', meta_scope: '适用版本 v0.9.0 · Apple Silicon & Linux x86_64', meta_dl: '获取安装包 ↗',
+      plat_all: '全部平台', meta_scope: '适用版本 v0.10.0 · macOS 15+ & Linux x86_64', meta_dl: '获取安装包 ↗',
       toc_label: '章节目录', back_home: '返回产品主页',
       copy: '复制命令', copied: '已复制 ✓',
-      ft_note: 'GPL-3.0 开源视觉小说管理器与 Wine 运行环境', ft_home: '返回首页', ft_dl: '下载 v0.9.0', ft_repo: 'GitHub 仓库', ft_issues: '问题反馈'
+      ft_note: 'GPL-3.0 开源视觉小说管理器与 Wine 运行环境', ft_home: '返回首页', ft_dl: '下载 v0.10.0', ft_repo: 'GitHub 仓库', ft_issues: '问题反馈'
     },
     chapters: [
       {
         id: 'install', num: '01', toc: '安装与首次启动', title: '安装与首次启动',
-        intro: 'Maltoria 同时支持 macOS (Apple Silicon) 与 Linux (x86_64)。首次打开时会先通过三步引导保存偏好设置，不会擅自扫描目录、下载运行时或发起网络刮削。',
+        intro: 'Maltoria 同时支持 macOS 15+ (Apple Silicon / Intel) 与 Linux (x86_64)。首次打开时会先通过三步引导保存偏好设置，不会擅自扫描目录、下载运行时或发起网络刮削。',
         blocks: [
           {
             type: 'plat_cards',
             cards: [
               {
-                plat: 'mac', title: 'macOS (Apple Silicon)', meta: 'M1 及以上 · .zip',
+                plat: 'mac', title: 'macOS Universal2', meta: 'macOS 15+ · Apple Silicon / Intel',
                 bullets: [
-                  '下载 Maltoria-0.9.0-arm64.zip 解压，将 Maltoria.app 拖入「应用程序」。',
+                  '下载 Maltoria-0.10.0-universal.zip 解压，将 Maltoria.app 拖入「应用程序」。',
                   '当前采用 ad-hoc 签名，首次打开若弹出 Gatekeeper 提示，请前往「系统设置 → 隐私与安全性」点击「仍要打开」，或执行下方命令解除隔离属性。',
-                  '启动后在「设置 → 运行时与引擎」安装 Rosetta 2（运行 x86_64 游戏必需）与托管 Wine 运行时（自动校验 SHA-256）。'
+                  '在「设置 → 运行时与引擎」配置与你的 Mac 兼容的 Wine。Apple Silicon 上运行 x86_64 Wine 时需要 Rosetta 2；Intel 不需要。Hitode、D3DMetal（GPTK）与 DXMT 仅支持 Apple Silicon。'
                 ],
                 cmd: 'xattr -dr com.apple.quarantine /Applications/Maltoria.app'
               },
               {
                 plat: 'linux', title: 'Linux (x86_64)', meta: '.deb / .rpm / AppImage',
                 bullets: [
-                  'Ubuntu 24.04+ 直接安装 whisky_0.9.0_amd64.deb；Fedora 44+ 安装 whisky-0.9.0-1.x86_64.rpm；其余发行版使用免安装 Maltoria-0.9.0-x86_64.AppImage。',
+                  'Ubuntu 24.04+ 安装 maltoria_0.10.0_amd64.deb；Fedora 44+ 安装 maltoria-0.10.0-1.x86_64.rpm；其余兼容发行版可用 Maltoria-0.10.0-x86_64.AppImage。要求 glibc 2.34+。',
                   'AppImage 模式下，可在「设置 → 通用 → 桌面入口与打开方式」创建持久化桌面快捷方式。',
-                  '启动后自动引导下载托管 Wine 运行时至 ~/.local/share/whisky/runtime/wine/ 并校验 SHA-256。'
+                  '启动后自动引导下载托管 Wine 运行时至 ~/.local/share/maltoria/runtime/wine/ 并校验 SHA-256。'
                 ],
-                cmd: 'chmod +x Maltoria-0.9.0-x86_64.AppImage && ./Maltoria-0.9.0-x86_64.AppImage'
+                cmd: 'chmod +x Maltoria-0.10.0-x86_64.AppImage && ./Maltoria-0.10.0-x86_64.AppImage'
               }
             ]
+          },
+          {
+            type: 'note',
+            title: 'Linux：从 v0.9.0 或更早版本迁移',
+            body: 'deb/rpm 包名由 whisky 改为 maltoria。旧版更新器找不到新包，请从下载页手动安装。首次运行检测到旧 whisky 数据时会询问是否导入，也可稍后在「设置 → 通用」手动导入。只复制缺失内容，不覆盖现有酒瓶，不修改或删除旧数据。'
           },
           {
             type: 'note',
@@ -135,7 +140,7 @@ const GUIDE_DATA = {
             type: 'list', heading: 'Wine 引擎、图形后端与多媒体修复',
             items: [
               ['OP 与过场黑屏修复', '内置 GE-Proton 多媒体补丁解决常见片头动画黑屏；若 ASF/WMV 视频音画不同步或卡顿，可在容器配置开启「ASF 时间戳修复」。'],
-              ['图形后端与 GPTK', '默认选「自动推荐」即可；macOS 可在「设置 → 运行时与引擎」导入 Apple Game Porting Toolkit 启用 D3DMetal；亦可在容器或程序覆盖页按需切换 DXVK、DXMT 或 WineD3D，或注册只读的外部自定义 Wine 引擎。'],
+              ['图形后端与 GPTK', '默认选「自动推荐」即可；在 Apple Silicon Mac 上可在「设置 → 运行时与引擎」导入 Apple Game Porting Toolkit 启用 D3DMetal；亦可在容器或程序覆盖页按需切换 DXVK、DXMT 或 WineD3D，或注册只读的外部自定义 Wine 引擎。'],
               ['视觉小说常用覆盖', '在单作品「运行设置」可快速应用日语/简体中文/英语语言区域预设；遇到低分辨率老游戏切全屏失败，开启「旧版全屏兼容」（失败时应用也会自动提示）；鼠标被锁死时勾选「禁用鼠标捕获」或游戏内按 Ctrl+Option+M 随时释放。']
             ]
           },
@@ -210,14 +215,14 @@ const GUIDE_DATA = {
                 cmd: 'rm -rf "/Applications/Maltoria.app" \\\n  ~/Library/Containers/com.daydalek.Maltoria \\\n  ~/Library/Containers/com.daydalek.Maltoria.WhiskyThumbnail \\\n  ~/Library/Application\\ Support/com.daydalek.Maltoria \\\n  ~/Library/Caches/com.daydalek.Maltoria \\\n  ~/Library/Logs/com.daydalek.Maltoria \\\n  ~/Library/HTTPStorages/com.daydalek.Maltoria \\\n  ~/Library/Preferences/com.daydalek.Maltoria.plist'
               },
               {
-                plat: 'linux', title: 'Linux 存储路径与彻底卸载', meta: '/opt/whisky & ~/.local/share/whisky',
+                plat: 'linux', title: 'Linux 存储路径与彻底卸载', meta: '/opt/maltoria & ~/.local/share/maltoria',
                 bullets: [
-                  '程序安装目录：/opt/whisky/（启动器 /usr/bin/whisky）',
-                  '托管 Wine 运行库：~/.local/share/whisky/runtime/wine/',
-                  '默认容器、配置与刮削缓存：~/.local/share/whisky/Bottles/',
-                  'deb 用 sudo apt remove whisky、rpm 用 sudo dnf remove whisky、AppImage 直接删除文件；如需清除全部用户数据：'
+                  '程序安装目录：/opt/maltoria/（启动器 /usr/bin/maltoria）',
+                  '托管 Wine 运行库：~/.local/share/maltoria/runtime/wine/',
+                  '默认容器与刮削缓存：~/.local/share/maltoria/Bottles/',
+                  '卸载 deb 用 sudo apt remove maltoria，卸载 rpm 用 sudo dnf remove maltoria；AppImage 直接删除文件。卸载不会清除数据；如需清理，先备份，再手动移除 ~/.config/maltoria、~/.local/share/maltoria 与 ~/.local/state/maltoria（或相应的 XDG 目录）。'
                 ],
-                cmd: 'rm -rf ~/.local/share/whisky'
+                cmd: 'sudo apt remove maltoria   # .deb\nsudo dnf remove maltoria   # .rpm'
               }
             ]
           },
@@ -233,44 +238,49 @@ const GUIDE_DATA = {
 
   en: {
     doc_title: 'Maltoria — User Guide',
-    meta_desc: 'Complete Maltoria User Guide covering macOS Apple Silicon and Linux x86_64 installation, Bottles, 5-source metadata scraping, LunaHook live translation, upscaling, shortcuts, and troubleshooting.',
+    meta_desc: 'Complete Maltoria User Guide covering macOS 15+ (Apple Silicon / Intel) and Linux x86_64 installation, Bottles, 5-source metadata scraping, LunaHook live translation, upscaling, shortcuts, and troubleshooting.',
     ui: {
       nav_home: 'Home', nav_start: 'Quick Start', nav_trans: 'Translation', nav_runtime: 'Runtime', nav_trouble: 'Troubleshooting',
-      nav_cta: 'Download v0.9.0', kicker: 'MANUAL · v0.9.0 · macOS & Linux',
+      nav_cta: 'Download v0.10.0', kicker: 'MANUAL · v0.10.0 · macOS & Linux',
       title: 'Maltoria User Guide',
       lead: 'A complete, codebase-verified handbook covering installation, Bottle management, 5-source metadata scraping, LunaHook & local-model live subtitles, upscaling, shortcuts, and troubleshooting.',
-      plat_all: 'All Platforms', meta_scope: 'For v0.9.0 · Apple Silicon & Linux x86_64', meta_dl: 'Get Downloads ↗',
+      plat_all: 'All Platforms', meta_scope: 'For v0.10.0 · macOS 15+ & Linux x86_64', meta_dl: 'Get Downloads ↗',
       toc_label: 'Contents', back_home: 'Back to Home',
       copy: 'Copy', copied: 'Copied ✓',
-      ft_note: 'GPL-3.0 open-source visual novel manager & Wine runtime', ft_home: 'Home', ft_dl: 'Download v0.9.0', ft_repo: 'GitHub Repo', ft_issues: 'Issues'
+      ft_note: 'GPL-3.0 open-source visual novel manager & Wine runtime', ft_home: 'Home', ft_dl: 'Download v0.10.0', ft_repo: 'GitHub Repo', ft_issues: 'Issues'
     },
     chapters: [
       {
         id: 'install', num: '01', toc: 'Installation & Setup', title: 'Installation & First Launch',
-        intro: 'Maltoria supports macOS (Apple Silicon) and Linux (x86_64). A 3-step onboarding wizard saves your preferences first without automatically scanning folders, downloading runtimes, or scraping online.',
+        intro: 'Maltoria supports macOS 15+ (Apple Silicon / Intel) and Linux (x86_64). A 3-step onboarding wizard saves your preferences first without automatically scanning folders, downloading runtimes, or scraping online.',
         blocks: [
           {
             type: 'plat_cards',
             cards: [
               {
-                plat: 'mac', title: 'macOS (Apple Silicon)', meta: 'M1 or later · .zip',
+                plat: 'mac', title: 'macOS Universal2', meta: 'macOS 15+ · Apple Silicon / Intel',
                 bullets: [
-                  'Download Maltoria-0.9.0-arm64.zip, unzip, and move Maltoria.app into Applications.',
+                  'Download Maltoria-0.10.0-universal.zip, unzip, and move Maltoria.app into Applications.',
                   'Because builds are ad-hoc signed, if Gatekeeper blocks first launch, go to System Settings → Privacy & Security → Open Anyway, or clear the quarantine flag below.',
-                  'Open Settings → Runtime & Engine to install Rosetta 2 (required for x86_64 games) and the SHA-256-verified managed Wine runtime.'
+                  'In Settings → Runtime & Engine, configure compatible Wine. Rosetta 2 is needed for x86_64 Wine on Apple Silicon, not on Intel. Hitode, D3DMetal (GPTK), and DXMT require Apple Silicon.'
                 ],
                 cmd: 'xattr -dr com.apple.quarantine /Applications/Maltoria.app'
               },
               {
                 plat: 'linux', title: 'Linux (x86_64)', meta: '.deb / .rpm / AppImage',
                 bullets: [
-                  'Install whisky_0.9.0_amd64.deb on Ubuntu 24.04+, whisky-0.9.0-1.x86_64.rpm on Fedora 44+, or run the portable Maltoria-0.9.0-x86_64.AppImage on other distros.',
+                  'Install maltoria_0.10.0_amd64.deb on Ubuntu 24.04+ or maltoria-0.10.0-1.x86_64.rpm on Fedora 44+; other compatible distros can use Maltoria-0.10.0-x86_64.AppImage. Requires glibc 2.34+.',
                   'For AppImage, use Settings → General → Desktop Entry to register a persistent desktop launcher.',
-                  'Managed Wine downloads automatically to ~/.local/share/whisky/runtime/wine/ with SHA-256 verification.'
+                  'Managed Wine downloads automatically to ~/.local/share/maltoria/runtime/wine/ with SHA-256 verification.'
                 ],
-                cmd: 'chmod +x Maltoria-0.9.0-x86_64.AppImage && ./Maltoria-0.9.0-x86_64.AppImage'
+                cmd: 'chmod +x Maltoria-0.10.0-x86_64.AppImage && ./Maltoria-0.10.0-x86_64.AppImage'
               }
             ]
+          },
+          {
+            type: 'note',
+            title: 'Linux: upgrading from v0.9.0 or earlier',
+            body: 'The deb/rpm package was renamed from whisky to maltoria. The older updater cannot find the renamed packages, so install the new package manually from Downloads. First launch offers to import detected whisky data; import is also available later in Settings → General. It copies missing data without replacing existing Bottles or changing or deleting the originals.'
           },
           {
             type: 'note',
@@ -366,7 +376,7 @@ const GUIDE_DATA = {
             type: 'list', heading: 'Wine Engine, Backends & Media Fixes',
             items: [
               ['Cutscene & OP Video Fixes', 'GE-Proton media patches resolve black-screen intros; toggle ASF Timestamp Fix in Bottle Config if WMV/ASF videos stutter or desync.'],
-              ['Backends & Custom Engines', 'Keep Recommended by default; import Apple Game Porting Toolkit in Settings → Runtime & Engine to enable D3DMetal on macOS. Switch DXVK, DXMT, or WineD3D per Bottle/program, or register read-only external Wine engines.'],
+              ['Backends & Custom Engines', 'Keep Recommended by default; import Apple Game Porting Toolkit in Settings → Runtime & Engine to enable D3DMetal on Apple Silicon. DXMT also requires Apple Silicon. Switch DXVK, DXMT, or WineD3D per Bottle/program, or register read-only external Wine engines.'],
               ['Visual Novel Essentials', 'Apply Japanese / Chinese / English locale presets per program; enable Legacy Fullscreen Compatibility when older low-res games fail to enter fullscreen; enable Disable Mouse Capture (or press Ctrl+Option+M in-game) if the cursor locks.']
             ]
           },
@@ -441,14 +451,14 @@ const GUIDE_DATA = {
                 cmd: 'rm -rf "/Applications/Maltoria.app" \\\n  ~/Library/Containers/com.daydalek.Maltoria \\\n  ~/Library/Containers/com.daydalek.Maltoria.WhiskyThumbnail \\\n  ~/Library/Application\\ Support/com.daydalek.Maltoria \\\n  ~/Library/Caches/com.daydalek.Maltoria \\\n  ~/Library/Logs/com.daydalek.Maltoria \\\n  ~/Library/HTTPStorages/com.daydalek.Maltoria \\\n  ~/Library/Preferences/com.daydalek.Maltoria.plist'
               },
               {
-                plat: 'linux', title: 'Linux Paths & Clean Uninstall', meta: '/opt/whisky & ~/.local/share/whisky',
+                plat: 'linux', title: 'Linux Paths & Clean Uninstall', meta: '/opt/maltoria & ~/.local/share/maltoria',
                 bullets: [
-                  'Application install: /opt/whisky/ (launcher /usr/bin/whisky)',
-                  'Managed Wine Runtime: ~/.local/share/whisky/runtime/wine/',
-                  'Default Bottles, configs & metadata cache: ~/.local/share/whisky/Bottles/',
-                  'Uninstall via sudo apt remove whisky, sudo dnf remove whisky, or delete the AppImage; to wipe all user data:'
+                  'Application install: /opt/maltoria/ (launcher /usr/bin/maltoria)',
+                  'Managed Wine Runtime: ~/.local/share/maltoria/runtime/wine/',
+                  'Default Bottles & metadata cache: ~/.local/share/maltoria/Bottles/',
+                  'Remove a deb with sudo apt remove maltoria, an rpm with sudo dnf remove maltoria, or delete the AppImage. To remove user data too, back it up before removing ~/.config/maltoria, ~/.local/share/maltoria, and ~/.local/state/maltoria (or the corresponding XDG paths).'
                 ],
-                cmd: 'rm -rf ~/.local/share/whisky'
+                cmd: 'sudo apt remove maltoria   # .deb\nsudo dnf remove maltoria   # .rpm'
               }
             ]
           },
@@ -464,44 +474,49 @@ const GUIDE_DATA = {
 
   ja: {
     doc_title: 'Maltoria — 使い方ガイド',
-    meta_desc: 'Maltoria 完全ガイド：macOS Apple Silicon / Linux x86_64 への導入、Bottle 管理、5ソース自動取得、LunaHook リアルタイム翻訳、超解像、ショートカットとトラブル対処。',
+    meta_desc: 'Maltoria 完全ガイド：macOS 15+ (Apple Silicon / Intel) / Linux x86_64 への導入、Bottle 管理、5ソース自動取得、LunaHook リアルタイム翻訳、超解像、ショートカットとトラブル対処。',
     ui: {
       nav_home: 'ホーム', nav_start: '導入', nav_trans: 'リアルタイム翻訳', nav_runtime: '実行設定', nav_trouble: '対処法',
-      nav_cta: 'v0.9.0 を入手', kicker: 'MANUAL · v0.9.0 · macOS & Linux',
+      nav_cta: 'v0.10.0 を入手', kicker: 'MANUAL · v0.10.0 · macOS & Linux',
       title: 'Maltoria 使い方ガイド',
       lead: '実装仕様に基づく操作マニュアルです。インストール、Bottle とゲーム登録、5データソース取得、LunaHook・ローカルモデル翻訳、超解像、ショートカット、障害対応をまとめています。',
-      plat_all: '全プラットフォーム', meta_scope: '対象 v0.9.0 · Apple Silicon & Linux x86_64', meta_dl: 'ダウンロードへ ↗',
+      plat_all: '全プラットフォーム', meta_scope: '対象 v0.10.0 · macOS 15+ & Linux x86_64', meta_dl: 'ダウンロードへ ↗',
       toc_label: '目次', back_home: 'トップページへ戻る',
       copy: 'コピー', copied: 'コピー済み ✓',
-      ft_note: 'GPL-3.0 オープンソース・ビジュアルノベル管理＆Wine 実行環境', ft_home: 'ホーム', ft_dl: 'v0.9.0 入手', ft_repo: 'GitHub', ft_issues: '問題報告'
+      ft_note: 'GPL-3.0 オープンソース・ビジュアルノベル管理＆Wine 実行環境', ft_home: 'ホーム', ft_dl: 'v0.10.0 入手', ft_repo: 'GitHub', ft_issues: '問題報告'
     },
     chapters: [
       {
         id: 'install', num: '01', toc: '導入と初回起動', title: 'インストールと初回起動',
-        intro: 'macOS (Apple Silicon) と Linux (x86_64) に対応しています。初回は3ステップの設定ウィザードのみ保存され、勝手にスキャンやダウンロードは行われません。',
+        intro: 'macOS 15+ (Apple Silicon / Intel) と Linux (x86_64) に対応しています。初回は3ステップの設定ウィザードのみ保存され、勝手にスキャンやダウンロードは行われません。',
         blocks: [
           {
             type: 'plat_cards',
             cards: [
               {
-                plat: 'mac', title: 'macOS (Apple Silicon)', meta: 'M1 以降 · .zip',
+                plat: 'mac', title: 'macOS Universal2', meta: 'macOS 15+ · Apple Silicon / Intel',
                 bullets: [
-                  'Maltoria-0.9.0-arm64.zip を展開し、Maltoria.app をアプリケーションフォルダへ移動します。',
+                  'Maltoria-0.10.0-universal.zip を展開し、Maltoria.app をアプリケーションフォルダへ移動します。',
                   'ad-hoc 署名のため初回起動で Gatekeeper 警告が出た場合は、「システム設定 → プライバシーとセキュリティ → このまま開く」または下記コマンドを実行します。',
-                  '「設定 → ランタイムとエンジン」から Rosetta 2 と管理 Wine ランタイム（SHA-256 検証付き）をインストールします。'
+                  '「設定 → ランタイムとエンジン」で対応する Wine を設定します。Apple Silicon で x86_64 版 Wine を使う場合は Rosetta 2 が必要です。Intel では不要です。Hitode、D3DMetal（GPTK）、DXMT は Apple Silicon 専用です。'
                 ],
                 cmd: 'xattr -dr com.apple.quarantine /Applications/Maltoria.app'
               },
               {
                 plat: 'linux', title: 'Linux (x86_64)', meta: '.deb / .rpm / AppImage',
                 bullets: [
-                  'Ubuntu 24.04+ は .deb、Fedora 44+ は .rpm、その他はポータブル版 AppImage を利用します。',
+                  'Ubuntu 24.04+ は maltoria_0.10.0_amd64.deb、Fedora 44+ は maltoria-0.10.0-1.x86_64.rpm、その他の対応環境は Maltoria-0.10.0-x86_64.AppImage を使います。glibc 2.34 以降が必要です。',
                   'AppImage は「設定 → 一般 → デスクトップエントリ」から永続的なランチャーを登録できます。',
-                  'Wine ランタイムは ~/.local/share/whisky/runtime/wine/ に SHA-256 検証付きで導入されます。'
+                  'Wine ランタイムは ~/.local/share/maltoria/runtime/wine/ に SHA-256 検証付きで導入されます。'
                 ],
-                cmd: 'chmod +x Maltoria-0.9.0-x86_64.AppImage && ./Maltoria-0.9.0-x86_64.AppImage'
+                cmd: 'chmod +x Maltoria-0.10.0-x86_64.AppImage && ./Maltoria-0.10.0-x86_64.AppImage'
               }
             ]
+          },
+          {
+            type: 'note',
+            title: 'Linux：v0.9.0 以前からの移行',
+            body: 'deb/rpm パッケージ名は whisky から maltoria に変わりました。旧版の更新機能では新パッケージが見つからないため、ダウンロードページから手動で導入してください。初回起動時に旧データを検出するとインポートを案内します。「設定 → 一般」から後でも実行できます。不足分だけをコピーし、既存の Bottle や旧データには変更を加えません。'
           },
           {
             type: 'note',
@@ -596,7 +611,7 @@ const GUIDE_DATA = {
             type: 'list', heading: '動画修正・グラフィック・互換オプション',
             items: [
               ['OP 動画の黒画面対策', 'GE-Proton パッチでムービー再生を改善。ASF/WMV 再生がずれる場合は「ASF タイムスタンプ修正」を有効化します。'],
-              ['バックエンドと外部エンジン', '基本は「自動推奨」のままでOK。macOS は GPTK をインポートして D3DMetal を利用可能。DXVK / DXMT / WineD3D 切替や読み取り専用外部 Wine エンジン登録にも対応。'],
+              ['バックエンドと外部エンジン', '基本は「自動推奨」のままでOK。Apple Silicon 搭載 Mac では GPTK をインポートして D3DMetal を利用可能。DXVK / DXMT / WineD3D 切替や読み取り専用外部 Wine エンジン登録にも対応。'],
               ['定番の互換設定', 'プログラム単位で日本語/中国語/英語ロケール、低解像度向け「旧フルスクリーン互換」、マウス拘束を防ぐ「マウスキャプチャ無効化」（ゲーム中 Ctrl+Option+M で解除）を利用できます。']
             ]
           },
@@ -671,14 +686,14 @@ const GUIDE_DATA = {
                 cmd: 'rm -rf "/Applications/Maltoria.app" \\\n  ~/Library/Containers/com.daydalek.Maltoria \\\n  ~/Library/Containers/com.daydalek.Maltoria.WhiskyThumbnail \\\n  ~/Library/Application\\ Support/com.daydalek.Maltoria \\\n  ~/Library/Caches/com.daydalek.Maltoria \\\n  ~/Library/Logs/com.daydalek.Maltoria \\\n  ~/Library/HTTPStorages/com.daydalek.Maltoria \\\n  ~/Library/Preferences/com.daydalek.Maltoria.plist'
               },
               {
-                plat: 'linux', title: 'Linux 保存先と完全削除', meta: '/opt/whisky & ~/.local/share/whisky',
+                plat: 'linux', title: 'Linux 保存先と完全削除', meta: '/opt/maltoria & ~/.local/share/maltoria',
                 bullets: [
-                  'アプリ本体：/opt/whisky/（ランチャー /usr/bin/whisky）',
-                  '管理 Wine：~/.local/share/whisky/runtime/wine/',
-                  'Bottle とキャッシュ：~/.local/share/whisky/Bottles/',
-                  'apt/dnf でパッケージ削除後、ユーザーデータも消す場合：'
+                  'アプリ本体：/opt/maltoria/（ランチャー /usr/bin/maltoria）',
+                  '管理 Wine：~/.local/share/maltoria/runtime/wine/',
+                  'Bottle とキャッシュ：~/.local/share/maltoria/Bottles/',
+                  'deb は sudo apt remove maltoria、rpm は sudo dnf remove maltoria で削除します。AppImage はファイルを削除します。データも消す場合はバックアップ後に ~/.config/maltoria、~/.local/share/maltoria、~/.local/state/maltoria（または対応する XDG ディレクトリ）を削除します。'
                 ],
-                cmd: 'rm -rf ~/.local/share/whisky'
+                cmd: 'sudo apt remove maltoria   # .deb\nsudo dnf remove maltoria   # .rpm'
               }
             ]
           },
@@ -697,41 +712,46 @@ const GUIDE_DATA = {
     meta_desc: 'Maltoria 완전 사용 설명서: macOS/Linux 설치, Bottle 관리, 5개 소스 메타데이터 수집, LunaHook 실시간 번역, 업스케일링, 단축키 및 문제 해결.',
     ui: {
       nav_home: '홈', nav_start: '시작하기', nav_trans: '실시간 번역', nav_runtime: '런타임', nav_trouble: '문제 해결',
-      nav_cta: 'v0.9.0 다운로드', kicker: 'MANUAL · v0.9.0 · macOS & Linux',
+      nav_cta: 'v0.10.0 다운로드', kicker: 'MANUAL · v0.10.0 · macOS & Linux',
       title: 'Maltoria 사용 설명서',
       lead: '실제 구현 코드를 바탕으로 정리한 안내서입니다. 설치, 컨테이너 및 게임 등록, 5대 소스 스크래핑, LunaHook·로컬 모델 실시간 번역, 업스케일링, 단축키와 문제 해결을 다룹니다.',
-      plat_all: '전체 플랫폼', meta_scope: '대상 버전 v0.9.0 · Apple Silicon & Linux x86_64', meta_dl: '다운로드 바로가기 ↗',
+      plat_all: '전체 플랫폼', meta_scope: '대상 버전 v0.10.0 · macOS 15+ & Linux x86_64', meta_dl: '다운로드 바로가기 ↗',
       toc_label: '목차', back_home: '메인 페이지로 돌아가기',
       copy: '복사', copied: '복사됨 ✓',
-      ft_note: 'GPL-3.0 오픈소스 비주얼 노벨 라이브러리 및 Wine 실행 환경', ft_home: '홈', ft_dl: 'v0.9.0 다운로드', ft_repo: 'GitHub 저장소', ft_issues: '이슈 제보'
+      ft_note: 'GPL-3.0 오픈소스 비주얼 노벨 라이브러리 및 Wine 실행 환경', ft_home: '홈', ft_dl: 'v0.10.0 다운로드', ft_repo: 'GitHub 저장소', ft_issues: '이슈 제보'
     },
     chapters: [
       {
         id: 'install', num: '01', toc: '설치 및 첫 실행', title: '설치 및 첫 실행',
-        intro: 'macOS(Apple Silicon)와 Linux(x86_64)를 지원합니다. 첫 실행 시 3단계 온보딩은 선호 설정만 저장하며 임의로 폴더를 스캔하거나 다운로드하지 않습니다.',
+        intro: 'macOS 15+(Apple Silicon / Intel)와 Linux(x86_64)를 지원합니다. 첫 실행 시 3단계 온보딩은 선호 설정만 저장하며 임의로 폴더를 스캔하거나 다운로드하지 않습니다.',
         blocks: [
           {
             type: 'plat_cards',
             cards: [
               {
-                plat: 'mac', title: 'macOS (Apple Silicon)', meta: 'M1 이상 · .zip',
+                plat: 'mac', title: 'macOS Universal2', meta: 'macOS 15+ · Apple Silicon / Intel',
                 bullets: [
-                  'Maltoria-0.9.0-arm64.zip 압축을 풀고 Maltoria.app을 응용 프로그램 폴더로 옮깁니다.',
+                  'Maltoria-0.10.0-universal.zip 압축을 풀고 Maltoria.app을 응용 프로그램 폴더로 옮깁니다.',
                   'ad-hoc 서명 빌드이므로 Gatekeeper 경고가 뜨면 「시스템 설정 → 개인정보 보호 및 보안 → 확인 없이 열기」를 누르거나 아래 명령을 실행하세요.',
-                  '「설정 → 런타임 및 엔진」에서 Rosetta 2와 관리형 Wine 런타임(SHA-256 검증)을 설치합니다.'
+                  '「설정 → 런타임 및 엔진」에서 호환되는 Wine을 설정하세요. Apple Silicon에서 x86_64 Wine을 쓰려면 Rosetta 2가 필요하지만 Intel에서는 필요하지 않습니다. Hitode, D3DMetal(GPTK), DXMT는 Apple Silicon 전용입니다.'
                 ],
                 cmd: 'xattr -dr com.apple.quarantine /Applications/Maltoria.app'
               },
               {
                 plat: 'linux', title: 'Linux (x86_64)', meta: '.deb / .rpm / AppImage',
                 bullets: [
-                  'Ubuntu 24.04+는 .deb, Fedora 44+는 .rpm, 기타 배포판은 무설치 AppImage를 사용합니다.',
+                  'Ubuntu 24.04+에는 maltoria_0.10.0_amd64.deb, Fedora 44+에는 maltoria-0.10.0-1.x86_64.rpm을 설치하세요. 다른 호환 배포판은 Maltoria-0.10.0-x86_64.AppImage를 사용하세요. glibc 2.34 이상이 필요합니다.',
                   'AppImage는 「설정 → 일반 → 데스크톱 엔트리」에서 영구 런처를 등록할 수 있습니다.',
-                  '관리형 Wine 런타임은 ~/.local/share/whisky/runtime/wine/에 SHA-256 검증 후 설치됩니다.'
+                  '관리형 Wine 런타임은 ~/.local/share/maltoria/runtime/wine/에 SHA-256 검증 후 설치됩니다.'
                 ],
-                cmd: 'chmod +x Maltoria-0.9.0-x86_64.AppImage && ./Maltoria-0.9.0-x86_64.AppImage'
+                cmd: 'chmod +x Maltoria-0.10.0-x86_64.AppImage && ./Maltoria-0.10.0-x86_64.AppImage'
               }
             ]
+          },
+          {
+            type: 'note',
+            title: 'Linux: v0.9.0 이하에서 업그레이드',
+            body: 'deb/rpm 패키지 이름이 whisky에서 maltoria로 바뀌었습니다. 기존 업데이트 기능은 새 패키지를 찾지 못하므로 다운로드 페이지에서 직접 설치하세요. 첫 실행 시 이전 데이터가 있으면 가져오기를 제안하며, 나중에 「설정 → 일반」에서도 실행할 수 있습니다. 없는 데이터만 복사하며 기존 컨테이너나 원본을 변경하거나 삭제하지 않습니다.'
           },
           {
             type: 'note',
@@ -826,7 +846,7 @@ const GUIDE_DATA = {
             type: 'list', heading: '엔진, 그래픽 백엔드 및 호환성',
             items: [
               ['OP 및 컷신 수정', 'GE-Proton 패치로 오프닝 검은 화면을 해결하며, ASF/WMV 싱크 문제는 「ASF 타임스탬프 수정」으로 보정합니다.'],
-              ['그래픽 백엔드와 외부 엔진', '기본은 「자동 추천」을 권장합니다. macOS는 GPTK를 가져와 D3DMetal을 사용할 수 있으며 DXVK·DXMT·WineD3D 전환 및 읽기 전용 외부 Wine 엔진 등록을 지원합니다.'],
+              ['그래픽 백엔드와 외부 엔진', '기본은 「자동 추천」을 권장합니다. Apple Silicon Mac에서는 GPTK를 가져와 D3DMetal을 사용할 수 있으며 DXVK·DXMT·WineD3D 전환 및 읽기 전용 외부 Wine 엔진 등록을 지원합니다.'],
               ['비주얼 노벨 필수 옵션', '프로그램별 일본어/중국어/영어 로케일, 저해상도 게임용 「구버전 전체 화면 호환」, 마우스 잠금 방지(게임 중 Ctrl+Option+M 해제)를 제공합니다.']
             ]
           },
@@ -901,14 +921,14 @@ const GUIDE_DATA = {
                 cmd: 'rm -rf "/Applications/Maltoria.app" \\\n  ~/Library/Containers/com.daydalek.Maltoria \\\n  ~/Library/Containers/com.daydalek.Maltoria.WhiskyThumbnail \\\n  ~/Library/Application\\ Support/com.daydalek.Maltoria \\\n  ~/Library/Caches/com.daydalek.Maltoria \\\n  ~/Library/Logs/com.daydalek.Maltoria \\\n  ~/Library/HTTPStorages/com.daydalek.Maltoria \\\n  ~/Library/Preferences/com.daydalek.Maltoria.plist'
               },
               {
-                plat: 'linux', title: 'Linux 경로 및 완전 제거', meta: '/opt/whisky & ~/.local/share/whisky',
+                plat: 'linux', title: 'Linux 경로 및 완전 제거', meta: '/opt/maltoria & ~/.local/share/maltoria',
                 bullets: [
-                  '앱 설치 경로: /opt/whisky/ (실행기 /usr/bin/whisky)',
-                  '관리형 Wine: ~/.local/share/whisky/runtime/wine/',
-                  '컨테이너 및 캐시: ~/.local/share/whisky/Bottles/',
-                  '패키지 제거 후 사용자 데이터 완전 삭제:'
+                  '앱 설치 경로: /opt/maltoria/ (실행기 /usr/bin/maltoria)',
+                  '관리형 Wine: ~/.local/share/maltoria/runtime/wine/',
+                  '컨테이너 및 캐시: ~/.local/share/maltoria/Bottles/',
+                  'deb는 sudo apt remove maltoria, rpm은 sudo dnf remove maltoria로 제거하세요. AppImage는 파일을 삭제합니다. 데이터도 삭제하려면 먼저 백업한 뒤 ~/.config/maltoria, ~/.local/share/maltoria, ~/.local/state/maltoria(또는 해당 XDG 경로)를 제거하세요.'
                 ],
-                cmd: 'rm -rf ~/.local/share/whisky'
+                cmd: 'sudo apt remove maltoria   # .deb\nsudo dnf remove maltoria   # .rpm'
               }
             ]
           },
@@ -924,44 +944,49 @@ const GUIDE_DATA = {
 
   fr: {
     doc_title: 'Maltoria — Guide d’utilisation',
-    meta_desc: 'Guide complet de Maltoria : installation macOS Apple Silicon et Linux x86_64, Bottles, métadonnées 5 sources, traduction LunaHook, upscaling, raccourcis et dépannage.',
+    meta_desc: 'Guide complet de Maltoria : installation macOS 15+ (Apple Silicon / Intel) et Linux x86_64, Bottles, métadonnées 5 sources, traduction LunaHook, upscaling, raccourcis et dépannage.',
     ui: {
       nav_home: 'Accueil', nav_start: 'Démarrage', nav_trans: 'Traduction', nav_runtime: 'Exécution', nav_trouble: 'Dépannage',
-      nav_cta: 'Télécharger v0.9.0', kicker: 'MANUEL · v0.9.0 · macOS & Linux',
+      nav_cta: 'Télécharger v0.10.0', kicker: 'MANUEL · v0.10.0 · macOS & Linux',
       title: 'Guide d’utilisation Maltoria',
       lead: 'Manuel complet basé sur le code source : installation, gestion des Bottles, métadonnées sur 5 sources, traduction en direct LunaHook et modèles locaux, upscaling, raccourcis et dépannage.',
-      plat_all: 'Toutes plateformes', meta_scope: 'Pour v0.9.0 · Apple Silicon & Linux x86_64', meta_dl: 'Téléchargements ↗',
+      plat_all: 'Toutes plateformes', meta_scope: 'Pour v0.10.0 · macOS 15+ & Linux x86_64', meta_dl: 'Téléchargements ↗',
       toc_label: 'Sommaire', back_home: 'Retour à l’accueil',
       copy: 'Copier', copied: 'Copié ✓',
-      ft_note: 'Gestionnaire de visual novels et environnement Wine open source GPL-3.0', ft_home: 'Accueil', ft_dl: 'Télécharger v0.9.0', ft_repo: 'Dépôt GitHub', ft_issues: 'Signaler un bug'
+      ft_note: 'Gestionnaire de visual novels et environnement Wine open source GPL-3.0', ft_home: 'Accueil', ft_dl: 'Télécharger v0.10.0', ft_repo: 'Dépôt GitHub', ft_issues: 'Signaler un bug'
     },
     chapters: [
       {
         id: 'install', num: '01', toc: 'Installation', title: 'Installation et premier lancement',
-        intro: 'Maltoria fonctionne sur macOS (Apple Silicon) et Linux (x86_64). L’assistant en 3 étapes enregistre vos préférences sans analyser de dossier ni télécharger automatiquement.',
+        intro: 'Maltoria fonctionne sur macOS 15+ (Apple Silicon / Intel) et Linux (x86_64). L’assistant en 3 étapes enregistre vos préférences sans analyser de dossier ni télécharger automatiquement.',
         blocks: [
           {
             type: 'plat_cards',
             cards: [
               {
-                plat: 'mac', title: 'macOS (Apple Silicon)', meta: 'M1 ou ultérieur · .zip',
+                plat: 'mac', title: 'macOS Universal2', meta: 'macOS 15+ · Apple Silicon / Intel',
                 bullets: [
-                  'Décompressez Maltoria-0.9.0-arm64.zip et déplacez Maltoria.app dans Applications.',
+                  'Décompressez Maltoria-0.10.0-universal.zip et déplacez Maltoria.app dans Applications.',
                   'Les builds étant signés ad-hoc, si Gatekeeper bloque l’ouverture, passez par Réglages Système → Confidentialité et sécurité → Ouvrir quand même, ou exécutez la commande ci-dessous.',
-                  'Installez Rosetta 2 (requis pour x86_64) et le runtime Wine vérifié SHA-256 dans Réglages → Exécution.'
+                  'Configurez une version compatible de Wine dans Réglages → Exécution. Rosetta 2 est requise pour Wine x86_64 sur Apple Silicon, pas sur Intel. Hitode, D3DMetal (GPTK) et DXMT nécessitent Apple Silicon.'
                 ],
                 cmd: 'xattr -dr com.apple.quarantine /Applications/Maltoria.app'
               },
               {
                 plat: 'linux', title: 'Linux (x86_64)', meta: '.deb / .rpm / AppImage',
                 bullets: [
-                  'Installez le paquet .deb (Ubuntu 24.04+), .rpm (Fedora 44+) ou lancez l’AppImage portable.',
+                  'Installez maltoria_0.10.0_amd64.deb sur Ubuntu 24.04+ ou maltoria-0.10.0-1.x86_64.rpm sur Fedora 44+ ; sur les autres distributions compatibles, utilisez Maltoria-0.10.0-x86_64.AppImage. glibc 2.34+ est requis.',
                   'Pour l’AppImage, créez un lanceur persistant via Réglages → Général → Entrée de bureau.',
-                  'Le runtime Wine géré est installé dans ~/.local/share/whisky/runtime/wine/ avec vérification SHA-256.'
+                  'Le runtime Wine géré est installé dans ~/.local/share/maltoria/runtime/wine/ avec vérification SHA-256.'
                 ],
-                cmd: 'chmod +x Maltoria-0.9.0-x86_64.AppImage && ./Maltoria-0.9.0-x86_64.AppImage'
+                cmd: 'chmod +x Maltoria-0.10.0-x86_64.AppImage && ./Maltoria-0.10.0-x86_64.AppImage'
               }
             ]
+          },
+          {
+            type: 'note',
+            title: 'Linux : mise à niveau depuis v0.9.0 ou une version antérieure',
+            body: 'Le paquet deb/rpm passe de whisky à maltoria. L’ancien outil de mise à jour ne trouve pas les paquets renommés : installez-les manuellement depuis la page Téléchargements. L’import est proposé au premier lancement si des données sont détectées, et reste disponible dans Réglages → Général. Seules les données manquantes sont copiées, sans remplacer les Bottles existantes ni modifier les originaux.'
           },
           {
             type: 'note',
@@ -1056,7 +1081,7 @@ const GUIDE_DATA = {
             type: 'list', heading: 'Vidéo, backends graphiques et compatibilité',
             items: [
               ['Correctifs OP / cinématiques', 'Les patchs GE-Proton corrigent les vidéos noires ; activez le correctif d’horodatage ASF en cas de saccade WMV/ASF.'],
-              ['Backends et moteurs externes', 'Conservez Recommandé ; importez Apple GPTK sur macOS pour D3DMetal. DXVK, DXMT, WineD3D et moteurs externes en lecture seule sont supportés.'],
+              ['Backends et moteurs externes', 'Conservez Recommandé ; importez Apple GPTK sur Apple Silicon pour D3DMetal. DXVK, DXMT, WineD3D et moteurs externes en lecture seule sont supportés.'],
               ['Essentiels visual novel', 'Préréglages de locale (japonais/chinois/anglais), compatibilité plein écran hérité pour les anciens titres, et désactivation de capture souris (Ctrl+Option+M en jeu).']
             ]
           },
@@ -1131,14 +1156,14 @@ const GUIDE_DATA = {
                 cmd: 'rm -rf "/Applications/Maltoria.app" \\\n  ~/Library/Containers/com.daydalek.Maltoria \\\n  ~/Library/Containers/com.daydalek.Maltoria.WhiskyThumbnail \\\n  ~/Library/Application\\ Support/com.daydalek.Maltoria \\\n  ~/Library/Caches/com.daydalek.Maltoria \\\n  ~/Library/Logs/com.daydalek.Maltoria \\\n  ~/Library/HTTPStorages/com.daydalek.Maltoria \\\n  ~/Library/Preferences/com.daydalek.Maltoria.plist'
               },
               {
-                plat: 'linux', title: 'Linux : chemins et suppression complète', meta: '/opt/whisky & ~/.local/share/whisky',
+                plat: 'linux', title: 'Linux : chemins et suppression complète', meta: '/opt/maltoria & ~/.local/share/maltoria',
                 bullets: [
-                  'Programme : /opt/whisky/ (lanceur /usr/bin/whisky)',
-                  'Wine géré : ~/.local/share/whisky/runtime/wine/',
-                  'Bottles et cache : ~/.local/share/whisky/Bottles/',
-                  'Pour supprimer les données utilisateur après désinstallation :'
+                  'Programme : /opt/maltoria/ (lanceur /usr/bin/maltoria)',
+                  'Wine géré : ~/.local/share/maltoria/runtime/wine/',
+                  'Bottles et cache : ~/.local/share/maltoria/Bottles/',
+                  'Pour désinstaller : sudo apt remove maltoria pour deb, sudo dnf remove maltoria pour rpm, ou supprimez l’AppImage. Pour effacer aussi les données, sauvegardez-les avant de supprimer ~/.config/maltoria, ~/.local/share/maltoria et ~/.local/state/maltoria (ou les dossiers XDG correspondants).'
                 ],
-                cmd: 'rm -rf ~/.local/share/whisky'
+                cmd: 'sudo apt remove maltoria   # .deb\nsudo dnf remove maltoria   # .rpm'
               }
             ]
           },
@@ -1154,44 +1179,49 @@ const GUIDE_DATA = {
 
   es: {
     doc_title: 'Maltoria — Guía de uso',
-    meta_desc: 'Guía completa de Maltoria: instalación en macOS Apple Silicon y Linux x86_64, Bottles, metadatos de 5 fuentes, traducción LunaHook, reescalado, atajos y solución de problemas.',
+    meta_desc: 'Guía completa de Maltoria: instalación en macOS 15+ (Apple Silicon / Intel) y Linux x86_64, Bottles, metadatos de 5 fuentes, traducción LunaHook, reescalado, atajos y solución de problemas.',
     ui: {
       nav_home: 'Inicio', nav_start: 'Primeros pasos', nav_trans: 'Traducción', nav_runtime: 'Entorno', nav_trouble: 'Solución',
-      nav_cta: 'Descargar v0.9.0', kicker: 'MANUAL · v0.9.0 · macOS & Linux',
+      nav_cta: 'Descargar v0.10.0', kicker: 'MANUAL · v0.10.0 · macOS & Linux',
       title: 'Guía de uso de Maltoria',
       lead: 'Manual completo basado en el código fuente: instalación, gestión de Bottles, metadatos en 5 fuentes, subtítulos en vivo LunaHook y modelos locales, reescalado, atajos y diagnóstico.',
-      plat_all: 'Todas las plataformas', meta_scope: 'Para v0.9.0 · Apple Silicon y Linux x86_64', meta_dl: 'Ir a descargas ↗',
+      plat_all: 'Todas las plataformas', meta_scope: 'Para v0.10.0 · macOS 15+ y Linux x86_64', meta_dl: 'Ir a descargas ↗',
       toc_label: 'Índice', back_home: 'Volver al inicio',
       copy: 'Copiar', copied: 'Copiado ✓',
-      ft_note: 'Gestor de novelas visuales y entorno Wine open source GPL-3.0', ft_home: 'Inicio', ft_dl: 'Descargar v0.9.0', ft_repo: 'Repositorio GitHub', ft_issues: 'Incidencias'
+      ft_note: 'Gestor de novelas visuales y entorno Wine open source GPL-3.0', ft_home: 'Inicio', ft_dl: 'Descargar v0.10.0', ft_repo: 'Repositorio GitHub', ft_issues: 'Incidencias'
     },
     chapters: [
       {
         id: 'install', num: '01', toc: 'Instalación', title: 'Instalación y primer inicio',
-        intro: 'Maltoria es compatible con macOS (Apple Silicon) y Linux (x86_64). El asistente inicial de 3 pasos guarda tus preferencias sin escanear carpetas ni descargar nada por su cuenta.',
+        intro: 'Maltoria es compatible con macOS 15+ (Apple Silicon / Intel) y Linux (x86_64). El asistente inicial de 3 pasos guarda tus preferencias sin escanear carpetas ni descargar nada por su cuenta.',
         blocks: [
           {
             type: 'plat_cards',
             cards: [
               {
-                plat: 'mac', title: 'macOS (Apple Silicon)', meta: 'M1 o superior · .zip',
+                plat: 'mac', title: 'macOS Universal2', meta: 'macOS 15+ · Apple Silicon / Intel',
                 bullets: [
-                  'Descomprime Maltoria-0.9.0-arm64.zip y mueve Maltoria.app a Aplicaciones.',
+                  'Descomprime Maltoria-0.10.0-universal.zip y mueve Maltoria.app a Aplicaciones.',
                   'Al usar firma ad-hoc, si Gatekeeper bloquea la apertura ve a Ajustes del Sistema → Privacidad y seguridad → Abrir de todos modos, o ejecuta el comando inferior.',
-                  'Instala Rosetta 2 (requerido para juegos x86_64) y el entorno Wine verificado por SHA-256 en Ajustes → Entorno.'
+                  'Configura un Wine compatible en Ajustes → Entorno. Rosetta 2 es necesaria para Wine x86_64 en Apple Silicon, no en Intel. Hitode, D3DMetal (GPTK) y DXMT requieren Apple Silicon.'
                 ],
                 cmd: 'xattr -dr com.apple.quarantine /Applications/Maltoria.app'
               },
               {
                 plat: 'linux', title: 'Linux (x86_64)', meta: '.deb / .rpm / AppImage',
                 bullets: [
-                  'Usa .deb en Ubuntu 24.04+, .rpm en Fedora 44+ o el AppImage portátil en otras distribuciones.',
+                  'Instala maltoria_0.10.0_amd64.deb en Ubuntu 24.04+ o maltoria-0.10.0-1.x86_64.rpm en Fedora 44+. En otras distribuciones compatibles, usa Maltoria-0.10.0-x86_64.AppImage. Requiere glibc 2.34+.',
                   'En AppImage puedes registrar un acceso persistente desde Ajustes → General → Entrada de escritorio.',
-                  'El runtime Wine gestionado se instala en ~/.local/share/whisky/runtime/wine/ con verificación SHA-256.'
+                  'El runtime Wine gestionado se instala en ~/.local/share/maltoria/runtime/wine/ con verificación SHA-256.'
                 ],
-                cmd: 'chmod +x Maltoria-0.9.0-x86_64.AppImage && ./Maltoria-0.9.0-x86_64.AppImage'
+                cmd: 'chmod +x Maltoria-0.10.0-x86_64.AppImage && ./Maltoria-0.10.0-x86_64.AppImage'
               }
             ]
+          },
+          {
+            type: 'note',
+            title: 'Linux: actualizar desde v0.9.0 o anterior',
+            body: 'El paquete deb/rpm pasó de whisky a maltoria. El actualizador anterior no encuentra el nuevo nombre; instala el paquete manualmente desde Descargas. El primer inicio ofrece importar los datos detectados y también puedes hacerlo en Ajustes → General. Solo se copian los datos que faltan, sin sustituir Bottles existentes ni modificar o borrar los originales.'
           },
           {
             type: 'note',
@@ -1286,7 +1316,7 @@ const GUIDE_DATA = {
             type: 'list', heading: 'Vídeo, gráficos y compatibilidad',
             items: [
               ['Corrección de vídeos OP', 'Los parches GE-Proton evitan pantallas negras; activa el ajuste de marca de tiempo ASF si los WMV/ASF se desincronizan.'],
-              ['Backends y motores externos', 'Deja Recomendado por defecto; importa Apple GPTK en macOS para D3DMetal. Soporta DXVK, DXMT, WineD3D y motores externos de solo lectura.'],
+              ['Backends y motores externos', 'Deja Recomendado por defecto; importa Apple GPTK en Apple Silicon para D3DMetal. Soporta DXVK, DXMT, WineD3D y motores externos de solo lectura.'],
               ['Esenciales de novelas visuales', 'Preajustes de idioma (japonés/chino/inglés), Compatibilidad de pantalla completa heredada y Desactivar captura de ratón (Ctrl+Option+M en juego).']
             ]
           },
@@ -1361,14 +1391,14 @@ const GUIDE_DATA = {
                 cmd: 'rm -rf "/Applications/Maltoria.app" \\\n  ~/Library/Containers/com.daydalek.Maltoria \\\n  ~/Library/Containers/com.daydalek.Maltoria.WhiskyThumbnail \\\n  ~/Library/Application\\ Support/com.daydalek.Maltoria \\\n  ~/Library/Caches/com.daydalek.Maltoria \\\n  ~/Library/Logs/com.daydalek.Maltoria \\\n  ~/Library/HTTPStorages/com.daydalek.Maltoria \\\n  ~/Library/Preferences/com.daydalek.Maltoria.plist'
               },
               {
-                plat: 'linux', title: 'Linux: rutas y limpieza total', meta: '/opt/whisky & ~/.local/share/whisky',
+                plat: 'linux', title: 'Linux: rutas y limpieza total', meta: '/opt/maltoria & ~/.local/share/maltoria',
                 bullets: [
-                  'Aplicación: /opt/whisky/ (lanzador /usr/bin/whisky)',
-                  'Wine gestionado: ~/.local/share/whisky/runtime/wine/',
-                  'Bottles y caché: ~/.local/share/whisky/Bottles/',
-                  'Para borrar los datos de usuario tras desinstalar:'
+                  'Aplicación: /opt/maltoria/ (lanzador /usr/bin/maltoria)',
+                  'Wine gestionado: ~/.local/share/maltoria/runtime/wine/',
+                  'Bottles y caché: ~/.local/share/maltoria/Bottles/',
+                  'Desinstala el deb con sudo apt remove maltoria, el rpm con sudo dnf remove maltoria o borra el AppImage. Para eliminar también tus datos, haz una copia de seguridad antes de borrar ~/.config/maltoria, ~/.local/share/maltoria y ~/.local/state/maltoria (o sus rutas XDG).'
                 ],
-                cmd: 'rm -rf ~/.local/share/whisky'
+                cmd: 'sudo apt remove maltoria   # .deb\nsudo dnf remove maltoria   # .rpm'
               }
             ]
           },
@@ -1384,44 +1414,49 @@ const GUIDE_DATA = {
 
   it: {
     doc_title: 'Maltoria — Guida utente',
-    meta_desc: 'Guida completa a Maltoria: installazione su macOS Apple Silicon e Linux x86_64, Bottle, metadati da 5 fonti, traduzione LunaHook, upscaling, scorciatoie e risoluzione problemi.',
+    meta_desc: 'Guida completa a Maltoria: installazione su macOS 15+ (Apple Silicon / Intel) e Linux x86_64, Bottle, metadati da 5 fonti, traduzione LunaHook, upscaling, scorciatoie e risoluzione problemi.',
     ui: {
       nav_home: 'Home', nav_start: 'Avvio rapido', nav_trans: 'Traduzione', nav_runtime: 'Runtime', nav_trouble: 'Problemi',
-      nav_cta: 'Scarica v0.9.0', kicker: 'MANUALE · v0.9.0 · macOS & Linux',
+      nav_cta: 'Scarica v0.10.0', kicker: 'MANUALE · v0.10.0 · macOS & Linux',
       title: 'Guida utente di Maltoria',
       lead: 'Manuale completo verificato sul codice: installazione, Bottle, scraping da 5 fonti, sottotitoli live LunaHook e modelli locali, upscaling, scorciatoie e diagnostica.',
-      plat_all: 'Tutte le piattaforme', meta_scope: 'Per v0.9.0 · Apple Silicon & Linux x86_64', meta_dl: 'Vai ai download ↗',
+      plat_all: 'Tutte le piattaforme', meta_scope: 'Per v0.10.0 · macOS 15+ & Linux x86_64', meta_dl: 'Vai ai download ↗',
       toc_label: 'Indice', back_home: 'Torna alla home',
       copy: 'Copia', copied: 'Copiato ✓',
-      ft_note: 'Libreria visual novel e runtime Wine open source GPL-3.0', ft_home: 'Home', ft_dl: 'Scarica v0.9.0', ft_repo: 'Repo GitHub', ft_issues: 'Segnalazioni'
+      ft_note: 'Libreria visual novel e runtime Wine open source GPL-3.0', ft_home: 'Home', ft_dl: 'Scarica v0.10.0', ft_repo: 'Repo GitHub', ft_issues: 'Segnalazioni'
     },
     chapters: [
       {
         id: 'install', num: '01', toc: 'Installazione', title: 'Installazione e primo avvio',
-        intro: 'Maltoria supporta macOS (Apple Silicon) e Linux (x86_64). La procedura iniziale in 3 passaggi salva solo le preferenze senza avviare scansioni o download automatici.',
+        intro: 'Maltoria supporta macOS 15+ (Apple Silicon / Intel) e Linux (x86_64). La procedura iniziale in 3 passaggi salva solo le preferenze senza avviare scansioni o download automatici.',
         blocks: [
           {
             type: 'plat_cards',
             cards: [
               {
-                plat: 'mac', title: 'macOS (Apple Silicon)', meta: 'M1 o successivo · .zip',
+                plat: 'mac', title: 'macOS Universal2', meta: 'macOS 15+ · Apple Silicon / Intel',
                 bullets: [
-                  'Estrai Maltoria-0.9.0-arm64.zip e sposta Maltoria.app in Applicazioni.',
+                  'Estrai Maltoria-0.10.0-universal.zip e sposta Maltoria.app in Applicazioni.',
                   'Con firma ad-hoc, se Gatekeeper blocca l’avvio apri Impostazioni di Sistema → Privacy e sicurezza → Apri comunque, oppure esegui il comando sotto.',
-                  'Installa Rosetta 2 (necessario per x86_64) e il runtime Wine verificato SHA-256 in Impostazioni → Runtime.'
+                  'Configura una versione compatibile di Wine in Impostazioni → Runtime. Rosetta 2 serve per Wine x86_64 su Apple Silicon, non su Intel. Hitode, D3DMetal (GPTK) e DXMT richiedono Apple Silicon.'
                 ],
                 cmd: 'xattr -dr com.apple.quarantine /Applications/Maltoria.app'
               },
               {
                 plat: 'linux', title: 'Linux (x86_64)', meta: '.deb / .rpm / AppImage',
                 bullets: [
-                  'Installa .deb su Ubuntu 24.04+, .rpm su Fedora 44+ oppure usa l’AppImage portatile.',
+                  'Installa maltoria_0.10.0_amd64.deb su Ubuntu 24.04+ o maltoria-0.10.0-1.x86_64.rpm su Fedora 44+. Su altre distribuzioni compatibili usa Maltoria-0.10.0-x86_64.AppImage. Richiede glibc 2.34+.',
                   'Per AppImage puoi creare un lanciatore persistente in Impostazioni → Generali → Voce desktop.',
-                  'Il runtime Wine gestito viene installato in ~/.local/share/whisky/runtime/wine/ con verifica SHA-256.'
+                  'Il runtime Wine gestito viene installato in ~/.local/share/maltoria/runtime/wine/ con verifica SHA-256.'
                 ],
-                cmd: 'chmod +x Maltoria-0.9.0-x86_64.AppImage && ./Maltoria-0.9.0-x86_64.AppImage'
+                cmd: 'chmod +x Maltoria-0.10.0-x86_64.AppImage && ./Maltoria-0.10.0-x86_64.AppImage'
               }
             ]
+          },
+          {
+            type: 'note',
+            title: 'Linux: aggiornamento da v0.9.0 o precedente',
+            body: 'Il pacchetto deb/rpm è passato da whisky a maltoria. Il vecchio updater non trova i nuovi pacchetti: installali manualmente dalla pagina Download. Al primo avvio puoi importare i dati rilevati; puoi farlo anche in Impostazioni → Generali. Vengono copiati solo i dati mancanti, senza sostituire le Bottle esistenti né modificare o eliminare gli originali.'
           },
           {
             type: 'note',
@@ -1516,7 +1551,7 @@ const GUIDE_DATA = {
             type: 'list', heading: 'Video, grafica e compatibilità',
             items: [
               ['Fix video OP', 'Le patch GE-Proton eliminano le schermate nere; attiva ASF Timestamp Fix per video WMV/ASF fuori sincrono.'],
-              ['Backend e motori esterni', 'Lascia Consigliato; importa Apple GPTK su macOS per D3DMetal. Supporta DXVK, DXMT, WineD3D e motori esterni in sola lettura.'],
+              ['Backend e motori esterni', 'Lascia Consigliato; importa Apple GPTK su Apple Silicon per D3DMetal. Supporta DXVK, DXMT, WineD3D e motori esterni in sola lettura.'],
               ['Essenziali visual novel', 'Preset lingua (giapponese/cinese/inglese), Compatibilità schermo intero legacy e Disattiva cattura mouse (Ctrl+Option+M in gioco).']
             ]
           },
@@ -1591,14 +1626,14 @@ const GUIDE_DATA = {
                 cmd: 'rm -rf "/Applications/Maltoria.app" \\\n  ~/Library/Containers/com.daydalek.Maltoria \\\n  ~/Library/Containers/com.daydalek.Maltoria.WhiskyThumbnail \\\n  ~/Library/Application\\ Support/com.daydalek.Maltoria \\\n  ~/Library/Caches/com.daydalek.Maltoria \\\n  ~/Library/Logs/com.daydalek.Maltoria \\\n  ~/Library/HTTPStorages/com.daydalek.Maltoria \\\n  ~/Library/Preferences/com.daydalek.Maltoria.plist'
               },
               {
-                plat: 'linux', title: 'Linux: percorsi e rimozione completa', meta: '/opt/whisky & ~/.local/share/whisky',
+                plat: 'linux', title: 'Linux: percorsi e rimozione completa', meta: '/opt/maltoria & ~/.local/share/maltoria',
                 bullets: [
-                  'Applicazione: /opt/whisky/ (lanciatore /usr/bin/whisky)',
-                  'Wine gestito: ~/.local/share/whisky/runtime/wine/',
-                  'Bottle e cache: ~/.local/share/whisky/Bottles/',
-                  'Per rimuovere tutti i dati utente dopo la disinstallazione:'
+                  'Applicazione: /opt/maltoria/ (lanciatore /usr/bin/maltoria)',
+                  'Wine gestito: ~/.local/share/maltoria/runtime/wine/',
+                  'Bottle e cache: ~/.local/share/maltoria/Bottles/',
+                  'Rimuovi il deb con sudo apt remove maltoria, il rpm con sudo dnf remove maltoria oppure elimina il file AppImage. Per rimuovere anche i dati personali, salvali prima di rimuovere ~/.config/maltoria, ~/.local/share/maltoria e ~/.local/state/maltoria (o i percorsi XDG corrispondenti).'
                 ],
-                cmd: 'rm -rf ~/.local/share/whisky'
+                cmd: 'sudo apt remove maltoria   # .deb\nsudo dnf remove maltoria   # .rpm'
               }
             ]
           },
@@ -1614,44 +1649,49 @@ const GUIDE_DATA = {
 
   de: {
     doc_title: 'Maltoria — Benutzerhandbuch',
-    meta_desc: 'Vollständiges Maltoria-Handbuch: Installation unter macOS Apple Silicon & Linux x86_64, Bottles, 5 Metadatenquellen, LunaHook-Übersetzung, Upscaling, Tastenkürzel & Fehlerbehebung.',
+    meta_desc: 'Vollständiges Maltoria-Handbuch: Installation unter macOS 15+ (Apple Silicon / Intel) & Linux x86_64, Bottles, 5 Metadatenquellen, LunaHook-Übersetzung, Upscaling, Tastenkürzel & Fehlerbehebung.',
     ui: {
       nav_home: 'Start', nav_start: 'Einstieg', nav_trans: 'Übersetzung', nav_runtime: 'Laufzeit', nav_trouble: 'Hilfe',
-      nav_cta: 'Download v0.9.0', kicker: 'HANDBUCH · v0.9.0 · macOS & Linux',
+      nav_cta: 'Download v0.10.0', kicker: 'HANDBUCH · v0.10.0 · macOS & Linux',
       title: 'Maltoria Benutzerhandbuch',
       lead: 'Aus dem Quellcode verifiziertes Handbuch: Installation, Bottle-Verwaltung, 5 Metadatenquellen, LunaHook- & Lokalmodell-Untertitel, Upscaling, Tastenkürzel und Fehlerbehebung.',
-      plat_all: 'Alle Plattformen', meta_scope: 'Für v0.9.0 · Apple Silicon & Linux x86_64', meta_dl: 'Zu den Downloads ↗',
+      plat_all: 'Alle Plattformen', meta_scope: 'Für v0.10.0 · macOS 15+ & Linux x86_64', meta_dl: 'Zu den Downloads ↗',
       toc_label: 'Inhalt', back_home: 'Zur Startseite',
       copy: 'Kopieren', copied: 'Kopiert ✓',
-      ft_note: 'GPL-3.0 Open-Source Visual-Novel-Manager & Wine-Laufzeit', ft_home: 'Start', ft_dl: 'Download v0.9.0', ft_repo: 'GitHub-Repo', ft_issues: 'Fehler melden'
+      ft_note: 'GPL-3.0 Open-Source Visual-Novel-Manager & Wine-Laufzeit', ft_home: 'Start', ft_dl: 'Download v0.10.0', ft_repo: 'GitHub-Repo', ft_issues: 'Fehler melden'
     },
     chapters: [
       {
         id: 'install', num: '01', toc: 'Installation', title: 'Installation & erster Start',
-        intro: 'Maltoria unterstützt macOS (Apple Silicon) und Linux (x86_64). Der 3-Schritte-Assistent speichert zunächst nur Einstellungen ohne automatische Scans oder Downloads.',
+        intro: 'Maltoria unterstützt macOS 15+ (Apple Silicon / Intel) und Linux (x86_64). Der 3-Schritte-Assistent speichert zunächst nur Einstellungen ohne automatische Scans oder Downloads.',
         blocks: [
           {
             type: 'plat_cards',
             cards: [
               {
-                plat: 'mac', title: 'macOS (Apple Silicon)', meta: 'M1 oder neuer · .zip',
+                plat: 'mac', title: 'macOS Universal2', meta: 'macOS 15+ · Apple Silicon / Intel',
                 bullets: [
-                  'Entpacke Maltoria-0.9.0-arm64.zip und ziehe Maltoria.app in Programme.',
+                  'Entpacke Maltoria-0.10.0-universal.zip und ziehe Maltoria.app in Programme.',
                   'Da Builds ad-hoc signiert sind, öffne bei Gatekeeper-Warnung Systemeinstellungen → Datenschutz & Sicherheit → Dennoch öffnen oder nutze den Befehl unten.',
-                  'Installiere Rosetta 2 (für x86_64 erforderlich) und die SHA-256-geprüfte Wine-Laufzeit unter Einstellungen → Laufzeit.'
+                  'Richte unter Einstellungen → Laufzeit eine kompatible Wine-Version ein. Rosetta 2 ist für x86_64-Wine auf Apple Silicon nötig, nicht auf Intel. Hitode, D3DMetal (GPTK) und DXMT benötigen Apple Silicon.'
                 ],
                 cmd: 'xattr -dr com.apple.quarantine /Applications/Maltoria.app'
               },
               {
                 plat: 'linux', title: 'Linux (x86_64)', meta: '.deb / .rpm / AppImage',
                 bullets: [
-                  'Installiere .deb (Ubuntu 24.04+), .rpm (Fedora 44+) oder nutze das portable AppImage.',
+                  'Installiere maltoria_0.10.0_amd64.deb auf Ubuntu 24.04+ oder maltoria-0.10.0-1.x86_64.rpm auf Fedora 44+. Für andere kompatible Distributionen gibt es Maltoria-0.10.0-x86_64.AppImage. Benötigt glibc 2.34+.',
                   'Für AppImage lässt sich unter Einstellungen → Allgemein → Desktop-Eintrag ein dauerhafter Starter anlegen.',
-                  'Die verwaltete Wine-Laufzeit wird SHA-256-geprüft nach ~/.local/share/whisky/runtime/wine/ geladen.'
+                  'Die verwaltete Wine-Laufzeit wird SHA-256-geprüft nach ~/.local/share/maltoria/runtime/wine/ geladen.'
                 ],
-                cmd: 'chmod +x Maltoria-0.9.0-x86_64.AppImage && ./Maltoria-0.9.0-x86_64.AppImage'
+                cmd: 'chmod +x Maltoria-0.10.0-x86_64.AppImage && ./Maltoria-0.10.0-x86_64.AppImage'
               }
             ]
+          },
+          {
+            type: 'note',
+            title: 'Linux: Upgrade von v0.9.0 oder älter',
+            body: 'Das deb/rpm-Paket wurde von whisky in maltoria umbenannt. Der alte Updater findet die neuen Pakete nicht; installiere sie manuell über Downloads. Beim ersten Start wird der Import erkannter Altdaten angeboten, später auch unter Einstellungen → Allgemein. Nur fehlende Daten werden kopiert; bestehende Bottles und die alten Daten bleiben unverändert.'
           },
           {
             type: 'note',
@@ -1746,7 +1786,7 @@ const GUIDE_DATA = {
             type: 'list', heading: 'Video, Grafik-Backends & Kompatibilität',
             items: [
               ['OP- & Video-Korrekturen', 'GE-Proton-Patches verhindern schwarze Zwischensequenzen; bei ASF/WMV-Rucklern ASF-Zeitstempel-Fix aktivieren.'],
-              ['Backends & externe Engines', 'Empfohlen beibehalten; auf macOS Apple GPTK für D3DMetal importieren. DXVK, DXMT, WineD3D und schreibgeschützte externe Engines werden unterstützt.'],
+              ['Backends & externe Engines', 'Empfohlen beibehalten; auf Apple Silicon Apple GPTK für D3DMetal importieren. DXVK, DXMT, WineD3D und schreibgeschützte externe Engines werden unterstützt.'],
               ['Visual-Novel-Optionen', 'Sprachpresets (Japanisch/Chinesisch/Englisch), Legacy-Vollbild für ältere Spiele sowie Maus-Capture deaktivieren (Ctrl+Option+M im Spiel).']
             ]
           },
@@ -1821,14 +1861,14 @@ const GUIDE_DATA = {
                 cmd: 'rm -rf "/Applications/Maltoria.app" \\\n  ~/Library/Containers/com.daydalek.Maltoria \\\n  ~/Library/Containers/com.daydalek.Maltoria.WhiskyThumbnail \\\n  ~/Library/Application\\ Support/com.daydalek.Maltoria \\\n  ~/Library/Caches/com.daydalek.Maltoria \\\n  ~/Library/Logs/com.daydalek.Maltoria \\\n  ~/Library/HTTPStorages/com.daydalek.Maltoria \\\n  ~/Library/Preferences/com.daydalek.Maltoria.plist'
               },
               {
-                plat: 'linux', title: 'Linux: Pfade & vollständige Deinstallation', meta: '/opt/whisky & ~/.local/share/whisky',
+                plat: 'linux', title: 'Linux: Pfade & vollständige Deinstallation', meta: '/opt/maltoria & ~/.local/share/maltoria',
                 bullets: [
-                  'Programm: /opt/whisky/ (Starter /usr/bin/whisky)',
-                  'Verwaltetes Wine: ~/.local/share/whisky/runtime/wine/',
-                  'Bottles & Cache: ~/.local/share/whisky/Bottles/',
-                  'Benutzerdaten nach Paketentfernung löschen:'
+                  'Programm: /opt/maltoria/ (Starter /usr/bin/maltoria)',
+                  'Verwaltetes Wine: ~/.local/share/maltoria/runtime/wine/',
+                  'Bottles & Cache: ~/.local/share/maltoria/Bottles/',
+                  'Entferne deb mit sudo apt remove maltoria, rpm mit sudo dnf remove maltoria oder lösche die AppImage-Datei. Sichere deine Daten vor dem Löschen von ~/.config/maltoria, ~/.local/share/maltoria und ~/.local/state/maltoria (oder der entsprechenden XDG-Pfade).'
                 ],
-                cmd: 'rm -rf ~/.local/share/whisky'
+                cmd: 'sudo apt remove maltoria   # .deb\nsudo dnf remove maltoria   # .rpm'
               }
             ]
           },
@@ -1844,44 +1884,49 @@ const GUIDE_DATA = {
 
   ru: {
     doc_title: 'Maltoria — Руководство пользователя',
-    meta_desc: 'Полное руководство по Maltoria: установка на macOS Apple Silicon и Linux x86_64, Bottle, метаданные из 5 источников, перевод LunaHook, апскейлинг, горячие клавиши и диагностика.',
+    meta_desc: 'Полное руководство по Maltoria: установка на macOS 15+ (Apple Silicon / Intel) и Linux x86_64, Bottle, метаданные из 5 источников, перевод LunaHook, апскейлинг, горячие клавиши и диагностика.',
     ui: {
       nav_home: 'Главная', nav_start: 'Старт', nav_trans: 'Перевод', nav_runtime: 'Среда', nav_trouble: 'Решение',
-      nav_cta: 'Скачать v0.9.0', kicker: 'РУКОВОДСТВО · v0.9.0 · macOS & Linux',
+      nav_cta: 'Скачать v0.10.0', kicker: 'РУКОВОДСТВО · v0.10.0 · macOS & Linux',
       title: 'Руководство пользователя Maltoria',
       lead: 'Подробная инструкция по реальным возможностям кода: установка, контейнеры Bottle, сбор метаданных из 5 источников, перевод LunaHook и локальные модели, апскейлинг, клавиши и диагностика.',
-      plat_all: 'Все платформы', meta_scope: 'Для v0.9.0 · Apple Silicon и Linux x86_64', meta_dl: 'К загрузкам ↗',
+      plat_all: 'Все платформы', meta_scope: 'Для v0.10.0 · macOS 15+ и Linux x86_64', meta_dl: 'К загрузкам ↗',
       toc_label: 'Содержание', back_home: 'На главную',
       copy: 'Копировать', copied: 'Скопировано ✓',
-      ft_note: 'Менеджер визуальных новелл и среда Wine под GPL-3.0', ft_home: 'Главная', ft_dl: 'Скачать v0.9.0', ft_repo: 'GitHub', ft_issues: 'Обратная связь'
+      ft_note: 'Менеджер визуальных новелл и среда Wine под GPL-3.0', ft_home: 'Главная', ft_dl: 'Скачать v0.10.0', ft_repo: 'GitHub', ft_issues: 'Обратная связь'
     },
     chapters: [
       {
         id: 'install', num: '01', toc: 'Установка и запуск', title: 'Установка и первый запуск',
-        intro: 'Maltoria работает на macOS (Apple Silicon) и Linux (x86_64). Мастер первого запуска из 3 шагов сохраняет лишь настройки и не запускает сканирование или скачивание без вашего участия.',
+        intro: 'Maltoria работает на macOS 15+ (Apple Silicon / Intel) и Linux (x86_64). Мастер первого запуска из 3 шагов сохраняет лишь настройки и не запускает сканирование или скачивание без вашего участия.',
         blocks: [
           {
             type: 'plat_cards',
             cards: [
               {
-                plat: 'mac', title: 'macOS (Apple Silicon)', meta: 'M1 и новее · .zip',
+                plat: 'mac', title: 'macOS Universal2', meta: 'macOS 15+ · Apple Silicon / Intel',
                 bullets: [
-                  'Распакуйте Maltoria-0.9.0-arm64.zip и перенесите Maltoria.app в «Программы».',
+                  'Распакуйте Maltoria-0.10.0-universal.zip и перенесите Maltoria.app в «Программы».',
                   'Из-за ad-hoc подписи при блокировке Gatekeeper откройте «Системные настройки → Конфиденциальность и безопасность → Всё равно открыть» или выполните команду ниже.',
-                  'В «Настройки → Среда и движок» установите Rosetta 2 (нужна для x86_64) и управляемую среду Wine с проверкой SHA-256.'
+                  'В разделе «Настройки → Среда и движок» выберите совместимую версию Wine. Для Wine x86_64 на Apple Silicon нужна Rosetta 2, на Intel — нет. Hitode, D3DMetal (GPTK) и DXMT требуют Apple Silicon.'
                 ],
                 cmd: 'xattr -dr com.apple.quarantine /Applications/Maltoria.app'
               },
               {
                 plat: 'linux', title: 'Linux (x86_64)', meta: '.deb / .rpm / AppImage',
                 bullets: [
-                  'Установите .deb (Ubuntu 24.04+), .rpm (Fedora 44+) или запустите портативный AppImage.',
+                  'Установите maltoria_0.10.0_amd64.deb на Ubuntu 24.04+ или maltoria-0.10.0-1.x86_64.rpm на Fedora 44+. Для других совместимых дистрибутивов используйте Maltoria-0.10.0-x86_64.AppImage. Требуется glibc 2.34+.',
                   'Для AppImage постоянный ярлык создаётся в «Настройки → Общие → Ярлык рабочего стола».',
-                  'Среда Wine загружается в ~/.local/share/whisky/runtime/wine/ с проверкой SHA-256.'
+                  'Среда Wine загружается в ~/.local/share/maltoria/runtime/wine/ с проверкой SHA-256.'
                 ],
-                cmd: 'chmod +x Maltoria-0.9.0-x86_64.AppImage && ./Maltoria-0.9.0-x86_64.AppImage'
+                cmd: 'chmod +x Maltoria-0.10.0-x86_64.AppImage && ./Maltoria-0.10.0-x86_64.AppImage'
               }
             ]
+          },
+          {
+            type: 'note',
+            title: 'Linux: переход с v0.9.0 или более ранней версии',
+            body: 'Пакет deb/rpm переименован с whisky на maltoria. Прежний механизм обновления не видит пакеты с новым именем: установите пакет вручную со страницы загрузок. При первом запуске приложение предложит импортировать найденные данные; позже это можно сделать в «Настройки → Общие». Копируются только недостающие данные; существующие Bottle и исходные файлы не меняются.'
           },
           {
             type: 'note',
@@ -1976,7 +2021,7 @@ const GUIDE_DATA = {
             type: 'list', heading: 'Видео, графика и совместимость',
             items: [
               ['Исправление роликов OP', 'Патчи GE-Proton устраняют чёрный экран в видео; при рассинхроне ASF/WMV включите исправление меток времени ASF.'],
-              ['Бэкенды и внешние движки', 'Оставьте «Рекомендуется»; на macOS можно импортировать Apple GPTK для D3DMetal. Поддерживаются DXVK, DXMT, WineD3D и внешние движки Wine (только чтение).'],
+              ['Бэкенды и внешние движки', 'Оставьте «Рекомендуется»; на Apple Silicon можно импортировать Apple GPTK для D3DMetal. Поддерживаются DXVK, DXMT, WineD3D и внешние движки Wine (только чтение).'],
               ['Опции для визуальных новелл', 'Пресеты локали (японский/китайский/английский), совместимость старого полноэкранного режима и отключение захвата мыши (Ctrl+Option+M в игре).']
             ]
           },
@@ -2051,14 +2096,14 @@ const GUIDE_DATA = {
                 cmd: 'rm -rf "/Applications/Maltoria.app" \\\n  ~/Library/Containers/com.daydalek.Maltoria \\\n  ~/Library/Containers/com.daydalek.Maltoria.WhiskyThumbnail \\\n  ~/Library/Application\\ Support/com.daydalek.Maltoria \\\n  ~/Library/Caches/com.daydalek.Maltoria \\\n  ~/Library/Logs/com.daydalek.Maltoria \\\n  ~/Library/HTTPStorages/com.daydalek.Maltoria \\\n  ~/Library/Preferences/com.daydalek.Maltoria.plist'
               },
               {
-                plat: 'linux', title: 'Linux: пути и полная очистка', meta: '/opt/whisky & ~/.local/share/whisky',
+                plat: 'linux', title: 'Linux: пути и полная очистка', meta: '/opt/maltoria & ~/.local/share/maltoria',
                 bullets: [
-                  'Приложение: /opt/whisky/ (запуск /usr/bin/whisky)',
-                  'Среда Wine: ~/.local/share/whisky/runtime/wine/',
-                  'Bottle и кэш: ~/.local/share/whisky/Bottles/',
-                  'Удаление пользовательских данных после деинсталляции:'
+                  'Приложение: /opt/maltoria/ (запуск /usr/bin/maltoria)',
+                  'Среда Wine: ~/.local/share/maltoria/runtime/wine/',
+                  'Bottle и кэш: ~/.local/share/maltoria/Bottles/',
+                  'Удалите deb командой sudo apt remove maltoria, rpm — sudo dnf remove maltoria или удалите файл AppImage. Если нужно удалить пользовательские данные, сначала сохраните их, затем удалите ~/.config/maltoria, ~/.local/share/maltoria и ~/.local/state/maltoria (либо соответствующие каталоги XDG).'
                 ],
-                cmd: 'rm -rf ~/.local/share/whisky'
+                cmd: 'sudo apt remove maltoria   # .deb\nsudo dnf remove maltoria   # .rpm'
               }
             ]
           },

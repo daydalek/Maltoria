@@ -5,14 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Maltoria — Visual Novels, Beyond Windows</title>
   <meta name="theme-color" content="#f8f3dc" />
-  <meta name="description" content="Maltoria 是面向视觉小说与 galgame 玩家打造的跨平台游戏库管理器，集成 LunaHook 实时字幕翻译、多数据源自动刮削、封面与画面超分及调优 Wine 运行时，支持 macOS (Apple Silicon) 与 Linux。">
+  <meta name="description" content="Maltoria 是面向视觉小说与 galgame 玩家打造的跨平台游戏库管理器，集成 LunaHook 实时字幕翻译、多数据源自动刮削、封面与画面超分及调优 Wine 运行时，支持 macOS 15+（Apple Silicon 与 Intel）和 Linux x86_64。">
   <meta name="google-site-verification" content="PI8mPfrFZCpyztIr5p7CVO7j-Jv0XlLGxB31MzZcnnY">
   <link rel="canonical" href="https://daydalek.github.io/Maltoria/">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Maltoria — Visual Novels, Beyond Windows">
-  <meta property="og:description" content="跨平台视觉小说游戏库管理、LunaHook 实时字幕翻译、多数据源自动刮削与调优 Wine 运行时，支持 macOS 与 Linux。">
+  <meta property="og:description" content="跨平台视觉小说游戏库管理、LunaHook 实时字幕翻译、多数据源自动刮削与调优 Wine 运行时，支持 macOS 15+（Apple Silicon 与 Intel）和 Linux x86_64。">
   <meta property="og:url" content="https://daydalek.github.io/Maltoria/">
-  <meta property="og:image" content="https://raw.githubusercontent.com/daydalek/Maltoria/main/images/og-card.png">
+  <meta property="og:image" content="https://daydalek.github.io/Maltoria/assets/logo.png">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -27,7 +27,7 @@
         <a href="#" class="brand">
           <img src="assets/icon-light.png" alt="Maltoria" class="brand-icon" />
           <span class="brand-name">Maltoria</span>
-          <span class="brand-ver">v0.9.0</span>
+          <span class="brand-ver">v0.10.0</span>
         </a>
         <nav class="nav-links" aria-label="主导航">
           <a href="#showcase" data-i18n="nav_showcase">界面</a>
@@ -54,7 +54,7 @@
             <svg class="chev-ic" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
           </label>
           <a class="btn-ghost" href="https://github.com/daydalek/Maltoria" target="_blank" rel="noopener">GitHub</a>
-          <a class="btn-ink" href="#download" data-i18n="nav_cta">获取 v0.9.0</a>
+          <a class="btn-ink" href="#download" data-i18n="nav_cta">获取 v0.10.0</a>
         </div>
       </div>
     </header>
@@ -65,8 +65,8 @@
           <h1 class="hero-title">Maltoria</h1>
           <p class="hero-subtitle">Visual Novels, Beyond Windows</p>
           <div class="hero-cta">
-            <a class="btn-ink" href="#download" data-i18n="hero_dl">下载 v0.9.0</a>
-            <a class="btn-ghost" href="https://github.com/daydalek/Maltoria/releases/tag/v0.9.0" target="_blank" rel="noopener" data-i18n="hero_notes">发行说明</a>
+            <a class="btn-ink" href="#download" data-i18n="hero_dl">下载 v0.10.0</a>
+            <a class="btn-ghost" href="https://github.com/daydalek/Maltoria/releases/tag/v0.10.0" target="_blank" rel="noopener" data-i18n="hero_notes">发行说明</a>
           </div>
         </div>
 
@@ -176,7 +176,7 @@
 
           <article class="arch-cell">
             <h3 class="arch-title">Hitode ARM64 JIT</h3>
-            <p class="arch-body" data-i18n="rt_hitode_body">绕过 Rosetta 2 的单进程 ARM64 即时翻译引擎。</p>
+            <p class="arch-body" data-i18n="rt_hitode_body">Apple Silicon 专用的单进程 ARM64 JIT 执行引擎，无需 Rosetta 2。</p>
           </article>
 
           <article class="arch-cell">
@@ -293,7 +293,7 @@
           <div class="colophon-box">
             <div class="colophon-head">
               <div>
-                <div class="colophon-kicker">v0.9.0 · PRE-RELEASE · GPL-3.0-OR-LATER</div>
+                <div class="colophon-kicker">v0.10.0 · <time datetime="2026-12-18">2026-12-18</time> · PRE-RELEASE · GPL-3.0-OR-LATER</div>
                 <h2 class="colophon-title" data-i18n="dl_title">获取 Maltoria</h2>
               </div>
               <div style="display:flex;gap:10px;flex-wrap:wrap;">
@@ -305,13 +305,13 @@
             <div class="dl-grid">
               <div class="dl-panel">
                 <div>
-                  <div class="dl-platform">macOS · Apple Silicon</div>
-                  <h3 class="dl-name">macOS (arm64)</h3>
+                  <div class="dl-platform">macOS · Apple Silicon / Intel</div>
+                  <h3 class="dl-name">macOS Universal2</h3>
                   <div class="dl-links">
-                    <a class="btn-ink" href="https://github.com/daydalek/Maltoria/releases/download/v0.9.0/Maltoria-0.9.0-arm64.zip" data-i18n="dl_mac">下载 .zip</a>
+                    <a class="btn-ink" href="https://github.com/daydalek/Maltoria/releases/download/v0.10.0/Maltoria-0.10.0-universal.zip" data-i18n="dl_mac">下载 .zip</a>
                   </div>
                 </div>
-                <p class="dl-note" data-i18n="dl_mac_note">macOS 14+。首次打开如遇提示，请在「系统设置 → 隐私与安全性」中选择「仍要打开」。</p>
+                <p class="dl-note" data-i18n="dl_mac_note">macOS 15+。Hitode 与 D3DMetal 仅支持 Apple Silicon。首次打开如遇提示，请在「系统设置 → 隐私与安全性」选择「仍要打开」。</p>
               </div>
 
               <div class="dl-panel">
@@ -319,12 +319,12 @@
                   <div class="dl-platform">Linux · x86_64</div>
                   <h3 class="dl-name">Linux</h3>
                   <div class="dl-links">
-                    <a class="btn-ink" href="https://github.com/daydalek/Maltoria/releases/download/v0.9.0/whisky_0.9.0_amd64.deb">.deb</a>
-                    <a class="btn-ghost" href="https://github.com/daydalek/Maltoria/releases/download/v0.9.0/whisky-0.9.0-1.x86_64.rpm">.rpm</a>
-                    <a class="btn-ghost" href="https://github.com/daydalek/Maltoria/releases/download/v0.9.0/Maltoria-0.9.0-x86_64.AppImage">AppImage</a>
+                    <a class="btn-ink" href="https://github.com/daydalek/Maltoria/releases/download/v0.10.0/maltoria_0.10.0_amd64.deb">.deb</a>
+                    <a class="btn-ghost" href="https://github.com/daydalek/Maltoria/releases/download/v0.10.0/maltoria-0.10.0-1.x86_64.rpm">.rpm</a>
+                    <a class="btn-ghost" href="https://github.com/daydalek/Maltoria/releases/download/v0.10.0/Maltoria-0.10.0-x86_64.AppImage">AppImage</a>
                   </div>
                 </div>
-                <p class="dl-note" data-i18n="dl_linux_note">支持 Ubuntu 24.04+、Fedora 44+ 与通用 AppImage。</p>
+                <p class="dl-note" data-i18n="dl_linux_note">支持 Ubuntu 24.04+、Fedora 44+ 与通用 AppImage。从 v0.9.0 升级 deb/rpm 请手动安装新版。</p>
               </div>
             </div>
           </div>
@@ -368,7 +368,7 @@
         <div class="footer-links">
           <a href="guide.html" data-i18n="nav_guide">使用说明</a>
           <a href="https://github.com/daydalek/Maltoria" target="_blank" rel="noopener">Repository</a>
-          <a href="https://github.com/daydalek/Maltoria/releases/tag/v0.9.0" target="_blank" rel="noopener">v0.9.0</a>
+          <a href="https://github.com/daydalek/Maltoria/releases/tag/v0.10.0" target="_blank" rel="noopener">v0.10.0</a>
           <a href="https://github.com/daydalek/Maltoria/blob/main/THIRD-PARTY-NOTICES.md" target="_blank" rel="noopener">Third-Party Notices</a>
         </div>
       </div>
