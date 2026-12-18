@@ -6,8 +6,8 @@ the export and check the included versions, unavailable items and size estimate.
 The current selection does not imply its older history: explicitly enable
 **Include all history** to add it. A historical batch always uses its pinned
 versions. The output must be a *new* file outside the repository. Existing
-files are never overwritten. Leave room for the output plus one uncompressed
-game in the operating system's temporary directory.
+files are never overwritten. Leave room for the output in the chosen directory. Verification uses no
+member-sized temporary file.
 
 On the other machine, browse the pack and search the catalog. Select one game
 to extract it as a standalone pack, or select one or more to import their
@@ -57,10 +57,11 @@ archive and aggregate inflated budget. Maximum 64 path components, 255 UTF-8
 bytes per component and 4,096 bytes per path. Links, devices, DOS special
 names, absolute paths, traversal, file/directory shadows and canonical Unicode
 or full-case-fold collisions are rejected. Scope is per location and version.
-Member inflation streams to a temporary file, stops at the declared size plus
-one byte, validates the gzip trailer, then hashes every referenced object.
-Import writes only verified content-addressed objects under the repository
-lock before publishing immutable manifests. If storage fails midway, existing
+Member verification first reads the bounded manifest and checks the exact
+object inventory. It streams the declared objects through SHA-256, checks
+for trailing output, validates the gzip trailer and compressed digest.
+Import then replays the selected member under the repository lock, rechecking
+its objects and compressed digest before publishing immutable manifests. If storage fails midway, existing
 snapshots stay usable, any newly published versions are complete, and
 repeating import is idempotent. Per-game import does not pretend to register
 an entire remote library batch. Publication of an export uses a private temp

@@ -361,6 +361,9 @@ fn second_profile_process_imports_one_game_without_installation() {
         .current_dir(receiving.path())
         .env_clear()
         .env("HOME", receiving.path())
+        // A valid import needs no writable system temporary file: object
+        // payloads stream directly into the repository after bounded verification.
+        .env("TMPDIR", receiving.path().join("no-system-temp"))
         .env(CHILD, "1")
         .output()
         .unwrap();

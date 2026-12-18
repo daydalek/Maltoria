@@ -265,7 +265,7 @@ fn publish(
     write_footer(out, games, batch)?;
     let mut verified = PackReader::from_file(stage.reopen()?)?;
     for info in verified.index.games.clone() {
-        verified.verify(&info)?;
+        verified.verify(&info, |_, _, _| Ok(()))?;
     }
     stage.persist_noclobber(path).map_err(|e| e.error)?;
     File::open(dir)?.sync_all()
@@ -606,11 +606,16 @@ pub fn export_as(
 struct Verified {
     manifest: Member,
     objects: Objects,
-    raw: File,
-    data_at: u64,
 }
 impl PackReader {
-    fn verify(&mut self, g: &GameInfo) -> Result<Verified> {
+    /// Validate bounded metadata before reading any objects. No temporary
+    /// uncompressed member is written. A consumer may read each bounded object;
+    /// any remainder is drained and hashed here.
+    fn verify(
+        &mut self,
+        g: &GameInfo,
+        mut visit: impl FnMut(&str, u64, &mut dyn Read) -> Result<()>,
+    ) -> Result<Verified> {
         self.file.seek(SeekFrom::Start(g.offset))?;
         // The portable profile has no gzip filename, comment or extra fields:
         // even extracting an untrusted member must not propagate hidden paths.
@@ -626,23 +631,12 @@ impl PackReader {
             count: 0,
         };
         let mut zip = GzDecoder::new(BufReader::new(hashed));
-        let mut raw = tempfile::tempfile()?;
-        let n = io::copy(&mut (&mut zip).take(g.raw_bytes + 1), &mut raw)?;
-        require(n == g.raw_bytes, "actual inflated size mismatch")?;
-        let mut buf = zip.into_inner();
-        require(buf.fill_buf()?.is_empty(), "trailing compressed data")?;
-        let h = buf.into_inner();
-        require(
-            h.count == g.compressed_bytes && format!("{:x}", h.hash.finalize()) == g.sha256,
-            "member digest mismatch",
-        )?;
-        raw.rewind()?;
-        let len = read_len(&mut raw)?;
-        let bytes = exact_bytes(&mut raw, len, MANIFEST_LIMIT)?;
+        let len = read_len(&mut zip)?;
+        let bytes = exact_bytes(&mut zip, len, MANIFEST_LIMIT.min(g.raw_bytes - 8))?;
         let manifest: Member = serde_json::from_slice(&bytes)?;
         let objects = inventory(&manifest, &g.game_id)?;
         require(
-            raw_size(len, &objects)? == n
+            raw_size(len, &objects)? == g.raw_bytes
                 && manifest.snapshots[0].game == g.identity
                 && manifest
                     .snapshots
@@ -651,31 +645,36 @@ impl PackReader {
                     .eq(g.versions.iter().cloned()),
             "member does not match index",
         )?;
-        let data_at = raw.stream_position()?;
         for (hash, size) in &objects {
             let mut r = HashRead {
-                inner: (&mut raw).take(*size),
+                inner: (&mut zip).take(*size),
                 hash: Sha256::new(),
                 count: 0,
             };
+            visit(hash, *size, &mut r)?;
             io::copy(&mut r, &mut io::sink())?;
             require(
                 r.count == *size && format!("{:x}", r.hash.finalize()) == *hash,
                 "object digest mismatch",
             )?;
         }
-        Ok(Verified {
-            manifest,
-            objects,
-            raw,
-            data_at,
-        })
+        // Reading to EOS also validates the gzip CRC and length. Reject extra
+        // output immediately, rather than processing it or buffering it on disk.
+        require(zip.read(&mut [0; 1])? == 0, "actual inflated size mismatch")?;
+        let mut buf = zip.into_inner();
+        require(buf.fill_buf()?.is_empty(), "trailing compressed data")?;
+        let h = buf.into_inner();
+        require(
+            h.count == g.compressed_bytes && format!("{:x}", h.hash.finalize()) == g.sha256,
+            "member digest mismatch",
+        )?;
+        Ok(Verified { manifest, objects })
     }
     /// No game target or game installation parameter exists. Verify before
     /// acquiring a write lock or publishing any repository object/manifest.
     pub fn import(&mut self, id: &str, repo: &Repository) -> Result<Vec<String>> {
         let g = self.member(id)?;
-        let mut v = self.verify(&g)?;
+        let v = self.verify(&g, |_, _, _| Ok(()))?;
         let guard = repo.lock()?;
         for s in &v.manifest.snapshots {
             match repo.read_snapshot(&s.id) {
@@ -713,13 +712,19 @@ impl PackReader {
                 registry.remember_import(&s.game, &s.locations)?;
             }
             registry.validate()?;
-            v.raw.seek(SeekFrom::Start(v.data_at))?;
-            for (h, size) in v.objects {
-                let mut source = (&mut v.raw).take(size);
-                guard.put_object(&mut source, &h, size)?;
-                // A repository may short-circuit an existing validated object.
-                io::copy(&mut source, &mut io::sink())?;
-            }
+            // Replay into validated CAS objects instead of staging the entire
+            // raw archive. Recheck all bytes and the outer digest: another
+            // process could edit the source between the two passes. At worst
+            // an interrupted replay leaves unreferenced, already verified CAS
+            // objects. No new identity or snapshot is published before success.
+            self.verify(&g, |h, size, source| {
+                require(
+                    v.objects.get(h) == Some(&size),
+                    "archive changed during import",
+                )?;
+                guard.put_object(source, h, size)?;
+                Ok(())
+            })?;
             let mut ids = vec![];
             for s in &v.manifest.snapshots {
                 guard.publish_snapshot(s)?;
