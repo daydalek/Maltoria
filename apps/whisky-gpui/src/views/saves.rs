@@ -29,6 +29,7 @@ fn status_text(status: &Status) -> String {
         Status::Changed => t.changed,
         Status::Current => t.current,
         Status::Created => t.created,
+        Status::Failed(Failure::RepositoryBusy) => s().bridge.bottle_busy_notice,
         Status::Failed(Failure::Unsafe) => t.unsafe_path,
         Status::Failed(Failure::TooLarge) => t.too_large,
         Status::Failed(Failure::Unstable) => t.unstable,
@@ -109,8 +110,17 @@ impl WhiskyApp {
         let generation = self.preview_sheet_generation;
         let repo = key.repository();
         let context = self.bridge.save_context(&key.container, &key.id);
+        let container = std::path::PathBuf::from(&key.container);
+        let mut probe = self.bridge.restore_probe();
         let job = cx.background_executor().spawn(async move {
             let ctx = context.recv().await.ok();
+            if automatic && let Ok(ref path) = repo {
+                return saves::retry_contended_exit(
+                    || saves::execute_for_game(Ok(path.clone()), Action::Exit, ctx.as_ref()),
+                    || probe(&container), async |delay| { smol::Timer::after(delay).await; },
+                    std::time::Duration::from_secs(30 * 60),
+                ).await;
+            }
             saves::execute_for_game(repo, action, ctx.as_ref())
         });
         cx.spawn(async move |this, cx| {

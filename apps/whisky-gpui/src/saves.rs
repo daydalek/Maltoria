@@ -82,6 +82,7 @@ pub(crate) enum Status {
 }
 #[derive(Debug, PartialEq)]
 pub(crate) enum Failure {
+    RepositoryBusy,
     Unsafe,
     TooLarge,
     Unstable,
@@ -89,6 +90,7 @@ pub(crate) enum Failure {
 }
 impl From<io::Error> for Failure {
     fn from(e: io::Error) -> Self {
+        if e.kind() == io::ErrorKind::WouldBlock { return Self::RepositoryBusy; }
         match e.to_string().as_str() {
             "per-title safety ceiling exceeded" => Self::TooLarge,
             "save source changed before publication"
@@ -394,6 +396,30 @@ pub(crate) fn execute_for_game(
     r
 }
 
+/// A busy writer is transient, not a successful or silently discarded exit.
+pub(crate) async fn retry_contended_exit(
+    mut attempt: impl FnMut() -> Report,
+    mut stopped: impl FnMut() -> io::Result<()>,
+    mut wait: impl AsyncFnMut(std::time::Duration),
+    timeout: std::time::Duration,
+) -> Report {
+    use std::time::{Duration, Instant};
+    let started = Instant::now();
+    let mut delay = Duration::from_millis(100);
+    loop {
+        let mut report = attempt();
+        if report.state != Status::Failed(Failure::RepositoryBusy) { return report; }
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() { return report; } // shown with an actionable retry notice
+        wait(delay.min(remaining)).await;
+        if let Err(e) = stopped() {
+            report.state = Status::Failed(e.into());
+            return report; // never resume an exit backup for a newly running/unknown game
+        }
+        delay = (delay * 2).min(Duration::from_secs(3));
+    }
+}
+
 // A runtime snapshot can cover multiple bottles, regardless of the selected
 // sidebar item. Remember the owner at launch and ignore failed process queries.
 #[derive(Default)]
@@ -436,6 +462,23 @@ impl Sessions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automatic_exit_waits_through_other_writers_and_rechecks_the_container() {
+        let mut tries=0;
+        let mut probes=0;
+        let report=smol::block_on(retry_contended_exit(
+            || { tries+=1; Report{state:if tries<3 {Status::Failed(Failure::RepositoryBusy)} else {Status::Created},..Default::default()} },
+            || {probes+=1; Ok(())}, async |_| {}, std::time::Duration::from_secs(10)
+        ));
+        assert_eq!((tries,probes,report.state),(3,2,Status::Created));
+        let mut attempts=0;
+        let report=smol::block_on(retry_contended_exit(
+            || { attempts+=1; Report{state:Status::Failed(Failure::RepositoryBusy),..Default::default()} },
+            || Err(io::Error::other("container is running")), async |_| {}, std::time::Duration::from_secs(10)
+        ));
+        assert_eq!(attempts,1);
+        assert!(matches!(report.state,Status::Failed(Failure::Io(_))));
+    }
     struct Sandbox(PathBuf);
     impl Drop for Sandbox {
         fn drop(&mut self) {
