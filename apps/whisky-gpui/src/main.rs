@@ -41,6 +41,7 @@ mod processes;
 mod program_settings;
 mod programs;
 mod runtime;
+mod saves;
 mod scan;
 mod state;
 mod theme;

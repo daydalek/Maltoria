@@ -190,6 +190,7 @@ pub(crate) struct RuntimeUpdate {
     pub(crate) container: String,
     pub(crate) entries: Vec<RuntimeEntryDto>,
     pub(crate) resync: bool,
+    pub(crate) failed_queries: Vec<String>,
 }
 
 impl RuntimeUpdate {
@@ -198,6 +199,7 @@ impl RuntimeUpdate {
             container: container.to_owned(),
             entries,
             resync: true,
+            failed_queries: vec![],
         }
     }
 
@@ -206,6 +208,7 @@ impl RuntimeUpdate {
             container: container.to_owned(),
             entries,
             resync: false,
+            failed_queries: vec![],
         }
     }
 }

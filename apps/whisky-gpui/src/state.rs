@@ -254,6 +254,7 @@ pub(crate) enum PreviewPage {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PreviewSheet {
     RunSettings(usize),
+    Saves(usize),
     Scan,
     /// The folder's `.exe` files, for picking what a folder entry starts.
     Executable,
@@ -1249,6 +1250,8 @@ pub(crate) struct WhiskyApp {
     /// The message on the existing toast; `None` hides it. Runtime and entry
     /// failures reuse the toast instead of introducing another surface.
     pub(crate) notice: Option<SharedString>,
+    pub(crate) save_page: Option<crate::views::SavePage>,
+    pub(crate) save_sessions: crate::saves::Sessions,
     /// Per-entry launch state, keyed by bridge entry id.
     pub(crate) runtime: RuntimeTable,
     /// Active graphics backend keyed by bridge entry id.
@@ -1618,6 +1621,8 @@ impl WhiskyApp {
             language,
             rendered_locale,
             notice: None,
+            save_page: None,
+            save_sessions: Default::default(),
             runtime: RuntimeTable::default(),
             active_backends: HashMap::new(),
             active_executables: HashMap::new(),
@@ -1683,6 +1688,7 @@ impl WhiskyApp {
             self.preview.sheet,
             Some(
                 PreviewSheet::MoveEntry(_)
+                    | PreviewSheet::Saves(_)
                     | PreviewSheet::GameInfo(_)
                     | PreviewSheet::GameTags(_)
             )
@@ -2120,6 +2126,7 @@ impl WhiskyApp {
             }
             BridgeEvent::Runtime(update) => {
                 if !self.demo {
+                    self.observe_save_sessions(&update, cx);
                     // A poll for the previous container must not leak into the
                     // new one; `resync` already clears, this guards the delta.
                     if self
@@ -2989,6 +2996,9 @@ impl WhiskyApp {
                         .insert(container, reason.clone());
                     self.show_notice(reason, cx);
                 }
+            }
+            BridgeEvent::FoldersChosen { purpose, paths } if purpose.starts_with("save-folders-") => {
+                self.pin_save_folders(&purpose, paths, cx);
             }
             BridgeEvent::FoldersChosen { purpose, paths } => {
                 if !self.demo && let Some(container) = self.scan_root_picker.take() {
@@ -11444,6 +11454,9 @@ impl WhiskyApp {
             self.preview_sheet_return_captured_gen = self.preview_sheet_generation;
         } else {
             self.preview_sheet_return_focus = None;
+        }
+        if let PreviewSheet::Saves(index) = sheet {
+            self.load_save_page(index, cx);
         }
         if sheet == PreviewSheet::Scan {
             self.ensure_folders(cx);

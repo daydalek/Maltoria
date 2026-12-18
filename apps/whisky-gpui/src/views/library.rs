@@ -3718,6 +3718,16 @@ impl WhiskyApp {
                                                                         )
                                                                         .child(
                                                                             detail_action_pill(
+                                                                                "detail-saves",
+                                                                                "hard-drive",
+                                                                                crate::i18n::s().saves.title,
+                                                                            )
+                                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                this.open_preview_sheet(crate::state::PreviewSheet::Saves(index), cx);
+                                                                            })),
+                                                                        )
+                                                                        .child(
+                                                                            detail_action_pill(
                                                                                 "detail-game-info",
                                                                                 "wand-sparkles",
                                                                                 crate::i18n::s().library.game_info_cover_ellipsis,

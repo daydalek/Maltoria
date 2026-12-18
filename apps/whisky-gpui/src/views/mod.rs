@@ -8,6 +8,8 @@ pub(crate) mod immersive;
 pub(crate) mod import_bottles;
 pub(crate) mod launchers;
 pub(crate) mod library;
+mod saves;
+pub(crate) use saves::SavePage;
 pub(crate) mod settings;
 pub(crate) mod staggered;
 pub(crate) mod timeline_detail;
@@ -460,6 +462,9 @@ impl WhiskyApp {
                         Command::Translation(index),
                     ),
                 ]);
+                if !this.demo && game.is_some_and(|g| !g.is_launcher) {
+                    items.push(item(strings.saves.title.into(), Command::Sheet(PreviewSheet::Saves(index))));
+                }
                 if game.is_some_and(|game| game.game_directory().is_some()) {
                     items.push(item(
                         l.open_game_dir.into(),

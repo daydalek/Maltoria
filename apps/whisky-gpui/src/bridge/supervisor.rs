@@ -3265,13 +3265,9 @@ fn run_with_spawner_and_backoff<F, B>(
                             // container's entries have nothing in common with
                             // the old bottle's.
                             let session = LiveRuntime::new(&container, &snapshot);
-                            emit_event(
-                                &events,
-                                BridgeEvent::Runtime(RuntimeUpdate::resync(
-                                    &container,
-                                    snapshot.entries,
-                                )),
-                            );
+                            let mut update = RuntimeUpdate::resync(&container, snapshot.entries);
+                            update.failed_queries = snapshot.query_failures.into_keys().collect();
+                            emit_event(&events, BridgeEvent::Runtime(update));
                             live = Some(session);
                         }
                         Err(CallFailure::Remote(reason)) => {
@@ -6384,7 +6380,9 @@ fn hud_runtime_update(method: &str, result: &serde_json::Value, container: &str)
         return None;
     }
     let snapshot: RuntimeSnapshotDto = serde_json::from_value(result.clone()).ok()?;
-    Some(RuntimeUpdate::merge(container, snapshot.entries))
+    let mut update = RuntimeUpdate::merge(container, snapshot.entries);
+    update.failed_queries = snapshot.query_failures.into_keys().collect();
+    Some(update)
 }
 
 fn poll_runtime(
@@ -6456,11 +6454,12 @@ fn poll_runtime(
     session.failures = 0;
     // A gap in the ring means the delta set is incomplete, so the frontend must
     // replace its table rather than merge.
-    let update = if resync_required {
+    let mut update = if resync_required {
         RuntimeUpdate::resync(&session.container, snapshot.entries)
     } else {
         RuntimeUpdate::merge(&session.container, snapshot.entries)
     };
+    update.failed_queries = session.query_failures.keys().cloned().collect();
     emit_event(events, BridgeEvent::Runtime(update));
     Ok(())
 }

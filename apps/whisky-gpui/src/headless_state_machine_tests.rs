@@ -2160,6 +2160,7 @@ fn clipboard_prompt_auto_focuses_clear_button_and_executes_on_enter(
     window
         .update(cx, |this, _, cx| {
             this.runtime.apply(crate::runtime::RuntimeUpdate {
+                failed_queries: vec![],
                 container: "/bottles/a".into(),
                 resync: true,
                 entries: vec![
@@ -2263,6 +2264,7 @@ fn legacy_fullscreen_prompt_auto_focuses_restart_button_and_executes_on_enter(
     window
         .update(cx, |this, _, cx| {
             this.runtime.apply(crate::runtime::RuntimeUpdate {
+                failed_queries: vec![],
                 container: "/bottles/a".into(),
                 resync: true,
                 entries: vec![crate::bridge::dto::RuntimeEntryDto {
@@ -2342,6 +2344,7 @@ fn native_d3dx9_prompt_ignores_stale_first_game_and_restarts_current_game(
     window
         .update(cx, |this, _, cx| {
             this.runtime.apply(crate::runtime::RuntimeUpdate {
+                failed_queries: vec![],
                 container: "/bottles/a".into(),
                 resync: true,
                 entries: vec![
@@ -2429,6 +2432,7 @@ fn direct_draw_gdi_prompt_ignores_stale_first_game_and_restarts_current_game(
     window
         .update(cx, |this, _, cx| {
             this.runtime.apply(crate::runtime::RuntimeUpdate {
+                failed_queries: vec![],
                 container: "/bottles/a".into(),
                 resync: true,
                 entries: vec![
@@ -4416,4 +4420,26 @@ fn modals_occlude_background_scroll_and_scroll_their_own_lists(
         import_list.offset()
     );
     assert_eq!(bg_library.offset().y, lib_before);
+}
+
+#[gpui_kit::test]
+fn save_management_sheet_opens_and_dismisses_for_a_library_game(cx: &mut gpui_kit::TestAppContext) {
+    use crate::state::PreviewSheet;
+    let window = engine_window(cx);
+    window.update(cx, |this, _, cx| {
+        this.entries = vec![make_test_game(
+            "fixture:saves", "存档测试", None, None, 1, false, false, None, None, false,
+        )];
+        this.open_preview_sheet(PreviewSheet::Saves(0), cx);
+    }).unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.draw(cx).clear(cx);
+    }).unwrap();
+    window.update(cx, |this, _, _| {
+        assert!(this.save_page.is_some());
+        assert!(matches!(this.preview.sheet, Some(PreviewSheet::Saves(0))));
+    }).unwrap();
+    cx.simulate_keystrokes(window.into(), "escape");
+    window.update(cx, |this, _, _| assert!(this.preview.sheet.is_none())).unwrap();
 }

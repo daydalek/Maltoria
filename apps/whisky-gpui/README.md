@@ -15,6 +15,34 @@ Play configures the card's bottle lazily before `runtime.launch`. Library view
 preferences reuse the SwiftUI `@AppStorage` key names (see
 `src/preferences.rs`). See [`docs/gpui-port/PLAN.md`](../../docs/gpui-port/PLAN.md).
 
+### Local save snapshots
+
+Open **Save Management** from a game's details or its context menu. Pin one
+or more dedicated save folders, exit the game and choose **Back Up Now**.
+Maltoria checks for changes when you open or refresh the sheet and when it
+observes a running game return to idle. Automatic backup on exit is opt-in.
+Keep Maltoria open until the backup finishes. A missed exit can be checked
+manually. Each changed snapshot is a full copy, with no automatic pruning.
+
+Pinned paths resolve to their physical directories. Check them again after
+moving a game, changing backends or changing Wine and Hitode sharing. Avoid
+pinning a whole game installation or user profile. Each backup is limited
+to 1 GiB and 10,000 files and directories combined. Nested symlinks and
+special files block the backup.
+
+Snapshots live outside the bottle, grouped by bottle path and library entry ID.
+Moving or deleting the library entry can leave earlier snapshots accessible
+only through the file manager. Back up these locations before a full uninstall.
+
+- macOS uses `~/Library/Application Support/com.daydalek.Maltoria/Saves/`.
+- Linux uses `$XDG_DATA_HOME/maltoria/saves/` or `~/.local/share/maltoria/saves/`.
+
+To recover files, close the game and back up its current state first. Open
+a snapshot and copy the desired files from each numbered folder back to
+the corresponding original folder. The ordered `folders` list in
+`manifest.json` records the original paths. Copying files leaves newer
+files in place. Unpinning a folder preserves its files and previous snapshots.
+
 ### Demo data
 
 Set `WHISKY_GPUI_DEMO_DATA=1` to render the bundled 32-game design snapshot
