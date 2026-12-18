@@ -1,0 +1,95 @@
+//! Exercise the same manifest-backed path and protected Safety version used by
+//! the desktop wizard. No materialized source, native helper, or real saves.
+use maltoria_saves::{
+    GameIdentity, Location, Repository, Source, Trigger, identity::Registry, restore,
+};
+use std::{collections::BTreeSet, fs, path::PathBuf};
+use uuid::Uuid;
+
+#[test]
+fn committed_safety_version_is_readable_and_restorable_through_history() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let bottle = root.join("bottle");
+    let target = bottle.join("game-save");
+    fs::create_dir_all(&target).unwrap();
+    let repo = Repository::open(root.join("store")).unwrap();
+    let game_id = Uuid::new_v4();
+    let loc_id = Uuid::new_v4();
+    let set_id = Uuid::new_v4().to_string();
+    let game = GameIdentity {
+        install_id: game_id.to_string(),
+        set_id: set_id.clone(),
+        title: "Synthetic".into(),
+        backend: "wine".into(),
+        ..Default::default()
+    };
+    let location = Location {
+        id: loc_id.to_string(),
+        root: "game".into(),
+        relative: "game-save".into(),
+        label: "slot".into(),
+    };
+    Registry::update(repo.root(), |reg| {
+        reg.remember_import(&game, std::slice::from_ref(&location))?;
+        reg.bind_folder(&set_id, &location.id, &target, repo.root())
+    })
+    .unwrap();
+    fs::write(target.join("slot"), b"archived").unwrap();
+    let snap = repo
+        .lock()
+        .unwrap()
+        .capture(
+            &game,
+            &[Source {
+                location,
+                physical: target.clone(),
+            }],
+            Trigger::Manual,
+            false,
+            |_| Ok(()),
+        )
+        .unwrap()
+        .snapshot;
+    fs::write(target.join("slot"), b"live before restore").unwrap();
+    fs::write(target.join("notes"), b"unmanaged").unwrap();
+    let make = |version: &str| restore::Request {
+        game: game_id,
+        repository: repo.root().into(),
+        containers: vec![bottle.clone()],
+        allowed_roots: vec![bottle.clone()],
+        locations: vec![restore::Location {
+            id: loc_id,
+            source: repo
+                .root()
+                .join("snapshots")
+                .join(format!("{version}.json")),
+            target: target.clone(),
+            owned_files: BTreeSet::<PathBuf>::new(),
+            sensitive: true,
+        }],
+        exact: false,
+    };
+    let approval = restore::Approval {
+        confirmed: [loc_id].into(),
+        sensitive: [loc_id].into(),
+        ..Default::default()
+    };
+    let first = make(&snap.id);
+    let p = restore::preview(&first).unwrap();
+    let safety_id = restore::apply(&first, &p, &approval, |_| Ok(()))
+        .unwrap()
+        .to_string();
+    assert_eq!(fs::read(target.join("slot")).unwrap(), b"archived");
+    let safety = repo.read_snapshot(&safety_id).unwrap();
+    assert_eq!(safety.trigger, Trigger::Safety);
+    assert_eq!(safety.game.install_id, game_id.to_string());
+    let second = make(&safety_id);
+    let p = restore::preview(&second).unwrap();
+    restore::apply(&second, &p, &approval, |_| Ok(())).unwrap();
+    assert_eq!(
+        fs::read(target.join("slot")).unwrap(),
+        b"live before restore"
+    );
+    assert_eq!(fs::read(target.join("notes")).unwrap(), b"unmanaged");
+}
