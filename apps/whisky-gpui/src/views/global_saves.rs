@@ -144,6 +144,7 @@ pub(crate) struct GlobalSaves {
     progress: Arc<Mutex<Option<(usize, usize, Progress)>>>,
     error: Option<String>,
     review: Option<Review>,
+    keep_automatic: Option<usize>,
     audit: Option<maltoria_saves::Inventory>,
     filter: String,
     filter_input: Option<Entity<InputState>>,
@@ -866,16 +867,34 @@ impl WhiskyApp {
                     }
                     body = body.child(self.save_pager(count, cx));
                 }
-                body = body.child(muted(t.retention_hint)).child(
+                let keep = self.global_saves.keep_automatic.unwrap_or(10);
+                let mut choices = row().flex_wrap().gap(px(theme::SPACE_SM));
+                for n in [3usize, 10, 30] {
+                    choices = choices.child(
+                        Button::new(("global-keep", n))
+                            .small()
+                            .label(t.keep_auto(n))
+                            .when(keep == n, |b| b.primary())
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.global_saves.keep_automatic = Some(n);
+                                this.global_saves.review = None;
+                                cx.notify()
+                            })),
+                    );
+                }
+                body = body.child(muted(t.retention_hint)).child(choices).child(
                     Button::new("global-gc-review")
                         .label(t.estimate)
                         .disabled(busy)
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             let root = this.global_store_root();
                             this.global_job(cx, move || {
                                 Ok(ResultPage::Reviewed(retention::review(
                                     &Repository::open(root?)?,
-                                    Policy::default(),
+                                    Policy {
+                                        keep_automatic: keep,
+                                    },
                                 )?))
                             })
                         })),

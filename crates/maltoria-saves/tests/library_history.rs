@@ -356,3 +356,29 @@ fn shared_prefix_coalesces_content_not_ownership_and_invalidates_on_mutation() {
     assert_eq!(b.items[0].status, Status::Unchanged);
     assert_eq!(b.items[1].status, Status::Captured);
 }
+
+#[test]
+fn a_conflicting_owner_cannot_publish_a_broken_library_manifest() {
+    let t = tempdir().unwrap();
+    let r = Repository::open(t.path().join("repo")).unwrap();
+    let (mut g, source) = fixture(t.path(), 0);
+    let run = |g: GameIdentity| {
+        batch::run(
+            &r,
+            &[Target {
+                game: g,
+                sources: Ok(vec![source.clone()]),
+            }],
+            &Options::default(),
+            &AtomicBool::new(false),
+            |_| Ok(()),
+            |_, _, _| {},
+        )
+    };
+    let original = run(g.clone()).unwrap();
+    g.install_id = new_id();
+    assert!(run(g).is_err());
+    let history = batch::list(&r).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].id, original.id);
+}

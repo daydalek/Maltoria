@@ -410,7 +410,19 @@ pub fn run(
         return Err(invalid("invalid or repeated set"));
     }
     let mut latest = BTreeMap::<String, Snapshot>::new();
+    let owners: BTreeMap<_, _> = targets
+        .iter()
+        .map(|t| (&t.game.set_id, &t.game.install_id))
+        .collect();
     for s in repo.list_snapshots()? {
+        if owners
+            .get(&s.game.set_id)
+            .is_some_and(|owner| **owner != s.game.install_id)
+        {
+            return Err(invalid(
+                "conflicting save set ownership; resolve before collecting",
+            ));
+        }
         if matches!(s.trigger, Trigger::Safety) {
             continue;
         }
@@ -582,6 +594,7 @@ pub fn run(
         items,
     };
     let dir = repo.root().join("library");
+    validate(repo, &b)?;
     directory(&dir, true)?;
     check_cancel()?;
     put_record(repo, &dir.join(format!("{}.json", b.id)), &b, false)?;
