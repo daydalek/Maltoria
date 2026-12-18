@@ -62,8 +62,11 @@ public final class SaveLaunchLease: Sendable {
             if let selected = CompositeRuntimeDriver.targetExecutableURL(for: entry, override: nil) {
                 executables.append(selected)
             }
+            guard entry.source != .folder || !executables.isEmpty else {
+                throw BridgeFailure("capability_unavailable", "Cannot determine the backend for a game folder")
+            }
             for exe in executables {
-                let settings = ProgramSettingsService.nativeLaunchSettings(
+                let settings = try ProgramSettingsService.saveContextSettings(
                     executable: exe, containerURL: container, metadataIdentity: entry.metadataIdentity
                 )
                 switch settings.executionBackend {

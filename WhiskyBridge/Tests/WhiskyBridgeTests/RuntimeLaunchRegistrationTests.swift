@@ -232,6 +232,18 @@ struct RuntimeLaunchRegistrationTests {
         #expect(running.result == nil)
         #expect(running.error?.code == "container_busy")
         #expect(probe.checked == 2)
+        probe.stopped = true
+        let exe = fixture.container.appendingPathComponent("drive_c/Test Game/play.exe")
+        let plist = ProgramStorageLayout.locations(for: exe, containerURL: fixture.container).identity
+        try FileManager.default.createDirectory(
+            at: plist.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try Data("not a plist".utf8).write(to: plist)
+        let unknown = await service.respond(request)
+        #expect(unknown.error != nil)
+        #expect(unknown.result == nil)
+        #expect(probe.checked == 2)
     }
 
     @Test @MainActor func unknownEntryKeepsWorkspaceValidation() async throws {
