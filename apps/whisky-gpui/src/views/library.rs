@@ -1412,6 +1412,11 @@ impl WhiskyApp {
                         .key_focus("toolbar-add"),
                 )
             })
+            .when(is_library && !self.demo, |d| {
+                d.child(round_button("toolbar-cloud-works", "cloud")
+                    .tooltip(text_tip(crate::i18n::s().cloud_archive.shelf))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_archive_shelf(window, cx))))
+            })
             .when(is_library, |d| d.child(modes))
             .when(
                 // The list owns both timeline layouts; the switch picks
@@ -3738,6 +3743,15 @@ impl WhiskyApp {
                                                                                 this.open_preview_sheet(crate::state::PreviewSheet::Saves(index), cx);
                                                                             })),
                                                                         )
+                                                                        .when(!self.demo && !g.is_launcher, |row| row.child(
+                                                                            detail_action_pill(
+                                                                                "detail-cloud-archive",
+                                                                                "cloud",
+                                                                                crate::i18n::s().cloud_archive.title,
+                                                                            ).on_click(cx.listener(move |this, _, _, cx| {
+                                                                                this.open_cloud_archive(index, cx);
+                                                                            })),
+                                                                        ))
                                                                         .child(
                                                                             detail_action_pill(
                                                                                 "detail-game-info",

@@ -256,6 +256,8 @@ pub(crate) enum PreviewSheet {
     RunSettings(usize),
     Saves(usize),
     GlobalSaves,
+    CloudArchive,
+    CloudArchiveShelf,
     Scan,
     /// The folder's `.exe` files, for picking what a folder entry starts.
     Executable,
@@ -1255,6 +1257,8 @@ pub(crate) struct WhiskyApp {
     pub(crate) save_relink: crate::views::save_relink::RelinkState,
     pub(crate) global_saves: crate::views::global_saves::GlobalSaves,
     pub(crate) save_packs: crate::views::save_packs::SavePacks,
+    pub(crate) cloud_archive_shelf: Option<crate::views::cloud_archive::ArchiveShelf>,
+    pub(crate) cloud_archive_view: Option<crate::views::cloud_archive::ArchiveView>,
     pub(crate) save_remote: crate::views::save_remote::SaveRemote,
     pub(crate) save_restore: crate::views::save_restore::SaveRestore,
     pub(crate) save_sessions: crate::saves::Sessions,
@@ -1631,6 +1635,8 @@ impl WhiskyApp {
             global_saves: Default::default(),
             save_relink: Default::default(),
             save_packs: Default::default(),
+            cloud_archive_shelf: None,
+            cloud_archive_view: None,
             save_remote: Default::default(),
             save_restore: Default::default(),
             save_sessions: Default::default(),
@@ -2973,6 +2979,9 @@ impl WhiskyApp {
                 {
                     self.show_notice(reason, cx);
                 }
+            }
+            BridgeEvent::ArchiveRegistered { request, success } => {
+                self.archive_registration_result(request, success, cx);
             }
             BridgeEvent::Folders { container, folders } => {
                 if !self.demo {
@@ -11645,6 +11654,10 @@ impl WhiskyApp {
         {
             return;
         }
+        if self.preview.sheet == Some(PreviewSheet::CloudArchive) && !self.dismiss_archive_view() {
+            return;
+        }
+        self.cloud_archive_shelf = None;
         self.create_bottle = None;
         self.leave_remote_panel();
         self.preview.sheet = None;

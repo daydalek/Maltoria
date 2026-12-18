@@ -1,0 +1,518 @@
+//! Staged import for a local game ZIP or an explicitly selected extracted folder.
+//! This module never launches a game, updates the app's library, or removes inputs.
+mod input;
+mod transaction;
+
+use crate::{folded_path, invalid, portable_relative, scan};
+use input::{Fingerprint, MAX_ENTRIES, ZipInput};
+use std::{
+    collections::BTreeMap,
+    ffi::CString,
+    fs::{self, File},
+    io::{self, BufReader, Read, Write},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::fs::MetadataExt,
+    },
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
+pub use transaction::{CommittedInstall, recover_pending};
+use transaction::{Root, Stage};
+use zip::{
+    ZipArchive,
+    read::{ArchiveOffset, Config, ZipReadOptions},
+    result::ZipError,
+};
+
+const MAX_UNPACKED: u64 = 128 << 30;
+const MAX_FILE: u64 = 48 << 30;
+const MAX_PATH_BYTES: usize = 16 << 20;
+
+#[derive(Clone, Copy)]
+enum Origin {
+    Zip(usize, usize),
+    Directory,
+}
+struct Node {
+    path: String,
+    size: u64,
+    origin: Option<Origin>,
+    identity: Option<Fingerprint>,
+}
+#[derive(Default)]
+struct Manifest {
+    by_fold: BTreeMap<String, Node>,
+    bytes: u64,
+    path_bytes: usize,
+}
+impl Manifest {
+    fn insert(
+        &mut self,
+        path: &str,
+        size: u64,
+        origin: Option<Origin>,
+        identity: Option<Fingerprint>,
+    ) -> io::Result<()> {
+        if path.is_empty() || !portable_relative(path) || size > MAX_FILE {
+            return Err(invalid(
+                "archive path or entry size exceeds portable limits",
+            ));
+        }
+        let mut prefix = String::new();
+        let components = path.split('/').count();
+        let folded = folded_path(path);
+        if let Some(previous) = self.by_fold.get(&folded)
+            && (previous.path != path || previous.origin.is_some() || origin.is_some())
+        {
+            return Err(invalid("archive paths collide"));
+        }
+
+        for component in path.split('/').take(components - 1) {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(component);
+            let key = folded_path(&prefix);
+            if let Some(previous) = self.by_fold.get(&key) {
+                if previous.path != prefix || previous.origin.is_some() {
+                    return Err(invalid("archive parent paths collide"));
+                }
+            } else {
+                self.insert_one(key, &prefix, 0, None, None)?;
+            }
+        }
+        if !self.by_fold.contains_key(&folded) {
+            self.insert_one(folded, path, size, origin, identity)?;
+        }
+        Ok(())
+    }
+    fn insert_one(
+        &mut self,
+        key: String,
+        path: &str,
+        size: u64,
+        origin: Option<Origin>,
+        identity: Option<Fingerprint>,
+    ) -> io::Result<()> {
+        self.bytes = self
+            .bytes
+            .checked_add(size)
+            .filter(|n| *n <= MAX_UNPACKED)
+            .ok_or_else(|| invalid("unpacked archive exceeds install size budget"))?;
+        self.path_bytes += key.len() + path.len();
+        if self.by_fold.len() >= MAX_ENTRIES || self.path_bytes > MAX_PATH_BYTES {
+            return Err(invalid("archive entry or path budget exceeded"));
+        }
+        self.by_fold.insert(
+            key,
+            Node {
+                path: path.into(),
+                size,
+                origin,
+                identity,
+            },
+        );
+        Ok(())
+    }
+}
+
+fn stopped(cancel: &AtomicBool) -> io::Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "archive install cancelled",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn zip_error(e: ZipError) -> io::Error {
+    match e {
+        ZipError::Io(e) => e,
+        ZipError::UnsupportedArchive(_)
+        | ZipError::CompressionMethodNotSupported(_)
+        | ZipError::InvalidPassword => io::Error::new(
+            io::ErrorKind::Unsupported,
+            "use the system archive opener for this compression or encryption",
+        ),
+        _ => invalid("invalid ZIP archive"),
+    }
+}
+
+/// Inspect and stage a conventional unencrypted ZIP, several complementary ZIPs,
+/// or complete byte-split .zip.001 sequences. Directory entries may merge but
+/// files and aliases never overwrite. The caller always retains all input files.
+pub fn prepare_archives(
+    archives: &[PathBuf],
+    library_root: &Path,
+    cancel: &AtomicBool,
+) -> io::Result<PreparedInstall> {
+    stopped(cancel)?;
+    let mut groups = Vec::new();
+    let mut manifest = Manifest::default();
+    let mut entry_count = 0;
+    let mut central_budget = input::MAX_CENTRAL_BYTES;
+    for mut input in input::open_inputs(archives)? {
+        stopped(cancel)?;
+        let (count, central, bytes) = input::directory(&mut input)?;
+        central_budget = central_budget
+            .checked_sub(bytes)
+            .ok_or_else(|| invalid("combined ZIP directory size limit exceeded"))?;
+        entry_count += count;
+        if entry_count > MAX_ENTRIES {
+            return Err(invalid("combined ZIP entry limit exceeded"));
+        }
+        let zip = ZipArchive::with_config(
+            Config {
+                archive_offset: ArchiveOffset::Known(0),
+            },
+            BufReader::new(input),
+        )
+        .map_err(zip_error)?;
+        if zip.len() != count || zip.central_directory_start() != central {
+            return Err(invalid(
+                "ZIP central directory is ambiguous or contains duplicates",
+            ));
+        }
+        let group = groups.len();
+        for index in 0..count {
+            stopped(cancel)?;
+            let info = zip.by_index_data(index).map_err(zip_error)?;
+            if info.encrypted()
+                || !matches!(
+                    info.compression(),
+                    zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
+                )
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "ZIP needs the system archive opener",
+                ));
+            }
+            let directory = info.is_dir();
+            let kind = info.unix_mode().map(|m| m & 0o170000);
+            let expected_kind = if directory { 0o040000 } else { 0o100000 };
+            if info.is_symlink()
+                || kind.is_some_and(|k| k != 0 && k != expected_kind)
+                || (directory && info.size() != 0)
+            {
+                return Err(invalid("archive includes a non-regular entry"));
+            }
+            let name = info.name().map_err(zip_error)?;
+            let name = if directory {
+                name.strip_suffix('/').unwrap_or(&name)
+            } else {
+                &name
+            };
+            manifest.insert(
+                name,
+                info.size(),
+                (!directory).then_some(Origin::Zip(group, index)),
+                None,
+            )?;
+        }
+        groups.push(zip);
+    }
+    let install = extract(manifest, Root::open(library_root)?, cancel, |node, out| {
+        let Some(Origin::Zip(group, index)) = node.origin else {
+            return Err(invalid("invalid ZIP source"));
+        };
+        let mut f = zip_at(&mut groups[group], index)?;
+        copy_exact(&mut f, out, node.size, cancel)
+    })?;
+    for input in groups {
+        input.into_inner().into_inner().verify_unchanged()?;
+    }
+    Ok(install)
+}
+
+fn zip_at(
+    zip: &mut ZipArchive<BufReader<ZipInput>>,
+    index: usize,
+) -> io::Result<zip::read::ZipFile<'_, BufReader<ZipInput>>> {
+    zip.by_index_with_options(
+        index,
+        ZipReadOptions::new().enforce_header_consistency(true),
+    )
+    .map_err(zip_error)
+}
+
+/// Copy a folder after the user extracted it externally and explicitly selected it.
+/// Reject links, special files, mounted descendants, and aliases. This operation
+/// never removes or modifies source data, nor imports a parent/child of the library.
+pub fn prepare_directory(
+    extracted_root: &Path,
+    library_root: &Path,
+    cancel: &AtomicBool,
+) -> io::Result<PreparedInstall> {
+    stopped(cancel)?;
+    let root = Root::open(library_root)?;
+    if fs::symlink_metadata(extracted_root)?
+        .file_type()
+        .is_symlink()
+    {
+        return Err(invalid("extracted root cannot be a symbolic link"));
+    }
+    let source = Root::open(extracted_root)?;
+    if source.path.starts_with(&root.path) || root.path.starts_with(&source.path) {
+        return Err(invalid("extracted directory and library overlap"));
+    }
+    let mut manifest = Manifest::default();
+    scan_directory(&source, &source.fd, "", &mut manifest, cancel)?;
+    let install = extract(manifest, root, cancel, |node, out| {
+        let mut src = open_relative(&source.fd, &node.path)?;
+        let before = src.metadata()?;
+        if !before.is_file()
+            || before.nlink() != 1
+            || scan::mount_id(&src)? != source.mount
+            || node.identity.as_ref() != Some(&Fingerprint::from(&before))
+        {
+            return Err(invalid("extracted source changed"));
+        }
+        copy_exact(&mut src, out, node.size, cancel)?;
+        if Fingerprint::from(&before) != Fingerprint::from(&src.metadata()?) {
+            return Err(invalid("extracted source changed"));
+        }
+        Ok(())
+    })?;
+    source.verify()?;
+    Ok(install)
+}
+
+fn scan_directory(
+    source: &Root,
+    fd: &File,
+    prefix: &str,
+    manifest: &mut Manifest,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    stopped(cancel)?;
+    let pin = fd.metadata()?;
+    for name in scan::names_native(fd, MAX_ENTRIES)? {
+        stopped(cancel)?;
+        if !crate::safe_component(&name) {
+            return Err(invalid("nonportable extracted path"));
+        }
+        let key = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let item = scan::openat(fd, &name, libc::O_RDONLY)?;
+        let meta = item.metadata()?;
+        if scan::mount_id(&item)? != source.mount {
+            return Err(invalid("extracted folder crosses a mount"));
+        }
+        if meta.is_dir() {
+            manifest.insert(&key, 0, None, None)?;
+            scan_directory(source, &item, &key, manifest, cancel)?;
+        } else if meta.is_file() && meta.nlink() == 1 {
+            manifest.insert(
+                &key,
+                meta.len(),
+                Some(Origin::Directory),
+                Some((&meta).into()),
+            )?;
+        } else {
+            return Err(invalid("extracted folder contains a link or special file"));
+        }
+    }
+    if Fingerprint::from(&pin) != Fingerprint::from(&fd.metadata()?) {
+        return Err(invalid("extracted directory changed during scan"));
+    }
+    Ok(())
+}
+
+pub(crate) fn open_relative(dir: &File, relative: &str) -> io::Result<File> {
+    if relative.is_empty() || !portable_relative(relative) {
+        return Err(invalid("invalid installed path"));
+    }
+    let mut at = dir.try_clone()?;
+    let mut components = relative.split('/').peekable();
+    while let Some(part) = components.next() {
+        let mut flags = libc::O_RDONLY;
+        if components.peek().is_some() {
+            flags |= libc::O_DIRECTORY;
+        }
+        at = scan::openat(&at, part, flags)?;
+        if scan::mount_id(&at)? != scan::mount_id(dir)? {
+            return Err(invalid("installed file crosses a mount"));
+        }
+    }
+    Ok(at)
+}
+
+pub(crate) fn mkdir_at(parent: &File, name: &str) -> io::Result<File> {
+    let name_c = CString::new(name).map_err(|_| invalid("NUL in archive path"))?;
+    if unsafe { libc::mkdirat(parent.as_raw_fd(), name_c.as_ptr(), 0o700) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    scan::openat(parent, name, libc::O_DIRECTORY)
+}
+pub(crate) fn create_file(parent: &File, name: &str) -> io::Result<File> {
+    let name = CString::new(name).map_err(|_| invalid("NUL in archive path"))?;
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+}
+fn parent_of<'a>(base: &File, path: &'a str) -> io::Result<(File, &'a str)> {
+    if let Some((parent, leaf)) = path.rsplit_once('/') {
+        Ok((open_relative(base, parent)?, leaf))
+    } else {
+        Ok((base.try_clone()?, path))
+    }
+}
+
+fn copy_exact(
+    input: &mut impl Read,
+    out: &mut File,
+    declared: u64,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    let mut bytes = 0;
+    let mut buf = [0u8; 65536];
+    loop {
+        stopped(cancel)?;
+        let got = input.read(&mut buf)?;
+        if got == 0 {
+            break;
+        }
+        bytes += got as u64;
+        if bytes > declared {
+            return Err(invalid("expanded bytes exceed entry size"));
+        }
+        out.write_all(&buf[..got])?;
+    }
+    if bytes != declared {
+        return Err(invalid("expanded bytes do not match declared size"));
+    }
+    out.sync_all()
+}
+
+fn preflight(root: &Root, manifest: &Manifest) -> io::Result<()> {
+    let mut data = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe { libc::fstatvfs(root.fd.as_raw_fd(), data.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let stat = unsafe { data.assume_init() };
+    let available = u128::from(stat.f_bavail) * u128::from(stat.f_frsize);
+    let overhead = u128::from(stat.f_frsize).max(8192) * manifest.by_fold.len() as u128;
+    if available < u128::from(manifest.bytes) + overhead + (16 << 20) {
+        return Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            "insufficient space for staged game install",
+        ));
+    }
+    Ok(())
+}
+
+fn extract(
+    manifest: Manifest,
+    root: Root,
+    cancel: &AtomicBool,
+    mut read: impl FnMut(&Node, &mut File) -> io::Result<()>,
+) -> io::Result<PreparedInstall> {
+    stopped(cancel)?;
+    if !manifest
+        .by_fold
+        .values()
+        .any(|n| n.origin.is_some() && is_exe_name(Path::new(&n.path)))
+    {
+        return Err(invalid("no Windows .exe entrypoint"));
+    }
+    preflight(&root, &manifest)?;
+    let stage = Stage::new(root)?;
+    let mut entrypoints = Vec::new();
+    // Lexically sorted normalized paths place a directory before its children.
+    for node in manifest.by_fold.values() {
+        stopped(cancel)?;
+        let (parent, leaf) = parent_of(&stage.fd, &node.path)?;
+        if node.origin.is_some() {
+            read(node, &mut create_file(&parent, leaf)?)?;
+            let path = Path::new(&node.path);
+            if is_exe_name(path) && valid_entrypoint(&stage.fd, &node.path)? {
+                entrypoints.push(path.into());
+            }
+        } else {
+            mkdir_at(&parent, leaf)?;
+        }
+    }
+    for node in manifest
+        .by_fold
+        .values()
+        .rev()
+        .filter(|n| n.origin.is_none())
+    {
+        stopped(cancel)?;
+        open_relative(&stage.fd, &node.path)?.sync_all()?;
+    }
+    stage.fd.sync_all()?;
+    stage.verify()?;
+    if entrypoints.is_empty() {
+        return Err(invalid("no usable Windows .exe entrypoint"));
+    }
+    Ok(PreparedInstall { stage, entrypoints })
+}
+
+fn is_exe_name(p: &Path) -> bool {
+    p.extension()
+        .and_then(|v| v.to_str())
+        .is_some_and(|v| v.eq_ignore_ascii_case("exe"))
+}
+pub(crate) fn valid_entrypoint(dir: &File, path: &str) -> io::Result<bool> {
+    if !is_exe_name(Path::new(path)) {
+        return Ok(false);
+    }
+    let mut entry = open_relative(dir, path)?;
+    if !entry.metadata()?.is_file() || entry.metadata()?.len() < 2 {
+        return Ok(false);
+    }
+    let mut sig = [0; 2];
+    entry.read_exact(&mut sig)?;
+    Ok(sig == *b"MZ")
+}
+
+/// Private staging tree; dropping it abandons extraction without touching inputs.
+pub struct PreparedInstall {
+    stage: Stage,
+    entrypoints: Vec<PathBuf>,
+}
+impl PreparedInstall {
+    pub fn entrypoints(&self) -> &[PathBuf] {
+        &self.entrypoints
+    }
+    /// Publish a new directory. The app must durably register the entry before
+    /// calling finish_registration. This operation never executes the entry.
+    pub fn commit(
+        self,
+        destination_leaf: &str,
+        selected_entry: &Path,
+    ) -> io::Result<CommittedInstall> {
+        if !self
+            .entrypoints
+            .iter()
+            .any(|p| p.as_os_str() == selected_entry.as_os_str())
+        {
+            return Err(invalid("entrypoint was not reviewed"));
+        }
+        let entry = selected_entry
+            .to_str()
+            .ok_or_else(|| invalid("invalid entrypoint"))?;
+        self.stage.commit(destination_leaf, entry)
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,1456 @@
+//! User-directed cloud archive binding/installation sheet. The default opener
+//! receives only verified, app-managed downloads; it never proves completion.
+use crate::{
+    bridge::supervisor::FolderEdit,
+    cloud_archive::{
+        self as archive, ArchiveSource, Binding, BindingStore, DownloadBatch, Provider,
+        google_drive::GoogleArchivePicker,
+        onedrive::{OneDriveArchive, OneDriveArchivePicker, OneDriveEntry},
+    },
+    controls::{col, icon, muted, row, section_card},
+    i18n::s,
+    state::{PreviewSheet, WhiskyApp},
+    theme,
+};
+use gpui_kit::{
+    component::{
+        Disableable, Sizable,
+        button::{Button, ButtonVariants},
+        input::{Input, InputState},
+        spinner::Spinner,
+    },
+    prelude::*,
+    *,
+};
+use maltoria_saves::archive_install::{self, CommittedInstall, PreparedInstall};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+use uuid::Uuid;
+
+pub(crate) struct ArchiveView {
+    id: Uuid,
+    title: String,
+    key: String,
+    cloud_work: Option<Uuid>,
+    container: String,
+    binding: Option<Binding>,
+    review_binding: Option<(Binding, Arc<dyn ArchiveSource>)>,
+    active_source: Option<Arc<dyn ArchiveSource>>,
+    transfer: Option<(u64, Arc<AtomicU64>)>,
+    local_files: Vec<PathBuf>,
+    batch: Option<DownloadBatch>,
+    opening: Vec<PathBuf>,
+    prepared: Option<PreparedInstall>,
+    committed: Option<CommittedInstall>,
+    registering: Option<Uuid>,
+    cancel: Option<Arc<AtomicBool>>,
+    picker_pending: bool,
+    install_root: Option<PathBuf>,
+    result: Option<Notice>,
+    cleanup_choice: bool,
+    cleanup_pref: Cleanup,
+    one: Option<OneDriveSelection>,
+}
+#[derive(Clone, Copy)]
+enum Notice {
+    Failed,
+    BeforeInstall,
+    OpenOutside,
+    Installed,
+    RegistrationPending,
+    Cleaned,
+    CleanupFailed,
+    Unavailable,
+    SourceChanged,
+}
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum Cleanup {
+    #[default]
+    Ask,
+    Keep,
+    Auto,
+}
+impl Cleanup {
+    fn load() -> Self {
+        data_root()
+            .ok()
+            .and_then(|dir| fs::read_to_string(dir.join("cleanup-policy-v1")).ok())
+            .map_or(Self::Ask, |s| match s.as_str() {
+                "keep" => Self::Keep,
+                "auto" => Self::Auto,
+                _ => Self::Ask,
+            })
+    }
+    fn save(self) -> io::Result<()> {
+        use std::io::Write;
+        let root = data_root()?;
+        fs::create_dir_all(&root)?;
+        let side = root.join(format!(".cleanup-{}", Uuid::new_v4()));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&side)?;
+        let data = match self {
+            Self::Ask => "ask",
+            Self::Keep => "keep",
+            Self::Auto => "auto",
+        };
+        let result = file
+            .write_all(data.as_bytes())
+            .and_then(|_| file.sync_all())
+            .and_then(|_| fs::rename(&side, root.join("cleanup-policy-v1")));
+        if result.is_err() {
+            let _ = fs::remove_file(&side);
+        }
+        result
+    }
+}
+
+struct OneDriveSelection {
+    source: Arc<OneDriveArchive>,
+    folders: Vec<String>,
+    entries: Vec<OneDriveEntry>,
+    selected: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy)]
+enum Picker {
+    LocalArchives,
+    LibraryFolder,
+    ExtractedFolder,
+}
+
+/// Separate library records: never synthesize a Bridge Game or a launch target.
+pub(crate) struct ArchiveShelf {
+    works: Vec<CloudWork>,
+    title: Entity<InputState>,
+    container: Option<String>,
+    failed: bool,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CloudWork {
+    id: Uuid,
+    title: String,
+    container: String,
+    registered: bool,
+}
+fn cloud_work_key(id: Uuid) -> String {
+    format!(
+        "{:x}",
+        Sha256::digest([b"cloud-work-v1:".as_slice(), id.as_bytes()].concat())
+    )
+}
+fn valid_title(title: &str) -> bool {
+    !title.trim().is_empty() && title.len() <= 240 && !title.chars().any(char::is_control)
+}
+fn load_archive_shelf() -> io::Result<Vec<CloudWork>> {
+    use std::io::Read;
+    let path = data_root()?.join("works-v1.json");
+    let mut reader = match fs::File::open(path) {
+        Ok(file) => file.take(1 << 20),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes)?;
+    let rows: Vec<CloudWork> = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    let mut ids = BTreeSet::new();
+    if rows.len() > 256
+        || rows.iter().any(|r| {
+            !ids.insert(r.id)
+                || !valid_title(&r.title)
+                || r.container.len() > 4096
+                || !Path::new(&r.container).is_absolute()
+                || r.container.chars().any(char::is_control)
+        })
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(rows)
+}
+fn save_archive_shelf(rows: &[CloudWork]) -> io::Result<()> {
+    use std::io::Write;
+    let root = data_root()?;
+    let tmp = root.join(format!(".works-{}", Uuid::new_v4()));
+    let mut f = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp)?;
+    let result = f
+        .write_all(&serde_json::to_vec(&rows).map_err(io::Error::other)?)
+        .and_then(|_| f.sync_all())
+        .and_then(|_| fs::rename(&tmp, root.join("works-v1.json")));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+fn data_root() -> io::Result<PathBuf> {
+    let saves = crate::saves::store_root()?;
+    let parent = saves
+        .parent()
+        .and_then(Path::parent)
+        .ok_or(io::ErrorKind::NotFound)?;
+    fs::create_dir_all(parent)?;
+    let root = fs::canonicalize(parent)?.join("CloudArchives-v1");
+    use std::os::unix::fs::DirBuilderExt;
+    match fs::DirBuilder::new().mode(0o700).create(&root) {
+        Ok(()) => (),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(error) => return Err(error),
+    }
+    if !fs::symlink_metadata(&root)?.file_type().is_dir() || !local_install_path(&root) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(root)
+}
+fn local_install_path(path: &Path) -> bool {
+    path.is_absolute()
+        && !path.components().any(|part| {
+            let name = part.as_os_str().to_string_lossy().to_ascii_lowercase();
+            matches!(
+                name.as_str(),
+                "mobile documents" | "cloudstorage" | "dropbox" | "googledrive" | "onedrive"
+            ) || ["onedrive - ", "onedrive-", "googledrive-", "dropbox-"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        })
+}
+fn default_install_root() -> io::Result<PathBuf> {
+    let path = data_root()?.join("Library");
+    fs::create_dir_all(&path)?;
+    let canonical = fs::canonicalize(&path)?;
+    if canonical != path || !local_install_path(&canonical) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(canonical)
+}
+fn binding_store() -> io::Result<BindingStore> {
+    Ok(BindingStore::new(data_root()?.join("bindings")))
+}
+fn platform_name(provider: Provider) -> &'static str {
+    match provider {
+        Provider::GoogleDrive => s().save_remote.google_drive_button,
+        Provider::OneDrive => s().save_remote.onedrive_button,
+    }
+}
+fn destination_leaf(title: &str) -> String {
+    // Explicit parent is separately chosen. Never interpret a game title as a path.
+    let part: String = title
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .scan(0, |len, c| {
+            *len += c.len_utf8();
+            (*len <= 120).then_some(c)
+        })
+        .collect();
+    let part = part.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if part.is_empty() {
+        "Maltoria-game".into()
+    } else {
+        format!("Maltoria - {part}")
+    }
+}
+impl ArchiveView {
+    fn busy(&self) -> bool {
+        self.cancel.is_some() || self.registering.is_some() || self.picker_pending
+    }
+    fn installed(&self) -> bool {
+        matches!(
+            self.result,
+            Some(Notice::Installed | Notice::Cleaned | Notice::CleanupFailed)
+        )
+    }
+}
+impl WhiskyApp {
+    pub(crate) fn open_cloud_archive(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.demo
+            || self
+                .cloud_archive_view
+                .as_ref()
+                .is_some_and(ArchiveView::busy)
+        {
+            return;
+        }
+        let Some(game) = self.game(index).filter(|g| !g.is_launcher) else {
+            return;
+        };
+        let key = format!(
+            "{:x}",
+            Sha256::digest([game.container.as_bytes(), b"\0", game.id.as_bytes()].concat())
+        );
+        self.open_archive_work(game.title.clone(), key, game.container.clone(), None, cx);
+    }
+
+    fn open_archive_work(
+        &mut self,
+        title: String,
+        key: String,
+        container: String,
+        cloud_work: Option<Uuid>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut view = ArchiveView {
+            id: Uuid::new_v4(),
+            title,
+            key,
+            container,
+            cloud_work,
+            binding: None,
+            review_binding: None,
+            active_source: None,
+            transfer: None,
+            local_files: vec![],
+            batch: None,
+            opening: vec![],
+            prepared: None,
+            committed: None,
+            registering: None,
+            cancel: None,
+            picker_pending: false,
+            install_root: default_install_root().ok(),
+            result: None,
+            cleanup_choice: false,
+            cleanup_pref: Cleanup::load(),
+            one: None,
+        };
+        match binding_store().and_then(|store| store.load(&view.key)) {
+            Ok(binding) => view.binding = binding,
+            Err(_) => view.result = Some(Notice::Failed),
+        }
+        self.cloud_archive_view = Some(view);
+        self.open_preview_sheet(PreviewSheet::CloudArchive, cx);
+    }
+
+    pub(crate) fn open_archive_shelf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.demo
+            || self
+                .cloud_archive_view
+                .as_ref()
+                .is_some_and(ArchiveView::busy)
+        {
+            return;
+        }
+        let rows = load_archive_shelf();
+        self.cloud_archive_shelf = Some(ArchiveShelf {
+            title: cx
+                .new(|cx| InputState::new(window, cx).placeholder(s().cloud_archive.work_title)),
+            container: self.selected_container(),
+            failed: rows.is_err(),
+            works: rows.unwrap_or_default(),
+        });
+        self.open_preview_sheet(PreviewSheet::CloudArchiveShelf, cx);
+    }
+
+    fn create_archive_work(&mut self, cx: &mut Context<Self>) {
+        let Some(shelf) = self.cloud_archive_shelf.as_mut().filter(|s| !s.failed) else {
+            return;
+        };
+        let Some(container) = shelf
+            .container
+            .clone()
+            .filter(|p| self.bottles.iter().any(|b| b.available && b.path == *p))
+        else {
+            return;
+        };
+        let title = shelf.title.read(cx).value().to_string().trim().to_owned();
+        if !valid_title(&title) {
+            return;
+        }
+        let Ok(mut rows) = load_archive_shelf() else {
+            shelf.failed = true;
+            cx.notify();
+            return;
+        };
+        if rows.len() >= 256 {
+            return;
+        }
+        let id = Uuid::new_v4();
+        rows.push(CloudWork {
+            id,
+            title: title.clone(),
+            container: container.clone(),
+            registered: false,
+        });
+        if save_archive_shelf(&rows).is_err() {
+            shelf.failed = true;
+            cx.notify();
+            return;
+        }
+        shelf.works = rows;
+        self.open_archive_work(title, cloud_work_key(id), container, Some(id), cx);
+    }
+
+    pub(crate) fn cloud_archive_shelf(&self, cx: &Context<Self>) -> AnyElement {
+        let Some(shelf) = &self.cloud_archive_shelf else {
+            return col().into_any_element();
+        };
+        let t = &s().cloud_archive;
+        let mut body = col().gap(px(theme::SPACE_MD));
+        if shelf.failed {
+            return body.child(muted(t.failed)).into_any_element();
+        }
+        body = body
+            .child(Input::new(&shelf.title))
+            .child(muted(t.choose_bottle));
+        for (i, bottle) in self.bottles.iter().filter(|b| b.available).enumerate() {
+            let path = bottle.path.clone();
+            body = body.child(
+                Button::new(("archive-shelf-container", i))
+                    .label(bottle.name.clone())
+                    .disabled(shelf.container.as_deref() == Some(path.as_str()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(shelf) = &mut this.cloud_archive_shelf {
+                            shelf.container = Some(path.clone());
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        body = body.child(
+            Button::new("archive-shelf-add")
+                .primary()
+                .label(t.add_work)
+                .disabled(shelf.container.is_none() || !valid_title(&shelf.title.read(cx).value()))
+                .on_click(cx.listener(|this, _, _, cx| this.create_archive_work(cx))),
+        );
+        for (index, work) in shelf.works.iter().enumerate() {
+            let work = work.clone();
+            let title = work.title.clone();
+            let available = self
+                .bottles
+                .iter()
+                .any(|b| b.available && b.path == work.container);
+            body = body.child(section_card(
+                &title,
+                None,
+                row()
+                    .justify_between()
+                    .items_center()
+                    .child(muted(if work.registered {
+                        t.installed
+                    } else {
+                        t.cloud_only
+                    }))
+                    .child(
+                        Button::new(("archive-shelf-open", index))
+                            .label(t.title)
+                            .disabled(!available)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_archive_work(
+                                    work.title.clone(),
+                                    cloud_work_key(work.id),
+                                    work.container.clone(),
+                                    Some(work.id),
+                                    cx,
+                                );
+                            })),
+                    ),
+            ));
+        }
+        self.form("archive-shelf-scroll", vec![body.into_any_element()], cx)
+    }
+
+    pub(crate) fn dismiss_archive_view(&mut self) -> bool {
+        if self
+            .cloud_archive_view
+            .as_ref()
+            .is_some_and(|v| v.registering.is_some() || v.cleanup_choice)
+        {
+            return false;
+        }
+        if let Some(view) = self.cloud_archive_view.take() {
+            if let Some(cancel) = view.cancel {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        true
+    }
+
+    fn archive_job<T, Work, Done>(&mut self, cx: &mut Context<Self>, work: Work, done: Done)
+    where
+        T: Send + 'static,
+        Work: FnOnce(Arc<AtomicBool>) -> io::Result<T> + Send + 'static,
+        Done: FnOnce(&mut Self, io::Result<T>, &mut Context<Self>) + 'static,
+    {
+        let Some(view) = self.cloud_archive_view.as_mut().filter(|v| !v.busy()) else {
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        view.cancel = Some(cancel.clone());
+        let id = view.id;
+        let task = cx.background_executor().spawn(async move { work(cancel) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(view) = this.cloud_archive_view.as_mut().filter(|v| v.id == id) {
+                    view.transfer = None;
+                    let canceled = view
+                        .cancel
+                        .take()
+                        .is_some_and(|c| c.load(Ordering::Relaxed));
+                    if !canceled {
+                        done(this, result, cx);
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn archive_picker(&mut self, picker: Picker, cx: &mut Context<Self>) {
+        let Some(view) = self.cloud_archive_view.as_mut().filter(|v| !v.busy()) else {
+            return;
+        };
+        let id = view.id;
+        view.picker_pending = true;
+        let t = &s().cloud_archive;
+        let prompt = match picker {
+            Picker::LocalArchives => t.local_archives,
+            Picker::LibraryFolder => t.destination,
+            Picker::ExtractedFolder => t.extracted_folder,
+        };
+        let result = cx.prompt_for_paths(PathPromptOptions {
+            files: matches!(picker, Picker::LocalArchives),
+            directories: !matches!(picker, Picker::LocalArchives),
+            multiple: matches!(picker, Picker::LocalArchives),
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = result.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(view) = this.cloud_archive_view.as_mut().filter(|v| v.id == id) else {
+                    return;
+                };
+                view.picker_pending = false;
+                if let Ok(Ok(Some(paths))) = result {
+                    match picker {
+                        Picker::LocalArchives if !paths.is_empty() => {
+                            view.local_files = paths;
+                            view.batch = None;
+                            view.opening.clear();
+                            view.prepared = None;
+                            view.result = None;
+                        }
+                        Picker::LibraryFolder if paths.len() == 1 => {
+                            if let Some(path) = paths
+                                .first()
+                                .and_then(|p| fs::canonicalize(p).ok())
+                                .filter(|path| local_install_path(path))
+                            {
+                                view.install_root = Some(path);
+                                view.prepared = None;
+                            } else {
+                                view.result = Some(Notice::Failed);
+                            }
+                        }
+                        Picker::ExtractedFolder if paths.len() == 1 => {
+                            this.prepare_archive(Some(paths[0].clone()), cx)
+                        }
+                        _ => (),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn prepare_archive(&mut self, extracted: Option<PathBuf>, cx: &mut Context<Self>) {
+        let Some(v) = self
+            .cloud_archive_view
+            .as_mut()
+            .filter(|v| !v.busy() && !v.installed())
+        else {
+            return;
+        };
+        let Some(root) = v.install_root.clone().filter(|p| local_install_path(p)) else {
+            return;
+        };
+        let files = v
+            .batch
+            .as_ref()
+            .map_or_else(|| v.local_files.clone(), |b| b.files().to_vec());
+        let can_finish = extracted.is_none();
+        self.archive_job(
+            cx,
+            move |cancel| {
+                if let Some(path) = extracted {
+                    archive_install::prepare_directory(&path, &root, &cancel)
+                } else {
+                    archive_install::prepare_archives(&files, &root, &cancel)
+                }
+            },
+            move |this, result, cx| {
+                let v = this.cloud_archive_view.as_mut().unwrap();
+                match result {
+                    Ok(prepared) => {
+                        let single = match prepared.entrypoints() {
+                            [only] if can_finish => Some(only.clone()),
+                            _ => None,
+                        };
+                        v.prepared = Some(prepared);
+                        v.result = Some(Notice::BeforeInstall);
+                        if let Some(selected) = single {
+                            this.commit_archive(selected, cx);
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Unsupported && !v.opening.is_empty() => {
+                        v.result = Some(Notice::OpenOutside);
+                    }
+                    Err(_) => v.result = Some(Notice::Failed),
+                }
+            },
+        );
+    }
+
+    fn open_archive_volume(&mut self, index: usize, cx: &mut Context<Self>) {
+        if !self.service_available("system.open") {
+            return;
+        }
+        let Some(v) = self
+            .cloud_archive_view
+            .as_mut()
+            .filter(|v| !v.busy() && !v.installed())
+        else {
+            return;
+        };
+        let Some(batch) = v.batch.as_ref() else {
+            return;
+        };
+        let Ok(entries) = batch.opening_entries() else {
+            v.result = Some(Notice::Failed);
+            cx.notify();
+            return;
+        };
+        let Some(path) = entries
+            .get(index)
+            .filter(|p| v.opening.get(index) == Some(*p))
+            .and_then(|p| p.to_str())
+        else {
+            return;
+        };
+        self.bridge.open(&v.container, path);
+        v.result = Some(Notice::OpenOutside);
+        cx.notify();
+    }
+
+    fn commit_archive(&mut self, selected: PathBuf, cx: &mut Context<Self>) {
+        if !self.service_available("folders.installArchive") {
+            return;
+        }
+        let Some(v) = self.cloud_archive_view.as_mut().filter(|v| !v.busy()) else {
+            return;
+        };
+        let Some(prepared) = v.prepared.take() else {
+            return;
+        };
+        let leaf = destination_leaf(&v.title);
+        // Don't allow cancel/closing once commit is in progress. A lost result
+        // remains in the install journal; it never authorizes cache deletion.
+        v.registering = Some(v.id);
+        let id = v.id;
+        let task = cx
+            .background_executor()
+            .spawn(async move { prepared.commit(&leaf, &selected) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(v) = this.cloud_archive_view.as_mut().filter(|v| v.id == id) {
+                    v.registering = None;
+                    match result {
+                        Ok(committed) => {
+                            v.committed = Some(committed);
+                            this.register_archive(cx);
+                        }
+                        Err(_) => v.result = Some(Notice::Failed),
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn register_archive(&mut self, cx: &mut Context<Self>) {
+        if !self.service_available("folders.installArchive") {
+            return;
+        }
+        let Some(v) = self.cloud_archive_view.as_mut().filter(|v| !v.busy()) else {
+            return;
+        };
+        let Some(committed) = v.committed.as_ref() else {
+            return;
+        };
+        let (Some(path), Some(executable)) = (
+            committed.directory().to_str(),
+            committed.entrypoint().to_str(),
+        ) else {
+            v.result = Some(Notice::RegistrationPending);
+            return;
+        };
+        let request = Uuid::new_v4();
+        v.registering = Some(request);
+        self.bridge.edit_folders(
+            &v.container,
+            FolderEdit::InstallArchive {
+                request,
+                path: path.to_owned(),
+                executable: executable.to_owned(),
+            },
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn archive_registration_result(
+        &mut self,
+        request: Uuid,
+        success: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(v) = self
+            .cloud_archive_view
+            .as_mut()
+            .filter(|v| v.registering == Some(request))
+        else {
+            return;
+        };
+        v.registering = None;
+        if !success {
+            v.result = Some(Notice::RegistrationPending);
+            cx.notify();
+            return;
+        }
+        let Some(committed) = v.committed.clone() else {
+            return;
+        };
+        let cloud_work = v.cloud_work;
+        self.refresh_library(cx);
+        self.archive_job(
+            cx,
+            move |_| {
+                committed.finish_registration()?;
+                if let Some(id) = cloud_work {
+                    // A UI catalogue write is not required for the verified installed
+                    // game entry; still leave subsequent library browsing accurate.
+                    if let Ok(mut works) = load_archive_shelf() {
+                        if let Some(work) = works.iter_mut().find(|work| work.id == id) {
+                            work.registered = true;
+                            let _ = save_archive_shelf(&works);
+                        }
+                    }
+                }
+                Ok(())
+            },
+            |this, result, cx| {
+                let v = this.cloud_archive_view.as_mut().unwrap();
+                if result.is_ok() {
+                    v.committed = None;
+                    v.result = Some(Notice::Installed);
+                    v.cleanup_choice = v.batch.is_some() && v.cleanup_pref != Cleanup::Keep;
+                    if let (Some(id), Some(shelf)) =
+                        (v.cloud_work, this.cloud_archive_shelf.as_mut())
+                    {
+                        if let Some(work) = shelf.works.iter_mut().find(|w| w.id == id) {
+                            work.registered = true;
+                        }
+                    }
+                    if v.cleanup_pref == Cleanup::Auto {
+                        this.clean_archive_download(cx);
+                    }
+                } else {
+                    v.result = Some(Notice::RegistrationPending);
+                }
+            },
+        );
+    }
+
+    fn clean_archive_download(&mut self, cx: &mut Context<Self>) {
+        let Some(v) = self
+            .cloud_archive_view
+            .as_mut()
+            .filter(|v| v.cleanup_choice && !v.busy() && v.installed())
+        else {
+            return;
+        };
+        let Some(batch) = v.batch.take() else { return };
+        v.cleanup_choice = false;
+        v.opening.clear();
+        self.archive_job(
+            cx,
+            move |_| batch.cleanup_after_success(),
+            |this, result, _| {
+                let v = this.cloud_archive_view.as_mut().unwrap();
+                v.result = Some(if result.is_ok() {
+                    Notice::Cleaned
+                } else {
+                    Notice::CleanupFailed
+                });
+            },
+        );
+    }
+
+    fn fetch_selected_archive(&mut self, source: Arc<dyn ArchiveSource>, cx: &mut Context<Self>) {
+        let Some(v) = self
+            .cloud_archive_view
+            .as_mut()
+            .filter(|v| !v.busy() && !v.installed())
+        else {
+            return;
+        };
+        let Some(binding) = v.binding.clone() else {
+            return;
+        };
+        v.active_source = Some(source.clone());
+        let id = v.id;
+        let total = binding.objects().iter().map(|o| o.length).sum();
+        let progress = Arc::new(AtomicU64::new(0));
+        v.transfer = Some((total, progress.clone()));
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(300))
+                    .await;
+                if !this
+                    .update(cx, |this, cx| {
+                        let active = this
+                            .cloud_archive_view
+                            .as_ref()
+                            .is_some_and(|v| v.id == id && v.transfer.is_some());
+                        if active {
+                            cx.notify();
+                        }
+                        active
+                    })
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        self.archive_job(
+            cx,
+            move |cancel| {
+                let root = data_root()?.join("downloads");
+                let batch =
+                    archive::download(&root, &binding, source.as_ref(), &cancel, |finished, _| {
+                        progress.store(finished, Ordering::Relaxed);
+                    })?;
+                let opening = batch.opening_entries()?;
+                Ok((batch, opening))
+            },
+            |this, result, cx| {
+                let v = this.cloud_archive_view.as_mut().unwrap();
+                match result {
+                    Ok((batch, opening)) => {
+                        v.batch = Some(batch);
+                        v.opening = opening;
+                        v.local_files.clear();
+                        if v.batch
+                            .as_ref()
+                            .is_some_and(DownloadBatch::external_required)
+                        {
+                            v.result = Some(Notice::OpenOutside);
+                        } else if v.install_root.is_some() {
+                            this.prepare_archive(None, cx);
+                        }
+                    }
+                    Err(_) => {
+                        v.active_source = None;
+                        v.result = Some(Notice::Failed);
+                    }
+                }
+            },
+        );
+    }
+
+    fn archive_save_binding(&mut self, binding: Binding, source: Arc<dyn ArchiveSource>) {
+        let Some(v) = self.cloud_archive_view.as_mut() else {
+            return;
+        };
+        if binding_store()
+            .and_then(|store| store.save(&v.key, &binding))
+            .is_ok()
+        {
+            v.binding = Some(binding);
+            v.active_source = Some(source);
+            v.review_binding = None;
+            v.batch = None;
+            v.opening.clear();
+            v.prepared = None;
+            v.local_files.clear();
+            v.one = None;
+            v.result = None;
+        } else {
+            v.result = Some(Notice::Failed);
+        }
+    }
+
+    fn google_archive(&mut self, fetch: bool, cx: &mut Context<Self>) {
+        let Some(v) = self
+            .cloud_archive_view
+            .as_mut()
+            .filter(|v| !v.busy() && !v.installed())
+        else {
+            return;
+        };
+        let Ok(consent) = GoogleArchivePicker::configured().and_then(|p| p.start()) else {
+            v.result = Some(Notice::Unavailable);
+            cx.notify();
+            return;
+        };
+        cx.open_url(consent.url().as_ref());
+        self.archive_job(
+            cx,
+            move |cancel| consent.finish(&cancel),
+            move |this, result, cx| match result {
+                Ok((source, objects)) => {
+                    if fetch {
+                        let v = this.cloud_archive_view.as_mut().unwrap();
+                        if !v.binding.as_ref().is_some_and(|b| {
+                            b.objects().len() == objects.len()
+                                && b.objects().iter().all(|expected| {
+                                    objects.iter().any(|found| same_object(expected, found))
+                                })
+                        }) {
+                            v.result = Some(Notice::SourceChanged);
+                            return;
+                        }
+                        this.fetch_selected_archive(Arc::new(source), cx);
+                    } else if let Ok(binding) = Binding::new(objects) {
+                        this.cloud_archive_view.as_mut().unwrap().review_binding =
+                            Some((binding, Arc::new(source)));
+                    } else {
+                        this.cloud_archive_view.as_mut().unwrap().result = Some(Notice::Failed);
+                    }
+                }
+                Err(_) => this.cloud_archive_view.as_mut().unwrap().result = Some(Notice::Failed),
+            },
+        );
+    }
+
+    fn onedrive_archive(&mut self, fetch: bool, cx: &mut Context<Self>) {
+        let Some(v) = self
+            .cloud_archive_view
+            .as_mut()
+            .filter(|v| !v.busy() && !v.installed())
+        else {
+            return;
+        };
+        let i = &s().cloud_archive;
+        let Ok(consent) =
+            OneDriveArchivePicker::configured().and_then(|p| p.start(i.auth_received, i.failed))
+        else {
+            v.result = Some(Notice::Unavailable);
+            cx.notify();
+            return;
+        };
+        cx.open_url(consent.url().as_ref());
+        self.archive_job(
+            cx,
+            move |cancel| {
+                let source = Arc::new(consent.finish(&cancel)?);
+                let entries = if fetch { vec![] } else { source.list(None)? };
+                Ok((source, entries))
+            },
+            move |this, result, cx| match result {
+                Ok((source, _)) if fetch => this.fetch_selected_archive(source, cx),
+                Ok((source, entries)) => {
+                    let v = this.cloud_archive_view.as_mut().unwrap();
+                    v.one = Some(OneDriveSelection {
+                        source,
+                        folders: vec![],
+                        entries,
+                        selected: BTreeSet::new(),
+                    });
+                    v.result = None;
+                }
+                Err(_) => this.cloud_archive_view.as_mut().unwrap().result = Some(Notice::Failed),
+            },
+        );
+    }
+
+    fn one_folder(&mut self, folders: Vec<String>, cx: &mut Context<Self>) {
+        let Some(one) = self
+            .cloud_archive_view
+            .as_ref()
+            .and_then(|v| v.one.as_ref())
+        else {
+            return;
+        };
+        let source = one.source.clone();
+        let query = folders.last().cloned();
+        self.archive_job(
+            cx,
+            move |_| source.list(query.as_deref()),
+            move |this, result, _| {
+                let v = this.cloud_archive_view.as_mut().unwrap();
+                if let (Some(one), Ok(entries)) = (&mut v.one, result) {
+                    one.folders = folders;
+                    one.entries = entries;
+                } else {
+                    v.result = Some(Notice::Failed);
+                }
+            },
+        );
+    }
+
+    fn bind_onedrive_selection(&mut self, current_folder: bool, cx: &mut Context<Self>) {
+        let Some(one) = self
+            .cloud_archive_view
+            .as_ref()
+            .and_then(|v| v.one.as_ref())
+        else {
+            return;
+        };
+        let ids: Vec<String> = if current_folder {
+            if one.folders.is_empty() {
+                return;
+            }
+            one.entries
+                .iter()
+                .filter(|e| !e.folder && possible_archive(&e.name))
+                .map(|e| e.id.clone())
+                .collect()
+        } else {
+            one.selected.iter().cloned().collect()
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let source = one.source.clone();
+        self.archive_job(
+            cx,
+            move |_| Ok((Binding::new(source.bind_files(&ids)?)?, source)),
+            |this, result, _| match result {
+                Ok((binding, source)) => {
+                    let v = this.cloud_archive_view.as_mut().unwrap();
+                    v.review_binding = Some((binding, source));
+                    v.one = None;
+                }
+                Err(_) => this.cloud_archive_view.as_mut().unwrap().result = Some(Notice::Failed),
+            },
+        );
+    }
+
+    fn prefer_archive_cleanup(&mut self, choice: Cleanup, cx: &mut Context<Self>) {
+        if let Some(v) = self
+            .cloud_archive_view
+            .as_mut()
+            .filter(|v| !v.busy() && v.binding.is_some())
+        {
+            match choice.save() {
+                Ok(()) => v.cleanup_pref = choice,
+                Err(_) => v.result = Some(Notice::Failed),
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn cloud_archive_sheet(&self, cx: &Context<Self>) -> AnyElement {
+        let Some(v) = self.cloud_archive_view.as_ref() else {
+            return col().into_any_element();
+        };
+        let t = &s().cloud_archive;
+        let busy = v.busy();
+        let installed = v.installed();
+        let mut body = col()
+            .gap(px(theme::SPACE_MD))
+            .child(muted(v.title.clone()))
+            .child(muted(t.help));
+        if v.cleanup_choice {
+            return col()
+                .gap(px(theme::SPACE_LG))
+                .child(muted(t.cleanup_prompt))
+                .child(
+                    row()
+                        .gap(px(theme::SPACE_SM))
+                        .child(
+                            Button::new("archive-keep")
+                                .primary()
+                                .label(t.keep)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(v) = this.cloud_archive_view.as_mut() {
+                                        v.cleanup_choice = false;
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(Button::new("archive-clean").label(t.clean).on_click(
+                            cx.listener(|this, _, _, cx| this.clean_archive_download(cx)),
+                        )),
+                )
+                .into_any_element();
+        }
+        if let Some((binding, _)) = &v.review_binding {
+            let mut review = col()
+                .gap(px(theme::SPACE_SM))
+                .child(muted(t.review_binding));
+            for file in binding.objects() {
+                review = review.child(muted(file.name.clone()));
+            }
+            review = review.child(
+                row()
+                    .gap(px(theme::SPACE_SM))
+                    .child(
+                        Button::new("archive-confirm-binding")
+                            .primary()
+                            .label(t.confirm_binding)
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some((binding, source)) = this
+                                    .cloud_archive_view
+                                    .as_ref()
+                                    .and_then(|v| v.review_binding.clone())
+                                {
+                                    this.archive_save_binding(binding, source);
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("archive-cancel-binding")
+                            .ghost()
+                            .label(s().common.cancel)
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(v) = this.cloud_archive_view.as_mut() {
+                                    v.review_binding = None;
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+            return self.form(
+                "archive-binding-review",
+                vec![section_card(t.title, None, review).into_any_element()],
+                cx,
+            );
+        }
+        if !installed && v.committed.is_none() && v.prepared.is_none() {
+            body = body.child(
+                row()
+                    .flex_wrap()
+                    .gap(px(theme::SPACE_SM))
+                    .child(
+                        Button::new("archive-bind-google")
+                            .icon(icon("cloud", theme::ICON_SM))
+                            .label(s().save_remote.google_drive_button)
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.google_archive(false, cx))),
+                    )
+                    .child(
+                        Button::new("archive-bind-one")
+                            .icon(icon("cloud", theme::ICON_SM))
+                            .label(s().save_remote.onedrive_button)
+                            .disabled(busy)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.onedrive_archive(false, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("archive-local")
+                            .label(t.local_archives)
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.archive_picker(Picker::LocalArchives, cx)
+                            })),
+                    ),
+            );
+            body = body.child(muted(t.onedrive_scope));
+            if let Some(one) = &v.one {
+                let mut list = col().gap(px(theme::SPACE_XS));
+                let mut parent = one.folders.clone();
+                if parent.pop().is_some() {
+                    list = list.child(
+                        row()
+                            .gap(px(theme::SPACE_SM))
+                            .child(
+                                Button::new("one-parent")
+                                    .label(t.parent)
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.one_folder(parent.clone(), cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("one-entire-folder")
+                                    .label(t.bind_folder)
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.bind_onedrive_selection(true, cx)
+                                    })),
+                            ),
+                    );
+                }
+                for (i, entry) in one
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.folder || possible_archive(&e.name))
+                {
+                    let id = entry.id.clone();
+                    let mut folders = one.folders.clone();
+                    if entry.folder {
+                        folders.push(id.clone());
+                    }
+                    let folder = entry.folder;
+                    list = list.child(
+                        Button::new(("one-entry", i))
+                            .icon(icon(
+                                if folder {
+                                    "folder"
+                                } else if one.selected.contains(&id) {
+                                    "check"
+                                } else {
+                                    "file"
+                                },
+                                theme::ICON_SM,
+                            ))
+                            .label(entry.name.clone())
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if folder {
+                                    this.one_folder(folders.clone(), cx);
+                                } else if let Some(one) = this
+                                    .cloud_archive_view
+                                    .as_mut()
+                                    .and_then(|v| v.one.as_mut())
+                                {
+                                    if !one.selected.remove(&id) {
+                                        one.selected.insert(id.clone());
+                                    }
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                }
+                list = list.child(
+                    Button::new("one-bind")
+                        .primary()
+                        .label(t.bind_selected)
+                        .disabled(busy || one.selected.is_empty())
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.bind_onedrive_selection(false, cx)),
+                        ),
+                );
+                body = body.child(section_card(t.choose_files, None, list));
+            }
+            body =
+                body.child(
+                    Button::new("archive-destination")
+                        .label(t.destination)
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.archive_picker(Picker::LibraryFolder, cx)
+                        })),
+                );
+            if let Some(path) = &v.install_root {
+                body = body.child(muted(path.display().to_string()));
+            }
+            if let Some(binding) = &v.binding {
+                if let Some(first) = binding.objects().first() {
+                    body = body.child(muted(platform_name(first.provider)));
+                    for f in binding.objects() {
+                        body = body.child(muted(f.name.clone()));
+                    }
+                    let provider = first.provider;
+                    body = body.child(
+                        Button::new("archive-download-install")
+                            .primary()
+                            .label(t.download_install)
+                            .disabled(
+                                busy || v.install_root.is_none()
+                                    || !v.local_files.is_empty()
+                                    || v.batch.is_some(),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(source) = this
+                                    .cloud_archive_view
+                                    .as_ref()
+                                    .and_then(|v| v.active_source.clone())
+                                {
+                                    this.fetch_selected_archive(source, cx);
+                                } else {
+                                    match provider {
+                                        Provider::GoogleDrive => this.google_archive(true, cx),
+                                        Provider::OneDrive => this.onedrive_archive(true, cx),
+                                    }
+                                }
+                            })),
+                    );
+                }
+                body = body.child(muted(t.cleanup_setting)).child(
+                    row().flex_wrap().gap(px(theme::SPACE_SM)).children(
+                        [
+                            (Cleanup::Ask, t.ask),
+                            (Cleanup::Keep, t.keep),
+                            (Cleanup::Auto, t.auto_clean),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, (pref, label))| {
+                            Button::new(("archive-pref", idx))
+                                .label(label)
+                                .disabled(busy || v.cleanup_pref == pref)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.prefer_archive_cleanup(pref, cx)
+                                }))
+                        }),
+                    ),
+                );
+            }
+            if !v.local_files.is_empty() || v.batch.is_some() {
+                for path in &v.local_files {
+                    if let Some(name) = path.file_name() {
+                        body = body.child(muted(name.to_string_lossy().into_owned()));
+                    }
+                }
+                body = body.child(
+                    Button::new("archive-prepare")
+                        .label(t.inspect_zip)
+                        .disabled(busy || v.install_root.is_none())
+                        .on_click(cx.listener(|this, _, _, cx| this.prepare_archive(None, cx))),
+                );
+                if v.batch.is_some() {
+                    for (i, path) in v.opening.iter().enumerate() {
+                        if let Some(name) = path.file_name() {
+                            body = body.child(
+                                Button::new(("archive-open-volume", i))
+                                    .label(t.open_external(&name.to_string_lossy()))
+                                    .disabled(busy || !self.service_available("system.open"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_archive_volume(i, cx)
+                                    })),
+                            );
+                        }
+                    }
+                    body = body.child(
+                        Button::new("archive-extracted")
+                            .label(t.extracted_folder)
+                            .disabled(busy || v.install_root.is_none())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.archive_picker(Picker::ExtractedFolder, cx)
+                            })),
+                    );
+                }
+            }
+        }
+        if let Some(prepared) = &v.prepared {
+            body = body.child(muted(t.pick_executable));
+            for (i, path) in prepared.entrypoints().iter().enumerate() {
+                let path = path.clone();
+                body =
+                    body.child(
+                        Button::new(("archive-install-exe", i))
+                            .label(path.display().to_string())
+                            .disabled(busy || !self.service_available("folders.installArchive"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.commit_archive(path.clone(), cx)
+                            })),
+                    );
+            }
+        }
+        if v.committed.is_some() && !busy {
+            body = body.child(
+                Button::new("archive-repeat-registration")
+                    .label(t.retry_registration)
+                    .on_click(cx.listener(|this, _, _, cx| this.register_archive(cx))),
+            );
+        }
+        if let Some((total, downloaded)) = &v.transfer {
+            let current = downloaded.load(Ordering::Relaxed);
+            let percent = current
+                .saturating_mul(100)
+                .checked_div(*total)
+                .unwrap_or(0)
+                .min(100);
+            body = body.child(muted(t.download_progress(&percent.to_string())));
+        }
+        if busy {
+            body = body.child(
+                row()
+                    .gap(px(theme::SPACE_SM))
+                    .items_center()
+                    .child(Spinner::new().with_size(px(14.)))
+                    .child(muted(s().common.processing)),
+            );
+            if let Some(cancel) = v.cancel.clone() {
+                body = body.child(
+                    Button::new("archive-cancel")
+                        .label(s().common.cancel)
+                        .on_click(move |_, _, _| {
+                            cancel.store(true, Ordering::Relaxed);
+                        }),
+                );
+            }
+        }
+        if let Some(notice) = v.result {
+            let label = match notice {
+                Notice::Failed => t.failed,
+                Notice::BeforeInstall => t.review,
+                Notice::OpenOutside => t.open_hint,
+                Notice::Installed => t.installed,
+                Notice::RegistrationPending => t.registration_pending,
+                Notice::Cleaned => t.cleaned,
+                Notice::CleanupFailed => t.cleanup_failed,
+                Notice::Unavailable => t.unavailable,
+                Notice::SourceChanged => t.source_changed,
+            };
+            body = body.child(muted(label));
+        }
+        self.form(
+            "cloud-archive-scroll",
+            vec![section_card(t.title, None, body).into_any_element()],
+            cx,
+        )
+    }
+}
+
+fn same_object(a: &archive::RemoteObject, b: &archive::RemoteObject) -> bool {
+    a.provider == b.provider
+        && a.account == b.account
+        && a.drive == b.drive
+        && a.item == b.item
+        && a.revision == b.revision
+        && a.name == b.name
+        && a.length == b.length
+        && a.sha256 == b.sha256
+}
+
+fn possible_archive(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let (base, extension) = lower.rsplit_once('.').unwrap_or(("", ""));
+    matches!(extension, "zip" | "rar" | "7z")
+        || (extension.len() == 3
+            && ((extension.bytes().all(|b| b.is_ascii_digit())
+                && [".zip", ".7z", ".rar"]
+                    .iter()
+                    .any(|suffix| base.ends_with(suffix)))
+                || (extension.starts_with('z')
+                    && extension[1..].bytes().all(|b| b.is_ascii_digit()))))
+}

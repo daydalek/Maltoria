@@ -23,6 +23,7 @@ mod i18n;
 mod controls;
 mod create_bottle;
 mod container_import;
+mod cloud_archive;
 mod immersive;
 mod library_layout;
 mod library_view;

@@ -83,6 +83,8 @@ extension ApplicationService {
             }
         case "folders.executable":
             return try setFolderExecutable(params, container: container)
+        case "folders.installArchive":
+            return try registerArchiveInstall(params, container: container)
         case "folders.candidates":
             return try folderCandidates(params, container: container)
         default:
@@ -184,6 +186,39 @@ extension ApplicationService {
         }
         return try Self.mutateFolders(in: container) { library in
             library.executables[folderKey] = executableKey
+        }
+    }
+
+    /// Acknowledged, idempotent publication after the frontend's exclusive filesystem commit.
+    private func registerArchiveInstall(_ params: [String: JSONValue], container: URL) throws -> JSONValue {
+        let folder = try Self.validatedDirectory(params.path("path")).standardizedFileURL
+        let executable = try params.path("executable").standardizedFileURL
+        let prefix = folder.pathComponents
+        let resolvedFolder = folder.resolvingSymlinksInPath()
+        let resolvedExecutable = executable.resolvingSymlinksInPath()
+        let values = try executable.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard executable.pathComponents.starts(with: prefix),
+              executable.pathComponents.count > prefix.count,
+              resolvedFolder.path == folder.path,
+              resolvedExecutable.path == executable.path,
+              executable.pathExtension.lowercased() == "exe",
+              values.isRegularFile == true, values.isSymbolicLink != true
+        else {
+            throw BridgeFailure("invalid_params", "Expected an existing executable below the installed game")
+        }
+        let key = FolderGameLibrary.key(for: folder, bottleURL: container)
+        let executableKey = FolderGameLibrary.key(for: executable, bottleURL: container)
+        return try Self.mutateFolders(in: container) { library in
+            if let current = library.executables[key], current != executableKey {
+                throw BridgeFailure("invalid_params", "An existing entry uses a different executable")
+            }
+            guard !library.roots.contains(key), !library.excludedFolders.contains(key) else {
+                throw BridgeFailure("invalid_params", "The installed folder is already managed separately")
+            }
+            if !library.assignedFolders.contains(key) {
+                library.assignedFolders.append(key)
+            }
+            library.executables[key] = executableKey
         }
     }
 

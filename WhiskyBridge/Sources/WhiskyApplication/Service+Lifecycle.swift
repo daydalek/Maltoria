@@ -66,7 +66,7 @@ extension ApplicationService {
              "environment.set", "launchers.setAutoStart",
              "entry.rating", "entry.playStatus", "entry.hidden", "entry.tags", "entry.launchOptions",
              "folders.addRoot", "folders.addRoots", "folders.automaticMetadata", "folders.visibility",
-             "folders.removeRoot", "folders.assign", "folders.exclude", "folders.executable",
+             "folders.removeRoot", "folders.assign", "folders.exclude", "folders.executable", "folders.installArchive",
              "metadata.apply", "metadata.clear", "metadata.cover.import", "metadata.cover.reset",
              "metadata.configuration.save", "metadata.refresh", "gameConfig.apply",
              "wine.engines.select", "wine.engines.setFeatureOverride":

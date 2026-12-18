@@ -17,6 +17,7 @@ flate2 = "=1.1.10"
 url = "=2.5.8"
 percent-encoding = { version = "=2.3.2", default-features = false, features = ["alloc"] }
 roxmltree = "=0.21.1"
+zip = { version = "=9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [profile.dev]
 debug = 0

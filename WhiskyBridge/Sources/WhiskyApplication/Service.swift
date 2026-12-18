@@ -138,6 +138,7 @@ public final class ApplicationService {
             "folders.assign",
             "folders.exclude",
             "folders.executable",
+            "folders.installArchive",
             "folders.candidates",
             "launchers.read",
             "launchers.setAutoStart",

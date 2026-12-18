@@ -302,6 +302,7 @@ pub(crate) enum FolderEdit {
     Assign { path: String, assigned: bool },
     Exclude { path: String, excluded: bool },
     Executable { path: String, executable: Option<String> },
+    InstallArchive { request: uuid::Uuid, path: String, executable: String },
     AutomaticMetadata(bool),
     Visibility(bool),
 }
@@ -332,6 +333,9 @@ impl FolderEdit {
                     "path": path,
                     "executable": executable.clone().map_or(serde_json::Value::Null, Into::into),
                 }),
+            ),
+            Self::InstallArchive { path, executable, .. } => (
+                "folders.installArchive", json!({ "container": container, "path": path, "executable": executable }),
             ),
             Self::AutomaticMetadata(enabled) => (
                 "folders.automaticMetadata",
@@ -415,6 +419,7 @@ pub(crate) enum BridgeEvent {
         reason: String,
     },
     /// `system.chooseFolder`: the chosen directory, or `None` on cancel.
+    ArchiveRegistered { request: uuid::Uuid, success: bool },
     FolderChosen {
         path: Option<String>,
     },
@@ -4038,29 +4043,26 @@ fn run_with_spawner_and_backoff<F, B>(
                     }
                 }
                 Some(Command::EditFolders { container, edit }) => {
+                    let archive_request = match &edit {
+                        FolderEdit::InstallArchive { request, .. } => Some(*request),
+                        _ => None,
+                    };
                     let (method, params) = edit.call(&container);
-                    // Folder edits (chosen executable, assign, exclude, roots)
-                    // change what `library.entries` returns; serving the cached
-                    // snapshot would resurrect "needs executable" for a game
-                    // whose executable was just saved.
                     cache = None;
-                    match client.call(method, params).map_err(classify) {
-                        Ok(reply) => match serde_json::from_value::<FoldersDto>(reply) {
-                            Ok(folders) => {
-                                emit_event(&events, BridgeEvent::Folders { container, folders });
-                            }
-                            Err(error) => emit_event(
-                                &events,
-                                BridgeEvent::FoldersFailed {
-                                    container,
-                                    reason: format!("invalid folders payload: {error}"),
-                                },
-                            ),
-                        },
-                        Err(CallFailure::Remote(reason)) => emit_event(
+                    let result = client.call(method, params).map_err(classify).and_then(|reply| {
+                        serde_json::from_value::<FoldersDto>(reply)
+                            .map_err(|error| CallFailure::Remote(format!("invalid folders payload: {error}")))
+                    });
+                    if let Some(request) = archive_request {
+                        emit_event(&events, BridgeEvent::ArchiveRegistered { request, success: result.is_ok() });
+                    }
+                    match result {
+                        Ok(folders) => emit_event(&events, BridgeEvent::Folders { container, folders }),
+                        Err(CallFailure::Remote(reason)) if archive_request.is_none() => emit_event(
                             &events,
                             BridgeEvent::FoldersFailed { container, reason },
                         ),
+                        Err(CallFailure::Remote(_)) => (),
                         Err(CallFailure::Session(reason)) => reconnect = Some(reason),
                     }
                 }

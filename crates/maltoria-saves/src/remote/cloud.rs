@@ -15,6 +15,11 @@ use std::{
 use url::Url;
 use uuid::Uuid;
 
+mod onedrive_archive;
+pub use onedrive_archive::{
+    ArchiveAuthorization, ArchiveHttpResponse, ArchiveRegistration, ArchiveSession,
+};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Provider {
     GoogleDrive,
@@ -51,6 +56,7 @@ pub struct Registration {
     provider: Provider,
     id: String,
     desktop_secret: Option<String>,
+    onedrive_archive: bool,
 }
 
 impl Registration {
@@ -98,6 +104,7 @@ impl Registration {
             provider,
             id,
             desktop_secret: secret,
+            onedrive_archive: false,
         })
     }
 
@@ -123,7 +130,14 @@ impl Registration {
             .append_pair("response_type", "code")
             .append_pair("client_id", &self.id)
             .append_pair("redirect_uri", &callback)
-            .append_pair("scope", self.provider.endpoints().2)
+            .append_pair(
+                "scope",
+                if self.onedrive_archive {
+                    "https://graph.microsoft.com/Files.Read offline_access"
+                } else {
+                    self.provider.endpoints().2
+                },
+            )
             .append_pair("state", &state)
             .append_pair(
                 "code_challenge",
@@ -198,8 +212,16 @@ impl Authorization {
     }
     /// Run on a background worker. Callback listener is loopback-only and temporary.
     pub fn complete(self) -> io::Result<Session> {
+        self.complete_inner(None)
+    }
+
+    fn complete_inner(self, external: Option<&AtomicBool>) -> io::Result<Session> {
+        let cancelled = || {
+            self.cancelled.load(Ordering::Relaxed)
+                || external.is_some_and(|flag| flag.load(Ordering::Relaxed))
+        };
         let deadline = Instant::now() + Duration::from_secs(180);
-        while !self.cancelled.load(Ordering::Relaxed) && Instant::now() < deadline {
+        while !cancelled() && Instant::now() < deadline {
             match self.listener.accept() {
                 Ok((mut stream, peer)) if peer.ip().is_loopback() => {
                     let Some(reply) = callback_code(&mut stream, &self.callback, &self.state)?
@@ -214,7 +236,7 @@ impl Authorization {
                             return Err(e);
                         }
                     };
-                    if self.cancelled.load(Ordering::Relaxed) {
+                    if cancelled() {
                         browser_reply(&mut stream, "400 Bad Request", self.rejected);
                         break;
                     }
@@ -231,8 +253,12 @@ impl Authorization {
                             ("code_verifier", &self.verifier),
                         ],
                     )?;
+                    let binding = account_binding(&self.registration, &token.access)?;
+                    if cancelled() {
+                        break;
+                    }
                     return Ok(Session {
-                        binding: account_binding(self.registration.provider, &token.access)?,
+                        binding,
                         registration: self.registration,
                         token: Arc::new(Mutex::new(token)),
                     });
@@ -394,10 +420,14 @@ fn exchange(reg: &Registration, fields: &[(&str, &str)]) -> io::Result<Token> {
     })
 }
 
-fn account_binding(provider: Provider, access: &str) -> io::Result<String> {
+fn account_binding(registration: &Registration, access: &str) -> io::Result<String> {
+    let provider = registration.provider;
     let endpoint = match provider {
         Provider::GoogleDrive => {
             "https://www.googleapis.com/drive/v3/about?fields=user(permissionId)"
+        }
+        Provider::OneDrive if registration.onedrive_archive => {
+            "https://graph.microsoft.com/v1.0/me/drive?$select=id,driveType"
         }
         Provider::OneDrive => {
             "https://graph.microsoft.com/v1.0/me/drive/special/approot?$select=id,parentReference"
@@ -421,6 +451,16 @@ fn account_binding(provider: Provider, access: &str) -> io::Result<String> {
     };
     match provider {
         Provider::GoogleDrive => Ok(field("/user/permissionId")?.to_owned()),
+        Provider::OneDrive if registration.onedrive_archive => {
+            if field("/driveType")? != "personal" {
+                return Err(bad("only OneDrive Personal archive accounts are supported"));
+            }
+            let drive = field("/id")?;
+            if !onedrive_archive::safe_id(drive) {
+                return Err(bad("invalid OneDrive archive drive identity"));
+            }
+            Ok(drive.to_owned())
+        }
         Provider::OneDrive => {
             let item = field("/id")?;
             let drive = field("/parentReference/driveId")?;
@@ -456,7 +496,7 @@ impl Session {
             &self.registration,
             &[("grant_type", "refresh_token"), ("refresh_token", refresh)],
         )?;
-        if account_binding(self.provider(), &next.access)? != self.binding {
+        if account_binding(&self.registration, &next.access)? != self.binding {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "cloud account changed",
@@ -573,6 +613,18 @@ fn call(
     cap: usize,
     rate: Option<u64>,
 ) -> io::Result<Response> {
+    call_with_range(method, url, headers, bearer, body, cap, rate).map(|(response, _)| response)
+}
+
+fn call_with_range(
+    method: &str,
+    url: &Url,
+    headers: &[(&str, &str)],
+    bearer: Option<&str>,
+    body: Body<'_>,
+    cap: usize,
+    rate: Option<u64>,
+) -> io::Result<(Response, Option<String>)> {
     if !valid_https(url)
         || !matches!(method, "GET" | "POST" | "PUT" | "PATCH")
         || cap > 32 * 1024 * 1024
@@ -665,15 +717,25 @@ fn call(
     let exit = child.wait()?;
     drop(upload);
     let data = result?;
-    parse_transfer(&data, cap, exit.success(), exit.code())
+    parse_transfer_with_range(&data, cap, exit.success(), exit.code())
 }
 
+#[cfg(test)]
 fn parse_transfer(
     data: &[u8],
     cap: usize,
     success: bool,
     exit: Option<i32>,
 ) -> io::Result<Response> {
+    parse_transfer_with_range(data, cap, success, exit).map(|(response, _)| response)
+}
+
+fn parse_transfer_with_range(
+    data: &[u8],
+    cap: usize,
+    success: bool,
+    exit: Option<i32>,
+) -> io::Result<(Response, Option<String>)> {
     let n = data
         .len()
         .checked_sub(4)
@@ -690,11 +752,14 @@ fn parse_transfer(
         // With --fail, curl versions differ in whether they include error headers.
         // Object/data callers get only the HTTP status, never error page content.
         if exit == Some(22) && status >= 400 {
-            return Ok(Response {
-                status,
-                body: Vec::new(),
-                location: None,
-            });
+            return Ok((
+                Response {
+                    status,
+                    body: Vec::new(),
+                    location: None,
+                },
+                None,
+            ));
         }
         return Err(bad("cloud transport failed"));
     }
@@ -728,6 +793,8 @@ fn parse_transfer(
             return Err(bad("unexpected status or oversized cloud response"));
         }
         let mut location = None;
+        let mut content_range = None;
+        let mut encoding = false;
         for line in lines {
             let i = line
                 .iter()
@@ -744,13 +811,35 @@ fn parse_transfer(
                 {
                     return Err(bad("ambiguous cloud Location"));
                 }
+            } else if line[..i].eq_ignore_ascii_case(b"content-range") {
+                let value = std::str::from_utf8(&line[i + 1..])
+                    .map_err(|_| bad("invalid cloud Content-Range"))?
+                    .trim();
+                if value.is_empty()
+                    || value.len() > 96
+                    || value.chars().any(char::is_control)
+                    || content_range.replace(value.to_owned()).is_some()
+                {
+                    return Err(bad("ambiguous cloud Content-Range"));
+                }
+            } else if status == 206 && line[..i].eq_ignore_ascii_case(b"content-encoding") {
+                let value = std::str::from_utf8(&line[i + 1..])
+                    .map_err(|_| bad("invalid cloud Content-Encoding"))?
+                    .trim();
+                if encoding || !value.eq_ignore_ascii_case("identity") {
+                    return Err(bad("unexpected cloud ranged Content-Encoding"));
+                }
+                encoding = true;
             }
         }
-        return Ok(Response {
-            status,
-            body: body.to_vec(),
-            location,
-        });
+        return Ok((
+            Response {
+                status,
+                body: body.to_vec(),
+                location,
+            },
+            content_range,
+        ));
     }
 }
 

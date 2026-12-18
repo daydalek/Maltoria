@@ -1,0 +1,604 @@
+//! Read-only OneDrive Personal archive picker and immutable version reader.
+use super::{ArchiveSource, Provider, RemoteObject};
+use maltoria_saves::remote::cloud::{
+    ArchiveAuthorization, ArchiveHttpResponse, ArchiveRegistration, ArchiveSession,
+};
+use serde::Deserialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    ops::Range,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+const GRAPH: &str = "https://graph.microsoft.com/v1.0";
+const ITEM_FIELDS: &str =
+    "id,name,size,file,folder,remoteItem,parentReference,lastModifiedDateTime,eTag";
+const MAX_RESPONSE: usize = 1 << 20;
+const MAX_CHILDREN: usize = 4096;
+const MAX_PAGES: usize = 64;
+const MAX_PARTS: usize = 128;
+const MAX_RANGE: u64 = 4 * 1024 * 1024;
+const SIGNED_URL_TTL: Duration = Duration::from_secs(240);
+
+fn invalid(label: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, label)
+}
+
+fn safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 512
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!-_".contains(&b))
+}
+
+fn safe_version(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id != "."
+        && id != ".."
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+pub(crate) struct OneDriveArchivePicker(ArchiveRegistration);
+pub(crate) struct OneDriveArchiveAuthorization(ArchiveAuthorization);
+
+impl OneDriveArchivePicker {
+    pub(crate) fn configured() -> io::Result<Self> {
+        Ok(Self(ArchiveRegistration::onedrive()?))
+    }
+
+    pub(crate) fn start(
+        self,
+        received: &'static str,
+        rejected: &'static str,
+    ) -> io::Result<OneDriveArchiveAuthorization> {
+        Ok(OneDriveArchiveAuthorization(
+            self.0.start(received, rejected)?,
+        ))
+    }
+}
+
+impl OneDriveArchiveAuthorization {
+    pub(crate) fn url(&self) -> &str {
+        self.0.url()
+    }
+
+    pub(crate) fn finish(self, cancel: &AtomicBool) -> io::Result<OneDriveArchive> {
+        let session = OneDriveArchive::new(self.0.complete(cancel)?)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "OneDrive archive sign-in cancelled",
+            ));
+        }
+        Ok(session)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct OneDriveEntry {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) folder: bool,
+    pub(crate) length: u64,
+}
+
+pub(crate) struct OneDriveArchive {
+    transport: Box<dyn Transport>,
+    drive: String,
+    root: String,
+    signed_urls: Mutex<BTreeMap<(String, String), SignedUrl>>,
+}
+
+trait Transport: Send + Sync {
+    fn account(&self) -> &str;
+    fn graph_get(&self, url: &str, cap: usize) -> io::Result<ArchiveHttpResponse>;
+    fn content_get(&self, url: &str, start: u64, end: u64) -> io::Result<ArchiveHttpResponse>;
+}
+
+impl Transport for ArchiveSession {
+    fn account(&self) -> &str {
+        ArchiveSession::account(self)
+    }
+    fn graph_get(&self, url: &str, cap: usize) -> io::Result<ArchiveHttpResponse> {
+        ArchiveSession::graph_get(self, url, cap)
+    }
+    fn content_get(&self, url: &str, start: u64, end: u64) -> io::Result<ArchiveHttpResponse> {
+        ArchiveSession::content_get(self, url, start, end)
+    }
+}
+
+struct SignedUrl {
+    url: String,
+    expires: Instant,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ParentReference {
+    drive_id: Option<String>,
+    id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Item {
+    id: String,
+    name: String,
+    size: Option<u64>,
+    file: Option<File>,
+    folder: Option<serde_json::Value>,
+    remote_item: Option<serde_json::Value>,
+    parent_reference: Option<ParentReference>,
+    last_modified_date_time: Option<String>,
+    #[serde(rename = "eTag")]
+    etag: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct File {
+    hashes: Option<Hashes>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Hashes {
+    sha256_hash: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Version {
+    id: String,
+    size: Option<u64>,
+    last_modified_date_time: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Page<T> {
+    value: Vec<T>,
+    #[serde(rename = "@odata.nextLink")]
+    next: Option<String>,
+}
+
+fn decode<T: serde::de::DeserializeOwned>(response: ArchiveHttpResponse) -> io::Result<T> {
+    if response.status != 200 {
+        return Err(invalid("OneDrive archive metadata unavailable"));
+    }
+    serde_json::from_slice(&response.body).map_err(|_| invalid("invalid OneDrive archive metadata"))
+}
+
+fn permitted_next(base: &str, next: &str) -> bool {
+    next.len() < 8192
+        && !next.chars().any(|c| c.is_control() || c == '#')
+        && next.strip_prefix(base).is_some_and(|s| s.starts_with('?'))
+}
+
+fn accepted_file(item: &Item, drive: &str) -> bool {
+    safe_id(&item.id)
+        && !item.name.is_empty()
+        && item.name.len() <= 1024
+        && !item.name.chars().any(char::is_control)
+        && item.file.is_some()
+        && item.folder.is_none()
+        && item.remote_item.is_none()
+        && item
+            .parent_reference
+            .as_ref()
+            .and_then(|p| p.drive_id.as_deref())
+            == Some(drive)
+}
+
+impl OneDriveArchive {
+    pub(crate) fn new(session: ArchiveSession) -> io::Result<Self> {
+        Self::with_transport(Box::new(session))
+    }
+
+    fn with_transport(transport: Box<dyn Transport>) -> io::Result<Self> {
+        let drive = transport.account().to_owned();
+        if !safe_id(&drive) {
+            return Err(invalid("invalid OneDrive archive drive"));
+        }
+        let root: Item = decode(transport.graph_get(
+            &format!("{GRAPH}/drives/{drive}/root?$select=id,name,folder"),
+            MAX_RESPONSE,
+        )?)?;
+        if !safe_id(&root.id) || !root.folder.as_ref().is_some_and(|v| v.is_object()) {
+            return Err(invalid("invalid OneDrive archive root"));
+        }
+        Ok(Self {
+            transport,
+            drive,
+            root: root.id,
+            signed_urls: Mutex::new(BTreeMap::new()),
+        })
+    }
+
+    fn url(&self, id: &str) -> io::Result<String> {
+        if !safe_id(id) {
+            return Err(invalid("invalid OneDrive archive item"));
+        }
+        Ok(format!("{GRAPH}/drives/{}/items/{id}", self.drive))
+    }
+
+    fn get<T: serde::de::DeserializeOwned>(&self, url: &str) -> io::Result<T> {
+        decode(self.transport.graph_get(url, MAX_RESPONSE)?)
+    }
+
+    /// List only the explicitly opened folder's immediate children. Shortcuts
+    /// and shared-drive targets are never traversed.
+    pub(crate) fn list(&self, folder: Option<&str>) -> io::Result<Vec<OneDriveEntry>> {
+        let parent = folder.unwrap_or(&self.root);
+        let root = format!("{}/children", self.url(parent)?);
+        let mut next = format!("{root}?$top=200&$select={ITEM_FIELDS}");
+        let mut visited = BTreeSet::new();
+        let mut entries = Vec::new();
+        let mut count = 0usize;
+        for _ in 0..MAX_PAGES {
+            if !visited.insert(next.clone()) {
+                return Err(invalid("OneDrive archive listing repeated a page"));
+            }
+            let page: Page<Item> = self.get(&next)?;
+            count = count.saturating_add(page.value.len());
+            if count > MAX_CHILDREN {
+                return Err(invalid("OneDrive archive folder has too many entries"));
+            }
+            for item in page.value {
+                let same_parent = item.parent_reference.as_ref().is_some_and(|p| {
+                    p.drive_id.as_deref() == Some(&self.drive) && p.id.as_deref() == Some(parent)
+                });
+                if !same_parent
+                    || !safe_id(&item.id)
+                    || item.name.is_empty()
+                    || item.name.len() > 1024
+                    || item.name.chars().any(char::is_control)
+                    || item.remote_item.is_some()
+                {
+                    continue;
+                }
+                let folder = item.folder.as_ref().is_some_and(|v| v.is_object());
+                let is_file = item.file.is_some();
+                if folder == is_file || (!folder && item.size.is_none_or(|n| n == 0)) {
+                    continue;
+                }
+                entries.push(OneDriveEntry {
+                    id: item.id,
+                    name: item.name,
+                    folder,
+                    length: item.size.unwrap_or(0),
+                });
+            }
+            match page.next {
+                Some(url) if permitted_next(&root, &url) => next = url,
+                Some(_) => return Err(invalid("unverified OneDrive continuation")),
+                None => return Ok(entries),
+            }
+        }
+        Err(invalid("OneDrive archive listing exceeds page limit"))
+    }
+
+    /// User-confirmed ids are resolved in this drive, in the given order.
+    /// Bind actual version ids, never a mutable current URL or display name.
+    pub(crate) fn bind_files(&self, ids: &[String]) -> io::Result<Vec<RemoteObject>> {
+        if ids.is_empty()
+            || ids.len() > MAX_PARTS
+            || ids.iter().collect::<BTreeSet<_>>().len() != ids.len()
+        {
+            return Err(invalid("invalid OneDrive archive selection"));
+        }
+        ids.iter().map(|id| self.bind_one(id)).collect()
+    }
+
+    fn bind_one(&self, id: &str) -> io::Result<RemoteObject> {
+        let base = self.url(id)?;
+        let item_url = format!("{base}?$select={ITEM_FIELDS}");
+        let item: Item = self.get(&item_url)?;
+        if !accepted_file(&item, &self.drive) || item.id != id {
+            return Err(invalid("OneDrive archive selection differs from its item"));
+        }
+        let length = item
+            .size
+            .filter(|n| *n > 0)
+            .ok_or_else(|| invalid("invalid OneDrive archive length"))?;
+        let stamp = item
+            .last_modified_date_time
+            .as_deref()
+            .ok_or_else(|| invalid("OneDrive archive lacks a modification timestamp"))?;
+        let etag = item
+            .etag
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| invalid("OneDrive archive lacks a change token"))?;
+        let versions: Page<Version> = self.get(&format!("{base}/versions"))?;
+        let latest = versions
+            .value
+            .first()
+            .filter(|v| {
+                safe_version(&v.id)
+                    && v.size == Some(length)
+                    && v.last_modified_date_time.as_deref() == Some(stamp)
+            })
+            .ok_or_else(|| {
+                invalid("OneDrive did not return the selected archive's exact version")
+            })?;
+        // Re-read the mutable head so a concurrent change during binding cannot
+        // be hidden by a coincidentally identical size.
+        let again: Item = self.get(&item_url)?;
+        if !accepted_file(&again, &self.drive)
+            || again.id != id
+            || again.name != item.name
+            || again.size != Some(length)
+            || again.etag.as_deref() != Some(etag)
+            || again.last_modified_date_time.as_deref() != Some(stamp)
+        {
+            return Err(invalid("OneDrive archive changed during selection"));
+        }
+        let digest = item
+            .file
+            .and_then(|f| f.hashes)
+            .and_then(|h| h.sha256_hash)
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|s| s.to_ascii_lowercase());
+        Ok(RemoteObject {
+            provider: Provider::OneDrive,
+            account: self.drive.clone(),
+            drive: self.drive.clone(),
+            item: id.to_owned(),
+            revision: latest.id.clone(),
+            name: item.name,
+            length,
+            sha256: digest,
+        })
+    }
+
+    fn version_url(&self, object: &RemoteObject) -> io::Result<String> {
+        if object.provider != Provider::OneDrive
+            || object.account != self.drive
+            || object.drive != self.drive
+            || !safe_version(&object.revision)
+            || object.length == 0
+        {
+            return Err(invalid(
+                "OneDrive archive belongs to another account or revision",
+            ));
+        }
+        Ok(format!(
+            "{}/versions/{}",
+            self.url(&object.item)?,
+            object.revision
+        ))
+    }
+
+    fn signed_url(
+        &self,
+        object: &RemoteObject,
+        version_url: &str,
+        force: bool,
+    ) -> io::Result<String> {
+        let key = (object.item.clone(), object.revision.clone());
+        let mut cache = self
+            .signed_urls
+            .lock()
+            .map_err(|_| invalid("OneDrive download state unavailable"))?;
+        cache.retain(|_, item| item.expires > Instant::now());
+        if !force && let Some(value) = cache.get(&key) {
+            return Ok(value.url.clone());
+        }
+        let redirect = self
+            .transport
+            .graph_get(&format!("{version_url}/content"), 4096)?;
+        let url = redirect
+            .location
+            .filter(|s| redirect.status == 302 && !s.is_empty())
+            .ok_or_else(|| invalid("OneDrive version download unavailable"))?;
+        if cache.len() >= MAX_PARTS {
+            cache.clear();
+        }
+        cache.insert(
+            key,
+            SignedUrl {
+                url: url.clone(),
+                expires: Instant::now() + SIGNED_URL_TTL,
+            },
+        );
+        Ok(url)
+    }
+}
+
+impl ArchiveSource for OneDriveArchive {
+    fn refresh(&self, object: &RemoteObject) -> io::Result<RemoteObject> {
+        let url = self.version_url(object)?;
+        let version: Version = self.get(&url)?;
+        if version.id != object.revision || version.size != Some(object.length) {
+            return Err(invalid(
+                "OneDrive archive version no longer matches its binding",
+            ));
+        }
+        Ok(object.clone())
+    }
+
+    fn read_range(&self, object: &RemoteObject, range: Range<u64>) -> io::Result<Vec<u8>> {
+        let url = self.version_url(object)?;
+        let count = range
+            .end
+            .checked_sub(range.start)
+            .filter(|n| *n > 0 && *n <= MAX_RANGE && range.end <= object.length)
+            .ok_or_else(|| invalid("invalid OneDrive archive range"))?;
+        let signed = self.signed_url(object, &url, false)?;
+        let mut response = self
+            .transport
+            .content_get(&signed, range.start, range.end)?;
+        // A signed CDN URL can expire independently of the Graph session.
+        if matches!(response.status, 401 | 403) {
+            let fresh = self.signed_url(object, &url, true)?;
+            response = self.transport.content_get(&fresh, range.start, range.end)?;
+        }
+        let expected = format!("bytes {}-{}/{}", range.start, range.end - 1, object.length);
+        if response.status != 206
+            || response.content_range.as_deref() != Some(&expected)
+            || response.body.len() as u64 != count
+        {
+            return Err(invalid(
+                "OneDrive archive response did not match the requested range",
+            ));
+        }
+        Ok(response.body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct State {
+        redirects: usize,
+        malformed_range: bool,
+        ignored_range: bool,
+        stale_version: bool,
+    }
+
+    #[derive(Clone, Default)]
+    struct Fake(Arc<Mutex<State>>);
+    fn reply(value: Value) -> ArchiveHttpResponse {
+        ArchiveHttpResponse {
+            status: 200,
+            body: serde_json::to_vec(&value).unwrap(),
+            location: None,
+            content_range: None,
+        }
+    }
+    fn item(id: &str, name: &str, parent: &str) -> Value {
+        json!({"id":id, "name":name, "size":6, "file":{}, "parentReference":{"driveId":"drive","id":parent},
+            "lastModifiedDateTime":"2026-05-01T08:00:00Z","eTag":"e1"})
+    }
+
+    impl Transport for Fake {
+        fn account(&self) -> &str {
+            "drive"
+        }
+
+        fn graph_get(&self, url: &str, _cap: usize) -> io::Result<ArchiveHttpResponse> {
+            let target = url.strip_prefix(&format!("{GRAPH}/drives/drive/")).unwrap();
+            let (path, params) = target.split_once('?').unwrap_or((target, ""));
+            let mut state = self.0.lock().unwrap();
+            let folder = json!({"id":"folder","name":"Archives", "folder":{},
+                "parentReference":{"driveId":"drive","id":"root1"}});
+            let archive1 = item("part1", "game.7z.001", "folder");
+            let archive2 = item("part2", "game.7z.002", "folder");
+            let version = json!({"id":if state.stale_version {"3.0"} else {"2.0"}, "size":6,
+                "lastModifiedDateTime":"2026-05-01T08:00:00Z"});
+            match path {
+                "root" => Ok(reply(json!({"id":"root1","name":"root","folder":{}}))),
+                "items/root1/children" => Ok(reply(json!({"value":[folder]}))),
+                "items/folder/children" if params.starts_with("$skiptoken=") => {
+                    Ok(reply(json!({"value":[archive2]})))
+                }
+                "items/folder/children" => Ok(reply(json!({"value":[archive1,
+                    item("unrelated", "outside.zip", "outside")],
+                    "@odata.nextLink":format!("{GRAPH}/drives/drive/items/folder/children?$skiptoken=next")}))),
+                "items/part1" => Ok(reply(archive1)),
+                "items/part2" => Ok(reply(archive2)),
+                "items/part1/versions" | "items/part2/versions" => {
+                    Ok(reply(json!({"value":[version]})))
+                }
+                "items/part1/versions/2.0" | "items/part2/versions/2.0" => Ok(reply(version)),
+                "items/part1/versions/2.0/content" | "items/part2/versions/2.0/content" => {
+                    state.redirects += 1;
+                    Ok(ArchiveHttpResponse {
+                        status: 302,
+                        body: vec![],
+                        location: Some("https://storage.live.com/signed".into()),
+                        content_range: None,
+                    })
+                }
+                _ => Err(invalid("unexpected fixture operation")),
+            }
+        }
+
+        fn content_get(&self, url: &str, start: u64, end: u64) -> io::Result<ArchiveHttpResponse> {
+            assert_eq!(url, "https://storage.live.com/signed");
+            let state = self.0.lock().unwrap();
+            let data = b"012345";
+            let range = if state.malformed_range {
+                "bytes 0-5/9".into()
+            } else {
+                format!("bytes {start}-{}/{}", end - 1, data.len())
+            };
+            Ok(ArchiveHttpResponse {
+                status: if state.ignored_range { 200 } else { 206 },
+                body: data[start as usize..end as usize].to_vec(),
+                location: None,
+                content_range: Some(range),
+            })
+        }
+    }
+
+    #[test]
+    fn picker_pins_separate_volume_ids_and_downloads_ordered_versioned_bytes() {
+        let fake = Fake::default();
+        let reader = OneDriveArchive::with_transport(Box::new(fake.clone())).unwrap();
+        let root = reader.list(None).unwrap();
+        assert!(root[0].folder);
+        assert_eq!(root[0].name, "Archives");
+        let selected = reader.list(Some(&root[0].id)).unwrap();
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[1].name, "game.7z.002");
+        assert_eq!(selected[1].length, 6);
+        let first = selected[0].id.clone();
+        let second = selected[1].id.clone();
+        let bound = reader.bind_files(&[second.clone(), first.clone()]).unwrap();
+        assert_eq!((&bound[0].item, &bound[1].item), (&second, &first));
+        assert_eq!(bound[0].revision, "2.0");
+        assert_eq!(reader.refresh(&bound[0]).unwrap().revision, "2.0");
+        assert_eq!(reader.read_range(&bound[0], 0..2).unwrap(), b"01");
+        assert_eq!(reader.read_range(&bound[0], 2..6).unwrap(), b"2345");
+        assert_eq!(fake.0.lock().unwrap().redirects, 1);
+        assert_eq!(reader.read_range(&bound[1], 1..3).unwrap(), b"12");
+        assert_eq!(fake.0.lock().unwrap().redirects, 2);
+        assert!(reader.bind_files(&[first.clone(), first]).is_err());
+    }
+
+    #[test]
+    fn range_never_appends_a_full_or_inexact_response_or_bypasses_binding() {
+        let fake = Fake::default();
+        let reader = OneDriveArchive::with_transport(Box::new(fake.clone())).unwrap();
+        let bound = reader.bind_one("part1").unwrap();
+        fake.0.lock().unwrap().malformed_range = true;
+        assert!(reader.read_range(&bound, 0..2).is_err());
+        fake.0.lock().unwrap().malformed_range = false;
+        fake.0.lock().unwrap().ignored_range = true;
+        assert!(reader.read_range(&bound, 0..2).is_err());
+        assert!(reader.read_range(&bound, 2..7).is_err());
+        fake.0.lock().unwrap().stale_version = true;
+        assert!(reader.refresh(&bound).is_err());
+        let foreign = RemoteObject {
+            account: "other".into(),
+            ..bound
+        };
+        assert!(reader.refresh(&foreign).is_err());
+        assert!(reader.read_range(&foreign, 0..2).is_err());
+    }
+
+    #[test]
+    fn continuation_and_version_ids_cannot_escape_the_selected_location() {
+        let base = format!("{GRAPH}/drives/drive/items/folder/children");
+        assert!(permitted_next(&base, &format!("{base}?$skiptoken=test")));
+        assert!(!permitted_next(&base, &format!("{base}/outside?next")));
+        assert!(!permitted_next(&base, &format!("{base}?abc#bad")));
+        assert!(safe_version("2.0"));
+        assert!(!safe_version(".."));
+        assert!(!safe_version("2.0/extra"));
+        assert!(!safe_id("a%2fb"));
+    }
+}

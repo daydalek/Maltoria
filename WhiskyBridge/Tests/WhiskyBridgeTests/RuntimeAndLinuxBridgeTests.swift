@@ -330,6 +330,38 @@ struct RuntimeAndLinuxBridgeTests {
         await service.shutdown()
     }
 
+    @Test @MainActor func archiveRegistrationIsAcknowledgedIdempotentAndNeverReplacesAnExistingChoice() async throws {
+        let parent = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+        let root = parent.appendingPathComponent("maltoria-archive-install-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let container = root.appendingPathComponent("Bottle")
+        let folder = root.appendingPathComponent("Library/Constructed game")
+        let selected = folder.appendingPathComponent("bin/game.exe")
+        let alternate = folder.appendingPathComponent("bin/alternate.exe")
+        let outside = root.appendingPathComponent("outside.exe")
+        try FileManager.default.createDirectory(at: container, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: selected.deletingLastPathComponent(), withIntermediateDirectories: true)
+        for path in [selected, alternate, outside] {
+            try Data([0x4D, 0x5A]).write(to: path)
+        }
+        let service = ApplicationService(workspace: ApplicationWorkspace(containers: [container]))
+        func params(_ exe: URL) -> [String: JSONValue] {
+            ["container": .string(container.path), "path": .string(folder.path), "executable": .string(exe.path)]
+        }
+        let outsideReply = try? await service.call("folders.installArchive", params: params(outside))
+        #expect(outsideReply == nil)
+        for _ in 0..<2 {
+            let reply = try await service.call("folders.installArchive", params: params(selected))
+            #expect(reply.object?["assignedFolders"]?.arrayValues == [.string(folder.path)])
+            #expect(reply.object?["executables"]?.object?[folder.path] == .string(selected.path))
+        }
+        let replacement = try? await service.call("folders.installArchive", params: params(alternate))
+        #expect(replacement == nil)
+        let read = try await service.call("folders.read", params: ["container": .string(container.path)])
+        #expect(read.object?["executables"]?.object?[folder.path] == .string(selected.path))
+        await service.shutdown()
+    }
+
     @Test @MainActor func foldersBridgeMethodsManageRootsAssignmentsExclusionsAndExecutables() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("whisky-folders-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }

@@ -5045,6 +5045,8 @@ impl WhiskyApp {
         let d = &crate::i18n::s().dialogs;
         let title = match sheet {
             PreviewSheet::RunSettings(_) => d.sheet_run_settings,
+            PreviewSheet::CloudArchive => crate::i18n::s().cloud_archive.title,
+            PreviewSheet::CloudArchiveShelf => crate::i18n::s().cloud_archive.shelf,
             PreviewSheet::GlobalSaves => crate::i18n::s().global_saves.title,
             PreviewSheet::Saves(_) => crate::i18n::s().saves.title,
             PreviewSheet::Scan => d.sheet_scan,
@@ -5081,6 +5083,8 @@ impl WhiskyApp {
             PreviewSheet::OpenFile => self.open_file_sheet(cx, OpenFileSheetMode::Run),
             PreviewSheet::InstallClient => self.open_file_sheet(cx, OpenFileSheetMode::InstallClient),
             PreviewSheet::AddClient => self.open_file_sheet(cx, OpenFileSheetMode::AddClient),
+            PreviewSheet::CloudArchive => self.cloud_archive_sheet(cx),
+            PreviewSheet::CloudArchiveShelf => self.cloud_archive_shelf(cx),
             PreviewSheet::GlobalSaves => self.global_save_sheet(window, cx),
             PreviewSheet::Saves(_) => self.save_sheet(cx),
             PreviewSheet::Scan => self.scan_settings(window, cx),
@@ -5451,6 +5455,7 @@ impl WhiskyApp {
             (pw, ph),
             (width, height),
             cx.listener(|this, _, window, cx| {
+                if this.preview.sheet == Some(PreviewSheet::CloudArchive) && !this.dismiss_archive_view() { return; }
                 this.preview.sheet = None;
                 this.preview.sheet_history.clear();
                 this.preview_sheet_return_captured_gen = 0;
@@ -5478,6 +5483,7 @@ impl WhiskyApp {
                                         .icon(icon("chevron-left", theme::ICON_MD))
                                         .tooltip(crate::i18n::s().dialogs.return_prev_tip)
                                         .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.preview.sheet == Some(PreviewSheet::CloudArchive) && !this.dismiss_archive_view() { return; }
                                             this.preview.sheet = this.preview.sheet_history.pop();
                                             cx.notify();
                                         })),
@@ -5486,6 +5492,7 @@ impl WhiskyApp {
                             .child(
                                 dialog_close_button("sheet-close").on_click(cx.listener(
                                     |this, _, window, cx| {
+                                        if this.preview.sheet == Some(PreviewSheet::CloudArchive) && !this.dismiss_archive_view() { return; }
                                         this.preview.sheet = None;
                                         this.preview.sheet_history.clear();
                                         this.preview_sheet_return_captured_gen = 0;

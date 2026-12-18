@@ -5,6 +5,7 @@ mod repository;
 mod scan;
 pub use model::*;
 pub use repository::*;
+pub mod archive_install;
 pub mod batch;
 pub mod identity;
 pub mod legacy;
