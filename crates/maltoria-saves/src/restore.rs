@@ -96,35 +96,80 @@ impl Preview {
     }
 }
 
-/// Physical/portable containment for local bindings. Directory identities catch
-/// bind-mounted aliases on Linux even when both paths canonicalize differently.
-/// Comparison of suffixes below a shared inode handles a not-yet-created leaf.
-fn covers(a: &Path, b: &Path) -> bool {
+/// Physical/portable containment for local bindings. Shared directory identities
+/// catch aliases (including bind mounts of a known root) even when the paths
+/// canonicalize differently. The suffix comparison also covers a missing leaf.
+fn covers_with(a: &Path, b: &Path, identity: &impl Fn(&Path) -> Option<(u64, u64)>) -> bool {
     let fold = |p: &Path| PathBuf::from(crate::folded_path(&p.to_string_lossy()));
     if fold(b).starts_with(fold(a)) {
         return true;
     }
-    let mut aliases = BTreeMap::new();
+    let mut aliases = BTreeMap::<_, Vec<_>>::new();
     for x in a.ancestors() {
-        if let Ok(m) = fs::metadata(x)
-            && m.is_dir()
-        {
-            aliases.insert((m.dev(), m.ino()), fold(a.strip_prefix(x).unwrap()));
+        if let Some(key) = identity(x) {
+            // A repeatedly exposed mount may occur more than once in an
+            // ancestry. Keep every suffix for the same filesystem identity.
+            aliases
+                .entry(key)
+                .or_default()
+                .push(fold(a.strip_prefix(x).unwrap()));
         }
     }
     for y in b.ancestors() {
-        if let Ok(m) = fs::metadata(y)
-            && m.is_dir()
-            && let Some(suffix) = aliases.get(&(m.dev(), m.ino()))
-            && fold(b.strip_prefix(y).unwrap()).starts_with(suffix)
+        if let Some(key) = identity(y)
+            && let Some(suffixes) = aliases.get(&key)
         {
-            return true;
+            let suffix = fold(b.strip_prefix(y).unwrap());
+            if suffixes.iter().any(|parent| suffix.starts_with(parent)) {
+                return true;
+            }
         }
     }
     false
 }
+fn overlaps_with(a: &Path, b: &Path, identity: &impl Fn(&Path) -> Option<(u64, u64)>) -> bool {
+    covers_with(a, b, identity) || covers_with(b, a, identity)
+}
+fn dir_identity(p: &Path) -> Option<(u64, u64)> {
+    let m = fs::metadata(p).ok()?;
+    m.is_dir().then(|| (m.dev(), m.ino()))
+}
+fn covers(a: &Path, b: &Path) -> bool {
+    covers_with(a, b, &dir_identity)
+}
 pub fn targets_overlap(a: &Path, b: &Path) -> bool {
-    covers(a, b) || covers(b, a)
+    overlaps_with(a, b, &dir_identity)
+}
+
+#[cfg(test)]
+mod overlap_tests {
+    use super::{Path, overlaps_with};
+
+    #[test]
+    fn physical_ancestor_identity_is_independent_of_path_spelling() {
+        // Directory metadata records for an alternate view of the same
+        // volume, a repeated root, and an unrelated second volume. This
+        // unit test does not change the host's mount namespace.
+        let identity = |p: &Path| match p.to_str().unwrap() {
+            "/original" | "/original/view" | "/alternate" => Some((4, 21)),
+            "/different-volume" => Some((5, 21)),
+            _ => None,
+        };
+        let protected = Path::new("/original/view/Save-Data");
+        let nested = Path::new("/alternate/save-data/Backup");
+        assert!(overlaps_with(protected, nested, &identity));
+        assert!(overlaps_with(nested, protected, &identity));
+        assert!(!overlaps_with(
+            protected,
+            Path::new("/alternate/other/Backup"),
+            &identity,
+        ));
+        assert!(!overlaps_with(
+            protected,
+            Path::new("/different-volume/save-data/Backup"),
+            &identity,
+        ));
+    }
 }
 /// Determine leases from the physical container containing a target AND from
 /// explicitly registered shared folders. Imported metadata is never a source

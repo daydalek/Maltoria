@@ -227,6 +227,7 @@ impl Remote {
     }
     fn distinct(&self, repo: &Repository) -> io::Result<()> {
         if let Transport::Folder(f) = &self.inner {
+            f.verify_binding()?;
             let path = fs::canonicalize(repo.root())?;
             if crate::restore::targets_overlap(&f.path, &path) {
                 return Err(bad("repository and external folder overlap"));
@@ -754,6 +755,15 @@ impl Folder {
             return Err(bad("external folder changed while opening"));
         }
         Ok(Self { root, path })
+    }
+    fn verify_binding(&self) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let current = crate::scan::open_abs(&self.path, true)?.metadata()?;
+        let opened = self.root.metadata()?;
+        if (current.dev(), current.ino()) != (opened.dev(), opened.ino()) {
+            return Err(bad("external folder changed after opening"));
+        }
+        Ok(())
     }
     fn bucket(&self, name: &str, create: bool) -> io::Result<File> {
         child_dir(&child_dir(&self.root, NS, create)?, name, create)

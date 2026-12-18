@@ -558,3 +558,18 @@ fn external_folder_selection_observes_known_container_identity() {
     assert!(Remote::folder(&within).unwrap().distinct(&repo).is_err());
     Remote::folder(&outside).unwrap().distinct(&repo).unwrap();
 }
+
+#[test]
+fn external_folder_selection_rejects_a_replaced_directory() {
+    let t = scratch();
+    let dest = t.path().join("external");
+    fs::create_dir(&dest).unwrap();
+    let repo = Repository::open(t.path().join("repo")).unwrap();
+    let original = Remote::folder(&dest).unwrap();
+    original.distinct(&repo).unwrap();
+
+    fs::rename(&dest, t.path().join("moved")).unwrap();
+    fs::create_dir(&dest).unwrap();
+    assert!(original.distinct(&repo).is_err());
+    Remote::folder(&dest).unwrap().distinct(&repo).unwrap();
+}
