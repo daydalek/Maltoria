@@ -476,11 +476,15 @@ fn desired(r: &Request, l: &Location) -> io::Result<Tree> {
         return Err(err("snapshot identity mismatch"));
     }
     let mut t = Tree::new();
+    let location_id = l.id.to_string();
     for e in s
         .entries
         .into_iter()
-        .filter(|e| e.location_id == l.id.to_string())
+        .filter(|e| e.location_id == location_id)
     {
+        if t.len() >= MAX_ITEMS {
+            return Err(err("restore item limit exceeded"));
+        }
         let path = PathBuf::from(e.path);
         rel(&path)?;
         let n = if let Some(h) = e.object {
@@ -556,6 +560,7 @@ pub fn preview(r: &Request) -> io::Result<Preview> {
             }
         }
         let keys: BTreeSet<_> = old.keys().chain(new.keys()).cloned().collect();
+        let mut retained = 0;
         for path in keys {
             let kind = match (old.get(&path), new.get(&path)) {
                 (Some(a), Some(b)) if a == b => Kind::Keep,
@@ -568,6 +573,15 @@ pub fn preview(r: &Request) -> io::Result<Preview> {
                 (None, Some(_)) => Kind::Add,
                 _ => unreachable!(),
             };
+            if kind != Kind::Keep && !path.to_str().is_some_and(crate::portable_relative) {
+                return Err(err(
+                    "changed file cannot be represented in a portable safety snapshot",
+                ));
+            }
+            if kind != Kind::Remove {
+                retained += 1;
+                check_inventory_size(retained, MAX_ITEMS)?;
+            }
             v.changes.push(Change {
                 location: l.id,
                 path,
@@ -577,5 +591,13 @@ pub fn preview(r: &Request) -> io::Result<Preview> {
         v.old.push(old);
         v.new.push(new);
     }
+    transaction::preflight_journal(r, &v)?;
     Ok(v)
+}
+fn check_inventory_size(count: usize, limit: usize) -> io::Result<()> {
+    if count > limit {
+        Err(err("merged restore inventory exceeds recovery limit"))
+    } else {
+        Ok(())
+    }
 }

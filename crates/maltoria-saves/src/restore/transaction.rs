@@ -295,6 +295,12 @@ fn publish_bound_safety(
             .unwrap()
             .portable();
         for (k, n) in &v.old[i] {
+            // The durable private pre-image contains *all* original files.
+            // A POSIX-only extra is kept live and is never a restore operation;
+            // omit just that unmanaged extra from the portable Undo snapshot.
+            if !k.to_str().is_some_and(crate::portable_relative) {
+                continue;
+            }
             let (size, object) = match n {
                 Node::Dir => (0, None),
                 Node::File { size, sha256 } => {
@@ -381,13 +387,21 @@ fn marker_value(p: &Path) -> io::Result<Option<Uuid>> {
     }
 }
 fn clear_markers(rec: &Record) -> io::Result<()> {
+    let mut error = None;
     for c in &rec.containers {
         let p = c.join(MARKER);
-        if marker_value(&p)? == Some(rec.txn) {
-            remove(&p, false)?;
+        let result = marker_value(&p).and_then(|value| {
+            if value == Some(rec.txn) {
+                remove(&p, false)
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(e) = result {
+            error.get_or_insert(e);
         }
     }
-    Ok(())
+    error.map_or(Ok(()), Err)
 }
 fn install_markers(rec: &Record) -> io::Result<()> {
     for c in &rec.containers {
@@ -505,35 +519,22 @@ fn apply_inner(
     create_dir(&dir)?;
     make_safety(&dir, r, v)?;
     publish_bound_safety(&dir, r, v, &_guard, id)?;
-    let mut new = v.old.clone(); // retain extra files by default
-    for (i, l) in r.locations.iter().enumerate() {
-        new[i].extend(v.new[i].clone());
-        for c in &v.changes {
-            if c.location == l.id && c.kind == Kind::Remove {
-                new[i].remove(&c.path);
-            }
-        }
-    }
-    let rec = Record {
-        version: 1,
-        txn: id,
-        game: r.game,
-        containers: scopes(r),
-        targets: targets(r),
-        anchors: v.anchors.clone(),
-        old: v.old.clone(),
-        new,
-    };
+    let rec = journal(r, v, id);
     if preview(r)? != *v {
         return Err(err("restore input changed before commit"));
     }
     let log = serde_json::to_vec(&rec).map_err(err)?;
-    if log.len() > 64 << 20 {
+    if log.len() > MAX_JOURNAL {
         return Err(err("restore inventory exceeds journal size limit"));
     }
     write_new(&dir.join("prepared.tmp"), &log)?;
     rename_local(&dir.join("prepared.tmp"), &dir.join("pending.json"))?;
-    install_markers(&rec)?;
+    let start = install_markers(&rec).and_then(|()| write_new(&dir.join("apply.started"), b""));
+    if let Err(e) = start {
+        finish(&dir, &rec, "rolled-back.json")
+            .map_err(|cleanup| err(format!("{e}; marker cleanup required: {cleanup}")))?;
+        return Err(e);
+    }
     let changes = (|| {
         for (idx, (i, k, old, new)) in operations(&rec).into_iter().enumerate() {
             verify_anchors(std::slice::from_ref(&rec.anchors[i]))?;
@@ -562,13 +563,52 @@ fn apply_inner(
     finish(&dir, &rec, "committed.json")?;
     Ok(id)
 }
+fn journal(r: &Request, v: &Preview, id: Uuid) -> Record {
+    let mut new = v.old.clone(); // retain extra files by default
+    for (i, l) in r.locations.iter().enumerate() {
+        new[i].extend(v.new[i].clone());
+        for c in &v.changes {
+            if c.location == l.id && c.kind == Kind::Remove {
+                new[i].remove(&c.path);
+            }
+        }
+    }
+    Record {
+        version: 2,
+        txn: id,
+        game: r.game,
+        containers: scopes(r),
+        targets: targets(r),
+        anchors: v.anchors.clone(),
+        old: v.old.clone(),
+        new,
+    }
+}
+const MAX_JOURNAL: usize = 64 << 20;
+pub(super) fn preflight_journal(r: &Request, v: &Preview) -> io::Result<()> {
+    struct Counter(usize);
+    impl Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_add(bytes.len())
+                .filter(|n| *n <= MAX_JOURNAL)
+                .ok_or_else(|| err("restore inventory exceeds journal size limit"))?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(Counter(0), &journal(r, v, Uuid::nil())).map_err(err)
+}
 fn read_record(path: &Path) -> io::Result<Record> {
     let f = anchored_open(path)?;
-    if !f.metadata()?.is_file() || f.metadata()?.len() > 64 << 20 {
+    if !f.metadata()?.is_file() || f.metadata()?.len() > MAX_JOURNAL as u64 {
         return Err(err("invalid restore journal"));
     }
     let r: Record = serde_json::from_reader(f).map_err(err)?;
-    if r.version != 1
+    if !matches!(r.version, 1 | 2)
         || r.old.len() != r.targets.len()
         || r.new.len() != r.targets.len()
         || r.anchors.len() != r.targets.len()
@@ -642,12 +682,25 @@ pub fn recover(
         if rec.game != r.game {
             continue;
         }
-        if rec.txn != id || rec.targets != targets(r) || rec.containers != scopes(r) {
+        let wanted: BTreeSet<_> = targets(r).into_iter().collect();
+        let actual: BTreeSet<_> = rec.targets.iter().cloned().collect();
+        let eligible = scopes(r);
+        if rec.txn != id
+            || wanted != actual
+            || actual.len() != rec.targets.len()
+            || rec.containers.iter().any(|c| !eligible.contains(c))
+        {
             return Err(err("journal differs from trusted local bindings"));
         }
         if name == "pending.json" {
-            install_markers(&rec)?;
-            rollback(&dir, &rec)?
+            if rec.version >= 2 && absent(&dir.join("apply.started"))? {
+                // v2 never mutates a save until every marker and the start
+                // sentinel are durable. No need to recreate partial markers.
+                finish(&dir, &rec, "rolled-back.json")?;
+            } else {
+                install_markers(&rec)?;
+                rollback(&dir, &rec)?;
+            }
         } else {
             clear_markers(&rec)?
         }
@@ -739,6 +792,11 @@ mod tests {
                 .unwrap(),
             [other].into()
         );
+    }
+    #[test]
+    fn item_bound_is_inclusive_for_the_final_kept_union() {
+        assert!(check_inventory_size(3, 3).is_ok());
+        assert!(check_inventory_size(4, 3).is_err());
     }
     #[test]
     fn approval_running_and_stale_previews_do_not_write() {
@@ -846,7 +904,9 @@ mod tests {
                 .count(),
             0
         );
-        let ids = recover(&f.r, |_| Ok(())).unwrap();
+        let mut reordered = f.r.clone();
+        reordered.locations.reverse();
+        let ids = recover(&reordered, |_| Ok(())).unwrap();
         assert!(capture(&game).is_ok());
         assert_eq!(ids.len(), 1);
         assert_eq!(

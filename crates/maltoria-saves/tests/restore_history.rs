@@ -32,6 +32,13 @@ fn committed_safety_version_is_readable_and_restorable_through_history() {
     };
     Registry::update(repo.root(), |reg| {
         reg.remember_import(&game, std::slice::from_ref(&location))?;
+        reg.rebind(
+            &game.install_id,
+            maltoria_saves::identity::EntryKey {
+                container: bottle.to_str().unwrap().into(),
+                entry: "synthetic".into(),
+            },
+        )?;
         reg.bind_folder(&set_id, &location.id, &target, repo.root())
     })
     .unwrap();
@@ -53,6 +60,7 @@ fn committed_safety_version_is_readable_and_restorable_through_history() {
         .snapshot;
     fs::write(target.join("slot"), b"live before restore").unwrap();
     fs::write(target.join("notes"), b"unmanaged").unwrap();
+    fs::write(target.join("notes:local"), b"local-only").unwrap();
     let make = |version: &str| restore::Request {
         game: game_id,
         repository: repo.root().into(),
@@ -83,6 +91,17 @@ fn committed_safety_version_is_readable_and_restorable_through_history() {
     assert_eq!(fs::read(target.join("slot")).unwrap(), b"archived");
     let safety = repo.read_snapshot(&safety_id).unwrap();
     assert_eq!(safety.trigger, Trigger::Safety);
+    assert!(!safety.entries.iter().any(|e| e.path == "notes:local"));
+    assert_eq!(
+        fs::read(
+            repo.root()
+                .join("restores")
+                .join(&safety_id)
+                .join("before/0/notes:local")
+        )
+        .unwrap(),
+        b"local-only"
+    );
     assert_eq!(safety.game.install_id, game_id.to_string());
     let second = make(&safety_id);
     let p = restore::preview(&second).unwrap();
@@ -92,6 +111,7 @@ fn committed_safety_version_is_readable_and_restorable_through_history() {
         b"live before restore"
     );
     assert_eq!(fs::read(target.join("notes")).unwrap(), b"unmanaged");
+    assert_eq!(fs::read(target.join("notes:local")).unwrap(), b"local-only");
 }
 
 #[test]
