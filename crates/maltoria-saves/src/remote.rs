@@ -229,8 +229,10 @@ impl Remote {
         if let Transport::Folder(f) = &self.inner {
             f.verify_binding()?;
             let path = fs::canonicalize(repo.root())?;
-            if crate::restore::targets_overlap(&f.path, &path) {
-                return Err(bad("repository and external folder overlap"));
+            if crate::restore::overlap_or_uncertain(&f.path, &path) {
+                return Err(bad(
+                    "cannot verify separation of the repository and external folder",
+                ));
             }
             let registry = crate::identity::Registry::read(repo.root())?;
             for installation in &registry.installations {
@@ -253,9 +255,9 @@ impl Remote {
                     .chain(installation.key.iter().map(|k| Path::new(&k.container)))
                     .chain(installation.executable.iter().filter_map(|p| p.parent()));
                 for p in protected {
-                    if p.is_absolute() && crate::restore::targets_overlap(&f.path, p) {
+                    if p.is_absolute() && crate::restore::overlap_or_uncertain(&f.path, p) {
                         return Err(bad(
-                            "external folder overlaps a known game, container or save directory",
+                            "cannot verify separation of the external folder from a known game, container or save directory",
                         ));
                     }
                 }

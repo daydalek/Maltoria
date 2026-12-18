@@ -141,9 +141,92 @@ pub fn targets_overlap(a: &Path, b: &Path) -> bool {
     overlaps_with(a, b, &dir_identity)
 }
 
+/// A bind of an arbitrary subdirectory may hide all the common ancestors
+/// from the path walk, while still exposing the same underlying filesystem.
+/// On Linux, refuse ambiguous same-device distinct (or unidentifiable) mounts
+/// on write paths where overlap is not permitted. A normal external device
+/// with a different device number is not ambiguous under this policy.
+pub(crate) fn overlap_or_uncertain(a: &Path, b: &Path) -> bool {
+    if targets_overlap(a, b) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        ambiguous_mount_alias(mount_binding(a), mount_binding(b))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // No independent mount IDs are available to this policy on macOS.
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn mount_binding(p: &Path) -> Option<(u64, Option<u64>)> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if !p.is_absolute() {
+        return None;
+    }
+    // Follow known aliases (we need their physical device), but fail closed
+    // on unreadable bindings or dangling links. Missing leaves can use their
+    // nearest extant directory, whose mount would contain any newly created leaf.
+    for ancestor in p.ancestors() {
+        match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+            .open(ancestor)
+        {
+            Ok(dir) => {
+                return Some((dir.metadata().ok()?.dev(), crate::scan::mount_id(&dir).ok()));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::symlink_metadata(ancestor) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                _ => return None,
+            },
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn ambiguous_mount_alias(a: Option<(u64, Option<u64>)>, b: Option<(u64, Option<u64>)>) -> bool {
+    match (a, b) {
+        (Some((d1, _)), Some((d2, _))) if d1 != d2 => false,
+        (Some((_, Some(m1))), Some((_, Some(m2)))) => m1 != m2,
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 mod overlap_tests {
     use super::{Path, overlaps_with};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn disjoint_names_on_distinct_views_of_the_same_device_are_ambiguous() {
+        use super::{ambiguous_mount_alias, mount_binding};
+        assert!(ambiguous_mount_alias(
+            Some((4, Some(11))),
+            Some((4, Some(12)))
+        ));
+        assert!(ambiguous_mount_alias(Some((4, Some(11))), Some((4, None))));
+        assert!(ambiguous_mount_alias(Some((4, Some(11))), None));
+        assert!(!ambiguous_mount_alias(Some((4, Some(11))), Some((5, None))));
+        assert!(!ambiguous_mount_alias(
+            Some((4, Some(11))),
+            Some((4, Some(11)))
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let present = mount_binding(dir.path()).unwrap();
+        assert!(present.1.is_some());
+        assert_eq!(
+            mount_binding(&dir.path().join("future/subdir")),
+            Some(present)
+        );
+    }
 
     #[test]
     fn physical_ancestor_identity_is_independent_of_path_spelling() {
