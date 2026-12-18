@@ -456,6 +456,7 @@ fn publish_bound_safety(
     let sets = install
         .sets
         .iter()
+        .filter(|s| !s.imported_only && s.backend != "legacy")
         .filter(|s| {
             r.locations.iter().all(|l| {
                 s.locations
@@ -558,7 +559,17 @@ fn mutate(
         }
         Some(n) => {
             let staged = exclusive_at(&p.dir, tmp)?;
-            copy_to(src, staged.try_clone()?, n)?;
+            // Until the first rename, this inode cannot be displaced user data.
+            // A failed read/write/digest/fsync may leave a partial copy that
+            // rollback (correctly) would not recognize as old or new.
+            if let Err(copy) = staged.try_clone().and_then(|f| copy_to(src, f, n)) {
+                p.check_staged_identity(tmp, &staged)
+                    .and_then(|()| unlink_at(&p.dir, tmp, false))
+                    .map_err(|cleanup| {
+                        err(format!("{copy}; could not clean private stage: {cleanup}"))
+                    })?;
+                return Err(copy);
+            }
             p.check_staged_identity(tmp, &staged)?;
             p.verify()?;
             if p.current()?.as_ref() != from {
@@ -1011,6 +1022,9 @@ pub fn pending_transactions(repository: &Path) -> io::Result<Vec<Uuid>> {
     let mut out = vec![];
     for item in fs::read_dir(root)? {
         let item = item?;
+        if crate::scan::finder_metadata(&item)? {
+            continue;
+        }
         let p = item.path();
         canonical_existing(&p)?;
         if !absent(&p.join("pending.json"))? {
@@ -1400,6 +1414,47 @@ mod tests {
         );
         assert_eq!(fs::read(targets[0].join("slot")).unwrap(), b"new");
     }
+    #[test]
+    fn a_failed_private_copy_leaves_the_live_file_and_allows_a_retry() {
+        let t = tempfile::tempdir().unwrap();
+        let parent = t.path().canonicalize().unwrap();
+        let dir = open_dir(&parent).unwrap();
+        fs::write(parent.join("slot"), b"existing").unwrap();
+        fs::write(parent.join("source"), b"replacement").unwrap();
+        let p = Target {
+            mount: crate::scan::mount_id(&dir).unwrap(),
+            dir,
+            parent: parent.clone(),
+            name: CString::new("slot").unwrap(),
+        };
+        let original = p.current().unwrap().unwrap();
+        let planned = fingerprint(anchored_open(&parent.join("source")).unwrap()).unwrap();
+        let tmp = stage(Uuid::new_v4(), 0);
+        fs::write(parent.join("source"), b"truncated").unwrap();
+        assert!(
+            mutate(
+                &p,
+                &tmp,
+                Some(&original),
+                Some(&planned),
+                &parent.join("source")
+            )
+            .is_err()
+        );
+        assert_eq!(p.current().unwrap(), Some(original.clone()));
+        assert_eq!(p.current_named(&tmp).unwrap(), None);
+        fs::write(parent.join("source"), b"replacement").unwrap();
+        mutate(
+            &p,
+            &tmp,
+            Some(&original),
+            Some(&planned),
+            &parent.join("source"),
+        )
+        .unwrap();
+        assert_eq!(fs::read(parent.join("slot")).unwrap(), b"replacement");
+    }
+
     #[test]
     fn exclusive_publication_preserves_the_existing_file_and_stage() {
         let t = tempfile::tempdir().unwrap();

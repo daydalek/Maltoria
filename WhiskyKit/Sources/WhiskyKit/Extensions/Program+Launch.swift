@@ -34,11 +34,14 @@ public extension Program {
     /// - Throws: An error if the bottle cannot be prepared or the program cannot be started.
     @discardableResult
     func launch(
-        args: [String]? = nil, wait: Bool = false,
+        args: [String]? = nil, wait: Bool = false, lifetime: (any Sendable)? = nil,
         onOutput: (@MainActor (ProcessOutput) -> Void)? = nil
     ) async throws -> Wine.ProgramRunResult {
-        try await Wine.runProgram(at: url, bottle: bottle, programSettings: settings, onOutput: onOutput) {
-            try await prepareLaunch(args: args, wait: wait)
+        try await Wine.runProgram(
+            at: url, bottle: bottle, programSettings: settings, lifetime: lifetime, onOutput: onOutput
+        ) {
+            // With save coordination, ShellExecute's short-lived stub must wait for its target.
+            try await prepareLaunch(args: args, wait: wait || lifetime != nil)
         }
     }
 

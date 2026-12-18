@@ -28,6 +28,7 @@ impl ArchiveRegistration {
     pub fn onedrive() -> io::Result<Self> {
         let id = std::env::var("MALTORIA_ONEDRIVE_ARCHIVE_CLIENT_ID")
             .ok()
+            .filter(|value| !value.trim().is_empty())
             .or_else(|| option_env!("MALTORIA_ONEDRIVE_ARCHIVE_CLIENT_ID").map(str::to_owned))
             .filter(|id| {
                 uuid::Uuid::parse_str(id).is_ok_and(|u| u.to_string() == id.to_lowercase())
@@ -100,11 +101,7 @@ impl ArchiveSession {
         end_exclusive: u64,
     ) -> io::Result<ArchiveHttpResponse> {
         let url = checked_url(endpoint)?;
-        if !url.host_str().is_some_and(|host| {
-            matches!(host, "storage.live.com" | "files.1drv.com")
-                || host.ends_with(".storage.live.com")
-                || host.ends_with(".files.1drv.com")
-        }) {
+        if !super::onedrive_content_origin(&url) {
             return Err(bad("unexpected OneDrive archive download origin"));
         }
         let size = end_exclusive

@@ -83,7 +83,8 @@ public extension Program {
     /// - Returns: LaunchResult indicating request delivery, terminal handoff, or failure.
     @MainActor
     func launchWithUserMode(
-        useTerminal: Bool, protectSaveRestore: Bool = false, onStarted: (@MainActor () -> Void)? = nil
+        useTerminal: Bool, protectSaveRestore: Bool = false, lifetime: (any Sendable)? = nil,
+        onStarted: (@MainActor () -> Void)? = nil
     ) async -> LaunchResult {
         SettingsPersistence.shared.flush()
         // Check for terminal mode (typically shift-click)
@@ -107,7 +108,7 @@ public extension Program {
         let arguments = settings.arguments.split { $0.isWhitespace }.map(String.init)
 
         do {
-            let result = try await launch(args: arguments) { event in
+            let result = try await launch(args: arguments, lifetime: lifetime) { event in
                 if case .started = event {
                     onStarted?()
                 }
@@ -130,7 +131,8 @@ public extension Program {
                     logFileURL: result.logFileURL,
                     exitCode: result.exitCode != 0 ? result.exitCode : 1
                 )
-            } else {
+            } else if lifetime == nil {
+                // A guarded launch waited for the target and already has its final log.
                 watchForLateCrash(logFileURL: result.logFileURL)
             }
 

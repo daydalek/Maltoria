@@ -142,6 +142,8 @@ pub(crate) struct GlobalSaves {
     fixture_repository: Option<PathBuf>,
     data: Inventory,
     checked: HashSet<String>,
+    refresh_pending: bool,
+    last_warnings: Option<(String, BTreeMap<String, batch::WarningReview>)>,
     tab: Tab,
     selected_version: Option<String>,
     pub(crate) selected_batch: Option<Batch>,
@@ -156,8 +158,43 @@ pub(crate) struct GlobalSaves {
     filter_input: Option<Entity<InputState>>,
     note_input: Option<Entity<InputState>>,
     page: usize,
+    batch_page: usize,
+    item_page: usize,
+    version_page: usize,
+}
+#[derive(Clone, Copy)]
+enum Pager {
+    Main,
+    Batches,
+    Items,
+    Versions,
 }
 impl GlobalSaves {
+    fn pager(&self, section: Pager, count: usize) -> usize {
+        (match section {
+            Pager::Main => self.page,
+            Pager::Batches => self.batch_page,
+            Pager::Items => self.item_page,
+            Pager::Versions => self.version_page,
+        })
+        .min(count.saturating_sub(1) / 50)
+    }
+    fn set_pager(&mut self, section: Pager, page: usize) {
+        match section {
+            Pager::Main => self.page = page,
+            Pager::Batches => self.batch_page = page,
+            Pager::Items => self.item_page = page,
+            Pager::Versions => self.version_page = page,
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn use_fixture(&mut self, root: PathBuf) {
+        self.fixture_repository = Some(root);
+    }
+    #[cfg(test)]
+    pub(super) fn refreshing(&self) -> bool {
+        self.busy
+    }
     pub(crate) fn remote_tab_active(&self) -> bool {
         self.tab == Tab::Remote
     }
@@ -207,7 +244,7 @@ impl GlobalSaves {
 }
 enum ResultPage {
     Data(Inventory),
-    Completed(Inventory, Batch),
+    Completed(Inventory, Batch, BTreeMap<String, batch::WarningReview>),
     Reviewed(Review),
     Audited(maltoria_saves::Inventory),
 }
@@ -249,7 +286,9 @@ fn status(s0: &Status) -> &'static str {
 }
 fn status_colors(s0: &Status) -> (u32, u32, Option<u32>) {
     match s0 {
-        Status::Captured | Status::Unchanged => (theme::installed_bg(), theme::installed_fg(), None),
+        Status::Captured | Status::Unchanged => {
+            (theme::installed_bg(), theme::installed_fg(), None)
+        }
         Status::Previous => (theme::badge_bg(), theme::badge_text(), None),
         Status::Skipped => (
             theme::warning_bg(),
@@ -286,7 +325,7 @@ impl WhiskyApp {
         }
         self.global_saves.busy = true;
         self.global_saves.error = None;
-        let job = cx.background_executor().spawn(async move { task() });
+        let job = smol::unblock(task);
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
@@ -313,11 +352,16 @@ impl WhiskyApp {
                             g.note_input = None;
                         }
                     }
-                    Ok(ResultPage::Completed(data, b)) => {
+                    Ok(ResultPage::Completed(data, b, warnings)) => {
+                        g.last_warnings = Some((b.id.clone(), warnings));
                         g.data = data;
                         g.selected_batch = Some(b);
                         g.selected_version = None;
                         g.tab = Tab::History;
+                        g.batch_page = 0;
+                        g.item_page = 0;
+                        g.version_page = 0;
+                        g.note_input = None;
                         g.page = 0;
                     }
                     Err(e) => {
@@ -328,6 +372,9 @@ impl WhiskyApp {
                             s().saves.io_error(&e.to_string())
                         })
                     }
+                }
+                if std::mem::take(&mut g.refresh_pending) {
+                    this.refresh_global_saves(cx);
                 }
                 cx.notify();
             });
@@ -343,6 +390,10 @@ impl WhiskyApp {
         crate::saves::store_root()
     }
     pub(crate) fn refresh_global_saves(&mut self, cx: &mut Context<Self>) {
+        if self.global_saves.busy {
+            self.global_saves.refresh_pending = true;
+            return;
+        }
         let root = self.global_store_root();
         self.global_job(cx, move || {
             let repo = Repository::open(root?)?;
@@ -357,7 +408,12 @@ impl WhiskyApp {
             Ok(ResultPage::Data(data))
         })
     }
-    fn run_global_batch(&mut self, ids: HashSet<String>, confirmed: bool, cx: &mut Context<Self>) {
+    fn run_global_batch(
+        &mut self,
+        ids: HashSet<String>,
+        confirmation: Option<batch::WarningReview>,
+        cx: &mut Context<Self>,
+    ) {
         if ids.is_empty() || self.global_saves.busy || self.demo {
             return;
         }
@@ -428,12 +484,13 @@ impl WhiskyApp {
                     return Err(io::Error::from(io::ErrorKind::Interrupted));
                 }
                 let timeout = deadline.saturating_duration_since(Instant::now());
-                if let Some(v) =
-                    smol::block_on(smol::future::race(async { rx.recv().await.ok() }, async {
+                if let Some(v) = smol::block_on(smol::future::race(
+                    async { rx.recv().await.ok().flatten() },
+                    async {
                         smol::Timer::after(timeout).await;
                         None
-                    }))
-                    && v.key.container == key.0.to_string_lossy()
+                    },
+                )) && v.key.container == key.0.to_string_lossy()
                     && v.key.entry == key.1
                 {
                     fresh.insert(key, v);
@@ -466,10 +523,13 @@ impl WhiskyApp {
                 containers.insert(id.clone(), row.container.clone());
             }
             let opts = Options {
-                confirm_large: if confirmed { ids } else { HashSet::new() },
+                confirm_large: confirmation
+                    .into_iter()
+                    .map(|ticket| (ticket.set_id().to_owned(), ticket))
+                    .collect(),
             };
             let mut checked: Option<(String, Instant)> = None;
-            let b = batch::run(
+            let (b, warnings) = batch::run_reviewed(
                 &repo,
                 &targets,
                 &opts,
@@ -494,7 +554,7 @@ impl WhiskyApp {
                     }
                 },
             )?;
-            Ok(ResultPage::Completed(inventory(&repo)?, b))
+            Ok(ResultPage::Completed(inventory(&repo)?, b, warnings))
         })
     }
     fn mark_global_version(&mut self, id: String, mark: Mark, cx: &mut Context<Self>) {
@@ -547,10 +607,7 @@ impl WhiskyApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(
-                        icon("archive", theme::ICON_LG)
-                            .text_color(rgb(theme::accent_fg())),
-                    ),
+                    .child(icon("archive", theme::ICON_LG).text_color(rgb(theme::accent_fg()))),
             )
             .child(
                 col()
@@ -648,20 +705,20 @@ impl WhiskyApp {
         let mut banners: Vec<AnyElement> = Vec::new();
         if busy {
             let cancel = self.global_saves.cancel.clone();
-            let progress_detail = self
-                .global_saves
-                .progress
-                .lock()
-                .ok()
-                .and_then(|p| *p)
-                .map(|(i, n, p)| {
-                    format!(
-                        "{i}/{n} · {} · {} · {}",
-                        stage(p.stage),
-                        p.files,
-                        bytes(p.bytes)
-                    )
-                });
+            let progress_detail =
+                self.global_saves
+                    .progress
+                    .lock()
+                    .ok()
+                    .and_then(|p| *p)
+                    .map(|(i, n, p)| {
+                        format!(
+                            "{i}/{n} · {} · {} · {}",
+                            stage(p.stage),
+                            p.files,
+                            bytes(p.bytes)
+                        )
+                    });
             banners.push(
                 row()
                     .flex_shrink_0()
@@ -698,9 +755,7 @@ impl WhiskyApp {
                     )
                     .when_some(cancel, |r, cancel| {
                         r.child(Button::new("global-stop").small().label(c.cancel).on_click(
-                            cx.listener(move |_, _, _, _| {
-                                cancel.store(true, Ordering::Release)
-                            }),
+                            cx.listener(move |_, _, _, _| cancel.store(true, Ordering::Release)),
                         ))
                     })
                     .into_any_element(),
@@ -720,7 +775,9 @@ impl WhiskyApp {
                     .border_1()
                     .border_color(rgba(theme::danger_border()))
                     .items_center()
-                    .child(icon("triangle-alert", theme::ICON_SM).text_color(rgb(theme::danger_fg())))
+                    .child(
+                        icon("triangle-alert", theme::ICON_SM).text_color(rgb(theme::danger_fg())),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -840,7 +897,7 @@ impl WhiskyApp {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.run_global_batch(
                                             this.global_saves.checked.clone(),
-                                            false,
+                                            None,
                                             cx,
                                         )
                                     })),
@@ -863,7 +920,7 @@ impl WhiskyApp {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.run_global_batch(
                                             this.global_saves.data.sets.keys().cloned().collect(),
-                                            false,
+                                            None,
                                             cx,
                                         )
                                     })),
@@ -1032,7 +1089,7 @@ impl WhiskyApp {
 
                 body = body
                     .child(list)
-                    .child(self.save_pager(total, cx))
+                    .child(self.save_pager(Pager::Main, total, cx))
                     .child(self.save_relink_controls(cx));
             }
             Tab::History => {
@@ -1049,7 +1106,11 @@ impl WhiskyApp {
                     .batches
                     .iter()
                     .enumerate()
-                    .skip(self.global_saves.page * 50)
+                    .skip(
+                        self.global_saves
+                            .pager(Pager::Batches, self.global_saves.data.batches.len())
+                            * 50,
+                    )
                     .take(50)
                 {
                     let batch = b.clone();
@@ -1080,15 +1141,15 @@ impl WhiskyApp {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.global_saves.selected_batch = Some(batch.clone());
                                 this.global_saves.selected_version = None;
+                                this.global_saves.note_input = None;
+                                this.global_saves.item_page = 0;
                                 cx.notify()
                             }))
-                            .child(
-                                icon("clock-3", theme::ICON_SM).text_color(rgb(if active {
-                                    theme::accent_fg()
-                                } else {
-                                    theme::muted_color()
-                                })),
-                            )
+                            .child(icon("clock-3", theme::ICON_SM).text_color(rgb(if active {
+                                theme::accent_fg()
+                            } else {
+                                theme::muted_color()
+                            })))
                             .child(
                                 div()
                                     .flex_1()
@@ -1122,6 +1183,11 @@ impl WhiskyApp {
                     );
                 }
 
+                batches_body = batches_body.child(self.save_pager(
+                    Pager::Batches,
+                    self.global_saves.data.batches.len(),
+                    cx,
+                ));
                 if let Some(b) = &self.global_saves.selected_batch {
                     let retry: HashSet<_> = b.retry_sets().into_iter().collect();
                     let mut detail_col = col()
@@ -1151,7 +1217,7 @@ impl WhiskyApp {
                                         .label(c.retry)
                                         .disabled(busy || retry.is_empty())
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.run_global_batch(retry.clone(), false, cx)
+                                            this.run_global_batch(retry.clone(), None, cx)
                                         })),
                                 ),
                         );
@@ -1159,7 +1225,7 @@ impl WhiskyApp {
                         .items
                         .iter()
                         .enumerate()
-                        .skip(self.global_saves.page * 50)
+                        .skip(self.global_saves.pager(Pager::Items, b.items.len()) * 50)
                         .take(50)
                     {
                         let id = item.game.set_id.clone();
@@ -1214,7 +1280,14 @@ impl WhiskyApp {
                                         .typ(theme::TypeRole::LabelMedium),
                                     ),
                             );
-                        if matches!(item.reason, Some(Reason::Large | Reason::Growth)) {
+                        if let Some(ticket) = self
+                            .global_saves
+                            .last_warnings
+                            .as_ref()
+                            .filter(|(batch, _)| *batch == b.id)
+                            .and_then(|(_, items)| items.get(&id))
+                            .cloned()
+                        {
                             let mut approve_box = col()
                                 .gap(px(theme::SPACE_XS))
                                 .mt(px(theme::SPACE_XS))
@@ -1223,13 +1296,16 @@ impl WhiskyApp {
                                 .bg(rgba(theme::warning_bg()))
                                 .border_1()
                                 .border_color(rgba(theme::warning_border()));
-                            if let Some(row_data) = self.global_saves.data.sets.get(&id) {
-                                for p in &row_data.paths {
+                            {
+                                approve_box = approve_box.child(muted(t.warning_inventory(
+                                    &ticket.nodes().to_string(),
+                                    &bytes(ticket.bytes()),
+                                )));
+                                for p in ticket.paths() {
                                     approve_box = approve_box.child(
-                                        muted(p.clone())
+                                        muted(p.display().to_string())
                                             .font_family("monospace")
-                                            .typ(theme::TypeRole::LabelMedium)
-                                            .truncate(),
+                                            .typ(theme::TypeRole::LabelMedium),
                                     );
                                 }
                             }
@@ -1241,7 +1317,11 @@ impl WhiskyApp {
                                         .label(t.confirm_large)
                                         .disabled(busy)
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.run_global_batch([id.clone()].into(), true, cx)
+                                            this.run_global_batch(
+                                                [id.clone()].into(),
+                                                Some(ticket.clone()),
+                                                cx,
+                                            )
                                         })),
                                 ),
                             );
@@ -1249,7 +1329,11 @@ impl WhiskyApp {
                         }
                         detail_col = detail_col.child(item_box);
                     }
-                    batches_body = batches_body.child(detail_col);
+                    batches_body = batches_body.child(detail_col.child(self.save_pager(
+                        Pager::Items,
+                        b.items.len(),
+                        cx,
+                    )));
                 }
 
                 if !self.global_saves.data.batches.is_empty()
@@ -1269,15 +1353,7 @@ impl WhiskyApp {
                             || self.global_saves.checked.contains(&v.set)
                     })
                     .collect::<Vec<_>>();
-                let count = versions
-                    .len()
-                    .max(self.global_saves.data.batches.len())
-                    .max(
-                        self.global_saves
-                            .selected_batch
-                            .as_ref()
-                            .map_or(0, |b| b.items.len()),
-                    );
+                let count = versions.len();
                 let mut versions_body = col().gap(px(theme::SPACE_SM));
                 if versions.is_empty() {
                     versions_body = versions_body.child(
@@ -1300,7 +1376,7 @@ impl WhiskyApp {
                 for (i, v) in versions
                     .into_iter()
                     .enumerate()
-                    .skip(self.global_saves.page * 50)
+                    .skip(self.global_saves.pager(Pager::Versions, count) * 50)
                     .take(50)
                 {
                     let id = v.id.clone();
@@ -1340,15 +1416,12 @@ impl WhiskyApp {
                                 cx.notify()
                             }))
                             .child(
-                                icon(
-                                    if pinned { "star" } else { "clock-3" },
-                                    theme::ICON_SM,
-                                )
-                                .text_color(rgb(if pinned || active {
-                                    theme::accent_fg()
-                                } else {
-                                    theme::muted_color()
-                                })),
+                                icon(if pinned { "star" } else { "clock-3" }, theme::ICON_SM)
+                                    .text_color(rgb(if pinned || active {
+                                        theme::accent_fg()
+                                    } else {
+                                        theme::muted_color()
+                                    })),
                             )
                             .child(
                                 col()
@@ -1411,6 +1484,7 @@ impl WhiskyApp {
                             })
                         })
                         .clone();
+                    let pin_note = field.clone();
                     versions_body = versions_body.child(
                         col()
                             .gap(px(theme::SPACE_MD))
@@ -1438,7 +1512,10 @@ impl WhiskyApp {
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.mark_global_version(
                                                     key.clone(),
-                                                    pin.clone(),
+                                                    Mark {
+                                                        pinned: pin.pinned,
+                                                        note: pin_note.read(cx).value().to_string(),
+                                                    },
                                                     cx,
                                                 )
                                             })),
@@ -1467,7 +1544,7 @@ impl WhiskyApp {
 
                 body = body
                     .child(section_card(s().saves.history, None, versions_body))
-                    .child(self.save_pager(count, cx));
+                    .child(self.save_pager(Pager::Versions, count, cx));
             }
             Tab::Clean => {
                 // 1. Integrity Audit card
@@ -1557,9 +1634,10 @@ impl WhiskyApp {
                                     .typ(theme::TypeRole::LabelMedium),
                             );
                         }
-                        audit_body = audit_body
-                            .child(id_box)
-                            .child(self.save_pager(count, cx));
+                        audit_body =
+                            audit_body
+                                .child(id_box)
+                                .child(self.save_pager(Pager::Main, count, cx));
                     }
                 }
                 body = body.child(section_card(t.audit_action, None, audit_body));
@@ -1652,7 +1730,11 @@ impl WhiskyApp {
                             ),
                     );
                 }
-                body = body.child(section_card(t.clean, Some(t.retention_hint.into()), gc_body));
+                body = body.child(section_card(
+                    t.clean,
+                    Some(t.retention_hint.into()),
+                    gc_body,
+                ));
             }
         }
 
@@ -1665,8 +1747,8 @@ impl WhiskyApp {
             .child(self.flex_scroll("global-saves-scroll", body, cx))
             .into_any_element()
     }
-    fn save_pager(&self, count: usize, cx: &Context<Self>) -> AnyElement {
-        let p = self.global_saves.page;
+    fn save_pager(&self, section: Pager, count: usize, cx: &Context<Self>) -> AnyElement {
+        let p = self.global_saves.pager(section, count);
         let has_prev = p > 0;
         let has_next = (p + 1) * 50 < count;
         if !has_prev && !has_next {
@@ -1677,22 +1759,22 @@ impl WhiskyApp {
             .justify_end()
             .when(has_prev, |r| {
                 r.child(
-                    Button::new("save-global-prev")
+                    Button::new(("save-global-prev", section as usize))
                         .small()
                         .label(s().common.previous_page)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.global_saves.page = this.global_saves.page.saturating_sub(1);
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.global_saves.set_pager(section, p.saturating_sub(1));
                             cx.notify()
                         })),
                 )
             })
             .when(has_next, |r| {
                 r.child(
-                    Button::new("save-global-next")
+                    Button::new(("save-global-next", section as usize))
                         .small()
                         .label(s().common.next_page)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.global_saves.page += 1;
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.global_saves.set_pager(section, p + 1);
                             cx.notify()
                         })),
                 )
@@ -1703,11 +1785,23 @@ impl WhiskyApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{batch, GameIdentity, Repository, Status, Trigger, WhiskyApp};
-    use std::path::PathBuf;
-    use gpui_kit::AppContext as _;
+    use super::{GameIdentity, Repository, Status, Trigger, WhiskyApp, batch};
     use crate::state::PreviewSheet;
+    use gpui_kit::AppContext as _;
     use maltoria_saves::{Location, Source, new_id};
+    use std::path::PathBuf;
+
+    #[test]
+    fn history_sections_have_independent_clamped_pages() {
+        use super::{GlobalSaves, Pager};
+        let mut state = GlobalSaves::default();
+        state.set_pager(Pager::Batches, 3);
+        state.set_pager(Pager::Items, 1);
+        assert_eq!(state.pager(Pager::Batches, 102), 2);
+        assert_eq!(state.pager(Pager::Items, 70), 1);
+        assert_eq!(state.pager(Pager::Versions, 70), 0);
+        assert_eq!(state.pager(Pager::Main, 0), 0);
+    }
 
     /// Enter the same sheet as the sidebar, render it with no installed games,
     /// run "Back Up All", and show that the offline item retains its old date.
@@ -1770,16 +1864,16 @@ mod tests {
             this.open_preview_sheet(PreviewSheet::GlobalSaves, cx);
         })
         .unwrap();
-        cx.run_until_parked();
+        crate::saves::await_save_worker(cx, w, |app| app.global_saves.busy);
         cx.update_window(w.into(), |_, win, cx| win.draw(cx).clear(cx))
             .unwrap();
         w.update(cx, |this, _, cx| {
             assert!(this.preview.sheet == Some(PreviewSheet::GlobalSaves));
             assert_eq!(this.global_saves.set_count(), 1);
-            this.run_global_batch([g.set_id.clone()].into(), false, cx);
+            this.run_global_batch([g.set_id.clone()].into(), None, cx);
         })
         .unwrap();
-        cx.run_until_parked();
+        crate::saves::await_save_worker(cx, w, |app| app.global_saves.busy);
         cx.update_window(w.into(), |_, win, cx| win.draw(cx).clear(cx))
             .unwrap();
         w.update(cx, |this, _, cx| {
@@ -1787,10 +1881,10 @@ mod tests {
             assert_eq!(b.items[0].status, Status::Previous);
             assert_eq!(b.items[0].snapshot_ms, Some(snap.created_ms));
             let ids = b.retry_sets().into_iter().collect();
-            this.run_global_batch(ids, false, cx);
+            this.run_global_batch(ids, None, cx);
         })
         .unwrap();
-        cx.run_until_parked();
+        crate::saves::await_save_worker(cx, w, |app| app.global_saves.busy);
         assert_eq!(batch::list(&repo).unwrap().len(), 2);
     }
 }

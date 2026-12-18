@@ -490,3 +490,34 @@ fn offline_paths_are_reserved_but_a_broken_selected_shortcut_requires_rebinding(
     resolve_current(&repo, &one, &[]).unwrap();
     assert!(resolve_current(&repo, &two, &[next]).is_ok());
 }
+
+#[test]
+fn rejected_catalog_move_and_placeholder_folder_leave_the_registry_unchanged() {
+    let (t, repo, c) = fixture();
+    let owned = dir(Path::new(&c.key.container).join("Steam/userdata/101/007/remote"));
+    let (game, sources) = resolve_current(&repo, &c, std::slice::from_ref(&owned)).unwrap();
+    let mut reg = Registry::read(&repo).unwrap();
+    let before = reg.clone();
+    let mut moved = c.clone();
+    moved.key.container = dir(t.path().join("second-container")).display().to_string();
+    moved.account = Some("102".into());
+    assert!(reg.bind_catalog(&game.set_id, &moved, None).is_err());
+    assert_eq!(reg, before);
+    for backend in ["wine", "legacy"] {
+        let mut imported_game = game.clone();
+        imported_game.install_id = maltoria_saves::new_id();
+        imported_game.set_id = maltoria_saves::new_id();
+        imported_game.backend = backend.into();
+        imported_game.account = None;
+        let mut loc = sources[0].location.clone();
+        loc.id = maltoria_saves::new_id();
+        reg.remember_import(&imported_game, &[loc.clone()]).unwrap();
+        let before = reg.clone();
+        let folder = dir(t.path().join("unbound-slot"));
+        assert!(
+            reg.bind_folder(&imported_game.set_id, &loc.id, &folder, &repo)
+                .is_err()
+        );
+        assert_eq!(reg, before);
+    }
+}

@@ -50,8 +50,9 @@ jobs:
             libc6-dev libcurl4-openssl-dev libedit2 libgcc-13-dev libpython3-dev \
             libstdc++-13-dev libxml2-dev libz3-dev libncurses6 pkg-config \
             tzdata unzip zlib1g-dev
-          curl -fsSLo "$RUNNER_TEMP/swift.tar.gz" \
-            https://download.swift.org/swift-6.4.0-release/ubuntu2404/swift-6.4.0-RELEASE/swift-6.4.0-RELEASE-ubuntu24.04.tar.gz
+          bash scripts/distribution/verify-swift-archive.sh \
+            https://download.swift.org/swift-6.4.0-release/ubuntu2404/swift-6.4.0-RELEASE/swift-6.4.0-RELEASE-ubuntu24.04.tar.gz \
+            "$RUNNER_TEMP/swift.tar.gz"
           sudo tar -xzf "$RUNNER_TEMP/swift.tar.gz" -C /opt
           echo /opt/swift-6.4.0-RELEASE-ubuntu24.04/usr/bin >> "$GITHUB_PATH"
 

@@ -69,6 +69,7 @@ pub(crate) struct SaveRemote {
     form: Option<[Entity<InputState>; 3]>,
     limited: bool,
     busy: bool,
+    transfer: Option<uuid::Uuid>,
     sign_in: Option<(uuid::Uuid, CancelAuthorization)>,
     notice: Option<Notice>,
     history: Vec<Version>,
@@ -138,10 +139,7 @@ impl WhiskyApp {
                 Some(Destination::Dav { .. } | Destination::Cloud(_))
             )
         {
-            self.save_remote = SaveRemote {
-                busy: self.save_remote.busy,
-                ..Default::default()
-            };
+            self.save_remote = SaveRemote::default();
         }
     }
     fn cancel_cloud_sign_in(&mut self) -> bool {
@@ -176,9 +174,7 @@ impl WhiskyApp {
             ..Default::default()
         };
         cx.open_url(auth.url());
-        let task = cx
-            .background_executor()
-            .spawn(async move { auth.complete() });
+        let task = smol::unblock(move || auth.complete());
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -271,22 +267,26 @@ impl WhiskyApp {
         }
     }
     fn run_remote(&mut self, job: Job, cx: &mut Context<Self>) {
-        if self.save_remote.busy {
+        if self.save_remote.busy || self.save_remote_in_flight.is_some() {
             return;
         }
         let Some(dst) = self.save_remote.destination.clone() else {
             return;
         };
+        let transfer = uuid::Uuid::new_v4();
+        self.save_remote_in_flight = Some(transfer);
+        self.save_remote.transfer = Some(transfer);
         self.save_remote.busy = true;
         self.save_remote.notice = None;
         self.save_remote.pending = None;
         self.save_remote.preview = None;
         let limited = self.save_remote.limited;
-        let task = cx.background_executor().spawn(async move {
+        let root = self.global_store_root();
+        let task = smol::unblock(move || {
             let remote = dst.open(limited)?;
             Ok::<_, io::Error>(match job {
                 Job::Publish(ids, batch) => {
-                    let repo = crate::saves::store()?;
+                    let repo = maltoria_saves::Repository::open(root?)?;
                     let device = device_id(&repo)?;
                     Answer::Published(match batch {
                         Some(b) => remote.publish_batch(&repo, &device, &b)?,
@@ -299,60 +299,74 @@ impl WhiskyApp {
                     Answer::Preview(v, g)
                 }
                 Job::Retrieve(v) => {
-                    remote.retrieve(&crate::saves::store()?, &v)?;
+                    remote.retrieve(&maltoria_saves::Repository::open(root?)?, &v)?;
                     Answer::Imported
                 }
             })
         });
         cx.spawn(async move |this, cx| {
             let answer = task.await;
-            let _ = this.update(cx, |this, cx| {
-                let r = &mut this.save_remote;
-                r.busy = false;
-                if r.destination.is_none() {
-                    cx.notify();
-                    return;
-                }
-                match answer {
-                    Err(_) => r.notice = Some(Notice::Failure),
-                    Ok(Answer::Published(v)) => {
-                        r.notice = Some(Notice::Published(v));
-                        r.history.clear();
-                        r.preview = None;
-                        r.page = 0
-                    }
-                    Ok(Answer::History(h)) => {
-                        if h.is_empty() {
-                            r.notice = Some(Notice::Empty)
-                        }
-                        r.history = h;
-                        r.preview = None;
-                        r.page = 0
-                    }
-                    Ok(Answer::Preview(version, games)) => {
-                        r.preview = Some(ImportReview {
-                            version,
-                            games,
-                            page: 0,
-                        })
-                    }
-                    Ok(Answer::Imported) => {
-                        r.notice = Some(Notice::Imported);
-                        if matches!(this.preview.sheet, Some(PreviewSheet::GlobalSaves)) {
-                            this.refresh_global_saves(cx);
-                        }
-                    }
-                }
-                cx.notify()
-            });
+            let _ = this.update(cx, |this, cx| this.finish_remote(transfer, answer, cx));
         })
         .detach();
+        cx.notify()
+    }
+    fn finish_remote(
+        &mut self,
+        transfer: uuid::Uuid,
+        answer: io::Result<Answer>,
+        cx: &mut Context<Self>,
+    ) {
+        // Committing an import changes the local library, independently
+        // of whether the old UI destination/credentials still exist.
+        if self.save_remote_in_flight != Some(transfer) {
+            return;
+        }
+        if matches!(&answer, Ok(Answer::Imported)) {
+            self.refresh_global_saves(cx);
+        }
+        self.save_remote_in_flight = None;
+        let r = &mut self.save_remote;
+        if r.transfer != Some(transfer) {
+            cx.notify();
+            return;
+        }
+        r.transfer = None;
+        r.busy = false;
+        match answer {
+            Err(_) => r.notice = Some(Notice::Failure),
+            Ok(Answer::Published(v)) => {
+                r.notice = Some(Notice::Published(v));
+                r.history.clear();
+                r.preview = None;
+                r.page = 0
+            }
+            Ok(Answer::History(h)) => {
+                if h.is_empty() {
+                    r.notice = Some(Notice::Empty)
+                }
+                r.history = h;
+                r.preview = None;
+                r.page = 0
+            }
+            Ok(Answer::Preview(version, games)) => {
+                r.preview = Some(ImportReview {
+                    version,
+                    games,
+                    page: 0,
+                })
+            }
+            Ok(Answer::Imported) => {
+                r.notice = Some(Notice::Imported);
+            }
+        }
         cx.notify()
     }
     pub(crate) fn save_remote_controls(&self, cx: &Context<Self>) -> AnyElement {
         let t = &s().save_remote;
         let c = &s().common;
         let r = &self.save_remote;
+        let transfer_active = self.save_remote_in_flight.is_some();
 
         let privacy_banner = row()
             .gap(px(theme::SPACE_MD))
@@ -494,7 +508,7 @@ impl WhiskyApp {
                         .child(
                             Switch::new("remote-limit")
                                 .checked(r.limited)
-                                .disabled(r.busy)
+                                .disabled(r.busy || transfer_active)
                                 .on_change(cx.listener(|this, v, _, cx| {
                                     this.save_remote.limited = *v;
                                     cx.notify()
@@ -529,7 +543,7 @@ impl WhiskyApp {
                         Button::new("remote-publish")
                             .icon(icon("cloud-upload", theme::ICON_SM))
                             .label(t.prepare_button)
-                            .disabled(r.busy || ids.is_empty())
+                            .disabled(r.busy || transfer_active || ids.is_empty())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.save_remote.pending = Some((ids.clone(), batch.clone()));
                                 this.save_remote.preview = None;
@@ -540,7 +554,7 @@ impl WhiskyApp {
                         Button::new("remote-list")
                             .icon(icon("clock-3", theme::ICON_SM))
                             .label(t.list_button)
-                            .disabled(r.busy)
+                            .disabled(r.busy || transfer_active)
                             .on_click(cx.listener(|this, _, _, cx| this.run_remote(Job::List, cx))),
                     ),
             );
@@ -584,7 +598,7 @@ impl WhiskyApp {
                                 .primary()
                                 .icon(icon("cloud-upload", theme::ICON_SM))
                                 .label(t.publish_button)
-                                .disabled(r.busy)
+                                .disabled(r.busy || transfer_active)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.run_remote(
                                         Job::Publish(selected.clone(), batch.clone()),
@@ -644,7 +658,7 @@ impl WhiskyApp {
                             Button::new(("remote-version", i))
                                 .small()
                                 .label(c.details)
-                                .disabled(r.busy)
+                                .disabled(r.busy || transfer_active)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.run_remote(Job::Preview(v.clone()), cx)
                                 })),
@@ -793,7 +807,7 @@ impl WhiskyApp {
             root = root.child(section_card(c.details, None, preview_body));
         }
 
-        if r.busy {
+        if r.busy || transfer_active {
             root = root.child(
                 row()
                     .gap(px(theme::SPACE_MD))
@@ -811,6 +825,8 @@ impl WhiskyApp {
                             .text_color(rgb(theme::accent_fg()))
                             .child(if r.sign_in.is_some() {
                                 t.cloud_wait_browser
+                            } else if transfer_active && r.transfer.is_none() {
+                                t.detached_transfer
                             } else {
                                 c.processing
                             }),
@@ -901,7 +917,7 @@ impl WhiskyApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{Job, Notice, review_range};
+    use super::{Destination, Job, Notice, review_range};
     use crate::state::{PreviewSheet, WhiskyApp};
 
     #[test]
@@ -912,6 +928,53 @@ mod tests {
         assert_eq!(review_range(41, usize::MAX), 40..41);
         let actual: Vec<_> = (0..3).flat_map(|p| review_range(41, p)).collect();
         assert_eq!(actual, (0..41).collect::<Vec<_>>());
+    }
+
+    #[gpui_kit::test]
+    fn dismissed_retrieve_refreshes_local_data_without_reopening_old_session(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|app| {
+            gpui_kit::init(app);
+            crate::bind_shortcuts(app);
+        });
+        let (_tx, rx) = smol::channel::unbounded();
+        let view = cx.add_window(|w, cx| {
+            WhiskyApp::new_with_bridge(
+                w,
+                cx,
+                crate::bridge::BridgeSupervisor::disconnected_for_tests(),
+                rx,
+                false,
+            )
+        });
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&root).unwrap();
+        let repo = root.join("repository-v1");
+        view.update(cx, |app, _, cx| {
+            app.global_saves.use_fixture(repo.clone());
+            let id = uuid::Uuid::new_v4();
+            app.save_remote_in_flight = Some(id);
+            app.save_remote.transfer = Some(id);
+            app.save_remote.busy = true;
+            app.save_remote.destination = Some(Destination::Dav {
+                endpoint: "https://example.invalid/fixture/".into(), credentials: None,
+            });
+            app.leave_remote_panel();
+            assert!(!app.save_remote.busy);
+            assert!(app.save_remote.destination.is_none());
+            assert_eq!(app.save_remote_in_flight, Some(id));
+            let newer = root.join("unused");
+            app.save_remote.destination = Some(Destination::Folder(newer.clone()));
+            app.finish_remote(id, Ok(super::Answer::Imported), cx);
+            assert!(app.global_saves.refreshing());
+            assert!(app.save_remote_in_flight.is_none());
+            assert!(app.save_remote.notice.is_none());
+            assert!(matches!(&app.save_remote.destination, Some(Destination::Folder(path)) if path == &newer));
+        }).unwrap();
+        crate::saves::await_save_worker(cx, view, |app| app.global_saves.refreshing());
+        assert!(repo.is_dir());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     // Drive the sheet handlers with a disconnected bridge. No HTTP request,
@@ -954,7 +1017,7 @@ mod tests {
             assert!(this.save_remote.busy);
         })
         .unwrap();
-        cx.run_until_parked();
+        crate::saves::await_save_worker(cx, win, |app| app.save_remote.busy);
         win.update(cx, |this, window, cx| {
             assert!(!this.save_remote.busy);
             assert!(matches!(this.save_remote.notice, Some(Notice::Empty)));

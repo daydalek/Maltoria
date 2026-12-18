@@ -132,6 +132,21 @@ public struct SteamGameLogEvent: Equatable, Sendable {
     public let appID: Int
     public let change: Change
 
+    /// Both platform watchers use the same framing. Preserve partial bytes (including
+    /// split UTF-8 and a trailing CR) until LF arrives; never trim a Windows path.
+    public static func consumeCompleteLines(from pending: inout Data) -> [Self] {
+        var events = [Self]()
+        while let newline = pending.firstIndex(of: 10) {
+            var bytes = pending[..<newline]
+            if bytes.last == 13 { bytes = bytes.dropLast() }
+            if let line = String(bytes: bytes, encoding: .utf8), let event = Self(line[...]) {
+                events.append(event)
+            }
+            pending.removeSubrange(...newline)
+        }
+        return events
+    }
+
     public init?(_ line: Substring) {
         guard SteamSessionLog.timestamp(line) != nil else { return nil }
         let message = line.dropFirst(22)

@@ -4,7 +4,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     io::{self, Read, Write},
-    net::{Ipv4Addr, TcpListener, TcpStream},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream, ToSocketAddrs},
     process::{Command, Stdio},
     sync::{
         Arc, Mutex,
@@ -67,9 +67,11 @@ impl Registration {
             Provider::GoogleDrive => (
                 std::env::var("MALTORIA_GOOGLE_DRIVE_CLIENT_ID")
                     .ok()
+                    .filter(|value| !value.trim().is_empty())
                     .or_else(|| option_env!("MALTORIA_GOOGLE_DRIVE_CLIENT_ID").map(str::to_owned)),
                 std::env::var("MALTORIA_GOOGLE_DRIVE_DESKTOP_SECRET")
                     .ok()
+                    .filter(|value| !value.trim().is_empty())
                     .or_else(|| {
                         option_env!("MALTORIA_GOOGLE_DRIVE_DESKTOP_SECRET").map(str::to_owned)
                     }),
@@ -77,6 +79,7 @@ impl Registration {
             Provider::OneDrive => (
                 std::env::var("MALTORIA_ONEDRIVE_CLIENT_ID")
                     .ok()
+                    .filter(|value| !value.trim().is_empty())
                     .or_else(|| option_env!("MALTORIA_ONEDRIVE_CLIENT_ID").map(str::to_owned)),
                 None,
             ),
@@ -113,13 +116,12 @@ impl Registration {
         received: &'static str,
         rejected: &'static str,
     ) -> io::Result<Authorization> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        listener.set_nonblocking(true)?;
-        let port = listener.local_addr()?.port();
+        let listeners = callback_listeners(self.provider)?;
+        let port = listeners[0].local_addr()?.port();
         let callback = match self.provider {
             Provider::GoogleDrive => format!("http://127.0.0.1:{port}/"),
             // Entra explicitly ignores dynamic ports for a registered localhost
-            // native redirect. The listener itself still binds only 127.0.0.1.
+            // native redirect. Claim every address localhost resolves to before consent.
             Provider::OneDrive => format!("http://localhost:{port}/oauth/maltoria"),
         };
         let state = random_str();
@@ -150,7 +152,7 @@ impl Registration {
         }
         Ok(Authorization {
             registration: self,
-            listener,
+            listeners,
             callback,
             state,
             verifier,
@@ -160,6 +162,63 @@ impl Registration {
             cancelled: Arc::new(AtomicBool::new(false)),
         })
     }
+}
+
+fn callback_listeners(provider: Provider) -> io::Result<Vec<TcpListener>> {
+    let addresses: std::collections::BTreeSet<IpAddr> = match provider {
+        Provider::GoogleDrive => [Ipv4Addr::LOCALHOST.into()].into_iter().collect(),
+        Provider::OneDrive => ("localhost", 0)
+            .to_socket_addrs()?
+            .map(|a| a.ip())
+            .collect(),
+    };
+    if addresses.is_empty() || addresses.iter().any(|a| !a.is_loopback()) {
+        return Err(bad("localhost does not resolve exclusively to loopback"));
+    }
+    // Browsers may resolve localhost themselves, independently of libc. Also
+    // reserve canonical loopbacks when the family is available on this host.
+    let mut candidates = addresses.clone();
+    if provider == Provider::OneDrive {
+        candidates.extend([
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ]);
+    }
+    // Reserve all resolved interfaces on the same ephemeral port. Do not leave
+    // a half-bound hostname behind if another family cannot be claimed.
+    for _ in 0..6 {
+        let mut listeners = Vec::new();
+        let mut port = 0;
+        let mut unavailable = 0;
+        for addr in &candidates {
+            match TcpListener::bind((*addr, port)) {
+                Ok(listener) => {
+                    listener.set_nonblocking(true)?;
+                    port = listener.local_addr()?.port();
+                    listeners.push(listener);
+                }
+                Err(e)
+                    if !addresses.contains(addr)
+                        && (e.kind() == io::ErrorKind::AddrNotAvailable
+                            || matches!(
+                                e.raw_os_error(),
+                                Some(libc::EAFNOSUPPORT) | Some(libc::EPROTONOSUPPORT)
+                            )) =>
+                {
+                    unavailable += 1;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse => break,
+                Err(e) => return Err(e),
+            }
+        }
+        if listeners.len() + unavailable == candidates.len() {
+            return Ok(listeners);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AddrInUse,
+        "cloud callback port unavailable",
+    ))
 }
 
 fn random_str() -> String {
@@ -186,7 +245,7 @@ fn base64url(bytes: &[u8]) -> String {
 
 pub struct Authorization {
     registration: Registration,
-    listener: TcpListener,
+    listeners: Vec<TcpListener>,
     callback: String,
     state: String,
     verifier: String,
@@ -222,56 +281,81 @@ impl Authorization {
         };
         let deadline = Instant::now() + Duration::from_secs(180);
         while !cancelled() && Instant::now() < deadline {
-            match self.listener.accept() {
-                Ok((mut stream, peer)) if peer.ip().is_loopback() => {
-                    let Some(reply) = callback_code(&mut stream, &self.callback, &self.state)?
-                    else {
-                        browser_reply(&mut stream, "400 Bad Request", self.rejected);
-                        continue;
-                    };
-                    let code = match reply {
-                        Ok(code) => code,
-                        Err(e) => {
-                            browser_reply(&mut stream, "400 Bad Request", self.rejected);
-                            return Err(e);
+            for listener in &self.listeners {
+                match listener.accept() {
+                    Ok((mut stream, peer)) if peer.ip().is_loopback() => {
+                        if stream.set_nonblocking(false).is_err() {
+                            continue;
                         }
-                    };
-                    if cancelled() {
-                        browser_reply(&mut stream, "400 Bad Request", self.rejected);
-                        break;
+                        let Ok(Some(reply)) =
+                            callback_code(&mut stream, &self.callback, &self.state)
+                        else {
+                            browser_reply(&mut stream, "400 Bad Request", self.rejected);
+                            continue;
+                        };
+                        let code = match reply {
+                            Ok(code) => code,
+                            Err(e) => {
+                                browser_reply(&mut stream, "400 Bad Request", self.rejected);
+                                return Err(e);
+                            }
+                        };
+                        if cancelled() {
+                            browser_reply(&mut stream, "400 Bad Request", self.rejected);
+                            break;
+                        }
+                        // Finish the browser navigation before the network exchange.
+                        // The desktop UI authoritatively reports whether sign-in worked.
+                        browser_reply(&mut stream, "200 OK", self.received);
+                        drop(stream);
+                        if cancelled() {
+                            break;
+                        }
+                        let mut token = exchange(
+                            &self.registration,
+                            &[
+                                ("grant_type", "authorization_code"),
+                                ("code", &code),
+                                ("redirect_uri", &self.callback),
+                                ("code_verifier", &self.verifier),
+                            ],
+                        )?;
+                        if cancelled() {
+                            break;
+                        }
+                        let binding = account_binding(&self.registration, &token.access)?;
+                        if cancelled() {
+                            break;
+                        }
+                        token.bound = true;
+                        return Ok(Session {
+                            binding,
+                            registration: self.registration,
+                            token: Arc::new(Mutex::new(token)),
+                        });
                     }
-                    // Finish the browser navigation before the network exchange.
-                    // The desktop UI authoritatively reports whether sign-in worked.
-                    browser_reply(&mut stream, "200 OK", self.received);
-                    drop(stream);
-                    let token = exchange(
-                        &self.registration,
-                        &[
-                            ("grant_type", "authorization_code"),
-                            ("code", &code),
-                            ("redirect_uri", &self.callback),
-                            ("code_verifier", &self.verifier),
-                        ],
-                    )?;
-                    let binding = account_binding(&self.registration, &token.access)?;
-                    if cancelled() {
-                        break;
+                    Ok(_) => continue,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock
+                                | io::ErrorKind::Interrupted
+                                | io::ErrorKind::ConnectionAborted
+                        ) =>
+                    {
+                        continue;
                     }
-                    return Ok(Session {
-                        binding,
-                        registration: self.registration,
-                        token: Arc::new(Mutex::new(token)),
-                    });
+                    Err(e) => return Err(e),
                 }
-                Ok(_) => continue,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(100))
-                }
-                Err(e) => return Err(e),
             }
+            std::thread::sleep(Duration::from_millis(50));
         }
         Err(io::Error::new(
-            io::ErrorKind::TimedOut,
+            if cancelled() {
+                io::ErrorKind::Interrupted
+            } else {
+                io::ErrorKind::TimedOut
+            },
             "cloud sign-in timed out or was cancelled",
         ))
     }
@@ -295,6 +379,7 @@ fn callback_code(
         }
         stream.set_read_timeout(Some(remaining))?;
         match stream.read(&mut buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Ok(0) | Err(_) => return Ok(None),
             Ok(n) => request.extend_from_slice(&buf[..n]),
         }
@@ -365,6 +450,8 @@ fn browser_reply(stream: &mut TcpStream, status: &str, text: &str) {
 }
 
 struct Token {
+    // A refreshed grant may be retained while its identity probe is retried.
+    bound: bool,
     access: String,
     refresh: Option<String>,
     expires: Instant,
@@ -414,6 +501,7 @@ fn exchange(reg: &Registration, fields: &[(&str, &str)]) -> io::Result<Token> {
         return Err(bad("invalid cloud credentials"));
     }
     Ok(Token {
+        bound: false,
         access: v.access_token,
         refresh: v.refresh_token,
         expires: Instant::now() + Duration::from_secs(v.expires_in.saturating_sub(30)),
@@ -437,7 +525,11 @@ fn account_binding(registration: &Registration, access: &str) -> io::Result<Stri
     let res = call("GET", &url, &[], Some(access), Body::None, 65536, None)?;
     if res.status != 200 {
         return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
+            if matches!(res.status, 429 | 500..=599) {
+                io::ErrorKind::WouldBlock
+            } else {
+                io::ErrorKind::PermissionDenied
+            },
             "cloud app storage unavailable",
         ));
     }
@@ -486,26 +578,31 @@ impl Session {
             .token
             .lock()
             .map_err(|_| bad("cloud token state unavailable"))?;
-        if Instant::now() < token.expires && rejected != Some(&token.access) {
-            return Ok(token.access.clone());
+        if Instant::now() >= token.expires || rejected == Some(&token.access) {
+            let refresh = token.refresh.as_deref().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::PermissionDenied, "cloud sign-in expired")
+            })?;
+            let mut next = exchange(
+                &self.registration,
+                &[("grant_type", "refresh_token"), ("refresh_token", refresh)],
+            )?;
+            if next.refresh.is_none() {
+                next.refresh = token.refresh.take();
+            }
+            *token = next; // Rotation is already effective, even if the following GET fails.
         }
-        let refresh = token.refresh.as_ref().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::PermissionDenied, "cloud sign-in expired")
-        })?;
-        let mut next = exchange(
-            &self.registration,
-            &[("grant_type", "refresh_token"), ("refresh_token", refresh)],
-        )?;
-        if account_binding(&self.registration, &next.access)? != self.binding {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "cloud account changed",
-            ));
+        if !token.bound {
+            if account_binding(&self.registration, &token.access)? != self.binding {
+                token.refresh = None;
+                token.access.clear();
+                token.expires = Instant::now();
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "cloud account changed",
+                ));
+            }
+            token.bound = true;
         }
-        if next.refresh.is_none() {
-            next.refresh = token.refresh.take();
-        }
-        *token = next;
         Ok(token.access.clone())
     }
 
@@ -523,18 +620,18 @@ impl Session {
         }
         let access = self.access(None)?;
         let body = body.map_or(Body::None, Body::Object);
-        let response = call(method, url, headers, Some(&access), body, cap, rate)?;
+        let run = |token: &str| {
+            let send = || call(method, url, headers, Some(token), body, cap, rate);
+            if self.provider() == Provider::OneDrive && method == "GET" {
+                retry_graph_get(send)
+            } else {
+                send()
+            }
+        };
+        let response = run(&access)?;
         // Only replay a request definitely rejected before authorization.
         if response.status == 401 {
-            return call(
-                method,
-                url,
-                headers,
-                Some(&self.access(Some(&access))?),
-                body,
-                cap,
-                rate,
-            );
+            return run(&self.access(Some(&access))?);
         }
         Ok(response)
     }
@@ -548,12 +645,7 @@ impl Session {
         cap: usize,
         rate: Option<u64>,
     ) -> io::Result<Response> {
-        let allowed_host = url.host_str().is_some_and(|host| {
-            host == "storage.live.com"
-                || host.ends_with(".storage.live.com")
-                || host == "files.1drv.com"
-                || host.ends_with(".files.1drv.com")
-        });
+        let allowed_host = onedrive_content_origin(url);
         if self.provider() != Provider::OneDrive
             || !valid_https(url)
             || !allowed_host
@@ -561,15 +653,17 @@ impl Session {
         {
             return Err(bad("unexpected OneDrive content origin"));
         }
-        call(
-            method,
-            url,
-            headers,
-            None,
-            body.map_or(Body::None, Body::Object),
-            cap,
-            rate,
-        )
+        retry_graph_get(|| {
+            call(
+                method,
+                url,
+                headers,
+                None,
+                body.map_or(Body::None, Body::Object),
+                cap,
+                rate,
+            )
+        })
     }
 }
 
@@ -577,6 +671,62 @@ pub(super) struct Response {
     pub status: u16,
     pub body: Vec<u8>,
     pub location: Option<String>,
+    pub upload_range: Option<String>,
+    pub retry_after: Option<u64>,
+}
+
+pub(super) fn onedrive_content_origin(url: &Url) -> bool {
+    valid_https(url)
+        && url.host_str().is_some_and(|host| {
+            // The personal SharePoint-backed endpoint is a specific service origin.
+            // Do not trust sibling tenant hosts, share links, or arbitrary redirects.
+            host == "my.microsoftpersonalcontent.com"
+                || ["files.1drv.com", "storage.live.com"]
+                    .iter()
+                    .any(|&domain| {
+                        host == domain
+                            || host.strip_suffix(domain).is_some_and(|s| s.ends_with('.'))
+                    })
+        })
+}
+
+/// Accept continuation only for the pinned Graph collection. Rebuild from the
+/// trusted path; the only input forwarded verbatim is the opaque query string.
+pub fn graph_continuation(base: &Url, next: &str) -> io::Result<Url> {
+    if next.len() > 8192
+        || next.chars().any(char::is_control)
+        || !valid_https(base)
+        || base.host_str() != Some("graph.microsoft.com")
+    {
+        return Err(bad("invalid Graph continuation"));
+    }
+    let (target, _) = next
+        .split_once('?')
+        .ok_or_else(|| bad("missing Graph continuation query"))?;
+    let raw = target
+        .strip_prefix("https://graph.microsoft.com/")
+        .ok_or_else(|| bad("unexpected Graph continuation origin"))?;
+    let url = Url::parse(next).map_err(|_| bad("invalid Graph continuation"))?;
+    let query = url
+        .query()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| bad("empty Graph continuation"))?;
+    if !valid_https(&url)
+        || base.origin() != url.origin()
+        || !raw
+            .split('/')
+            .map(|s| percent_encoding::percent_decode_str(s).collect::<Vec<_>>())
+            .eq(base
+                .path()
+                .trim_start_matches('/')
+                .split('/')
+                .map(|s| s.as_bytes().to_vec()))
+    {
+        return Err(bad("unexpected Graph continuation collection"));
+    }
+    let mut result = base.clone();
+    result.set_query(Some(query));
+    Ok(result)
 }
 
 fn valid_https(url: &Url) -> bool {
@@ -593,7 +743,7 @@ enum Body<'a> {
     Form(&'a str),
     Object(&'a [u8]),
 }
-fn config_line(out: &mut impl Write, key: &str, val: &str) -> io::Result<()> {
+pub(super) fn config_line(out: &mut impl Write, key: &str, val: &str) -> io::Result<()> {
     if val.chars().any(char::is_control) {
         return Err(bad("invalid cloud transfer parameter"));
     }
@@ -674,7 +824,9 @@ fn call_with_range(
             data.len()
         }
     };
-    let timeout = 60 + rate.map_or(0, |r| ((cap + length) as u64).div_ceil(r).min(180));
+    // Bound small control calls. Bulk transfers use an inactivity cutoff, not
+    // a fixed wall clock that rejects a healthy slow connection.
+    let bulk = cap > 1024 * 1024 || length > 1024 * 1024 || rate.is_some();
     let mut cmd = Command::new("/usr/bin/curl");
     cmd.env_remove("SSLKEYLOGFILE").arg("--disable").args([
         "--silent",
@@ -685,8 +837,10 @@ fn call_with_range(
         "0",
         "--connect-timeout",
         "12",
-        "--max-time",
-        &timeout.to_string(),
+        "--speed-time",
+        "60",
+        "--speed-limit",
+        "1",
         "--request",
         method,
         "--fail",
@@ -697,6 +851,9 @@ fn call_with_range(
         "--config",
         "-",
     ]);
+    if !bulk {
+        cmd.args(["--max-time", "90"]);
+    }
     if let Some(r) = rate {
         cmd.args(["--limit-rate", &r.to_string()]);
     }
@@ -730,6 +887,53 @@ fn parse_transfer(
     parse_transfer_with_range(data, cap, success, exit).map(|(response, _)| response)
 }
 
+// curl --fail may omit error headers. Treat Retry-After only as a delay;
+// never use response headers to select a destination.
+fn http_retry_after(bytes: &[u8], status: u16) -> Option<u64> {
+    if !matches!(status, 429 | 503) || bytes.len() > 64 * 1024 {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    for head in text.split("\r\n\r\n") {
+        let mut lines = head.split("\r\n");
+        let code = lines
+            .next()?
+            .split_ascii_whitespace()
+            .nth(1)?
+            .parse::<u16>()
+            .ok()?;
+        if code != status {
+            continue;
+        }
+        let mut vals = lines
+            .filter_map(|l| l.split_once(':'))
+            .filter(|(n, _)| n.eq_ignore_ascii_case("retry-after"));
+        let delay = vals.next()?.1.trim().parse().unwrap_or(u64::MAX);
+        return Some(if vals.next().is_none() {
+            delay
+        } else {
+            u64::MAX
+        });
+    }
+    None
+}
+
+fn retry_graph_get(mut attempt: impl FnMut() -> io::Result<Response>) -> io::Result<Response> {
+    for idx in 0..=2 {
+        let response = attempt()?;
+        if !matches!(response.status, 429 | 503) || idx == 2 {
+            return Ok(response);
+        }
+        let delay = response.retry_after.unwrap_or(1 << idx);
+        // If Graph asks for a longer pause, return rather than retry early.
+        if delay > 6 {
+            return Ok(response);
+        }
+        std::thread::sleep(Duration::from_secs(delay));
+    }
+    unreachable!()
+}
+
 fn parse_transfer_with_range(
     data: &[u8],
     cap: usize,
@@ -757,6 +961,8 @@ fn parse_transfer_with_range(
                     status,
                     body: Vec::new(),
                     location: None,
+                    upload_range: None,
+                    retry_after: http_retry_after(&data[..n], status),
                 },
                 None,
             ));
@@ -794,6 +1000,7 @@ fn parse_transfer_with_range(
         }
         let mut location = None;
         let mut content_range = None;
+        let mut upload_range = None;
         let mut encoding = false;
         for line in lines {
             let i = line
@@ -810,6 +1017,13 @@ fn parse_transfer_with_range(
                     || location.replace(value.to_owned()).is_some()
                 {
                     return Err(bad("ambiguous cloud Location"));
+                }
+            } else if status == 308 && line[..i].eq_ignore_ascii_case(b"range") {
+                let value = std::str::from_utf8(&line[i + 1..])
+                    .map_err(|_| bad("invalid upload range"))?
+                    .trim();
+                if value.len() > 96 || upload_range.replace(value.to_owned()).is_some() {
+                    return Err(bad("invalid upload range"));
                 }
             } else if line[..i].eq_ignore_ascii_case(b"content-range") {
                 let value = std::str::from_utf8(&line[i + 1..])
@@ -837,6 +1051,8 @@ fn parse_transfer_with_range(
                 status,
                 body: body.to_vec(),
                 location,
+                upload_range,
+                retry_after: None,
             },
             content_range,
         ));
@@ -924,6 +1140,63 @@ mod tests {
             .is_err()
         );
     }
+    #[test]
+    fn callback_read_tolerates_fragmented_request_and_keeps_state_bound() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cb = format!("http://{addr}/");
+        let browser = std::thread::spawn(move || {
+            let mut socket = TcpStream::connect(addr).unwrap();
+            socket
+                .write_all(b"GET /?state=nonce&code=abc HTTP/1.1\r\n")
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(35));
+            write!(socket, "Host: {addr}\r\n\r\n").unwrap();
+        });
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_nonblocking(false).unwrap();
+        assert_eq!(
+            callback_code(&mut stream, &cb, "nonce")
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            "abc"
+        );
+        browser.join().unwrap();
+    }
+
+    #[test]
+    fn graph_read_retries_only_within_server_delay_budget() {
+        let mut calls = 0;
+        let res = retry_graph_get(|| {
+            calls += 1;
+            Ok(Response {
+                status: if calls == 1 { 429 } else { 200 },
+                body: vec![],
+                location: None,
+                upload_range: None,
+                retry_after: Some(0),
+            })
+        })
+        .unwrap();
+        assert_eq!((calls, res.status), (2, 200));
+        assert_eq!(
+            http_retry_after(b"HTTP/2 503\r\nRetry-After: 12\r\n\r\n", 503),
+            Some(12)
+        );
+        let res = retry_graph_get(|| {
+            Ok(Response {
+                status: 503,
+                body: vec![],
+                location: None,
+                upload_range: None,
+                retry_after: Some(90),
+            })
+        })
+        .unwrap();
+        assert_eq!(res.status, 503);
+    }
+
     #[test]
     fn curl_config_escapes_without_allowing_new_options() {
         let mut cfg = Vec::new();

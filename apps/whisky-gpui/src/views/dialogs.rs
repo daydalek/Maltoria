@@ -5455,14 +5455,8 @@ impl WhiskyApp {
             (pw, ph),
             (width, height),
             cx.listener(|this, _, window, cx| {
-                if this.preview.sheet == Some(PreviewSheet::CloudArchive) && !this.dismiss_archive_view() { return; }
-                this.preview.sheet = None;
-                this.preview.sheet_history.clear();
-                this.preview_sheet_return_captured_gen = 0;
-                this.program_settings.pending_switch = None;
-                this.executable_picker = None;
-                this.restore_preview_sheet_focus(window, cx);
-                cx.notify();
+                this.preview_dismiss(cx);
+                if this.preview.sheet.is_none() { this.restore_preview_sheet_focus(window, cx); }
             }),
             |card| {
                 card.tab_group()
@@ -5483,25 +5477,15 @@ impl WhiskyApp {
                                         .icon(icon("chevron-left", theme::ICON_MD))
                                         .tooltip(crate::i18n::s().dialogs.return_prev_tip)
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                        if this.preview.sheet == Some(PreviewSheet::CloudArchive) && !this.dismiss_archive_view() { return; }
-                                            this.preview.sheet = this.preview.sheet_history.pop();
-                                            cx.notify();
+                                            this.preview_back(cx);
                                         })),
                                 )
                             })
                             .child(
                                 dialog_close_button("sheet-close").on_click(cx.listener(
                                     |this, _, window, cx| {
-                                        if this.preview.sheet == Some(PreviewSheet::CloudArchive) && !this.dismiss_archive_view() { return; }
-                                        this.preview.sheet = None;
-                                        this.preview.sheet_history.clear();
-                                        this.preview_sheet_return_captured_gen = 0;
-                                        this.program_settings.pending_switch = None;
-                                        this.executable_picker = None;
-                                        this.tag_manager_rename_target = None;
-                                        this.game_info = None;
-                                        this.restore_preview_sheet_focus(window, cx);
-                                        cx.notify();
+                                        this.preview_dismiss(cx);
+                                        if this.preview.sheet.is_none() { this.restore_preview_sheet_focus(window, cx); }
                                     },
                                 )),
                             ),

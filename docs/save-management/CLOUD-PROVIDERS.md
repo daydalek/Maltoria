@@ -1,5 +1,7 @@
 # Google Drive 与 OneDrive 存档备份
 
+正式发布由[维护者统一配置 OAuth](../cloud-archives/PUBLISHER.md)。环境变量不是玩家安装步骤。
+
 ## 范围和验收
 
 1. 沿用“存档管理 → 外部备份”的预览、确认上传、设备历史和导入流程；保留本地目录、WebDAV 和现有存档格式。

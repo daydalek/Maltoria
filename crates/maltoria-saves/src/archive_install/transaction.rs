@@ -69,9 +69,17 @@ impl Stage {
         }
         Ok(())
     }
-    pub(super) fn commit(self, directory: &str, entry: &str) -> io::Result<CommittedInstall> {
+    pub(super) fn transaction_id(&self) -> Uuid {
+        self.id
+    }
+    pub(super) fn commit(&self, directory: &str, entry: &str) -> io::Result<CommittedInstall> {
         validate_names(directory, entry)?;
-        let guard = self.root.fd.try_clone()?;
+        // Open an independent descriptor, so dropping the guard releases the lock even
+        // when a still-prepared stage is retained for a retry.
+        let guard = scan::open_abs(&self.root.path, true)?;
+        if identity(&guard)? != identity(&self.root.fd)? {
+            return Err(invalid("library directory changed"));
+        }
         // Coordinate Maltoria installs, including case-fold checks on Linux.
         guard.try_lock().map_err(io::Error::from)?;
         self.verify()?;
@@ -101,7 +109,30 @@ impl Stage {
         };
         write_receipt(&self.root, &receipt)?;
         self.verify()?;
-        rename_exclusive(&self.root.fd, &self.stage_name, directory)?;
+        if let Err(error) = rename_exclusive(&self.root.fd, &self.stage_name, directory) {
+            // A racing destination won after the preflight; it is never overwritten. Undo
+            // only our as-yet-unpublished receipt so the same stage can try another name.
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                self.verify()?;
+                let name = journal_name(self.id);
+                let (got, opened) = read_receipt(&self.root, &name)?;
+                if got.id == self.id
+                    && got.root == receipt.root
+                    && got.staged == receipt.staged
+                    && got.directory == directory
+                    && got.entry == entry
+                    && identity(&scan::openat(&self.root.fd, &name, libc::O_RDONLY)?)? == opened
+                {
+                    unlink(&self.root.fd, &name, 0)?;
+                    self.root.fd.sync_all()?;
+                } else {
+                    return Err(invalid(
+                        "archive receipt no longer matches the staged install",
+                    ));
+                }
+            }
+            return Err(error);
+        }
         // Once rename succeeded, never remove this directory on any subsequent
         // failure. The receipt will reconcile the app library after a crash.
         self.root.fd.sync_all()?;
@@ -319,6 +350,20 @@ impl CommittedInstall {
         }
         root.fd.sync_all()
     }
+}
+
+/// Recover one explicitly bound transaction. A missing receipt is not consent to
+/// register another install found in the same library.
+pub fn recover_transaction(library_root: &Path, id: Uuid) -> io::Result<Option<CommittedInstall>> {
+    let root = Root::open(library_root)?;
+    let (receipt, _) = match read_receipt(&root, &journal_name(id)) {
+        Ok(record) => record,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let install = CommittedInstall::from_receipt(&root, receipt)?;
+    root.verify()?;
+    Ok(Some(install))
 }
 
 /// List installs whose directory rename happened before registration was

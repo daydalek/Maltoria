@@ -172,7 +172,7 @@ public final class SteamClientOrchestrator: ObservableObject {
         }
         refreshExecutableNames()
         if let root = SteamLibrary.detectInstall(bottleURL: bottle.url) {
-            logWatcher = SteamGameLogWatcher(logs: root.appendingPathComponent("logs")) { [weak self] event in
+            logWatcher = SteamGameLogWatcher(logs: SteamSessionLog.logsDirectory(steamRoot: root)) { [weak self] event in
                 guard let self, executableNamesByAppId[event.appID] != nil else { return }
                 changedApps.insert(event.appID)
                 switch event.change {

@@ -46,7 +46,7 @@ struct WineLibraryRuntimeDriverTests {
         tracker.processProbe = { _ in [WineProcess(imageName: "game.exe", winePID: 1, memoryUsage: "0", kind: .app)] }
         let driver = WineLibraryRuntimeDriver(bottleResolver: { $0 == bottle.url ? bottle : nil }, tracker: tracker)
         var called = false
-        driver.programRunner = { chosen, terminal, started in
+        driver.programRunner = { chosen, terminal, _, started in
             #expect(chosen === program)
             #expect(chosen.settings.arguments == "--saved-setting")
             #expect(terminal)
@@ -64,6 +64,29 @@ struct WineLibraryRuntimeDriverTests {
         }
         #expect(runtime.state.observation.runningEntryIDs == [entry.id])
         runtime.stopTracking()
+    }
+
+    @Test func ordinaryLaunchHandsCoordinationToPlatformRunner() async throws {
+        final class Lifetime: Sendable {}
+        let token = Lifetime()
+        let (bottle, _) = try SteamOrchestratorFixture.makeBottle()
+        defer { try? FileManager.default.removeItem(at: bottle.url) }
+        let executable = bottle.url.appendingPathComponent("game.exe")
+        try Data().write(to: executable)
+        let entry = LibraryEntry(
+            id: "game", name: "Game", iconURL: nil, bottleURL: bottle.url, source: .pinned,
+            launch: .program(executable)
+        )
+        let driver = WineLibraryRuntimeDriver(bottleResolver: { _ in bottle }, tracker: GameActivityTracker())
+        var called = false
+        driver.programRunner = { chosen, terminal, lifetime, _ in
+            #expect(!terminal)
+            #expect((lifetime as? Lifetime) === token)
+            called = true
+            return .launchedSuccessfully(programName: chosen.name)
+        }
+        _ = await driver.launchProgram(.init(entry: entry, lifetime: token)) {}
+        #expect(called)
     }
 
     @Test func steamCommandsAndFactoryHooksUseTheSameRuntimeBoundary() async throws {
@@ -214,7 +237,7 @@ struct WineLibraryRuntimeDriverTests {
         tracker.automaticallyPolls = false
         let driver = WineLibraryRuntimeDriver(bottleResolver: { $0 == bottle.url ? bottle : nil }, tracker: tracker)
         var calls = 0
-        driver.programRunner = { _, _, _ in calls += 1
+        driver.programRunner = { _, _, _, _ in calls += 1
             return .launchedSuccessfully(programName: "Folder")
         }
         let result = await driver.launchProgram(LibraryLaunchRequest(entry: entry), onStarted: {})
@@ -259,7 +282,7 @@ struct WineLibraryRuntimeDriverTests {
         tracker.automaticallyPolls = false
         let driver = WineLibraryRuntimeDriver(bottleResolver: { $0 == bottle.url ? bottle : nil }, tracker: tracker)
         var launched: URL?
-        driver.programRunner = { program, _, _ in
+        driver.programRunner = { program, _, _, _ in
             launched = program.url
             return .launchedSuccessfully(programName: program.name)
         }

@@ -1,5 +1,7 @@
 # Google Drive 游戏归档：桌面 Picker 与实现边界
 
+正式版由[发布者配置 OAuth](PUBLISHER.md)；普通用户不需要创建项目或设置环境变量。
+
 此入口不使用存档备份的 Google 登记、授权或 `appDataFolder`。发布构建需要独立的
 桌面 OAuth 客户端，配置 `MALTORIA_GOOGLE_ARCHIVE_CLIENT_ID`
 和 `MALTORIA_GOOGLE_ARCHIVE_DESKTOP_SECRET`，并启用 Google Drive API。

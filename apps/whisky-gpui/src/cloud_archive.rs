@@ -1,5 +1,6 @@
 //! Persisted per-work cloud archive binding and verified local download staging.
 //! This module has no cloud deletion API and does not write to game directories.
+use maltoria_saves::folded_path;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -118,7 +119,7 @@ impl Binding {
                 || !leaf(&item.name)
                 || item.length == 0
                 || !items.insert(&item.item)
-                || !names.insert(item.name.to_lowercase())
+                || !names.insert(folded_path(&item.name))
                 || item.sha256.as_ref().is_some_and(|hash| !digest(hash))
                 || (item.provider == Provider::GoogleDrive && item.sha256.is_none())
             {
@@ -191,7 +192,10 @@ fn regular(path: &Path) -> io::Result<File> {
     if !before.is_file() {
         return Err(invalid("unexpected object in cloud archive cache"));
     }
-    let file = File::open(path)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
     if !same_node(&before, &file.metadata()?) {
         return Err(invalid("cloud archive cache entry changed"));
     }
@@ -238,6 +242,164 @@ fn atomic_json(path: &Path, data: &impl Serialize) -> io::Result<()> {
     File::open(parent)?.sync_all()
 }
 
+/// Durable intent, stored by Maltoria *before* publishing a game directory. A shared
+/// library root is not ownership proof. Never adopt a root receipt just by title/path.
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct RegistrationIntent {
+    key: String,
+    transaction: Uuid,
+    library: PathBuf,
+    container: PathBuf,
+    container_node: (u64, u64),
+}
+fn intent_dir(data: &Path, key: &str) -> io::Result<PathBuf> {
+    if !digest(key) {
+        return Err(invalid("invalid work identity"));
+    }
+    let parent = data.join("registration-intents-v1");
+    Ok(parent.join(key))
+}
+fn container_identity(container: &Path) -> io::Result<(u64, u64)> {
+    if !container.is_absolute() {
+        return Err(invalid("invalid installation container"));
+    }
+    let m = fs::metadata(container)?;
+    if !m.is_dir() {
+        return Err(invalid("invalid installation container"));
+    }
+    Ok((m.dev(), m.ino()))
+}
+pub(crate) fn record_registration(
+    data: &Path,
+    key: &str,
+    container: &Path,
+    library: &Path,
+    transaction: Uuid,
+) -> io::Result<()> {
+    let dir = intent_dir(data, key)?;
+    let parent = dir
+        .parent()
+        .ok_or_else(|| invalid("invalid intent directory"))?;
+    owned_directory(parent)?;
+    owned_directory(&dir)?;
+    File::open(data)?.sync_all()?;
+    File::open(parent)?.sync_all()?;
+    let path = dir.join(format!("{transaction}.json"));
+    let intent = RegistrationIntent {
+        key: key.to_owned(),
+        transaction,
+        library: library.to_owned(),
+        container: container.to_owned(),
+        container_node: container_identity(container)?,
+    };
+    // Each UUID belongs to one prepared stage. A collision retry may refresh only an identical intent.
+    if let Some(old) = read_json::<RegistrationIntent>(&path, 16384)? {
+        if old == intent {
+            return Ok(());
+        }
+        return Err(invalid("archive registration intent conflicts"));
+    }
+    atomic_json(&path, &intent)
+}
+pub(crate) fn pending_for_work(
+    data: &Path,
+    key: &str,
+    container: &Path,
+    allowed_root: impl Fn(&Path) -> bool,
+) -> io::Result<Vec<maltoria_saves::archive_install::CommittedInstall>> {
+    let dir = intent_dir(data, key)?;
+    let mut pending = Vec::new();
+    if !dir.try_exists()? {
+        return Ok(pending);
+    }
+    dir_safe(&dir)?;
+    let mut checked = 0;
+    for node in fs::read_dir(dir)? {
+        let node = node?;
+        let Some(name) = node.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(id) = name
+            .strip_suffix(".json")
+            .and_then(|s| Uuid::parse_str(s).ok())
+        else {
+            continue;
+        };
+        if id.get_version_num() != 4 {
+            continue;
+        }
+        checked += 1;
+        if checked > 256 {
+            return Err(invalid("too many pending registrations for this game"));
+        }
+        let Some(intent) = read_json::<RegistrationIntent>(&node.path(), 16384)? else {
+            continue;
+        };
+        if intent.key != key
+            || intent.transaction != id
+            || intent.container != container
+            || !allowed_root(&intent.library)
+        {
+            continue;
+        }
+        if intent.container_node != container_identity(container)? {
+            continue;
+        }
+        if let Some(found) =
+            maltoria_saves::archive_install::recover_transaction(&intent.library, id)?
+        {
+            pending.push(found);
+        }
+    }
+    pending.sort_by_key(|item| item.transaction_id());
+    Ok(pending)
+}
+pub(crate) fn current_registration(
+    data: &Path,
+    key: &str,
+    container: &Path,
+    expected: &maltoria_saves::archive_install::CommittedInstall,
+) -> io::Result<bool> {
+    let dir = intent_dir(data, key)?;
+    dir_safe(&dir)?;
+    let id = expected.transaction_id();
+    let Some(r) = read_json::<RegistrationIntent>(&dir.join(format!("{id}.json")), 16384)? else {
+        return Ok(false);
+    };
+    if r.transaction != id
+        || r.key != key
+        || r.container != container
+        || r.container_node != container_identity(container)?
+        || Some(r.library.as_path()) != expected.directory().parent()
+    {
+        return Ok(false);
+    }
+    Ok(
+        maltoria_saves::archive_install::recover_transaction(&r.library, id)?.is_some_and(
+            |found| {
+                found.directory() == expected.directory()
+                    && found.entrypoint() == expected.entrypoint()
+            },
+        ),
+    )
+}
+
+pub(crate) fn forget_registration(data: &Path, key: &str, id: Uuid) -> io::Result<()> {
+    let dir = intent_dir(data, key)?;
+    dir_safe(&dir)?;
+    let path = dir.join(format!("{id}.json"));
+    // Only Maltoria's segregated UUID intent record is released. Never touch the library,
+    // the game, a cloud source, or a download during recovery.
+    if read_json::<RegistrationIntent>(&path, 16384)?
+        .is_some_and(|r| r.key == key && r.transaction == id)
+    {
+        fs::remove_file(path)?;
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub(crate) struct ArchiveEntries {
     pub indices: Vec<usize>,
@@ -270,7 +432,7 @@ pub(crate) fn archive_entries<'a>(
         if !leaf(spelling) || i >= MAX_PARTS {
             return Err(invalid("invalid archive file name or count"));
         }
-        let name = spelling.to_lowercase();
+        let name = folded_path(spelling);
         if !seen.insert(name.clone()) {
             return Err(invalid("duplicate archive file name"));
         }
@@ -370,7 +532,7 @@ pub(crate) fn archive_candidate(name: &str) -> bool {
     if !leaf(name) {
         return false;
     }
-    let name = name.to_lowercase();
+    let name = folded_path(name);
     name.rsplit_once('.').is_some_and(|(base, ext)| {
         matches!(ext, "zip" | "rar" | "7z")
             || (ext.len() == 3
@@ -387,6 +549,8 @@ pub(crate) fn archive_candidate(name: &str) -> bool {
 struct Checkpoint {
     length: u64,
     sha256: String,
+    #[serde(default)]
+    published_node: Option<(u64, u64)>,
 }
 
 fn hash_file(mut f: &File) -> io::Result<(u64, Sha256)> {
@@ -412,20 +576,22 @@ fn check_small(path: &Path) -> io::Result<Checkpoint> {
     Ok(Checkpoint {
         length,
         sha256: hash_text(&hash),
+        published_node: None,
     })
 }
 struct OwnedPart {
+    eligible_for_cleanup: bool,
     path: PathBuf,
     metadata: Metadata,
     sha256: String,
 }
 
 fn matches_archive_signature(path: &Path, files: &[PathBuf]) -> io::Result<bool> {
-    let name = path
-        .file_name()
-        .and_then(|v| v.to_str())
-        .ok_or_else(|| invalid("invalid archive entry path"))?
-        .to_lowercase();
+    let name = folded_path(
+        path.file_name()
+            .and_then(|v| v.to_str())
+            .ok_or_else(|| invalid("invalid archive entry path"))?,
+    );
     let mut file = regular(path)?;
     let mut initial = Vec::with_capacity(8);
     (&mut file).take(8).read_to_end(&mut initial)?;
@@ -453,7 +619,7 @@ fn matches_archive_signature(path: &Path, files: &[PathBuf]) -> io::Result<bool>
             && let Some(first) = files.iter().find(|p| {
                 p.file_name()
                     .and_then(|v| v.to_str())
-                    .is_some_and(|n| n.to_lowercase() == format!("{base}.z01"))
+                    .is_some_and(|n| folded_path(n) == format!("{base}.z01"))
             })
         {
             let start = regular(first)?;
@@ -475,6 +641,7 @@ pub(crate) struct DownloadBatch {
     root: PathBuf,
     identity: Metadata,
     archives: Metadata,
+    transfers: Metadata,
     files: Vec<PathBuf>,
     owned: Vec<OwnedPart>,
     entries: ArchiveEntries,
@@ -490,6 +657,7 @@ impl DownloadBatch {
     fn check_directories(&self) -> io::Result<()> {
         if !same_node(&self.identity, &dir_safe(&self.root)?)
             || !same_node(&self.archives, &dir_safe(&self.root.join("archives"))?)
+            || !same_node(&self.transfers, &dir_safe(&self.root.join("transfers"))?)
         {
             return Err(invalid("archive cache directory changed"));
         }
@@ -529,6 +697,10 @@ impl DownloadBatch {
         let mut skipped = false;
         for (i, part) in self.owned.iter().enumerate() {
             self.check_directories()?;
+            if !part.eligible_for_cleanup {
+                skipped = true;
+                continue;
+            }
             let inspected = match fs::symlink_metadata(&part.path) {
                 Ok(m)
                     if m.is_file()
@@ -574,6 +746,43 @@ impl DownloadBatch {
     }
 }
 
+/// Move before unlinking: a same-user external opener may have replaced a name
+/// since our metadata lookup. Preserve any unexpected occupant rather than deleting it.
+fn retire_partial(
+    work: &Path,
+    path: &Path,
+    expected: &Metadata,
+    expected_hash: Option<&str>,
+) -> io::Result<()> {
+    let dir = dir_safe(work)?;
+    if path.parent() != Some(work) || !same_node(expected, &regular(path)?.metadata()?) {
+        return Err(invalid("partial is no longer owned"));
+    }
+    let quarantine = work.join(format!(".retire-{}", Uuid::new_v4()));
+    fs::DirBuilder::new().mode(0o700).create(&quarantine)?;
+    let held = quarantine.join("partial");
+    let result = (|| {
+        if !same_node(&dir, &dir_safe(work)?) {
+            return Err(invalid("transfer directory changed"));
+        }
+        fs::rename(path, &held)?;
+        let ours = regular(&held).is_ok_and(|f| {
+            f.metadata()
+                .is_ok_and(|m| same_node(expected, &m) && m.len() == expected.len())
+                && expected_hash
+                    .is_none_or(|sum| hash_file(&f).is_ok_and(|(_, hash)| hash_text(&hash) == sum))
+        });
+        if !ours {
+            // No replacement, no recursive cleanup; an ambiguous quarantined object survives.
+            let _ = fs::hard_link(&held, path);
+            return Err(invalid("partial changed while being retired"));
+        }
+        fs::remove_file(held)
+    })();
+    let _ = fs::remove_dir(quarantine);
+    result
+}
+
 fn interrupted(cancel: &AtomicBool) -> io::Result<()> {
     if cancel.load(Ordering::Relaxed) {
         Err(io::Error::new(
@@ -607,11 +816,16 @@ pub(crate) fn download(
     {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            let _ = regular(&lease_path)?;
-            OpenOptions::new()
+            let before = regular(&lease_path)?;
+            let file = OpenOptions::new()
                 .read(true)
                 .write(true)
-                .open(&lease_path)?
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&lease_path)?;
+            if !same_node(&before.metadata()?, &file.metadata()?) {
+                return Err(invalid("archive lock changed"));
+            }
+            file
         }
         Err(e) => return Err(e),
     };
@@ -623,6 +837,7 @@ pub(crate) fn download(
     let archives = dir_safe(&object_dir)?;
     let work = root.join("transfers");
     owned_directory(&work)?;
+    let transfers = dir_safe(&work)?;
     let total = binding.objects.iter().map(|o| o.length).sum();
     let mut done = 0;
     let mut files = Vec::new();
@@ -653,8 +868,18 @@ pub(crate) fn download(
                 let path = work.join(format!("partial-{}", old.file));
                 if let Ok(f) = regular(&path) {
                     let (length, hash) = hash_file(&f)?;
-                    if length == old.length && hash_text(&hash) == old.sha256 {
-                        let append = OpenOptions::new().append(true).open(&path)?;
+                    let meta = f.metadata()?;
+                    if meta.nlink() == 1
+                        && old.owned_node == Some((meta.dev(), meta.ino()))
+                        && length == old.length
+                        && hash_text(&hash) == old.sha256
+                        && (length < item.length
+                            || item.sha256.as_ref().is_none_or(|sum| sum == &old.sha256))
+                    {
+                        let append = OpenOptions::new()
+                            .append(true)
+                            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                            .open(&path)?;
                         if same_node(&f.metadata()?, &append.metadata()?) {
                             resume = Some((old.file, path, append, length, hash));
                         }
@@ -689,6 +914,7 @@ pub(crate) fn download(
                     &checkpoint,
                     &PartialState {
                         file: uuid,
+                        owned_node: Some((f.metadata()?.dev(), f.metadata()?.ino())),
                         length: offset,
                         sha256: hash_text(&hash),
                     },
@@ -704,6 +930,9 @@ pub(crate) fn download(
                 .as_ref()
                 .is_some_and(|expected| expected != &final_hash)
             {
+                // These bytes failed verification. Only retire the unpublished private
+                // staging file we created/resumed by identity, never a cloud/local input.
+                let _ = retire_partial(&work, &partial, &f.metadata()?, Some(&final_hash));
                 return Err(invalid("cloud download integrity check failed"));
             }
             let written = f.metadata()?;
@@ -715,15 +944,16 @@ pub(crate) fn download(
                 &Checkpoint {
                     length: item.length,
                     sha256: final_hash,
+                    published_node: Some((written.dev(), written.ino())),
                 },
             )?;
             fs::hard_link(&partial, &dest)?; // atomically publish with no overwrite
             File::open(&object_dir)?.sync_all()?;
             // Remove only the private alias just created/verified above. The
             // archive itself is kept until successful install + user choice.
-            if same_node(&written, &fs::symlink_metadata(&partial)?) {
-                fs::remove_file(&partial)?;
-            }
+            // Our verified output is a second link to this very inode. Persisted
+            // bookkeeping can safely account for the link if interrupted here.
+            retire_partial(&work, &partial, &written, None)?;
         }
         let actual = check_small(&dest)?;
         let expected: Checkpoint = read_json(&verified, 1024)?
@@ -742,7 +972,33 @@ pub(crate) fn download(
         if !metadata.is_file() {
             return Err(invalid("cached archive is not a regular file"));
         }
+        let eligible_for_cleanup =
+            expected.published_node == Some((metadata.dev(), metadata.ino()));
+        // A crash may leave the private hard-link source after publishing the archive.
+        // Account for it during consented cleanup only when both aliases are positively
+        // identified from our checkpoint and verified publication. Never scan/remove
+        // arbitrary partials, or truncate an unverified replacement.
+        if eligible_for_cleanup
+            && let Some(cp) = read_json::<PartialState>(&checkpoint, 1024)?
+            && cp.file.get_version_num() == 4
+            && cp.length == actual.length
+            && cp.sha256 == actual.sha256
+        {
+            let alias = work.join(format!("partial-{}", cp.file));
+            if let Ok(f) = regular(&alias) {
+                let a = f.metadata()?;
+                if same_node(&a, &metadata) {
+                    owned.push(OwnedPart {
+                        eligible_for_cleanup: true,
+                        path: alias,
+                        metadata: a,
+                        sha256: actual.sha256.clone(),
+                    });
+                }
+            }
+        }
         owned.push(OwnedPart {
+            eligible_for_cleanup,
             path: dest.clone(),
             metadata,
             sha256: actual.sha256,
@@ -755,6 +1011,7 @@ pub(crate) fn download(
         root,
         identity,
         archives,
+        transfers,
         files,
         owned,
         _lease: lease,
@@ -765,6 +1022,8 @@ pub(crate) fn download(
 #[serde(deny_unknown_fields)]
 struct PartialState {
     file: Uuid,
+    #[serde(default)]
+    owned_node: Option<(u64, u64)>,
     length: u64,
     sha256: String,
 }
@@ -772,6 +1031,134 @@ struct PartialState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_names_use_the_installers_unicode_and_selection_contracts() {
+        assert!(archive_entries(["Café.zip", "Cafe\u{301}.ZIP"]).is_err());
+        assert!(archive_entries(["Straße.zip", "STRASSE.ZIP"]).is_err());
+        assert!(archive_candidate("Résumé.r00"));
+        assert_eq!(
+            archive_entries(["Résumé.rar", "Re\u{301}sume\u{301}.r00"])
+                .unwrap()
+                .indices,
+            [0]
+        );
+    }
+
+    #[test]
+    fn work_recovery_never_registers_another_game_or_container() {
+        with_root(|data| {
+            let library = data.join("Library");
+            let bottle = data.join("Bottle");
+            let other = data.join("Other");
+            let folder = data.join("extracted");
+            for dir in [&library, &bottle, &other, &folder] {
+                fs::create_dir(dir).unwrap();
+            }
+            fs::write(folder.join("Game.exe"), b"MZfixture").unwrap();
+            let prepared = maltoria_saves::archive_install::prepare_directory(
+                &folder,
+                &library,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            let key = "a".repeat(64);
+            let id = prepared.transaction_id();
+            record_registration(data, &key, &bottle, &library, id).unwrap();
+            assert!(
+                pending_for_work(data, &key, &bottle, |_| true)
+                    .unwrap()
+                    .is_empty()
+            );
+            let install = prepared.commit("Published", Path::new("Game.exe")).unwrap();
+            assert!(
+                pending_for_work(data, &"b".repeat(64), &bottle, |_| true)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                pending_for_work(data, &key, &other, |_| true)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                pending_for_work(data, &key, &bottle, |_| false)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                pending_for_work(data, &key, &bottle, |_| true).unwrap()[0].transaction_id(),
+                id
+            );
+            install.finish_registration().unwrap();
+            forget_registration(data, &key, id).unwrap();
+            assert!(
+                pending_for_work(data, &key, &bottle, |_| true)
+                    .unwrap()
+                    .is_empty()
+            );
+        });
+    }
+
+    #[test]
+    fn failed_integrity_retires_only_this_unpublished_private_part() {
+        with_root(|root| {
+            let mut src = fixture();
+            src.object.sha256 = Some("0".repeat(64));
+            let binding = Binding::new(vec![src.object.clone()]).unwrap();
+            let cache = root.join("cache");
+            let unrelated = root.join("user.zip");
+            fs::write(&unrelated, &src.data).unwrap();
+            assert!(download(&cache, &binding, &src, &AtomicBool::new(false), |_, _| {}).is_err());
+            let work = cache.join(binding.id.to_string()).join("transfers");
+            let cp: PartialState = read_json(&work.join("0.json"), 1024).unwrap().unwrap();
+            assert!(!work.join(format!("partial-{}", cp.file)).exists());
+            assert_eq!(fs::read(unrelated).unwrap(), src.data);
+        });
+    }
+
+    #[test]
+    fn consented_cleanup_includes_only_the_verified_interrupted_publication_alias() {
+        with_root(|root| {
+            let src = fixture();
+            let binding = Binding::new(vec![src.object.clone()]).unwrap();
+            let cache = root.join("cache");
+            let download_batch =
+                || download(&cache, &binding, &src, &AtomicBool::new(false), |_, _| {}).unwrap();
+            let batch = download_batch();
+            let file = batch.files()[0].clone();
+            drop(batch);
+            let work = cache.join(binding.id.to_string()).join("transfers");
+            let cp: PartialState = read_json(&work.join("0.json"), 1024).unwrap().unwrap();
+            let alias = work.join(format!("partial-{}", cp.file));
+            fs::hard_link(&file, &alias).unwrap();
+            let unrelated = work.join("other-file");
+            fs::write(&unrelated, &src.data).unwrap();
+            download_batch().cleanup_after_success().unwrap();
+            assert!(!alias.exists());
+            assert!(!file.exists());
+            assert_eq!(fs::read(unrelated).unwrap(), src.data);
+        });
+    }
+
+    #[test]
+    fn identical_bytes_in_an_unowned_replacement_are_not_cleaned_on_resume() {
+        with_root(|root| {
+            let src = fixture();
+            let binding = Binding::new(vec![src.object.clone()]).unwrap();
+            let cache = root.join("cache");
+            let download_batch =
+                || download(&cache, &binding, &src, &AtomicBool::new(false), |_, _| {}).unwrap();
+            let batch = download_batch();
+            let file = batch.files()[0].clone();
+            drop(batch);
+            fs::rename(&file, file.with_extension("original")).unwrap();
+            fs::write(&file, &src.data).unwrap();
+            let new_batch = download_batch();
+            assert!(new_batch.cleanup_after_success().is_err());
+            assert_eq!(fs::read(file).unwrap(), src.data);
+        });
+    }
 
     #[test]
     fn grouped_archives_select_entrances_and_reject_visible_gaps() {

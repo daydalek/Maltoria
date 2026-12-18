@@ -298,12 +298,14 @@ public struct LinuxLaunchConfiguration: Sendable, Equatable {
         }
     }
 
-    func wineArguments(for executable: URL) -> [String] {
+    func wineArguments(for executable: URL, guardingSaveRestore: Bool = false) -> [String] {
         if let desktopResolution {
             return ["explorer", "/desktop=Whisky-\(UUID().uuidString),\(desktopResolution)", executable.path] +
                 arguments
         }
-        return LinuxWineRuntimeDriver.wineArguments(for: executable) + arguments
+        return LinuxWineRuntimeDriver.wineArguments(
+            for: executable, guardingSaveRestore: guardingSaveRestore
+        ) + arguments
     }
 
     static func dllOverrides(_ raw: Any?) -> [(String, String)] {

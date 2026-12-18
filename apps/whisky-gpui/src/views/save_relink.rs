@@ -115,7 +115,7 @@ impl WhiskyApp {
         w.error = None;
         let rx = self.bridge.save_context(&container, &entry);
         cx.spawn(async move |this, cx| {
-            let result = rx.recv().await.ok();
+            let result = rx.recv().await.ok().flatten();
             let _ = this.update(cx, |this, cx| {
                 let w = &mut this.save_relink;
                 if w.generation != generation {
@@ -163,8 +163,8 @@ impl WhiskyApp {
             return;
         };
         let set = w.set.clone();
-        let candidate = w.candidate.take();
-        let folder = w.folder.take();
+        let candidate = w.candidate.clone();
+        let folder = w.folder.clone();
         let archived = w.archived.clone();
         w.busy = true;
         w.error = None;
@@ -176,7 +176,7 @@ impl WhiskyApp {
         let root = self.global_store_root();
         let job = cx.background_executor().spawn(async move {
             if let Some(rx) = verify {
-                let live = rx.recv().await.ok();
+                let live = rx.recv().await.ok().flatten();
                 if live.is_none() || live != candidate {
                     return Err(io::Error::other("installation changed; select it again"));
                 }
@@ -351,7 +351,9 @@ impl WhiskyApp {
                     .border_1()
                     .border_color(rgba(theme::danger_border()))
                     .items_center()
-                    .child(icon("triangle-alert", theme::ICON_SM).text_color(rgb(theme::danger_fg())))
+                    .child(
+                        icon("triangle-alert", theme::ICON_SM).text_color(rgb(theme::danger_fg())),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -572,7 +574,10 @@ impl WhiskyApp {
                                                 .child(loc.logical.label.clone()),
                                         )
                                         .child(pill_badge(
-                                            format!("{}/{}", loc.logical.root, loc.logical.relative),
+                                            format!(
+                                                "{}/{}",
+                                                loc.logical.root, loc.logical.relative
+                                            ),
                                             theme::badge_bg(),
                                             theme::badge_text(),
                                             None,

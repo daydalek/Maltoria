@@ -1,5 +1,7 @@
 # OneDrive Personal as a game archive source
 
+Official packages use [publisher-owned OAuth registration](../cloud-archives/PUBLISHER.md). Players do not configure environment variables.
+
 This is separate from OneDrive save backups. Saving uses an App Folder grant;
 importing a game archive uses an explicit read-only Files.Read grant. Microsoft
 does not offer a general consumer Graph per-file permission for this native

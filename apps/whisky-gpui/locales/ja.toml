@@ -563,6 +563,7 @@ bangumi_sync_pulled = "Bangumi からプレイ状況を更新しました。"
 bangumi_send_comment = "Bangumi に送信"
 bangumi_comment_pushed = "レビューノートを Bangumi に送信しました"
 [global_saves]
+warning_inventory = "確認済み：{items} 項目 · {size}"
 audit_action = "検証して索引を再構築"
 audit_result = "索引を再構築しました。読み取れない目録：{manifests}、破損または欠落したオブジェクト：{objects}。影響を受けた版を以下に示します。原本は変更していません。"
 legacy_damaged = "読み取れない旧形式バックアップ（原本を保持）：{count}"
@@ -597,6 +598,7 @@ canceled = "中止しました。新しいライブラリ目録は公開され�
 eta = "前回からの推定：{seconds} 秒"
 
 [saves]
+context_unavailable = "ゲームのセーブ設定を確認できませんでした。ヘルパーが接続されたら再試行してください。"
 title = "セーブデータ管理"
 pin_hint = "このゲームのセーブフォルダを固定してください。"
 pin = "フォルダを固定…"
@@ -2484,11 +2486,12 @@ busy_notice = "別の Winetricks インストールがすでに進行中です�
 background_complete_notice = "「{title}」をボトル「{bottle}」にインストールしました。"
 
 [save_remote]
+detached_transfer = "前の転送をバックグラウンドで完了しています。"
 cloud_callback_received = "認可応答を受け取りました。Maltoria に戻ってください。"
 google_drive_button = "Google Drive"
 onedrive_button = "OneDrive"
 cloud_wait_browser = "ブラウザーでサインインしてから Maltoria に戻ってください。"
-cloud_not_configured = "このビルドではクラウドのサインインが設定されていません。"
+cloud_not_configured = "このビルドではオンラインログインを利用できません。この端末と同期済みのドライブは、ローカルフォルダから選択できます。"
 cloud_sign_in_failed = "接続できませんでした。ブラウザーでの認可とアプリ用ストレージを確認して再試行してください。"
 cloud_session_hint = "OneDrive には個人用 Microsoft アカウントを使用してください。クラウドのセッションはメモリにのみ保持され、このタブを離れると終了します。"
 title = "外部バックアップ"
@@ -2564,6 +2567,9 @@ choose_target = "選択したインストール先"
 search_candidates = "インストール済みゲームを表示"
 
 [cloud_archive]
+sign_in_start_failed = "サインインを開始できません。Maltoria がローカルのコールバックを開けることを確認し、もう一度お試しください。"
+destination_in_use = "保存先は既に存在します。両方を残すには、表示された新しいパスを確認して実行ファイルを再選択するか、別のフォルダを選んでください。"
+provider_not_in_build = "このビルドには {provider} のサインインが含まれていません。代わりにローカルの ZIP ファイルを読み込めます。"
 review_binding = "関連付けの前に全ファイルと分割ファイルを確認してください。確定するまで現在の関連付けは変わりません。"
 confirm_binding = "アーカイブの関連付けを確定"
 download_progress = "ダウンロード進捗：{percent}%"

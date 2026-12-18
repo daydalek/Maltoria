@@ -1,4 +1,4 @@
-//! GPUI adapter; all bulk disk I/O runs on the existing background executor.
+//! GPUI save adapter; filesystem operations are dispatched to blocking workers.
 use maltoria_saves::{
     GameIdentity, Inspection, Repository, Trigger,
     identity::{self, CatalogEntry},
@@ -427,6 +427,22 @@ pub(crate) fn execute_for_game(
     r
 }
 
+/// Poll real blocking workers alongside the deterministic GPUI dispatcher.
+#[cfg(test)]
+pub(crate) fn await_save_worker(
+    cx: &mut gpui_kit::TestAppContext,
+    view: gpui_kit::WindowHandle<crate::state::WhiskyApp>,
+    waiting: impl Fn(&crate::state::WhiskyApp) -> bool,
+) {
+    let start = std::time::Instant::now();
+    loop {
+        cx.run_until_parked();
+        if !view.update(cx, |app, _, _| waiting(app)).unwrap() { return; }
+        assert!(start.elapsed().as_secs() < 15, "save worker timed out");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
 /// A busy writer is transient, not a successful or silently discarded exit.
 pub(crate) async fn retry_contended_exit(
     mut attempt: impl FnMut() -> Report,
@@ -462,6 +478,22 @@ impl Sessions {
         update: &crate::runtime::RuntimeUpdate,
         mut owner: impl FnMut(&str) -> Option<String>,
     ) -> Vec<GameKey> {
+        // A disconnected or unresolved path is not proof the game stopped.
+        let failed: Vec<_> = update.failed_queries.iter()
+            .map(|p| (p, fs::canonicalize(p).ok())).collect();
+        let uncertain = |c: &str| {
+            if failed.is_empty() { return false; }
+            let resolved = fs::canonicalize(c).ok();
+            failed.iter().any(|(p, canonical)| p.as_str() == c ||
+                match (&resolved, canonical) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true, // unavailable identities cannot be proven distinct
+                })
+        };
+        if update.resync {
+            let seen: std::collections::HashSet<_> = update.entries.iter().map(|e| &e.id).collect();
+            self.0.retain(|id, c| seen.contains(id) || uncertain(c));
+        }
         let mut ended = vec![];
         for entry in &update.entries {
             match entry.state.as_str() {
@@ -474,7 +506,7 @@ impl Sessions {
                     if self
                         .0
                         .get(&entry.id)
-                        .is_some_and(|c| !update.failed_queries.contains(c)) =>
+                        .is_some_and(|c| !uncertain(c)) =>
                 {
                     if let Some(container) = self.0.remove(&entry.id) {
                         ended.push(GameKey {
@@ -663,6 +695,31 @@ mod tests {
         let unscoped = run(Action::Pin(vec![plain.clone()]), &ctx);
         assert_eq!(unscoped.settings.folders, [plain]);
         assert_eq!(unscoped.game.unwrap().account, None);
+    }
+    #[test]
+    fn resync_never_synthesizes_an_exit_and_failed_alias_is_not_idle() {
+        use crate::{runtime::RuntimeUpdate, bridge::dto::RuntimeEntryDto};
+        let p = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let fixture = Sandbox(p.clone());
+        fs::create_dir(&p).unwrap();
+        let root = p.join("container");
+        fs::create_dir(&root).unwrap();
+        let alias = p.join("alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        let mut sessions = Sessions::default();
+        let update = |state: &str| RuntimeUpdate::merge("", vec![RuntimeEntryDto {
+            id: "game".into(), state: state.into(), capabilities: 0,
+        }]);
+        let owner = |_: &str| Some(root.to_string_lossy().into_owned());
+        sessions.observe(&update("running"), owner);
+        let mut uncertain = update("idle");
+        uncertain.failed_queries.push(alias.to_string_lossy().into_owned());
+        assert!(sessions.observe(&uncertain, owner).is_empty());
+        assert_eq!(sessions.observe(&update("idle"), owner).len(), 1);
+        sessions.observe(&update("running"), owner);
+        assert!(sessions.observe(&RuntimeUpdate::resync("", vec![]), owner).is_empty());
+        assert!(sessions.observe(&update("idle"), owner).is_empty());
+        drop(fixture);
     }
     #[test]
     fn only_confirmed_running_to_idle_triggers_once_in_the_original_bottle() {

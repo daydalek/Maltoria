@@ -392,6 +392,20 @@ impl Registry {
         ctx: &CatalogEntry,
         snapshot: Option<&crate::Snapshot>,
     ) -> io::Result<()> {
+        // A rejected rebind must not mutate a caller's live registry, even
+        // when the caller catches the error inside a larger update.
+        let mut candidate = self.clone();
+        candidate.bind_catalog_in_place(set_id, ctx, snapshot)?;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(())
+    }
+    fn bind_catalog_in_place(
+        &mut self,
+        set_id: &str,
+        ctx: &CatalogEntry,
+        snapshot: Option<&crate::Snapshot>,
+    ) -> io::Result<()> {
         if matches!(ctx.backend.as_str(), "" | "legacy" | "unknown") {
             return Err(invalid("unknown target backend"));
         }
@@ -503,6 +517,11 @@ impl Registry {
             .iter_mut()
             .find(|s| s.id == set_id)
             .ok_or_else(missing)?;
+        if s.imported_only || s.backend == "legacy" {
+            return Err(invalid(
+                "associate history with a current local profile before binding folders",
+            ));
+        }
         if account.is_some() && account != s.account {
             return Err(invalid("target belongs to a different Steam account"));
         }
@@ -1094,6 +1113,13 @@ pub fn resolve_legacy(
     key: &str,
     folders: &[PathBuf],
 ) -> io::Result<(GameIdentity, Vec<Source>)> {
+    Registry::update(root, |r| plan_legacy(r, key, folders))
+}
+pub(crate) fn plan_legacy(
+    r: &mut Registry,
+    key: &str,
+    folders: &[PathBuf],
+) -> io::Result<(GameIdentity, Vec<Source>)> {
     if key.len() != 64
         || !key
             .bytes()
@@ -1101,71 +1127,69 @@ pub fn resolve_legacy(
     {
         return Err(invalid("invalid legacy identity"));
     }
-    Registry::update(root, |r| {
-        let idx = if let Some(i) = r.installations.iter().position(|i| {
-            i.sets.iter().any(|s| s.backend == "legacy") && i.legacy_keys.iter().any(|k| k == key)
-        }) {
-            i
-        } else {
-            r.installations.push(Installation {
-                id: id(),
-                key: None,
-                work: Work {
-                    title: format!("M0 {}", &key[..12]),
-                    source: "legacy".into(),
-                    ..Default::default()
-                },
-                container_name: String::new(),
-                executable: None,
-                sets: vec![set("legacy", None, None)],
-                legacy_keys: vec![key.into()],
-                selected_set: None,
-            });
-            r.installations.len() - 1
-        };
-        let i = &mut r.installations[idx];
-        let n = i
-            .sets
-            .iter()
-            .position(|s| s.backend == "legacy")
-            .ok_or_else(missing)?;
-        let s = &mut i.sets[n];
-        let mut sources = vec![];
-        for folder in folders {
-            if !folder.is_absolute() || folder.file_name().is_none() {
-                return Err(invalid("invalid legacy folder"));
-            }
-            let pos = if let Some(p) = s
-                .retired
-                .iter()
-                .position(|l| l.selected.as_ref() == Some(folder))
-            {
-                p
-            } else {
-                s.retired.push(Location {
-                    id: id(),
-                    logical: LogicalPath {
-                        root: "custom".into(),
-                        relative: String::new(),
-                        label: {
-                            let name = leaf(folder);
-                            if crate::safe_component(&name) {
-                                name
-                            } else {
-                                "save".into()
-                            }
-                        },
-                    },
-                    selected: Some(folder.clone()),
-                    physical: None,
-                });
-                s.retired.len() - 1
-            };
-            sources.push(Source {
-                location: s.retired[pos].portable(),
-                physical: folder.clone(),
-            })
+    let idx = if let Some(i) = r.installations.iter().position(|i| {
+        i.sets.iter().any(|s| s.backend == "legacy") && i.legacy_keys.iter().any(|k| k == key)
+    }) {
+        i
+    } else {
+        r.installations.push(Installation {
+            id: id(),
+            key: None,
+            work: Work {
+                title: format!("M0 {}", &key[..12]),
+                source: "legacy".into(),
+                ..Default::default()
+            },
+            container_name: String::new(),
+            executable: None,
+            sets: vec![set("legacy", None, None)],
+            legacy_keys: vec![key.into()],
+            selected_set: None,
+        });
+        r.installations.len() - 1
+    };
+    let i = &mut r.installations[idx];
+    let n = i
+        .sets
+        .iter()
+        .position(|s| s.backend == "legacy")
+        .ok_or_else(missing)?;
+    let s = &mut i.sets[n];
+    let mut sources = vec![];
+    for folder in folders {
+        if !folder.is_absolute() || folder.file_name().is_none() {
+            return Err(invalid("invalid legacy folder"));
         }
-        Ok((i.game(&i.sets[n]), sources))
-    })
+        let pos = if let Some(p) = s
+            .retired
+            .iter()
+            .position(|l| l.selected.as_ref() == Some(folder))
+        {
+            p
+        } else {
+            s.retired.push(Location {
+                id: id(),
+                logical: LogicalPath {
+                    root: "custom".into(),
+                    relative: String::new(),
+                    label: {
+                        let name = leaf(folder);
+                        if crate::safe_component(&name) {
+                            name
+                        } else {
+                            "save".into()
+                        }
+                    },
+                },
+                selected: Some(folder.clone()),
+                physical: None,
+            });
+            s.retired.len() - 1
+        };
+        sources.push(Source {
+            location: s.retired[pos].portable(),
+            physical: folder.clone(),
+        })
+    }
+    Ok((i.game(&i.sets[n]), sources))
 }

@@ -388,3 +388,64 @@ fn a_foreign_devices_clock_never_drives_local_capture_order() {
     assert_eq!(repo.read_snapshot(&foreign.id).unwrap(), foreign);
     assert_eq!(repo.list_snapshots().unwrap().last().unwrap().id, local.id);
 }
+
+#[test]
+fn materialization_publishes_only_outside_the_store_and_never_replaces_a_directory() {
+    let (t, r, g, s) = setup();
+    fs::write(s.physical.join("slot"), b"gold").unwrap();
+    let snap = r
+        .lock()
+        .unwrap()
+        .capture(&g, &[s], Trigger::Manual, false, |_| Ok(()))
+        .unwrap()
+        .snapshot;
+    assert!(
+        r.materialize(&snap, &r.root().join("staging/view"))
+            .is_err()
+    );
+    assert!(!r.root().join("staging/view").exists());
+    let existing = t.path().join("empty destination");
+    fs::create_dir(&existing).unwrap();
+    use std::os::unix::fs::MetadataExt;
+    let ino = fs::metadata(&existing).unwrap().ino();
+    assert_eq!(
+        r.materialize(&snap, &existing).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::metadata(&existing).unwrap().ino(), ino);
+    assert_eq!(fs::read_dir(existing).unwrap().count(), 0);
+}
+
+#[test]
+fn ordinary_finder_metadata_is_not_a_library_or_restore_record() {
+    let (_t, r, _, _) = setup();
+    for n in ["library", "restores"] {
+        fs::create_dir_all(r.root().join(n)).unwrap();
+        fs::write(r.root().join(n).join(".DS_Store"), b"Finder").unwrap();
+    }
+    assert!(batch::list(&r).unwrap().is_empty());
+    assert!(restore::pending_transactions(r.root()).unwrap().is_empty());
+    fs::write(r.root().join("library/invalid"), b"not a manifest").unwrap();
+    assert!(batch::list(&r).is_err());
+}
+
+#[test]
+fn failed_legacy_integrity_check_does_not_register_an_installation() {
+    let (t, r, _, _) = setup();
+    let key = "a".repeat(64);
+    let old = t.path().join(&key);
+    let src = old.join(format!("snapshot-1-{}", new_id()));
+    fs::create_dir_all(src.join("01-save")).unwrap();
+    fs::write(src.join("01-save/slot"), b"fixture").unwrap();
+    fs::write(src.join("manifest.json"),serde_json::to_vec(&serde_json::json!({
+        "folders":["/historical/save"],"digest":"0".repeat(64),"bytes":7,"automatic":false,"created_ms":1
+    })).unwrap()).unwrap();
+    assert_eq!(legacy::migrate_entry(&r, &old).unwrap().damaged.len(), 1);
+    assert!(
+        identity::Registry::read(r.root())
+            .unwrap()
+            .installations
+            .is_empty()
+    );
+    assert!(r.list_snapshots().unwrap().is_empty());
+}

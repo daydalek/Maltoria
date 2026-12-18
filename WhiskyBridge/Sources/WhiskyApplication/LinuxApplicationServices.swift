@@ -472,7 +472,7 @@ public final class LinuxApplicationServices: NativeApplicationServices {
                 do {
                     result = try await host.run(
                         host.loader,
-                        arguments: configuration.wineArguments(for: executable),
+                        arguments: configuration.wineArguments(for: executable, guardingSaveRestore: true),
                         prefix: container,
                         environment: configuration.environment,
                         workingDirectory: executable.deletingLastPathComponent(),

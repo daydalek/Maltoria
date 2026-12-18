@@ -892,7 +892,7 @@ enum Command {
     SaveContext {
         container: String,
         entry_id: String,
-        reply: smol::channel::Sender<maltoria_saves::identity::CatalogEntry>,
+        reply: smol::channel::Sender<Option<maltoria_saves::identity::CatalogEntry>>,
     },
     RestoreProbe { container: String, reply: mpsc::Sender<Result<(), String>> },
     DiscoverContainers { request: u64, root: Option<String> },
@@ -1317,9 +1317,9 @@ pub(crate) struct BridgeSupervisor {
 
 impl BridgeSupervisor {
     /// Point lookup, not a metadata fetch or a fallback to the displayed source.
-    /// Dropping the sender (old helper, offline, stale library) yields None.
+    /// Some = verified identity, None = explicitly unsupported; a dropped reply is a failure.
     pub(crate) fn save_context(&self, container: &str, entry_id: &str)
-        -> smol::channel::Receiver<maltoria_saves::identity::CatalogEntry>
+        -> smol::channel::Receiver<Option<maltoria_saves::identity::CatalogEntry>>
     {
         let (reply, rx) = smol::channel::bounded(1);
         let _ = self.commands.send(Command::SaveContext {
@@ -1649,11 +1649,11 @@ impl BridgeSupervisor {
             .send(Command::LoadFolders(container.to_owned()));
     }
 
-    pub(crate) fn edit_folders(&self, container: &str, edit: FolderEdit) {
-        let _ = self.commands.send(Command::EditFolders {
+    pub(crate) fn edit_folders(&self, container: &str, edit: FolderEdit) -> bool {
+        self.commands.send(Command::EditFolders {
             container: container.to_owned(),
             edit,
-        });
+        }).is_ok()
     }
 
     /// `launchers.read`: which entries auto-start with Whisky for one bottle.
@@ -3281,8 +3281,8 @@ fn run_with_spawner_and_backoff<F, B>(
                 }
                 Some(Command::SaveContext { container, entry_id, reply }) => {
                     match read_save_context(&mut client, &container, &entry_id) {
-                        Ok(Some(ctx)) => { let _ = reply.try_send(ctx); }
-                        Ok(None) | Err(CallFailure::Remote(_)) => {}
+                        Ok(ctx) => { let _ = reply.try_send(ctx); }
+                        Err(CallFailure::Remote(_)) => {}
                         Err(CallFailure::Session(reason)) => reconnect = Some(reason),
                     }
                 }
@@ -7649,7 +7649,10 @@ fn read_save_context(
         .map_err(classify)?;
     let ctx: maltoria_saves::identity::CatalogEntry = serde_json::from_value(value)
         .map_err(|err| CallFailure::Remote(err.to_string()))?;
-    Ok((ctx.key.container == container && ctx.key.entry == entry).then_some(ctx))
+    if ctx.key.container != container || ctx.key.entry != entry {
+        return Err(CallFailure::Remote("save context identity mismatch".into()));
+    }
+    Ok(Some(ctx))
 }
 
 fn read_program_settings(
@@ -8140,6 +8143,8 @@ fn wait(events: &smol::channel::Sender<BridgeEvent>, commands: &CommandReceiver<
             Ok(Command::TranslationCall { request, method, params: _ }) => emit_event(events, BridgeEvent::TranslationReply {
                 request, method, result: Err(format!("Bridge session is reconnecting: {disconnected_reason}")),
             }),
+            Ok(Command::EditFolders { edit: FolderEdit::InstallArchive { request, .. }, .. }) =>
+                emit_event(events, BridgeEvent::ArchiveRegistered { request, success: false }),
             // Reads and runtime intents queued for the failed session are
             // dropped; the catalogue event after reconnecting makes the UI
             // issue fresh requests.
@@ -10289,6 +10294,18 @@ mod tests {
             }
             _ => panic!("queued call did not receive a correlated reply"),
         }
+    }
+
+    #[test]
+    fn archive_registration_in_backoff_receives_a_correlated_retry_result() {
+        let (tx, rx) = mpsc::channel::<Command>();
+        let (events, received) = smol::channel::unbounded();
+        let request = uuid::Uuid::new_v4();
+        tx.send(Command::EditFolders { container: "/fixture".into(), edit:
+            FolderEdit::InstallArchive { request, path: "/fixture/game".into(), executable: "/fixture/game/Game.exe".into() } }).unwrap();
+        tx.send(Command::Shutdown).unwrap();
+        assert!(matches!(wait(&events, &rx, Duration::from_millis(200), &mut true, "test"), Wake::Stop));
+        assert!(matches!(received.try_recv(), Ok(BridgeEvent::ArchiveRegistered { request: r, success: false }) if r == request));
     }
 
     #[test]

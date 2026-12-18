@@ -869,12 +869,14 @@ impl WhiskyApp {
             .key_focus("sidebar-rail-statistics")
             .tab_index(1),
         );
+        if !self.demo {
         entries = entries.child(
             sidebar_icon("global-saves", "archive", false)
                 .tooltip(text_tip(crate::i18n::s().global_saves.title))
                 .on_click(cx.listener(|this, _, _, cx| this.open_preview_sheet(PreviewSheet::GlobalSaves, cx)))
                 .key_focus("sidebar-rail-global-saves").tab_index(1),
         );
+        }
         entries = entries.child(
             sidebar_icon(
                 "launchers",
@@ -1024,12 +1026,14 @@ impl WhiskyApp {
             .key_focus("sidebar-expanded-statistics")
             .tab_index(1),
         );
+        if !self.demo {
         entries = entries.child(
             sidebar_row("global-saves", crate::i18n::s().global_saves.title, "archive",
                 self.global_saves.set_count(), false)
                 .on_click(cx.listener(|this, _, _, cx| this.open_preview_sheet(PreviewSheet::GlobalSaves, cx)))
                 .key_focus("sidebar-expanded-global-saves").tab_index(1),
         );
+        }
         entries = entries.child(
             sidebar_row(
                 "launchers", lib.launchers, "store",
@@ -3733,7 +3737,7 @@ impl WhiskyApp {
                                                                                 },
                                                                             )),
                                                                         )
-                                                                        .child(
+                                                                        .when(!self.demo, |row| row.child(
                                                                             detail_action_pill(
                                                                                 "detail-saves",
                                                                                 "hard-drive",
@@ -3742,7 +3746,7 @@ impl WhiskyApp {
                                                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                                                 this.open_preview_sheet(crate::state::PreviewSheet::Saves(index), cx);
                                                                             })),
-                                                                        )
+                                                                        ))
                                                                         .when(!self.demo && !g.is_launcher, |row| row.child(
                                                                             detail_action_pill(
                                                                                 "detail-cloud-archive",

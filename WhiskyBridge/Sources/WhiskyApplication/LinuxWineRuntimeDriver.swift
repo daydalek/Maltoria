@@ -283,7 +283,7 @@ public final class LinuxWineRuntimeDriver: LibraryRuntimeDriver {
         )
         let process = host.process(
             host.loader,
-            arguments: configuration.wineArguments(for: launchExecutable),
+            arguments: configuration.wineArguments(for: launchExecutable, guardingSaveRestore: lifetime != nil),
             prefix: entry.bottleURL,
             environment: configuration.environment
         )
@@ -464,13 +464,13 @@ public final class LinuxWineRuntimeDriver: LibraryRuntimeDriver {
     }
 
     /// `wine` arguments for a Windows file, relative to its own directory.
-    nonisolated static func wineArguments(for executable: URL) -> [String] {
+    nonisolated static func wineArguments(for executable: URL, guardingSaveRestore: Bool = false) -> [String] {
         let path = executable.path
         switch executable.pathExtension.lowercased() {
         case "msi": return ["msiexec", "/i", path]
         case "bat", "cmd": return ["cmd", "/c", path]
         case "exe", "com": return [path]
-        default: return ["start", "/unix", path]
+        default: return guardingSaveRestore ? ["start", "/wait", "/unix", path] : ["start", "/unix", path]
         }
     }
 

@@ -161,20 +161,21 @@ public final class LinuxWinetricksService {
             else {
                 throw BridgeFailure("prefix_invalid", "The Wine prefix is incomplete; recreate or repair the bottle")
             }
+            return try jobs.start(name: "winetricks.install", guarding: container) { progress in
+                defer { lease?.release() }
+                return try await Self.runInstall(
+                    verbs: verbs,
+                    known: known,
+                    container: container,
+                    script: script,
+                    host: resolvedHost,
+                    emit: progress
+                )
+            }
         } catch {
+            // Validation and admission can both fail before the operation owns the lease.
             lease?.release()
             throw error
-        }
-        return try jobs.start(name: "winetricks.install", guarding: container) { progress in
-            defer { lease?.release() }
-            return try await Self.runInstall(
-                verbs: verbs,
-                known: known,
-                container: container,
-                script: script,
-                host: resolvedHost,
-                emit: progress
-            )
         }
     }
 

@@ -187,6 +187,13 @@ public enum ProgramSettingsService {
         let paths = ProgramStorageLayout.locations(for: executable, containerURL: containerURL)
         let raw = try load(FileManager.default.fileExists(atPath: paths.identity.path) ? paths.identity : paths.legacy)
         try validateStored(raw)
+        // Ordinary launch tolerates malformed legacy settings; save ownership may not
+        // silently switch a configured external directory to the managed default.
+        if let directory = (raw["advRunSettings"] as? [String: Any])?["dataDirectory"] {
+            guard let value = directory as? String, value.utf8.count <= 4_096,
+                  !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !value.contains("\0")
+            else { throw BridgeFailure("invalid_settings", "Invalid stored advRunSettings.dataDirectory") }
+        }
         if let backend = raw["executionBackend"] as? String, ExecutionBackend(rawValue: backend) == nil {
             throw BridgeFailure("invalid_settings", "Unknown save backend")
         }

@@ -563,6 +563,7 @@ bangumi_sync_pulled = "Bangumi에서 플레이 상태를 업데이트했습니�
 bangumi_send_comment = "Bangumi로 보내기"
 bangumi_comment_pushed = "리뷰 노트를 Bangumi로 보냈습니다"
 [global_saves]
+warning_inventory = "확인한 항목: {items}개 · {size}"
 audit_action = "검증 및 색인 다시 만들기"
 audit_result = "색인을 다시 만들었습니다. 읽을 수 없는 목록: {manifests}. 손상 또는 누락된 객체: {objects}. 아래는 영향을 받는 버전이며 원본은 그대로입니다."
 legacy_damaged = "읽을 수 없는 이전 백업(원본 보관): {count}"
@@ -597,6 +598,7 @@ canceled = "취소했습니다. 새 라이브러리 목록은 게시되지 않�
 eta = "이전 백업 기준 예상 시간: {seconds}초"
 
 [saves]
+context_unavailable = "게임의 저장 프로필을 확인할 수 없습니다. 도우미가 연결되면 다시 시도하세요."
 title = "저장 데이터 관리"
 pin_hint = "이 게임의 저장 폴더를 고정하세요."
 pin = "폴더 고정…"
@@ -2484,11 +2486,12 @@ busy_notice = "다른 Winetricks 설치 작업이 이미 진행 중입니다."
 background_complete_notice = "'{title}'이(가) '{bottle}' 보틀에 설치되었습니다."
 
 [save_remote]
+detached_transfer = "이전 전송을 백그라운드에서 마무리하고 있습니다."
 cloud_callback_received = "권한 승인 응답을 받았습니다. Maltoria로 돌아오세요."
 google_drive_button = "Google Drive"
 onedrive_button = "OneDrive"
 cloud_wait_browser = "브라우저에서 로그인한 후 Maltoria로 돌아오세요."
-cloud_not_configured = "이 빌드에는 클라우드 로그인이 구성되어 있지 않습니다."
+cloud_not_configured = "이 빌드에서는 온라인 로그인을 사용할 수 없습니다. 이 컴퓨터에 동기화된 드라이브는 로컬 폴더를 선택하세요."
 cloud_sign_in_failed = "연결하지 못했습니다. 브라우저 권한 승인과 앱 저장 공간을 확인한 후 다시 시도하세요."
 cloud_session_hint = "OneDrive에는 개인 Microsoft 계정을 사용하세요. 클라우드 세션은 메모리에만 남으며 이 탭을 벗어나면 종료됩니다."
 title = "외부 백업"
@@ -2564,6 +2567,9 @@ choose_target = "선택한 설치 항목"
 search_candidates = "설치된 게임 표시"
 
 [cloud_archive]
+sign_in_start_failed = "로그인을 시작할 수 없습니다. Maltoria가 로컬 콜백을 열 수 있는지 확인한 후 다시 시도하세요."
+destination_in_use = "대상 폴더가 이미 있습니다. 두 사본을 모두 보관하려면 새 경로를 확인하고 실행 파일을 다시 선택하거나 다른 폴더를 선택하세요."
+provider_not_in_build = "이 빌드에서는 {provider} 로그인을 사용할 수 없습니다. 대신 로컬 ZIP 파일을 가져올 수 있습니다."
 review_binding = "연결하기 전에 모든 파일과 분할 파일을 확인하세요. 확정 전에는 기존 연결이 바뀌지 않습니다."
 confirm_binding = "압축 파일 연결 확인"
 download_progress = "다운로드 진행률: {percent}%"

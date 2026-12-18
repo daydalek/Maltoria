@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+use std::os::unix::{
+    ffi::OsStrExt,
+    fs::{MetadataExt, OpenOptionsExt},
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -173,6 +176,8 @@ pub fn validate(repo: &Repository, b: &Batch) -> io::Result<()> {
                 if s.id != *id
                     || s.game.set_id != item.game.set_id
                     || s.game.install_id != item.game.install_id
+                    || s.game.backend != item.game.backend
+                    || s.game.account != item.game.account
                     || s.created_ms != t
                 {
                     return Err(invalid("bad library snapshot reference"));
@@ -191,7 +196,11 @@ pub fn list(repo: &Repository) -> io::Result<Vec<Batch>> {
         return Ok(batches);
     }
     for entry in fs::read_dir(dir)? {
-        let p = entry?.path();
+        let entry = entry?;
+        if crate::scan::finder_metadata(&entry)? {
+            continue;
+        }
+        let p = entry.path();
         let b: Batch = read_record(&p)?;
         if p.file_name() != Some(format!("{}.json", b.id).as_ref()) {
             return Err(invalid("library filename mismatch"));
@@ -209,13 +218,47 @@ pub struct Target {
 }
 #[derive(Default, Debug)]
 pub struct Options {
-    pub confirm_large: HashSet<String>,
+    pub confirm_large: BTreeMap<String, WarningReview>,
+}
+/// Process-local evidence from a completed preflight. Never export local paths
+/// or treat a warning in a portable/history manifest as authorization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WarningReview {
+    owner: (String, String, String, Option<String>),
+    baseline: Option<String>,
+    reason: Reason,
+    bindings: Vec<(PathBuf, String, u64, u64)>,
+    bytes: u64,
+    nodes: usize,
+}
+impl WarningReview {
+    pub fn set_id(&self) -> &str {
+        &self.owner.1
+    }
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+    pub fn nodes(&self) -> usize {
+        self.nodes
+    }
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.bindings.iter().map(|b| b.0.as_path())
+    }
+    fn covers(&self, live: &Self) -> bool {
+        self.owner == live.owner
+            && self.baseline == live.baseline
+            && self.reason == live.reason
+            && self.bindings == live.bindings
+            && self.bytes >= live.bytes
+            && self.nodes >= live.nodes
+    }
 }
 /// Advisory limits are deliberately lower than the original hard ceilings.
 /// Ignoring a warning never lifts a security or disk-space limit.
 type Fingerprint = (u64, u64, u64, i64, i64, i64, i64);
 #[derive(Default)]
 struct Proof {
+    roots: BTreeMap<PathBuf, (u64, u64)>,
     nodes: Vec<(PathBuf, Fingerprint, bool)>,
     bytes: u64,
     count: usize,
@@ -238,23 +281,70 @@ impl Proof {
                         .is_ok_and(|m| crate::scan::fingerprint(&m) == *stamp)
             })
     }
-    fn warn(&self, latest: Option<&Snapshot>, approved: bool) -> Result<(), Reason> {
-        if !approved && latest.is_none() && (self.bytes > 256 << 20 || self.count > 2500) {
-            return Err(Reason::Large);
+    fn check_warning(
+        &self,
+        game: &GameIdentity,
+        roots: &[Source],
+        latest: Option<&Snapshot>,
+        approved: Option<&WarningReview>,
+        warnings: &mut BTreeMap<String, WarningReview>,
+    ) -> Result<(), Reason> {
+        let reason = if latest.is_none() && (self.bytes > 256 << 20 || self.count > 2500) {
+            Some(Reason::Large)
+        } else if latest.is_some_and(|s| self.count > s.entries.len().saturating_mul(3).max(500)) {
+            Some(Reason::Growth)
+        } else {
+            None
+        };
+        // Even a now-small folder must not silently replace the reviewed folder.
+        let Some(review_reason) = reason
+            .clone()
+            .or_else(|| approved.map(|r| r.reason.clone()))
+        else {
+            return Ok(());
+        };
+        let mut bindings = Vec::with_capacity(roots.len());
+        for root in roots {
+            let &(dev, ino) = self.roots.get(&root.physical).ok_or(Reason::Unsafe)?;
+            bindings.push((root.physical.clone(), root.location.id.clone(), dev, ino));
         }
-        if !approved
-            && latest.is_some_and(|s| self.count > s.entries.len().saturating_mul(3).max(500))
-        {
-            return Err(Reason::Growth);
+        bindings.sort();
+        let live = WarningReview {
+            owner: (
+                game.install_id.clone(),
+                game.set_id.clone(),
+                game.backend.clone(),
+                game.account.clone(),
+            ),
+            baseline: latest.map(|s| s.id.clone()),
+            reason: review_reason,
+            bindings,
+            bytes: self.bytes,
+            nodes: self.count,
+        };
+        if approved.is_some_and(|approved| approved.covers(&live)) {
+            return Ok(());
         }
-        Ok(())
+        if let Some(reason) = reason {
+            warnings.insert(game.set_id.clone(), live);
+            Err(reason)
+        } else {
+            // No current warning to approve: use the ordinary Retry to begin a
+            // fresh operation after a binding or baseline change.
+            Err(Reason::ReadError)
+        }
+    }
+    fn same_roots(&self) -> bool {
+        self.roots.iter().all(|(path, expected)| {
+            crate::scan::open_abs(path, true)
+                .and_then(|f| f.metadata())
+                .is_ok_and(|m| (m.dev(), m.ino()) == *expected)
+        })
     }
 }
 fn preflight(
     repo: &Repository,
     roots: &[Source],
-    latest: Option<&Snapshot>,
-    approved: bool,
     cancel: &AtomicBool,
     record: bool,
 ) -> Result<Proof, Reason> {
@@ -303,7 +393,7 @@ fn preflight(
     }
     for source in roots {
         let p = &source.physical;
-        if p.parent().is_none() || p.starts_with(repo.root()) || repo.root().starts_with(p) {
+        if p.parent().is_none() || crate::restore::overlap_or_uncertain(p, repo.root()) {
             return Err(Reason::Unsafe);
         }
         crate::restore::check_host_target(p).map_err(|_| Reason::Unsafe)?;
@@ -314,9 +404,10 @@ fn preflight(
                 Reason::Unsafe
             }
         })?;
+        let m = node.metadata().map_err(|_| Reason::ReadError)?;
+        proof.roots.insert(p.clone(), (m.dev(), m.ino()));
         visit(&node, p, 0, &mut proof, record, cancel)?;
     }
-    proof.warn(latest, approved)?;
     Ok(proof)
 }
 fn group(roots: &[Source]) -> Vec<PathBuf> {
@@ -394,9 +485,20 @@ pub fn run(
     targets: &[Target],
     opts: &Options,
     cancel: &AtomicBool,
+    readiness: impl FnMut(&GameIdentity) -> Result<(), Reason>,
+    observe: impl FnMut(usize, usize, &Progress),
+) -> io::Result<Batch> {
+    run_reviewed(repo, targets, opts, cancel, readiness, observe).map(|(batch, _)| batch)
+}
+pub fn run_reviewed(
+    repo: &Repository,
+    targets: &[Target],
+    opts: &Options,
+    cancel: &AtomicBool,
     mut readiness: impl FnMut(&GameIdentity) -> Result<(), Reason>,
     mut observe: impl FnMut(usize, usize, &Progress),
-) -> io::Result<Batch> {
+) -> io::Result<(Batch, BTreeMap<String, WarningReview>)> {
+    let mut warnings = BTreeMap::new();
     let started = std::time::Instant::now();
     let guard = repo.lock()?;
     if targets.is_empty() || targets.len() > 10000 {
@@ -466,19 +568,25 @@ pub fn run(
         check_cancel()?;
         let old = latest.get(&target.game.set_id);
         let mut observed = None;
+        // Count every member, including failures before preflight or reuse.
+        let member = target.sources.as_ref().ok().map(|roots| {
+            let key = group(roots);
+            let count = groups.get_mut(&key).expect("all source groups precomputed");
+            *count -= 1;
+            (key, *count)
+        });
         let mut job = || {
             let roots = target.sources.as_ref().map_err(Clone::clone)?;
             readiness(&target.game)?;
             crate::restore::check_capture(repo.root(), &target.game, roots)
                 .map_err(|_| Reason::ReadError)?;
-            let key = group(roots);
-            let count = groups.get_mut(&key).ok_or(Reason::Unsafe)?;
-            *count -= 1;
-            let approved = opts.confirm_large.contains(&target.game.set_id);
-            if let Some(s) = shared.get(&key)
+            let (key, count) = member.as_ref().ok_or(Reason::Unsafe)?;
+            let approved = opts.confirm_large.get(&target.game.set_id);
+            if let Some(s) = shared.get(key)
                 && s.proof.current(cancel)
             {
-                s.proof.warn(old, approved)?;
+                s.proof
+                    .check_warning(&target.game, roots, old, approved, &mut warnings)?;
                 readiness(&target.game)?;
                 let result = from_shared(
                     repo.root(),
@@ -497,36 +605,55 @@ pub fn run(
                     }
                 })?;
                 observed = Some(s.observed_ms);
-                if *count == 0 {
-                    if let Some(old) = shared.remove(&key) {
-                        cached_nodes -= old.proof.count;
-                    }
-                }
                 return Ok(result);
             }
-            if let Some(stale) = shared.remove(&key) {
+            if let Some(stale) = shared.remove(key) {
                 cached_nodes -= stale.proof.count;
             }
             // Bound retained pathname proofs independently of total configured games.
-            let record = *count > 0 && cached_nodes <= 10_000;
-            let proof = preflight(repo, roots, old, approved, cancel, record)?;
+            let record = *count > 0 && cached_nodes < 10_000;
+            let proof = preflight(repo, roots, cancel, record)?;
+            proof.check_warning(&target.game, roots, old, approved, &mut warnings)?;
             if available_bytes(repo.root()).map_err(|_| Reason::LowSpace)? < 2 << 20 {
                 return Err(Reason::LowSpace);
             }
             let mut during = None;
-            let result = guard.capture(&target.game, roots, Trigger::Manual, false, |p| {
-                check_cancel()?;
-                if p.files >= 10_000 || p.bytes > 1 << 30 {
-                    during = Some(Reason::Unsafe);
-                    return Err(invalid("live scan exceeds hard limits"));
-                }
-                if let Err(reason) = readiness(&target.game) {
-                    during = Some(reason);
-                    return Err(io::Error::other("runtime state changed"));
-                }
-                observe(i, targets.len(), &p);
-                Ok(())
-            });
+            let result = guard.capture_validated(
+                &target.game,
+                roots,
+                Trigger::Manual,
+                false,
+                None,
+                |p| {
+                    check_cancel()?;
+                    if p.files >= 10_000 || p.bytes > 1 << 30 {
+                        during = Some(Reason::Unsafe);
+                        return Err(invalid("live scan exceeds hard limits"));
+                    }
+                    if p.bytes > proof.bytes || p.files >= proof.count as u64 {
+                        return Err(invalid("source grew after preflight; retry backup"));
+                    }
+                    if let Err(reason) = readiness(&target.game) {
+                        during = Some(reason);
+                        return Err(io::Error::other("runtime state changed"));
+                    }
+                    observe(i, targets.len(), &p);
+                    Ok(())
+                },
+                |snap| {
+                    if snap.entries.len() > proof.count
+                        || !proof.same_roots()
+                        || snap
+                            .entries
+                            .iter()
+                            .try_fold(0u64, |sum, e| sum.checked_add(e.size))
+                            .is_none_or(|n| n > proof.bytes)
+                    {
+                        return Err(invalid("save roots or size changed after preflight"));
+                    }
+                    Ok(())
+                },
+            );
             let result = result.map_err(|e| {
                 during.unwrap_or_else(|| {
                     if is_empty_confirmation(&e) {
@@ -542,10 +669,10 @@ pub fn run(
             })?;
             let stamp = now_ms();
             observed = Some(stamp);
-            if record {
+            if record && proof.count <= 10_000 - cached_nodes {
                 cached_nodes += proof.count;
                 shared.insert(
-                    key,
+                    key.clone(),
                     Shared {
                         snapshot: result.snapshot.clone(),
                         sources: roots.to_vec(),
@@ -557,6 +684,11 @@ pub fn run(
             Ok(result)
         };
         let result = job();
+        if let Some((key, 0)) = member
+            && let Some(expired) = shared.remove(&key)
+        {
+            cached_nodes -= expired.proof.count;
+        }
         // A stale reference is only useful if its data are still readable.
         let old = if result.is_err() {
             old.filter(|s| {
@@ -627,5 +759,5 @@ pub fn run(
     directory(&dir, true)?;
     check_cancel()?;
     put_record(repo, &dir.join(format!("{}.json", b.id)), &b, false)?;
-    Ok(b)
+    Ok((b, warnings))
 }

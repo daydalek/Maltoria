@@ -331,7 +331,7 @@ impl GoogleDrive {
         }
 
         // The documented multipart path is for <= 5 MB. Save data chunks fit
-        // it, but a larger manifest uses a bounded single PUT under a Drive
+        // it, but a larger manifest uses bounded resumable chunks under a Drive
         // upload session. Never follow a redirect or permit a foreign origin.
         url.query_pairs_mut()
             .append_pair("uploadType", "resumable")
@@ -376,14 +376,65 @@ impl GoogleDrive {
                     "unexpected Google Drive upload session location",
                 )
             })?;
-        self.http.request(
-            "PUT",
-            &location,
-            &[("Content-Type", BINARY)],
-            Some(bytes),
-            CONTROL_CAP,
-            self.rate,
-        )
+        let total = bytes.len();
+        let mut offset = 0usize;
+        let mut retries = 0u8;
+        // Permit partial receipts but bound requests independently of byte progress.
+        for _ in 0..total.div_ceil(CHUNK) + 8 {
+            let end = offset.saturating_add(CHUNK).min(total);
+            let range = format!("bytes {offset}-{}/{total}", end - 1);
+            let sent = self.http.request(
+                "PUT",
+                &location,
+                &[("Content-Type", BINARY), ("Content-Range", &range)],
+                Some(&bytes[offset..end]),
+                CONTROL_CAP,
+                self.rate,
+            );
+            let response = match sent {
+                Ok(r) if !(500..=599).contains(&r.status) => r,
+                _ if retries < 2 => {
+                    retries += 1;
+                    // Ask what Drive actually accepted; never guess at the cursor
+                    // after an ambiguous response, even for the final chunk.
+                    self.http.request(
+                        "PUT",
+                        &location,
+                        &[("Content-Range", &format!("bytes */{total}"))],
+                        Some(&[]),
+                        CONTROL_CAP,
+                        self.rate,
+                    )?
+                }
+                Ok(r) => return Ok(r),
+                Err(e) => return Err(e),
+            };
+            if response.status != 308 {
+                if matches!(response.status, 200 | 201) && end != total {
+                    return Err(bad("Google Drive upload reported premature completion"));
+                }
+                return Ok(response);
+            }
+            let confirmed = match response.upload_range.as_deref() {
+                Some(r) => r
+                    .strip_prefix("bytes=0-")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .and_then(|n| n.checked_add(1))
+                    .ok_or_else(|| bad("invalid Google Drive upload offset"))?,
+                None => 0,
+            };
+            if confirmed < offset || confirmed > end || confirmed == total {
+                return Err(bad("Google Drive reported an inconsistent upload offset"));
+            }
+            if confirmed == offset {
+                retries += 1;
+                if retries > 2 {
+                    return Err(bad("Google Drive upload stopped progressing"));
+                }
+            }
+            offset = confirmed;
+        }
+        Err(bad("Google Drive upload not finalized"))
     }
 
     pub(super) fn put(&self, bucket: &str, key: &str, bytes: &[u8]) -> io::Result<()> {
@@ -470,6 +521,8 @@ mod tests {
                     status,
                     body,
                     location: None,
+                    upload_range: None,
+                    retry_after: None,
                 }),
             }
         }
@@ -479,6 +532,11 @@ mod tests {
         fn expecting(mut self, q: &'static str, v: &'static str) -> Self {
             self.query = Some((q, v));
             self
+        }
+        fn ack(method: &'static str, pos: usize) -> Self {
+            let mut step = Self::reply(method, UPLOAD, 308, vec![]);
+            step.response.as_mut().unwrap().upload_range = Some(format!("bytes=0-{}", pos - 1));
+            step
         }
         fn with_content(mut self, value: &'static str) -> Self {
             self.content_type = Some(value);
@@ -640,6 +698,8 @@ mod tests {
                 .expecting("uploadType", "resumable")
                 .with_content("application/json")
                 .location("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=fixture"),
+            Step::reply("PUT", UPLOAD, 503, vec![]).with_content(BINARY),
+            Step::ack("PUT", CHUNK).expecting("upload_id","fixture"),
             Step::reply("PUT", UPLOAD, 201, vec![])
                 .expecting("upload_id", "fixture")
                 .with_content(BINARY),
@@ -801,6 +861,8 @@ mod tests {
                 status,
                 body: data,
                 location: None,
+                upload_range: None,
+                retry_after: None,
             })
         }
     }

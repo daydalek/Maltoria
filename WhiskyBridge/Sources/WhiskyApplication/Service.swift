@@ -744,6 +744,18 @@ extension ApplicationService {
         }
     }
 
+    private func updateLibraryTags(
+        _ params: [String: JSONValue], update: (URL) throws -> Bool
+    ) throws -> Int {
+        let targets = try tagTargetContainers(params)
+        // A global edit must secure every target before updating even the first bottle.
+        let leases = try targets.map(SaveLaunchLease.init(container:))
+        defer { withExtendedLifetime(leases) {} }
+        var updated = 0
+        for target in targets where try update(target) { updated += 1 }
+        return updated
+    }
+
     private func renameLibraryTag(_ params: [String: JSONValue]) throws -> JSONValue {
         let rawOld = try params.text("oldTag")
         let rawNew = try params.text("newTag")
@@ -752,13 +764,8 @@ extension ApplicationService {
         else {
             throw BridgeFailure("invalid_params", "Expected valid non-empty tag names")
         }
-        var updatedCount = 0
-        for container in try tagTargetContainers(params) where try workspace.renameTag(
-            from: oldTag,
-            to: newTag,
-            in: container
-        ) {
-            updatedCount += 1
+        let updatedCount = try updateLibraryTags(params) { container in
+            try workspace.renameTag(from: oldTag, to: newTag, in: container)
         }
         return .object([
             "updated": .integer(Int64(updatedCount)),
@@ -772,9 +779,8 @@ extension ApplicationService {
         guard let tag = LibraryTags.normalize(rawTag) else {
             throw BridgeFailure("invalid_params", "Expected a valid non-empty tag name")
         }
-        var updatedCount = 0
-        for container in try tagTargetContainers(params) where try workspace.deleteTag(tag, in: container) {
-            updatedCount += 1
+        let updatedCount = try updateLibraryTags(params) { container in
+            try workspace.deleteTag(tag, in: container)
         }
         return .object([
             "updated": .integer(Int64(updatedCount)),

@@ -231,13 +231,7 @@ final class LinuxSteamGameLogWatcher {
         guard count > 0 else { return }
         cursor += UInt64(count)
         partial.append(contentsOf: bytes.prefix(count))
-        while let newline = partial.firstIndex(of: 10) {
-            let lineEnd = newline > partial.startIndex && partial[partial.index(before: newline)] == 13
-                ? partial.index(before: newline) : newline
-            let line = String(bytes: partial[..<lineEnd], encoding: .utf8)
-            partial.removeSubrange(...newline)
-            if let line, let event = SteamGameLogEvent(line[...]) { changed(event) }
-        }
+        SteamGameLogEvent.consumeCompleteLines(from: &partial).forEach(changed)
         if partial.count > limit { partial.removeAll() }
     }
 }

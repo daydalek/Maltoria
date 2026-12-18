@@ -176,10 +176,14 @@ fn decode<T: serde::de::DeserializeOwned>(response: ArchiveHttpResponse) -> io::
     serde_json::from_slice(&response.body).map_err(|_| invalid("invalid OneDrive archive metadata"))
 }
 
+fn checked_next(base: &str, next: &str) -> Option<String> {
+    maltoria_saves::remote::cloud::graph_continuation(&url::Url::parse(base).ok()?, next)
+        .ok()
+        .map(|u| u.to_string())
+}
+#[cfg(test)]
 fn permitted_next(base: &str, next: &str) -> bool {
-    next.len() < 8192
-        && !next.chars().any(|c| c.is_control() || c == '#')
-        && next.strip_prefix(base).is_some_and(|s| s.starts_with('?'))
+    checked_next(base, next).is_some()
 }
 
 fn accepted_file(item: &Item, drive: &str) -> bool {
@@ -277,8 +281,10 @@ impl OneDriveArchive {
                 });
             }
             match page.next {
-                Some(url) if permitted_next(&root, &url) => next = url,
-                Some(_) => return Err(invalid("unverified OneDrive continuation")),
+                Some(url) => {
+                    next = checked_next(&root, &url)
+                        .ok_or_else(|| invalid("unverified OneDrive continuation"))?
+                }
                 None => return Ok(entries),
             }
         }

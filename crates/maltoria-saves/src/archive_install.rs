@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
-pub use transaction::{CommittedInstall, recover_pending};
+pub use transaction::{CommittedInstall, recover_pending, recover_transaction};
 use transaction::{Root, Stage};
 use zip::{
     ZipArchive,
@@ -493,10 +493,21 @@ impl PreparedInstall {
     pub fn entrypoints(&self) -> &[PathBuf] {
         &self.entrypoints
     }
+    pub fn transaction_id(&self) -> uuid::Uuid {
+        self.stage.transaction_id()
+    }
     /// Publish a new directory. The app must durably register the entry before
     /// calling finish_registration. This operation never executes the entry.
     pub fn commit(
         self,
+        destination_leaf: &str,
+        selected_entry: &Path,
+    ) -> io::Result<CommittedInstall> {
+        self.try_commit(destination_leaf, selected_entry)
+    }
+    /// Like commit, but preserve the reviewed staging bytes on a name collision.
+    pub fn try_commit(
+        &self,
         destination_leaf: &str,
         selected_entry: &Path,
     ) -> io::Result<CommittedInstall> {

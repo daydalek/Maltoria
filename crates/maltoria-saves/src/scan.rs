@@ -15,6 +15,11 @@ use std::{
     path::{Component, Path},
 };
 
+/// Only a regular Finder metadata file is not a repository record. Never
+/// exempt a directory, link, or arbitrary unknown name from validation.
+pub(crate) fn finder_metadata(entry: &std::fs::DirEntry) -> io::Result<bool> {
+    Ok(entry.file_name() == ".DS_Store" && entry.file_type()?.is_file())
+}
 fn cstr(s: &str) -> io::Result<CString> {
     CString::new(s).map_err(|_| invalid("NUL in path"))
 }
@@ -255,7 +260,7 @@ pub(crate) fn scan(
     for src in sources {
         let root = &src.physical;
         crate::restore::check_host_target(root)?;
-        if root.parent().is_none() || root.starts_with(repository) || repository.starts_with(root) {
+        if root.parent().is_none() || crate::restore::overlap_or_uncertain(root, repository) {
             return Err(invalid("source overlaps repository or filesystem root"));
         }
         let d = open_abs(root, true)?;

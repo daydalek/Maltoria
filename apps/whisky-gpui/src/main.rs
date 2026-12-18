@@ -293,8 +293,9 @@ impl Render for WhiskyApp {
             }))
             .on_action(cx.listener(|this, _: &NavigateBack, _, cx| {
                 if this.preview.sheet.is_some() && !this.preview.sheet_history.is_empty() {
-                    this.preview.sheet = this.preview.sheet_history.pop();
-                    cx.notify();
+                    this.preview_back(cx);
+                } else if this.preview.sheet.is_some() {
+                    this.preview_dismiss(cx);
                 } else if this.detail_open && this.detail_character.is_some() {
                     this.detail_character = None;
                     cx.notify();

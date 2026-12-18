@@ -1,7 +1,7 @@
 //! Read-only discovery of v0 files. The JSON's absolute paths are hints used
 //! only to derive the numbered folder names. Never open an original save path.
 use crate::{
-    identity::resolve_legacy,
+    identity::{Registry, plan_legacy},
     repository::{directory, load, publish_json},
     *,
 };
@@ -36,12 +36,11 @@ struct Receipt {
     old_sha: String,
     snapshot: String,
 }
-fn legacy_hash(s: &Snapshot, roots: &[(String, String)]) -> io::Result<(String, u64)> {
+fn legacy_hash(inventory: &[Entry], roots: &[(String, String)]) -> io::Result<(String, u64)> {
     let mut hasher = Sha256::new();
     let mut size = 0u64;
     for (location, label) in roots {
-        let entries = s
-            .entries
+        let entries = inventory
             .iter()
             .filter(|e| &e.location_id == location)
             .map(|e| (e.path.as_str(), e))
@@ -174,7 +173,12 @@ pub fn migrate_entry(repo: &Repository, old: &Path) -> io::Result<Migration> {
                     return Err(invalid("unexpected v0 snapshot content"));
                 }
             }
-            let (game, mut sources) = resolve_legacy(repo.root(), key, &m.folders)?;
+            // Plan the UUIDs without publishing an identity or holding the
+            // identity lock during the two bounded content scans. A concurrent
+            // edit must win, and can be retried with fresh identities.
+            let before = Registry::read(repo.root())?;
+            let mut planned = before.clone();
+            let (game, mut sources) = plan_legacy(&mut planned, key, &m.folders)?;
             let mut roots = vec![];
             for (source, n) in sources.iter_mut().zip(numbered) {
                 source.physical = dir.join(&n);
@@ -192,12 +196,31 @@ pub fn migrate_entry(repo: &Repository, old: &Path) -> io::Result<Migration> {
                 Some((id.clone(), m.created_ms)),
                 |_| Ok(()),
                 |s| {
-                    if legacy_hash(s, &roots)? != (m.digest.clone(), m.bytes) {
+                    if legacy_hash(&s.entries, &roots)? != (m.digest.clone(), m.bytes) {
                         return Err(invalid(
                             "legacy file contents do not match original manifest",
                         ));
                     }
-                    Ok(())
+                    s.validate()?;
+                    // Reject an existing conflicting manifest before publishing
+                    // the candidate registry, including on interrupted retries.
+                    match repo.read_snapshot(&s.id) {
+                        Ok(existing) if existing != *s => {
+                            return Err(invalid("legacy snapshot identity collision"));
+                        }
+                        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                        _ => {}
+                    }
+                    Registry::update(repo.root(), |r| {
+                        if *r != before {
+                            return Err(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "save associations changed during migration; retry",
+                            ));
+                        }
+                        *r = planned;
+                        Ok(())
+                    })
                 },
             )?;
             publish_json(

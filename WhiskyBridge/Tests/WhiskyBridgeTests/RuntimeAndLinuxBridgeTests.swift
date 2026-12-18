@@ -362,6 +362,38 @@ struct RuntimeAndLinuxBridgeTests {
         await service.shutdown()
     }
 
+    @Test @MainActor func archiveRegistrationHonoursLegacyAbsoluteKeysInsideABottle() async throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("maltoria-archive-key-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bottle = root.appendingPathComponent("Bottle")
+        let folder = bottle.appendingPathComponent("drive_c/Games/Adventure")
+        let exe = folder.appendingPathComponent("Game.exe")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data([0x4D, 0x5A]).write(to: exe)
+        let service = ApplicationService(workspace: ApplicationWorkspace(containers: [bottle]))
+        let params: [String: JSONValue] = ["container": .string(bottle.path), "path": .string(folder.path), "executable": .string(exe.path)]
+        var state = FolderGameLibrary()
+        state.excludedFolders = [folder.path]
+        try state.save(bottleURL: bottle)
+        let blockedExcluded = try? await service.call("folders.installArchive", params: params)
+        #expect(blockedExcluded == nil)
+        state.excludedFolders = []
+        state.roots = [folder.path]
+        try state.save(bottleURL: bottle)
+        let blockedRoot = try? await service.call("folders.installArchive", params: params)
+        #expect(blockedRoot == nil)
+        state.roots = []
+        state.assignedFolders = [folder.path]
+        state.executables = [folder.path: exe.path]
+        try state.save(bottleURL: bottle)
+        _ = try await service.call("folders.installArchive", params: params)
+        let reread = try FolderGameLibrary.load(bottleURL: bottle)
+        #expect(reread.assignedFolders == [folder.path])
+        #expect(reread.executables == [folder.path: exe.path])
+        await service.shutdown()
+    }
+
     @Test @MainActor func foldersBridgeMethodsManageRootsAssignmentsExclusionsAndExecutables() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("whisky-folders-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }

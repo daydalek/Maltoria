@@ -8004,6 +8004,7 @@ dependencies = [
  "chrono",
  "gpui-kit",
  "image",
+ "libc",
  "maltoria-saves",
  "metal",
  "raw-window-handle",

@@ -563,6 +563,7 @@ bangumi_sync_pulled = "Statut mis à jour depuis Bangumi."
 bangumi_send_comment = "Envoyer vers Bangumi"
 bangumi_comment_pushed = "Notes envoyées vers Bangumi"
 [global_saves]
+warning_inventory = "Éléments examinés : {items} · {size}"
 audit_action = "Vérifier et reconstruire l’index"
 audit_result = "Index reconstruit. Manifestes illisibles : {manifests}. Objets manquants ou endommagés : {objects}. Les versions concernées sont listées ci-dessous. Les originaux sont inchangés."
 legacy_damaged = "Anciennes sauvegardes illisibles (originaux conservés) : {count}"
@@ -597,6 +598,7 @@ canceled = "Opération annulée. Aucun nouvel inventaire de bibliothèque n’a 
 eta = "Estimation selon la sauvegarde précédente : {seconds} s"
 
 [saves]
+context_unavailable = "Impossible de confirmer le profil de sauvegarde du jeu. Réessayez lorsque le service est connecté."
 title = "Gestion des sauvegardes"
 pin_hint = "Épinglez les dossiers des sauvegardes de ce jeu."
 pin = "Épingler des dossiers…"
@@ -2484,11 +2486,12 @@ busy_notice = "Une autre installation Winetricks est déjà en cours."
 background_complete_notice = "{title} a été installé dans {bottle}."
 
 [save_remote]
+detached_transfer = "Le transfert précédent se termine en arrière-plan."
 cloud_callback_received = "Réponse d’autorisation reçue. Revenez à Maltoria."
 google_drive_button = "Google Drive"
 onedrive_button = "OneDrive"
 cloud_wait_browser = "Connectez-vous dans votre navigateur, puis revenez à Maltoria."
-cloud_not_configured = "La connexion au cloud n’est pas configurée dans cette version."
+cloud_not_configured = "La connexion en ligne est indisponible dans cette version. Si votre espace cloud est synchronisé sur cet ordinateur, sélectionnez son dossier local."
 cloud_sign_in_failed = "Connexion impossible. Vérifiez l’autorisation dans le navigateur et l’espace de stockage de l’application, puis réessayez."
 cloud_session_hint = "Utilisez un compte Microsoft personnel pour OneDrive. La session reste en mémoire et se termine en quittant cet onglet."
 title = "Sauvegardes externes"
@@ -2564,6 +2567,9 @@ choose_target = "Installation choisie"
 search_candidates = "Afficher les jeux installés"
 
 [cloud_archive]
+sign_in_start_failed = "Impossible de lancer la connexion. Vérifiez que Maltoria peut ouvrir une connexion de retour locale, puis réessayez."
+destination_in_use = "La destination existe déjà. Pour conserver les deux copies, vérifiez le nouveau chemin et sélectionnez de nouveau l’exécutable, ou choisissez un autre dossier."
+provider_not_in_build = "Cette version ne permet pas la connexion à {provider}. Vous pouvez importer des fichiers ZIP locaux."
 review_binding = "Vérifiez les fichiers et toutes les parties avant de confirmer. L’association actuelle reste inchangée jusque-là."
 confirm_binding = "Confirmer l’association"
 download_progress = "Téléchargement : {percent} %"

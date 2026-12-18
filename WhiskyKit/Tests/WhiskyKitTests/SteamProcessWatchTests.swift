@@ -40,7 +40,7 @@ struct SteamProcessWatchTests {
         let logs = URL.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: logs) }
-        let file = logs.appending(path: "gameprocess_log.txt")
+        let file = logs.appending(path: "GameProcess_Log.TXT")
         var ids: [Int] = []
         let watcher = SteamGameLogWatcher(logs: logs) { ids.append($0.appID) }
         defer { watcher.stop() }

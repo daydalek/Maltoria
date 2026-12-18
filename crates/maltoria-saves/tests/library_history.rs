@@ -115,34 +115,46 @@ fn suspicious_growth_requires_specific_confirmation_and_never_lifts_hard_limit()
         game: g.clone(),
         sources: Ok(vec![s.clone()]),
     }];
-    let run = |approve: bool| {
-        batch::run(
+    let run = |confirm_large| {
+        batch::run_reviewed(
             &repo,
             &ts,
-            &Options {
-                confirm_large: if approve {
-                    [g.set_id.clone()].into()
-                } else {
-                    HashSet::new()
-                },
-            },
+            &Options { confirm_large },
             &AtomicBool::new(false),
             |_| Ok(()),
             |_, _, _| {},
         )
         .unwrap()
     };
-    assert!(run(false).complete());
+    assert!(run(Default::default()).0.complete());
     for i in 0..501 {
         fs::write(s.physical.join(format!("save{i}")), b"x").unwrap();
     }
-    assert_eq!(run(false).items[0].reason, Some(Reason::Growth));
-    assert!(run(true).complete());
+    let (batch, first) = run(Default::default());
+    assert_eq!(batch.items[0].reason, Some(Reason::Growth));
+    fs::write(s.physical.join("additional-slot"), b"added").unwrap();
+    let (batch, second) = run(first);
+    assert_eq!(batch.items[0].reason, Some(Reason::Growth));
+    let new_root = t.path().join("replacement");
+    fs::rename(&s.physical, &new_root).unwrap();
+    fs::create_dir(&s.physical).unwrap();
+    fs::write(s.physical.join("slot1"), b"x").unwrap();
+    assert_eq!(
+        run(second.clone()).0.items[0].reason,
+        Some(Reason::ReadError)
+    );
+    for p in fs::read_dir(&new_root).unwrap() {
+        let p = p.unwrap();
+        fs::copy(p.path(), s.physical.join(p.file_name())).unwrap();
+    }
+    let (batch, third) = run(second);
+    assert_eq!(batch.items[0].reason, Some(Reason::Growth));
+    assert!(run(third.clone()).0.complete());
     fs::File::create(s.physical.join("large"))
         .unwrap()
         .set_len((1 << 30) + 1)
         .unwrap();
-    assert_eq!(run(true).items[0].reason, Some(Reason::Unsafe));
+    assert_eq!(run(third).0.items[0].reason, Some(Reason::Unsafe));
 }
 #[test]
 fn fail_closed_and_two_phase_quarantine_preserve_all_references() {

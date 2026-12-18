@@ -273,71 +273,31 @@ impl Repository {
     }
     fn materialize_locked(&self, s: &Snapshot, dest: &Path) -> io::Result<()> {
         s.validate()?;
-        let parent = dest
-            .parent()
-            .ok_or_else(|| invalid("destination has no parent"))?;
-        let parent = parent.canonicalize()?;
-        if parent.starts_with(&self.root) && !parent.starts_with(self.root.join("staging")) {
-            return Err(invalid("cannot materialize inside repository"));
-        }
-        if parent == self.root.join("staging")
-            && dest
-                .file_name()
-                .and_then(|f| f.to_str())
-                .is_some_and(|f| f.starts_with(MATERIALIZE_PREFIX))
-        {
-            return Err(invalid(
-                "materialization destination uses a reserved staging name",
-            ));
-        }
-        if fs::symlink_metadata(dest).is_ok() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "destination already exists",
-            ));
-        }
-        let t = Builder::new()
-            .prefix(MATERIALIZE_PREFIX)
-            .rand_bytes(MATERIALIZE_SUFFIX_LEN)
-            .tempdir_in(&parent)?;
+        let target = crate::publication::Destination::open(dest, Some(&self.root))?;
+        let stage = crate::publication::PrivateNode::new(&target.dir, MATERIALIZE_PREFIX, true)?;
+        let mut tree = crate::publication::Tree::new(&stage.file)?;
         let mut entries = s.entries.iter().collect::<Vec<_>>();
         entries.sort_by_key(|e| (e.path.matches('/').count(), e.object.is_some(), &e.path));
         for e in &entries {
-            let root = t.path().join(&e.location_id);
-            let p = if e.path.is_empty() {
-                root
+            let rel = if e.path.is_empty() {
+                e.location_id.clone()
             } else {
-                root.join(&e.path)
+                format!("{}/{}", e.location_id, e.path)
             };
+            let mut dst = tree.create(rel, e.object.is_none())?;
             if let Some(h) = &e.object {
                 let f = scan::open_abs(&self.object_path(h)?, false)?;
                 if !f.metadata()?.is_file() {
                     return Err(invalid("object is not regular"));
                 }
-                let mut dst = File::create_new(p)?;
                 copy_checked(f, &mut dst, h, e.size, &mut |_| Ok(()))?;
                 dst.sync_all()?;
-            } else {
-                fs::create_dir(p)?
             }
         }
-        // A synced file is not a persisted directory entry. Flush all
-        // containing directories, leaves first, before publishing the tree.
-        for e in entries.iter().rev().filter(|e| e.object.is_none()) {
-            File::open(t.path().join(&e.location_id).join(&e.path))?.sync_all()?;
-        }
-        File::open(t.path())?.sync_all()?;
-        // An exclusive create reserves a new destination; never replace a pre-existing directory.
-        let leaf = dest
-            .file_name()
-            .ok_or_else(|| invalid("invalid destination"))?;
-        let dst = parent.join(leaf);
-        fs::create_dir(&dst)?;
-        if let Err(err) = fs::rename(t.path(), &dst) {
-            let _ = fs::remove_dir(&dst);
-            return Err(err);
-        }
-        File::open(parent)?.sync_all()
+        tree.sync()?;
+        target.publish(&stage)?;
+        tree.keep();
+        target.dir.sync_all()
     }
     pub fn inspect(
         &self,

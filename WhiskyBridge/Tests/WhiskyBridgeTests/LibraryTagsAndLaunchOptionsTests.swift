@@ -133,6 +133,18 @@ struct LibraryTagsAndLaunchOptionsTests {
             "tags": .array([.string("RPG")])
         ])
 
+        // Global edits must not change the first container if the second is unavailable.
+        let marker = fixture.secondBottle.appendingPathComponent(".maltoria-restore-pending")
+        try Data().write(to: marker)
+        for (method, arguments): (String, [String: JSONValue]) in [
+            ("library.tags.rename", ["oldTag": .string("rpg"), "newTag": .string("blocked")]),
+            ("library.tags.delete", ["tag": .string("rpg")])
+        ] {
+            let response = await fixture.service.respond(.init(id: "tags", method: method, params: arguments))
+            #expect(response.error?.code == "recovery_pending")
+        }
+        try FileManager.default.removeItem(at: marker)
+
         let renameReply = try await fixture.service.call("library.tags.rename", params: [
             "oldTag": .string("rpg"),
             "newTag": .string("JRPG")

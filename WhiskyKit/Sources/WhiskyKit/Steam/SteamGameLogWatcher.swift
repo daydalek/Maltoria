@@ -24,7 +24,12 @@ import WhiskyCore
 /// Keep a cursor so Steam's unrelated status messages don't trigger Wine probes.
 @MainActor
 final class SteamGameLogWatcher {
-    private let file: URL
+    private let logs: URL
+    private var file: URL {
+        CaseInsensitivePath.resolve(
+            base: logs.deletingLastPathComponent(), components: [logs.lastPathComponent, "gameprocess_log.txt"]
+        )
+    }
     private let changed: (SteamGameLogEvent) -> Void
     private var source: DispatchSourceFileSystemObject?
     private var cursor: UInt64 = 0
@@ -33,7 +38,7 @@ final class SteamGameLogWatcher {
     private(set) var watchingFile = false
 
     init(logs: URL, changed: @escaping (SteamGameLogEvent) -> Void) {
-        file = logs.appendingPathComponent("gameprocess_log.txt")
+        self.logs = logs
         self.changed = changed
         bind(initial: true)
     }
@@ -52,6 +57,7 @@ final class SteamGameLogWatcher {
     private func bind(initial: Bool) {
         stop()
         partial.removeAll()
+        let file = self.file
         let descriptor = open(file.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
         var info = stat()
         if descriptor >= 0, fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG {
@@ -103,11 +109,7 @@ final class SteamGameLogWatcher {
         guard count > 0 else { return }
         cursor += UInt64(count)
         partial.append(contentsOf: bytes.prefix(count))
-        while let newline = partial.firstIndex(of: 10) {
-            let line = String(bytes: partial[..<newline], encoding: .utf8)
-            partial.removeSubrange(...newline)
-            if let line, let event = SteamGameLogEvent(line[...]) { changed(event) }
-        }
+        SteamGameLogEvent.consumeCompleteLines(from: &partial).forEach(changed)
         if partial.count > limit { partial.removeAll() }
     }
 }

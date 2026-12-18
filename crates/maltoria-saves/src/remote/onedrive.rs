@@ -2,12 +2,16 @@
 use super::cloud::{Response, Session};
 use super::{MAX_ITEMS, META, NS, Version, bad, hash_ok, sha};
 use serde::Deserialize;
-use std::{collections::BTreeSet, io};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    sync::Mutex,
+};
 use url::Url;
 use uuid::Uuid;
 
 const GRAPH: &str = "https://graph.microsoft.com";
-const ITEM_FIELDS: &str = "id,name,parentReference,file,folder,size,remoteItem";
+const ITEM_FIELDS: &str = "id,name,parentReference,file,folder,size,remoteItem,cTag";
 const JSON_CAP: usize = 1 << 20;
 const PAGE_LIMIT: usize = 1_000;
 const COPY_LIMIT: usize = 32;
@@ -15,7 +19,17 @@ const COPY_LIMIT: usize = 32;
 pub(super) struct OneDrive {
     transport: Box<dyn GraphTransport>,
     anchor: Anchor,
+    has_generation: bool,
+    cache: Mutex<Cache>,
     rate: Option<u64>,
+}
+
+#[derive(Default)]
+struct Cache {
+    tag: String,
+    folders: BTreeMap<(String, String), String>,
+    // Only single-page (<= 1 MiB) data-shard inventories; never cache history.
+    pages: BTreeMap<String, Vec<Item>>,
 }
 
 trait GraphTransport: Send + Sync {
@@ -50,14 +64,14 @@ impl GraphTransport for Session {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Parent {
     id: Option<String>,
     drive_id: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Item {
     id: String,
@@ -68,6 +82,8 @@ struct Item {
     remote_item: Option<serde_json::Value>,
     parent_reference: Option<Parent>,
     size: Option<u64>,
+    #[serde(rename = "cTag")]
+    ctag: Option<String>,
 }
 
 struct Anchor {
@@ -117,6 +133,7 @@ fn decode_name(name: &str) -> Option<&str> {
     (id.get_version_num() == 4 && id.to_string() == suffix).then_some(logical)
 }
 
+#[cfg(test)]
 fn same_https_root(url: &Url, expected: &str) -> bool {
     url.scheme() == "https"
         && url.port().is_none()
@@ -127,17 +144,7 @@ fn same_https_root(url: &Url, expected: &str) -> bool {
 }
 
 fn continuation(link: &str, first: &Url) -> io::Result<Url> {
-    if link.len() > 8192 || link.chars().any(char::is_control) {
-        return Err(bad("invalid OneDrive history continuation"));
-    }
-    let url = Url::parse(link).map_err(|_| bad("invalid OneDrive history continuation"))?;
-    if !same_https_root(&url, "graph.microsoft.com")
-        || url.path() != first.path()
-        || url.query().is_none()
-    {
-        return Err(bad("untrusted OneDrive history continuation"));
-    }
-    Ok(url)
+    super::cloud::graph_continuation(first, link)
 }
 
 fn download_url(link: &str) -> io::Result<Url> {
@@ -145,15 +152,7 @@ fn download_url(link: &str) -> io::Result<Url> {
         return Err(bad("invalid OneDrive download location"));
     }
     let url = Url::parse(link).map_err(|_| bad("invalid OneDrive download location"))?;
-    if !url.host_str().is_some_and(|host| {
-        ["files.1drv.com", "storage.live.com"].iter().any(|domain| {
-            same_https_root(&url, host)
-                && (host == *domain
-                    || host
-                        .strip_suffix(*domain)
-                        .is_some_and(|prefix| prefix.ends_with('.')))
-        })
-    }) {
+    if !super::cloud::onedrive_content_origin(&url) {
         return Err(bad("untrusted OneDrive download location"));
     }
     Ok(url)
@@ -194,12 +193,52 @@ impl OneDrive {
         }
         Ok(Self {
             transport,
+            has_generation: item.ctag.is_some(),
+            cache: Mutex::default(),
             anchor: Anchor {
                 drive,
                 root: item.id,
             },
             rate,
         })
+    }
+
+    // OneDrive Personal changes the folder cTag whenever any descendant changes.
+    // Never trust an old folder ID alone: recheck the app-root identity and its
+    // generation for each logical operation, including readback after a write.
+    fn generation(&self) -> io::Result<Option<String>> {
+        if !self.has_generation {
+            return Ok(None);
+        }
+        let url = Url::parse("https://graph.microsoft.com/v1.0/me/drive/special/approot?$select=id,folder,remoteItem,parentReference,cTag").unwrap();
+        let reply = self.call("GET", &url, None, None, JSON_CAP)?;
+        if reply.status != 200 {
+            return Err(bad("OneDrive app folder unavailable"));
+        }
+        let item: Item = parse(reply)?;
+        if item.id != self.anchor.root
+            || item.remote_item.is_some()
+            || !item.folder.is_some_and(|v| v.is_object())
+            || !item
+                .parent_reference
+                .is_some_and(|p| p.drive_id == self.anchor.drive)
+        {
+            return Err(bad("OneDrive app folder changed"));
+        }
+        let generation = item
+            .ctag
+            .filter(|s| !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control));
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| bad("cloud cache unavailable"))?;
+        if generation.as_deref() != Some(&cache.tag) {
+            *cache = Cache {
+                tag: generation.clone().unwrap_or_default(),
+                ..Cache::default()
+            };
+        }
+        Ok(generation)
     }
 
     fn item_url(&self, id: &str, suffix: &str) -> io::Result<Url> {
@@ -230,7 +269,39 @@ impl OneDrive {
         )
     }
 
-    fn folder(&self, parent: &str, name: &str, create: bool) -> io::Result<Option<String>> {
+    fn folder(
+        &self,
+        parent: &str,
+        name: &str,
+        create: bool,
+        generation: Option<&str>,
+    ) -> io::Result<Option<String>> {
+        let key = (parent.to_owned(), name.to_owned());
+        if let Some(tag) = generation {
+            let cache = self
+                .cache
+                .lock()
+                .map_err(|_| bad("cloud cache unavailable"))?;
+            if tag == cache.tag
+                && let Some(id) = cache.folders.get(&key)
+            {
+                return Ok(Some(id.clone()));
+            }
+        }
+        let found = self.lookup_folder(parent, name, create)?;
+        if let (Some(tag), Some(id)) = (generation, &found) {
+            let mut cache = self
+                .cache
+                .lock()
+                .map_err(|_| bad("cloud cache unavailable"))?;
+            if tag == cache.tag && cache.folders.len() < 260 {
+                cache.folders.insert(key, id.clone());
+            }
+        }
+        Ok(found)
+    }
+
+    fn lookup_folder(&self, parent: &str, name: &str, create: bool) -> io::Result<Option<String>> {
         let mut lookup = self.item_url(parent, &format!(":/{name}"))?;
         lookup.query_pairs_mut().append_pair("$select", ITEM_FIELDS);
         let check = |item: Item| -> io::Result<String> {
@@ -288,27 +359,51 @@ impl OneDrive {
         }
     }
 
-    fn bucket(&self, bucket: &str, key: Option<&str>, create: bool) -> io::Result<Option<String>> {
-        let Some(root) = self.folder(&self.anchor.root, NS, create)? else {
+    fn bucket(
+        &self,
+        bucket: &str,
+        key: Option<&str>,
+        create: bool,
+        generation: Option<&str>,
+    ) -> io::Result<Option<String>> {
+        let Some(root) = self.folder(&self.anchor.root, NS, create, generation)? else {
             return Ok(None);
         };
-        let Some(parent) = self.folder(&root, bucket, create)? else {
+        let Some(parent) = self.folder(&root, bucket, create, generation)? else {
             return Ok(None);
         };
         if let Some(hash) = key.filter(|_| bucket == "data") {
-            return self.folder(&parent, &hash[..2], create);
+            return self.folder(&parent, &hash[..2], create, generation);
         }
         Ok(Some(parent))
     }
 
     pub(super) fn init(&self) -> io::Result<()> {
         for bucket in ["data", "history"] {
-            self.bucket(bucket, None, true)?;
+            self.bucket(bucket, None, true, None)?;
         }
         Ok(())
     }
 
-    fn scan(&self, parent: &str, mut visit: impl FnMut(Item) -> io::Result<()>) -> io::Result<()> {
+    fn scan(
+        &self,
+        parent: &str,
+        generation: Option<&str>,
+        mut visit: impl FnMut(Item) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if let Some(tag) = generation {
+            let cache = self
+                .cache
+                .lock()
+                .map_err(|_| bad("cloud cache unavailable"))?;
+            let hit = (tag == cache.tag)
+                .then(|| cache.pages.get(parent).cloned())
+                .flatten();
+            drop(cache);
+            if let Some(rows) = hit {
+                return rows.into_iter().try_for_each(visit);
+            }
+        }
         let mut first = self.item_url(parent, "/children")?;
         first
             .query_pairs_mut()
@@ -329,6 +424,18 @@ impl OneDrive {
             total = total.saturating_add(page.value.len());
             if total > MAX_ITEMS {
                 return Err(bad("OneDrive listing exceeds item limit"));
+            }
+            if let Some(tag) = generation
+                && visited_pages.len() == 1
+                && page.next.is_none()
+            {
+                let mut cache = self
+                    .cache
+                    .lock()
+                    .map_err(|_| bad("cloud cache unavailable"))?;
+                if cache.tag == tag && cache.pages.len() < 4 {
+                    cache.pages.insert(parent.to_owned(), page.value.clone());
+                }
             }
             for item in page.value {
                 visit(item)?;
@@ -375,7 +482,8 @@ impl OneDrive {
 
     pub(super) fn get(&self, bucket: &str, key: &str, cap: usize) -> io::Result<Option<Vec<u8>>> {
         check_bucket_key(bucket, key)?;
-        let Some(parent) = self.bucket(bucket, Some(key), false)? else {
+        let generation = self.generation()?;
+        let Some(parent) = self.bucket(bucket, Some(key), false, generation.as_deref())? else {
             return Ok(None);
         };
         let expected = if bucket == "history" {
@@ -387,21 +495,26 @@ impl OneDrive {
         };
         let mut found: Option<Vec<u8>> = None;
         let mut copies = 0;
-        self.scan(&parent, |item| {
-            if decode_name(&item.name) != Some(key) {
-                return Ok(());
-            }
-            copies += 1;
-            if copies > COPY_LIMIT || !accepted_item(&item, &parent, &self.anchor.drive, false) {
-                return Err(bad("invalid OneDrive backup object identity"));
-            }
-            let bytes = self.read(&item, cap)?;
-            if sha(&bytes) != expected || found.as_ref().is_some_and(|prior| *prior != bytes) {
-                return Err(bad("OneDrive immutable object differs"));
-            }
-            found = Some(bytes);
-            Ok(())
-        })?;
+        self.scan(
+            &parent,
+            generation.as_deref().filter(|_| bucket == "data"),
+            |item| {
+                if decode_name(&item.name) != Some(key) {
+                    return Ok(());
+                }
+                copies += 1;
+                if copies > COPY_LIMIT || !accepted_item(&item, &parent, &self.anchor.drive, false)
+                {
+                    return Err(bad("invalid OneDrive backup object identity"));
+                }
+                let bytes = self.read(&item, cap)?;
+                if sha(&bytes) != expected || found.as_ref().is_some_and(|prior| *prior != bytes) {
+                    return Err(bad("OneDrive immutable object differs"));
+                }
+                found = Some(bytes);
+                Ok(())
+            },
+        )?;
         Ok(found)
     }
 
@@ -416,8 +529,9 @@ impl OneDrive {
         {
             return Err(bad("invalid OneDrive upload content digest"));
         }
+        let generation = self.generation()?;
         let parent = self
-            .bucket(bucket, Some(key), true)?
+            .bucket(bucket, Some(key), true, generation.as_deref())?
             .ok_or_else(|| bad("missing OneDrive backup folder"))?;
         // Small PUT is an upsert. A fresh random suffix ensures no client ever
         // targets another client's existing physical file. Reads verify and
@@ -465,11 +579,11 @@ impl OneDrive {
     }
 
     pub(super) fn versions(&self) -> io::Result<Vec<Version>> {
-        let Some(parent) = self.bucket("history", None, false)? else {
+        let Some(parent) = self.bucket("history", None, false, None)? else {
             return Ok(vec![]);
         };
         let mut versions = Vec::new();
-        self.scan(&parent, |item| {
+        self.scan(&parent, None, |item| {
             if let Some(v) = decode_name(&item.name).and_then(Version::parse) {
                 if !accepted_item(&item, &parent, &self.anchor.drive, false) {
                     return Err(bad("invalid OneDrive history object identity"));
@@ -493,6 +607,9 @@ mod tests {
     struct Fixture {
         files: std::collections::BTreeMap<String, (Value, Vec<u8>)>,
         deny_listing: bool,
+        ctag: Option<u64>,
+        list_requests: usize,
+        folder_requests: usize,
     }
 
     fn reply(status: u16, data: Value) -> Response {
@@ -500,6 +617,8 @@ mod tests {
             status,
             body: serde_json::to_vec(&data).unwrap(),
             location: None,
+            upload_range: None,
+            retry_after: None,
         }
     }
 
@@ -522,13 +641,18 @@ mod tests {
             assert!(same_https_root(url, "graph.microsoft.com"));
             let path = url.path();
             if path == "/v1.0/me/drive/special/approot" {
-                return Ok(reply(200, folder_meta("app", "Maltoria", "root")));
+                let mut info = folder_meta("app", "Maltoria", "root");
+                if let Some(tag) = self.0.lock().unwrap().ctag {
+                    info["cTag"] = json!(tag.to_string());
+                }
+                return Ok(reply(200, info));
             }
             let entry = path.strip_prefix("/v1.0/drives/drive/items/").unwrap();
             let mut state = self.0.lock().unwrap();
             let mut response = reply(404, json!({}));
             if let Some((parent, name)) = entry.split_once(":/") {
                 if method == "GET" {
+                    state.folder_requests += 1;
                     let id = match (parent, name) {
                         ("app", NS) => "backup",
                         ("backup", "history") => "history",
@@ -554,6 +678,7 @@ mod tests {
                 }
             } else if let Some(parent) = entry.strip_suffix("/children") {
                 assert_eq!(method, "GET");
+                state.list_requests += 1;
                 if state.deny_listing {
                     return Ok(reply(403, json!({})));
                 }
@@ -572,6 +697,8 @@ mod tests {
                         status: 302,
                         body: vec![],
                         location: Some(format!("https://storage.live.com/{id}")),
+                        upload_range: None,
+                        retry_after: None,
                     };
                 }
             } else if let Some((meta, _)) = state.files.get(entry) {
@@ -590,6 +717,8 @@ mod tests {
                 status: 200,
                 body: data.clone(),
                 location: None,
+                upload_range: None,
+                retry_after: None,
             })
         }
     }
@@ -633,6 +762,32 @@ mod tests {
     }
 
     #[test]
+    fn cached_shard_requires_unchanged_approot_generation() {
+        let state = Arc::new(Mutex::new(Fixture {
+            ctag: Some(1),
+            ..Fixture::default()
+        }));
+        let store = OneDrive::with_transport(Box::new(Fake(state.clone())), None).unwrap();
+        let data = b"regular fixture";
+        let key = sha(data);
+        for _ in 0..2 {
+            assert!(store.get("data", &key, 64).unwrap().is_none());
+        }
+        {
+            let s = state.lock().unwrap();
+            assert_eq!((s.list_requests, s.folder_requests), (1, 3));
+        }
+        store.put("data", &key, data).unwrap();
+        state.lock().unwrap().ctag = Some(2);
+        assert_eq!(
+            store.get("data", &key, 64).unwrap().as_deref(),
+            Some(data.as_slice())
+        );
+        let s = state.lock().unwrap();
+        assert_eq!((s.list_requests, s.folder_requests), (2, 6));
+    }
+
+    #[test]
     fn logical_keys_are_canonical_and_never_paths() {
         let digest = "ab".repeat(32);
         let logical_receipt = format!("1_{}_{digest}", Uuid::new_v4());
@@ -669,6 +824,16 @@ mod tests {
     }
 
     #[test]
+    fn continuation_preserves_opaque_cursor_when_graph_escapes_an_item_id() {
+        let base =
+            Url::parse("https://graph.microsoft.com/v1.0/drives/d!0/items/a!b/children").unwrap();
+        let next = "https://graph.microsoft.com/v1.0/drives/d%210/items/a%21b/children?$skiptoken=A%2BB%2F0";
+        let result = continuation(next, &base).unwrap();
+        assert_eq!(result.path(), base.path());
+        assert_eq!(result.query(), Some("$skiptoken=A%2BB%2F0"));
+    }
+
+    #[test]
     fn download_only_accepts_documented_consumer_storage_hosts() {
         for invalid in [
             "https://files.1drv.com.other.test/download",
@@ -682,6 +847,10 @@ mod tests {
         }
         assert!(download_url("https://example.files.1drv.com/download?opaque=1").is_ok());
         assert!(download_url("https://storage.live.com/download").is_ok());
+        assert!(download_url("https://my.microsoftpersonalcontent.com/download").is_ok());
+        assert!(
+            download_url("https://my.microsoftpersonalcontent.com.other.test/download").is_err()
+        );
     }
 
     #[test]

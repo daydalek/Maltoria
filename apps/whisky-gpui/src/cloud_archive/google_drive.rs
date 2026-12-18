@@ -5,7 +5,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     ops::Range,
     process::{Command, Stdio},
@@ -71,17 +71,20 @@ impl GoogleArchivePicker {
     pub(crate) fn configured() -> io::Result<Self> {
         let id = std::env::var("MALTORIA_GOOGLE_ARCHIVE_CLIENT_ID")
             .ok()
+            .filter(|value| !value.trim().is_empty())
             .or_else(|| option_env!("MALTORIA_GOOGLE_ARCHIVE_CLIENT_ID").map(str::to_owned))
             .filter(|s| identifier(s))
             .ok_or_else(|| bad("Google archive Picker registration unavailable"))?;
         let desktop_secret = std::env::var("MALTORIA_GOOGLE_ARCHIVE_DESKTOP_SECRET")
             .ok()
+            .filter(|value| !value.trim().is_empty())
             .or_else(|| option_env!("MALTORIA_GOOGLE_ARCHIVE_DESKTOP_SECRET").map(str::to_owned))
             .filter(|s| identifier(s))
             .ok_or_else(|| bad("Google archive Picker registration incomplete"))?;
         // Only compare public client IDs; never read a save client secret or any saved account data.
         let backup_client = std::env::var("MALTORIA_GOOGLE_DRIVE_CLIENT_ID")
             .ok()
+            .filter(|value| !value.trim().is_empty())
             .or_else(|| option_env!("MALTORIA_GOOGLE_DRIVE_CLIENT_ID").map(str::to_owned));
         if backup_client.as_deref() == Some(&id) {
             return Err(bad(
@@ -170,8 +173,19 @@ impl GoogleArchiveConsent {
                     std::thread::sleep(Duration::from_millis(50));
                     continue;
                 }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    continue;
+                }
                 Err(e) => return Err(e),
             };
+            if stream.set_nonblocking(false).is_err() {
+                continue;
+            }
             let selection = match read_callback(&mut stream, &self.callback, &self.state) {
                 Ok(Some(selection)) if !stopped() => selection,
                 Ok(_) => {
@@ -185,7 +199,10 @@ impl GoogleArchiveConsent {
             };
             reply(&mut stream, true);
             drop(stream);
-            let token = exchange(
+            if stopped() {
+                break;
+            }
+            let mut token = exchange(
                 http.as_ref(),
                 &self.registration,
                 &[
@@ -202,6 +219,7 @@ impl GoogleArchiveConsent {
                 ));
             }
             let account = account_id(http.as_ref(), &token.access)?;
+            token.bound = true;
             let source = GoogleArchiveSource {
                 registration: self.registration,
                 token: Mutex::new(token),
@@ -245,16 +263,40 @@ fn reply(stream: &mut TcpStream, accepted: bool) {
 }
 
 fn read_callback(stream: &mut TcpStream, callback: &Url, state: &str) -> io::Result<Option<Pick>> {
-    stream.set_read_timeout(Some(Duration::from_millis(900)))?;
-    stream.set_write_timeout(Some(Duration::from_millis(900)))?;
-    let mut line = Vec::new();
-    let n = BufReader::new(stream)
-        .take((CALLBACK_LIMIT + 1) as u64)
-        .read_until(b'\n', &mut line);
-    if n.is_err() || line.len() > CALLBACK_LIMIT || !line.ends_with(b"\r\n") {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    if stream
+        .set_write_timeout(Some(Duration::from_secs(1)))
+        .is_err()
+    {
         return Ok(None);
     }
-    let Some(request) = std::str::from_utf8(&line).ok() else {
+    let mut data = Vec::new();
+    let mut buf = [0u8; 1024];
+    let end = loop {
+        if let Some(n) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+            break n;
+        }
+        let Some(time) = deadline.checked_duration_since(Instant::now()) else {
+            return Ok(None);
+        };
+        if time.is_zero()
+            || data.len() >= CALLBACK_LIMIT
+            || stream.set_read_timeout(Some(time)).is_err()
+        {
+            return Ok(None);
+        }
+        let room = buf.len().min(CALLBACK_LIMIT - data.len());
+        match stream.read(&mut buf[..room]) {
+            Ok(0) => return Ok(None),
+            Ok(n) => data.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Ok(None),
+        }
+    };
+    let Some(request) = std::str::from_utf8(&data[..end])
+        .ok()
+        .and_then(|s| s.split("\r\n").next())
+    else {
         return Ok(None);
     };
     let mut fields = request.split_ascii_whitespace();
@@ -342,6 +384,7 @@ fn base64_url(data: &[u8]) -> String {
 }
 
 struct Token {
+    bound: bool,
     access: String,
     refresh: Option<String>,
     expires: Instant,
@@ -396,6 +439,7 @@ fn exchange(
         ));
     }
     Ok(Token {
+        bound: false,
         access: reply.access_token,
         refresh: reply.refresh_token,
         expires: Instant::now() + Duration::from_secs(reply.expires_in.min(3600).saturating_sub(5)),
@@ -411,7 +455,7 @@ fn account_id(http: &dyn Http, token: &str) -> io::Result<String> {
         .append_pair("fields", "user(permissionId)");
     let response = http.request("GET", &url, Some(token), None, None, METADATA_LIMIT)?;
     if response.status != 200 {
-        return Err(denied("could not bind Google archive account"));
+        return Err(http_error(response.status));
     }
     let value: serde_json::Value = serde_json::from_slice(&response.body)
         .map_err(|_| bad("invalid Google archive account response"))?;
@@ -457,29 +501,34 @@ impl GoogleArchiveSource {
             .token
             .lock()
             .map_err(|_| bad("Google archive token state unavailable"))?;
-        if Instant::now() < token.expires && rejected != Some(token.access.as_str()) {
-            return Ok(token.access.clone());
+        if Instant::now() >= token.expires || rejected == Some(token.access.as_str()) {
+            let refresh = token
+                .refresh
+                .as_deref()
+                .ok_or_else(|| denied("Google Picker authorization expired; select files again"))?;
+            let mut next = exchange(
+                self.http.as_ref(),
+                &self.registration,
+                &[
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", refresh),
+                    ("scope", SCOPE),
+                ],
+            )?;
+            if next.refresh.is_none() {
+                next.refresh = token.refresh.take();
+            }
+            *token = next;
         }
-        let refresh = token
-            .refresh
-            .as_deref()
-            .ok_or_else(|| denied("Google Picker authorization expired; select files again"))?;
-        let mut replacement = exchange(
-            self.http.as_ref(),
-            &self.registration,
-            &[
-                ("grant_type", "refresh_token"),
-                ("refresh_token", refresh),
-                ("scope", SCOPE),
-            ],
-        )?;
-        if account_id(self.http.as_ref(), &replacement.access)? != self.account {
-            return Err(denied("Google Picker account changed"));
+        if !token.bound {
+            if account_id(self.http.as_ref(), &token.access)? != self.account {
+                token.refresh = None;
+                token.access.clear();
+                token.expires = Instant::now();
+                return Err(denied("Google Picker account changed"));
+            }
+            token.bound = true;
         }
-        if replacement.refresh.is_none() {
-            replacement.refresh = token.refresh.take();
-        }
-        *token = replacement;
         Ok(token.access.clone())
     }
 
@@ -733,6 +782,8 @@ impl Http for Curl {
                 "12",
                 "--max-time",
                 "90",
+                "--write-out",
+                "\\n%{http_code}",
                 "--request",
                 method,
                 "--config",
@@ -744,7 +795,7 @@ impl Http for Curl {
             .spawn()?;
         let config_sent = child.stdin.take().unwrap().write_all(&config);
         let mut bytes = Vec::new();
-        let max = cap + 2 * HEADER_LIMIT;
+        let max = cap + 2 * HEADER_LIMIT + 4;
         let read = if config_sent.is_ok() {
             child
                 .stdout
@@ -763,12 +814,36 @@ impl Http for Curl {
         if bytes.len() > max {
             return Err(bad("Google archive transfer exceeds the byte limit"));
         }
-        let response = parse_http(&bytes, cap)?;
-        if !exit.success() && !(exit.code() == Some(22) && (400..=599).contains(&response.status)) {
-            return Err(bad("Google archive transport failed"));
-        }
-        Ok(response)
+        parse_curl_output(&bytes, cap, exit.code())
     }
+}
+
+fn parse_curl_output(bytes: &[u8], cap: usize, exit: Option<i32>) -> io::Result<HttpReply> {
+    let tail = bytes
+        .len()
+        .checked_sub(4)
+        .ok_or_else(|| bad("Google archive status unavailable"))?;
+    let status = std::str::from_utf8(&bytes[tail..])
+        .ok()
+        .and_then(|v| v.strip_prefix('\n'))
+        .and_then(|n| n.parse::<u16>().ok())
+        .filter(|n| (100..=599).contains(n))
+        .ok_or_else(|| bad("Google archive status unavailable"))?;
+    if exit == Some(22) && status >= 400 {
+        return Ok(HttpReply {
+            status,
+            content_range: None,
+            body: Vec::new(),
+        });
+    }
+    if exit != Some(0) {
+        return Err(bad("Google archive transport failed"));
+    }
+    let response = parse_http(&bytes[..tail], cap)?;
+    if status != response.status {
+        return Err(bad("Google archive status mismatch"));
+    }
+    Ok(response)
 }
 
 fn config_line(out: &mut Vec<u8>, key: &str, value: &str) -> io::Result<()> {
@@ -1040,6 +1115,91 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn rotated_grant_is_quarantined_until_identity_lookup_succeeds() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Rotates {
+            tokens: AtomicUsize,
+            profiles: AtomicUsize,
+        }
+        impl Http for Rotates {
+            fn request(
+                &self,
+                method: &str,
+                url: &Url,
+                token: Option<&str>,
+                _: Option<&str>,
+                form: Option<&str>,
+                _: usize,
+            ) -> io::Result<HttpReply> {
+                let body = match (method, url.path()) {
+                    ("POST", "/token") => {
+                        assert_eq!(self.tokens.fetch_add(1, Ordering::Relaxed), 0);
+                        assert!(form.unwrap().contains("refresh_token=before"));
+                        json!({"token_type":"Bearer","scope": SCOPE,"access_token":"next","refresh_token":"after","expires_in":3600})
+                    }
+                    ("GET", "/drive/v3/about") => {
+                        assert_eq!(token, Some("next"));
+                        if self.profiles.fetch_add(1, Ordering::Relaxed) == 0 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "temporary fixture failure",
+                            ));
+                        }
+                        json!({"user":{"permissionId":"account"}})
+                    }
+                    _ => panic!("unexpected request"),
+                };
+                Ok(HttpReply {
+                    status: 200,
+                    content_range: None,
+                    body: serde_json::to_vec(&body)?,
+                })
+            }
+        }
+        let http = Arc::new(Rotates {
+            tokens: 0.into(),
+            profiles: 0.into(),
+        });
+        let source = GoogleArchiveSource {
+            registration: registration(),
+            account: "account".to_owned(),
+            chosen: BTreeSet::new(),
+            http: http.clone(),
+            token: Mutex::new(Token {
+                bound: true,
+                refresh: Some("before".into()),
+                access: "old".into(),
+                expires: Instant::now(),
+            }),
+        };
+        assert_eq!(
+            source.access(None).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        {
+            let t = source.token.lock().unwrap();
+            assert!(!t.bound);
+            assert_eq!(t.refresh.as_deref(), Some("after"));
+        }
+        assert_eq!(source.access(None).unwrap(), "next");
+        assert!(source.token.lock().unwrap().bound);
+        assert_eq!(http.tokens.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn curl_error_status_survives_absent_headers() {
+        for code in [401, 403, 404, 429] {
+            assert_eq!(
+                parse_curl_output(format!("\n{code}").as_bytes(), 0, Some(22))
+                    .unwrap()
+                    .status,
+                code
+            );
+        }
+        assert!(parse_curl_output(b"\n000", 0, Some(7)).is_err());
     }
 
     #[test]

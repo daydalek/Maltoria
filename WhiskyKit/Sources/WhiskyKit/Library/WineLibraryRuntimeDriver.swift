@@ -33,8 +33,11 @@ public final class WineLibraryRuntimeDriver: LibraryRuntimeDriver {
     private var trackerSubscriptions = Set<AnyCancellable>()
     private var configurationIDs: [URL: UUID] = [:]
     var steamTiming = SteamClientOrchestrator.Timing()
-    typealias ProgramRunner = @MainActor (Program, Bool, @escaping @MainActor () -> Void) async -> LaunchResult
-    var programRunner: ProgramRunner = { await $0.launchWithUserMode(useTerminal: $1, onStarted: $2) }
+    typealias ProgramRunner = @MainActor (Program, Bool, (any Sendable)?, @escaping @MainActor () -> Void) async
+        -> LaunchResult
+    var programRunner: ProgramRunner = {
+        await $0.launchWithUserMode(useTerminal: $1, protectSaveRestore: $2 != nil, lifetime: $2, onStarted: $3)
+    }
 
     public init(
         bottleResolver: @escaping @MainActor (URL) -> Bottle?,
@@ -98,10 +101,7 @@ public final class WineLibraryRuntimeDriver: LibraryRuntimeDriver {
               let executable = executable(for: request)
         else { return .launchFailed(programName: request.entry.name, errorDescription: "Launch target unavailable") }
         let program = bottle.programs.first { $0.url == executable } ?? Program(url: executable, bottle: bottle)
-        if request.mode == .terminal, request.lifetime != nil {
-            return await program.launchWithUserMode(useTerminal: true, protectSaveRestore: true)
-        }
-        return await programRunner(program, request.mode == .terminal, onStarted)
+        return await programRunner(program, request.mode == .terminal, request.lifetime, onStarted)
     }
 
     public func programDidStart(_ request: LibraryLaunchRequest) {

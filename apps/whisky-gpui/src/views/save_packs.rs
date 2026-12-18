@@ -120,7 +120,7 @@ impl WhiskyApp {
         }
         self.save_packs.busy = true;
         self.save_packs.status.clear();
-        let job = cx.background_executor().spawn(async move { work() });
+        let job = smol::unblock(work);
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
@@ -165,6 +165,11 @@ impl WhiskyApp {
         cx.notify();
     }
     fn open_pack_picker(&mut self, cx: &mut Context<Self>) {
+        if self.demo || self.save_packs.busy {
+            return;
+        }
+        self.save_packs.busy = true;
+        cx.notify();
         let result = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -173,42 +178,50 @@ impl WhiskyApp {
         });
         cx.spawn(async move |this, cx| {
             let result = result.await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(Ok(Some(paths))) => {
-                    if let Some(path) = paths.into_iter().next() {
-                        this.pack_job(cx, move || {
-                            let p = PackReader::open(&path)?;
-                            Ok(ResultPage::Opened(Opened {
-                                path,
-                                fingerprint: p.fingerprint(),
-                                games: p.index().to_vec(),
-                                unavailable: p
-                                    .batch()
-                                    .into_iter()
-                                    .flat_map(|b| b.items.iter())
-                                    .filter_map(|i| match i.status {
-                                        maltoria_saves::batch::Status::Skipped
-                                        | maltoria_saves::batch::Status::Failed => Some(format!(
-                                            "{} · {}",
-                                            s().common.skipped,
-                                            i.game.title
-                                        )),
-                                        maltoria_saves::batch::Status::Previous => Some(format!(
-                                            "{} · {}",
-                                            s().global_saves.previous,
-                                            i.game.title
-                                        )),
-                                        _ => None,
-                                    })
-                                    .collect(),
-                            }))
-                        });
+            let _ = this.update(cx, |this, cx| {
+                this.save_packs.busy = false;
+                cx.notify();
+                match result {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.into_iter().next() {
+                            this.pack_job(cx, move || {
+                                let p = PackReader::open(&path)?;
+                                Ok(ResultPage::Opened(Opened {
+                                    path,
+                                    fingerprint: p.fingerprint(),
+                                    games: p.index().to_vec(),
+                                    unavailable: p
+                                        .batch()
+                                        .into_iter()
+                                        .flat_map(|b| b.items.iter())
+                                        .filter_map(|i| match i.status {
+                                            maltoria_saves::batch::Status::Skipped
+                                            | maltoria_saves::batch::Status::Failed => {
+                                                Some(format!(
+                                                    "{} · {}",
+                                                    s().common.skipped,
+                                                    i.game.title
+                                                ))
+                                            }
+                                            maltoria_saves::batch::Status::Previous => {
+                                                Some(format!(
+                                                    "{} · {}",
+                                                    s().global_saves.previous,
+                                                    i.game.title
+                                                ))
+                                            }
+                                            _ => None,
+                                        })
+                                        .collect(),
+                                }))
+                            });
+                        }
                     }
-                }
-                Ok(Ok(None)) => (),
-                v => {
-                    this.save_packs.status = vec![s().saves.io_error(&format!("{v:?}"))];
-                    cx.notify();
+                    Ok(Ok(None)) => (),
+                    v => {
+                        this.save_packs.status = vec![s().saves.io_error(&format!("{v:?}"))];
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -295,41 +308,49 @@ impl WhiskyApp {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
+        self.save_packs.busy = true;
+        cx.notify();
         let dialog = cx.prompt_for_new_path(&home, Some(ext));
         cx.spawn(async move |this, cx| {
             let picked = dialog.await;
-            let _ = this.update(cx, |this, cx| match picked {
-                Ok(Ok(Some(_)))
-                    if (!extract && this.export_scope() != scope)
-                        || (extract
-                            && (this.save_packs.opened.as_ref().map(|o| &o.fingerprint)
-                                != original.as_ref().map(|o| &o.fingerprint)
-                                || this.save_packs.selected.len() != 1
-                                || this.save_packs.selected.iter().next() != member.as_ref())) =>
-                {
-                    this.save_packs.review = None;
-                    this.save_packs.status = vec![s().save_packs.changed.to_owned()];
-                    cx.notify();
-                }
-                Ok(Ok(Some(dest))) => this.pack_job(cx, move || {
-                    if extract {
-                        let o = original.ok_or(io::ErrorKind::InvalidInput)?;
-                        fresh(&o)?.extract(&member.ok_or(io::ErrorKind::InvalidInput)?, &dest)?;
-                    } else {
-                        let p = plan.ok_or(io::ErrorKind::InvalidInput)?;
-                        let repo = crate::saves::store()?;
-                        if let Some(b) = p.batch {
-                            pack::export_batch(&dest, &b, &repo)?;
-                        } else {
-                            pack::export(&dest, &p.selection, &repo)?;
-                        }
+            let _ = this.update(cx, |this, cx| {
+                this.save_packs.busy = false;
+                cx.notify();
+                match picked {
+                    Ok(Ok(Some(_)))
+                        if (!extract && this.export_scope() != scope)
+                            || (extract
+                                && (this.save_packs.opened.as_ref().map(|o| &o.fingerprint)
+                                    != original.as_ref().map(|o| &o.fingerprint)
+                                    || this.save_packs.selected.len() != 1
+                                    || this.save_packs.selected.iter().next()
+                                        != member.as_ref())) =>
+                    {
+                        this.save_packs.review = None;
+                        this.save_packs.status = vec![s().save_packs.changed.to_owned()];
+                        cx.notify();
                     }
-                    Ok(ResultPage::File(dest))
-                }),
-                Ok(Ok(None)) => (),
-                v => {
-                    this.save_packs.status = vec![s().saves.io_error(&format!("{v:?}"))];
-                    cx.notify();
+                    Ok(Ok(Some(dest))) => this.pack_job(cx, move || {
+                        if extract {
+                            let o = original.ok_or(io::ErrorKind::InvalidInput)?;
+                            fresh(&o)?
+                                .extract(&member.ok_or(io::ErrorKind::InvalidInput)?, &dest)?;
+                        } else {
+                            let p = plan.ok_or(io::ErrorKind::InvalidInput)?;
+                            let repo = crate::saves::store()?;
+                            if let Some(b) = p.batch {
+                                pack::export_batch(&dest, &b, &repo)?;
+                            } else {
+                                pack::export(&dest, &p.selection, &repo)?;
+                            }
+                        }
+                        Ok(ResultPage::File(dest))
+                    }),
+                    Ok(Ok(None)) => (),
+                    v => {
+                        this.save_packs.status = vec![s().saves.io_error(&format!("{v:?}"))];
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -426,9 +447,9 @@ impl WhiskyApp {
                                 .disabled(
                                     busy || r.report.games == 0 || !r.report.missing.is_empty(),
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.save_pack_picker(false, cx)
-                                })),
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.save_pack_picker(false, cx)),
+                                ),
                         ),
                 );
             for label in &r.titles {
@@ -510,8 +531,7 @@ impl WhiskyApp {
                             .border_color(rgba(theme::accent_subtle_border()))
                             .items_center()
                             .child(
-                                icon("package", theme::ICON_SM)
-                                    .text_color(rgb(theme::accent_fg())),
+                                icon("package", theme::ICON_SM).text_color(rgb(theme::accent_fg())),
                             )
                             .child(
                                 div()
@@ -550,16 +570,14 @@ impl WhiskyApp {
                                     .cleanable(true),
                             ),
                         )
-                        .child(
-                            Button::new("pack-apply-search")
-                                .label(c.search)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.save_packs.search =
-                                        field_click.read(cx).value().trim().to_lowercase();
-                                    this.save_packs.page = 0;
-                                    cx.notify()
-                                })),
-                        ),
+                        .child(Button::new("pack-apply-search").label(c.search).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.save_packs.search =
+                                    field_click.read(cx).value().trim().to_lowercase();
+                                this.save_packs.page = 0;
+                                cx.notify()
+                            }),
+                        )),
                 );
             } else {
                 import_body = import_body.child(
@@ -628,104 +646,102 @@ impl WhiskyApp {
                 }
                 let id = g.game_id.clone();
                 let selected = p.selected.contains(&id);
-                let mut item_col = col()
-                    .gap(px(theme::SPACE_XS))
-                    .child(
-                        row()
-                            .id(("pack-member", n))
-                            .w_full()
-                            .gap(px(theme::SPACE_MD))
-                            .p(px(theme::SPACE_LG))
-                            .rounded(px(theme::RADIUS_SM))
-                            .bg(rgba(if selected {
-                                theme::accent_subtle_bg()
-                            } else {
-                                theme::card_bg_subtle()
-                            }))
-                            .border_1()
-                            .border_color(rgba(if selected {
-                                theme::accent_subtle_border()
-                            } else {
-                                theme::card_border()
-                            }))
-                            .items_center()
-                            .cursor_pointer()
-                            .hover(|d| d.bg(rgba(theme::hover())))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.save_packs.busy {
-                                    return;
-                                }
-                                if !this.save_packs.selected.remove(&id) {
-                                    this.save_packs.selected.insert(id.clone());
-                                }
-                                cx.notify()
-                            }))
-                            .child(
-                                div()
-                                    .size(px(18.))
-                                    .flex_shrink_0()
-                                    .rounded(px(theme::RADIUS_XS))
-                                    .border_1()
-                                    .border_color(rgba(if selected {
-                                        theme::accent_subtle_border()
-                                    } else {
-                                        theme::surface_border()
-                                    }))
-                                    .bg(rgba(if selected {
-                                        theme::accent_subtle_hover()
-                                    } else {
-                                        theme::card_bg()
-                                    }))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .when(selected, |b| {
-                                        b.child(
-                                            icon("check", theme::ICON_SM)
-                                                .text_color(rgb(theme::accent_fg())),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                col()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(px(theme::SPACE_XS))
-                                    .child(
-                                        div()
-                                            .typ(theme::TypeRole::BodyMedium)
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(theme::text()))
-                                            .truncate()
-                                            .child(g.title.clone()),
+                let mut item_col = col().gap(px(theme::SPACE_XS)).child(
+                    row()
+                        .id(("pack-member", n))
+                        .w_full()
+                        .gap(px(theme::SPACE_MD))
+                        .p(px(theme::SPACE_LG))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(rgba(if selected {
+                            theme::accent_subtle_bg()
+                        } else {
+                            theme::card_bg_subtle()
+                        }))
+                        .border_1()
+                        .border_color(rgba(if selected {
+                            theme::accent_subtle_border()
+                        } else {
+                            theme::card_border()
+                        }))
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(|d| d.bg(rgba(theme::hover())))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.save_packs.busy {
+                                return;
+                            }
+                            if !this.save_packs.selected.remove(&id) {
+                                this.save_packs.selected.insert(id.clone());
+                            }
+                            cx.notify()
+                        }))
+                        .child(
+                            div()
+                                .size(px(18.))
+                                .flex_shrink_0()
+                                .rounded(px(theme::RADIUS_XS))
+                                .border_1()
+                                .border_color(rgba(if selected {
+                                    theme::accent_subtle_border()
+                                } else {
+                                    theme::surface_border()
+                                }))
+                                .bg(rgba(if selected {
+                                    theme::accent_subtle_hover()
+                                } else {
+                                    theme::card_bg()
+                                }))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(selected, |b| {
+                                    b.child(
+                                        icon("check", theme::ICON_SM)
+                                            .text_color(rgb(theme::accent_fg())),
                                     )
-                                    .child(
-                                        row()
-                                            .gap(px(theme::SPACE_XS))
-                                            .flex_wrap()
-                                            .child(pill_badge(
-                                                g.identity.backend.clone(),
-                                                theme::badge_bg(),
-                                                theme::badge_text(),
-                                                None,
-                                            ))
-                                            .when(!container_lbl.is_empty(), |r| {
-                                                r.child(pill_badge(
-                                                    container_lbl.to_owned(),
-                                                    theme::card_bg(),
-                                                    theme::subtext(),
-                                                    Some(theme::card_border()),
-                                                ))
-                                            })
-                                            .child(pill_badge(
-                                                short_id(&g.game_id).to_owned(),
+                                }),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(theme::SPACE_XS))
+                                .child(
+                                    div()
+                                        .typ(theme::TypeRole::BodyMedium)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(theme::text()))
+                                        .truncate()
+                                        .child(g.title.clone()),
+                                )
+                                .child(
+                                    row()
+                                        .gap(px(theme::SPACE_XS))
+                                        .flex_wrap()
+                                        .child(pill_badge(
+                                            g.identity.backend.clone(),
+                                            theme::badge_bg(),
+                                            theme::badge_text(),
+                                            None,
+                                        ))
+                                        .when(!container_lbl.is_empty(), |r| {
+                                            r.child(pill_badge(
+                                                container_lbl.to_owned(),
                                                 theme::card_bg(),
-                                                theme::muted_color(),
+                                                theme::subtext(),
                                                 Some(theme::card_border()),
-                                            )),
-                                    ),
-                            ),
-                    );
+                                            ))
+                                        })
+                                        .child(pill_badge(
+                                            short_id(&g.game_id).to_owned(),
+                                            theme::card_bg(),
+                                            theme::muted_color(),
+                                            Some(theme::card_border()),
+                                        )),
+                                ),
+                        ),
+                );
                 if selected && !g.versions.is_empty() {
                     let mut ver_list = col()
                         .gap(px(theme::SPACE_XS))
@@ -738,9 +754,7 @@ impl WhiskyApp {
                             row()
                                 .gap(px(theme::SPACE_SM))
                                 .items_center()
-                                .child(
-                                    muted(stamp(v.created_at)).typ(theme::TypeRole::LabelMedium),
-                                )
+                                .child(muted(stamp(v.created_at)).typ(theme::TypeRole::LabelMedium))
                                 .child(pill_badge(
                                     trigger_label(&v.reason),
                                     theme::badge_bg(),
@@ -901,7 +915,7 @@ mod tests {
         view.update(cx, |app, _, _| app.save_packs.include_history = true)
             .unwrap();
         cx.simulate_new_path_selection(|_| Some(dest.clone()));
-        cx.run_until_parked();
+        crate::saves::await_save_worker(cx, view, |app| app.save_packs.busy);
         view.update(cx, |app, _, _| {
             assert!(app.save_packs.review.is_none());
             assert_eq!(app.save_packs.status, [crate::i18n::s().save_packs.changed]);
@@ -935,7 +949,7 @@ mod tests {
             assert!(opts.files && !opts.directories && !opts.multiple);
             Some(vec![input])
         });
-        cx.run_until_parked();
+        crate::saves::await_save_worker(cx, view, |app| app.save_packs.busy);
         let desired = view
             .update(cx, |app, _, cx| {
                 let opened = app.save_packs.opened.as_ref().unwrap();
@@ -949,7 +963,7 @@ mod tests {
             .unwrap();
         assert!(cx.did_prompt_for_new_path());
         cx.simulate_new_path_selection(|_| Some(dst.clone()));
-        cx.run_until_parked();
+        crate::saves::await_save_worker(cx, view, |app| app.save_packs.busy);
         let packed = PackReader::open(&dst).unwrap();
         assert_eq!(packed.index().len(), 1);
         assert_eq!(packed.index()[0].game_id, desired);

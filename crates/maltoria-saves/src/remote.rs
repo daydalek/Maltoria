@@ -950,8 +950,13 @@ impl Dav {
         if let Some(rate) = self.rate {
             cmd.args(["--limit-rate", &rate.to_string()]);
         }
-        for h in headers {
-            cmd.arg("--header").arg(h);
+        let mut config = Vec::new();
+        cloud::config_line(&mut config, "url", url.as_str())?;
+        for header in headers {
+            cloud::config_line(&mut config, "header", header)?;
+        }
+        if let Some((u, p)) = &self.credentials {
+            cloud::config_line(&mut config, "user", &format!("{u}:{p}"))?;
         }
         let mut file = None;
         if let Some(data) = body {
@@ -963,7 +968,6 @@ impl Dav {
                 .args(["--header", "Expect:"]);
             file = Some(f);
         }
-        cmd.arg("--url").arg(url.as_str());
         // No diagnostic stderr or response text reaches logs/UI.
         let mut child = cmd
             .stdout(Stdio::piped())
@@ -971,12 +975,7 @@ impl Dav {
             .stderr(Stdio::null())
             .spawn()?;
         let mut input = child.stdin.take().unwrap();
-        let config_ok = if let Some((u, p)) = &self.credentials {
-            let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-            writeln!(input, "user = \"{}:{}\"", esc(u), esc(p))
-        } else {
-            Ok(())
-        };
+        let config_ok = input.write_all(&config);
         drop(input);
         let response = bounded(child.stdout.take().unwrap(), cap + 4);
         if response.is_err() || config_ok.is_err() {

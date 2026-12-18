@@ -27,6 +27,16 @@ import Glibc
 import Darwin
 #endif
 
+@Test func coordinatedWineLaunchWaitsOnlyForShellAssociations() {
+    let dir = URL(fileURLWithPath: "/example")
+    let association = dir.appendingPathComponent("game.lnk")
+    let executable = dir.appendingPathComponent("game.exe")
+    #expect(LinuxWineRuntimeDriver.wineArguments(for: association) == ["start", "/unix", association.path])
+    #expect(LinuxWineRuntimeDriver.wineArguments(for: association, guardingSaveRestore: true)
+        == ["start", "/wait", "/unix", association.path])
+    #expect(LinuxWineRuntimeDriver.wineArguments(for: executable, guardingSaveRestore: true) == [executable.path])
+}
+
 @Test func asfTimestampBaseEnvironment() {
     for mode in [nil, "auto", "first", "legacy", "unknown"] as [String?] {
         let values: [String: ConfigurationValue] = mode.map { ["asfTimestampBase": .text($0)] } ?? [:]
@@ -200,7 +210,12 @@ struct LinuxParityTests {
             .write(to: script, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
         let jobs = BridgeJobStore()
-        let native = LinuxApplicationServices(searchPaths: [], jobs: jobs, host: fixture.host)
+        let store = LinuxWineEngineStore(
+            registryURL: fixture.root.appendingPathComponent("engines.json"),
+            managedProvider: { .init(runtimeURL: fixture.runtime, defaultPath: fixture.runtime) },
+            environmentProvider: { ["WHISKY_WINE_EMULATOR": "/bin/sh", "PATH": "/usr/bin:/bin"] }
+        )
+        let native = LinuxApplicationServices(searchPaths: [], jobs: jobs, engineStore: store, host: fixture.host)
         let service = ApplicationService(workspace: .init(containers: [fixture.bottle]), native: native, jobs: jobs)
         let params: [String: JSONValue] = [
             "container": .string(fixture.bottle.path), "verbs": .array([.string("corefonts")])
@@ -209,6 +224,8 @@ struct LinuxParityTests {
         try Data().write(to: marker)
         let blocked = await service.respond(.init(id: "blocked", method: "winetricks.install", params: params))
         #expect(blocked.error?.code == "recovery_pending")
+        // A refused admission must return the engine lease before the next request.
+        try store.acquireExclusiveLease(for: LinuxWineEngine.managedID).release()
         try FileManager.default.removeItem(at: marker)
         let started = try await service.call("winetricks.install", params: params)
         let id = try #require(started.object?["jobID"]?.string)

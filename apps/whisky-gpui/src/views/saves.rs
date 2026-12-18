@@ -1,6 +1,4 @@
-use crate::controls::{
-    TypeExt, col, divider_line, icon, muted, pill_badge, row, section_card,
-};
+use crate::controls::{TypeExt, col, divider_line, icon, muted, pill_badge, row, section_card};
 use crate::i18n::s;
 use crate::runtime::RuntimeUpdate;
 use crate::saves::{self, Action, Failure, GameKey, Report, Status};
@@ -210,25 +208,41 @@ impl WhiskyApp {
 
     fn save_job(&mut self, key: GameKey, action: Action, cx: &mut Context<Self>) {
         let automatic = matches!(action, Action::Exit);
-        let generation = self.preview_sheet_generation;
+        // The picker token identifies the actual SavePage instance. Navigating
+        // to a nested sheet does not replace it; reopening the game does.
+        let page_id = self.save_page.as_ref().map(|p| p.picker.clone());
         let repo = key.repository();
         let context = self.bridge.save_context(&key.container, &key.id);
         let container = std::path::PathBuf::from(&key.container);
         let mut probe = self.bridge.restore_probe();
         let job = cx.background_executor().spawn(async move {
-            let ctx = context.recv().await.ok();
-            if automatic && let Ok(ref path) = repo {
-                return saves::retry_contended_exit(
-                    || saves::execute_for_game(Ok(path.clone()), Action::Exit, ctx.as_ref()),
-                    || probe(&container),
-                    async |delay| {
-                        smol::Timer::after(delay).await;
-                    },
-                    std::time::Duration::from_secs(30 * 60),
-                )
-                .await;
-            }
-            saves::execute_for_game(repo, action, ctx.as_ref())
+            let response = smol::future::race(async { context.recv().await.ok() }, async {
+                smol::Timer::after(std::time::Duration::from_secs(15)).await;
+                None
+            })
+            .await;
+            let Some(ctx) = response else {
+                // A helper disconnect or failed lookup is not an unsupported game.
+                // Never guess a writable identity; exit reports are shown as notices.
+                return Report {
+                    state: Status::Failed(Failure::Io(s().saves.context_unavailable.to_owned())),
+                    ..Default::default()
+                };
+            };
+            smol::unblock(move || {
+                if automatic && let Ok(ref path) = repo {
+                    return smol::block_on(saves::retry_contended_exit(
+                        || saves::execute_for_game(Ok(path.clone()), Action::Exit, ctx.as_ref()),
+                        || probe(&container),
+                        async |delay| {
+                            smol::Timer::after(delay).await;
+                        },
+                        std::time::Duration::from_secs(30 * 60),
+                    ));
+                }
+                saves::execute_for_game(repo, action, ctx.as_ref())
+            })
+            .await
         });
         cx.spawn(async move |this, cx| {
             let report = job.await;
@@ -252,7 +266,7 @@ impl WhiskyApp {
                 }
                 if let Some(page) = &mut this.save_page
                     && page.key == key
-                    && this.preview_sheet_generation == generation
+                    && page_id.as_ref() == Some(&page.picker)
                     && (!automatic || !page.busy)
                 {
                     // A new observation invalidates any confirmation attached to
@@ -324,8 +338,7 @@ impl WhiskyApp {
                             .items_center()
                             .justify_center()
                             .child(
-                                icon("folder", theme::ICON_MD)
-                                    .text_color(rgb(theme::accent_fg())),
+                                icon("folder", theme::ICON_MD).text_color(rgb(theme::accent_fg())),
                             ),
                     )
                     .child(
@@ -368,8 +381,7 @@ impl WhiskyApp {
                     .icon(icon("folder", theme::ICON_SM))
                     .label(t.pin)
                     .disabled(
-                        busy || !known_backend
-                            || !self.service_available("system.chooseFolders"),
+                        busy || !known_backend || !self.service_available("system.chooseFolders"),
                     )
                     .on_click(cx.listener(|this, _, _, _| {
                         if let Some(page) = &this.save_page {
@@ -382,9 +394,7 @@ impl WhiskyApp {
                     .icon(icon("refresh-cw", theme::ICON_SM))
                     .label(c.refresh)
                     .disabled(busy)
-                    .on_click(
-                        cx.listener(|this, _, _, cx| this.save_action(Action::Inspect, cx)),
-                    ),
+                    .on_click(cx.listener(|this, _, _, cx| this.save_action(Action::Inspect, cx))),
             )
             .child(div().flex_1())
             .child(
@@ -446,9 +456,14 @@ impl WhiskyApp {
             .child(actions)
             .child(divider_line())
             .child(auto_row)
-            .when(active, |d| d.child(warning_callout("triangle-alert", t.running)))
+            .when(active, |d| {
+                d.child(warning_callout("triangle-alert", t.running))
+            })
             .when(!known_backend, |d| {
-                d.child(warning_callout("circle-alert", s().save_identity.helper_needed))
+                d.child(warning_callout(
+                    "circle-alert",
+                    s().save_identity.helper_needed,
+                ))
             });
 
         if page.confirm_empty && empty_history {
@@ -605,12 +620,7 @@ impl WhiskyApp {
                     Some(theme::danger_border()),
                 )
             } else if snapshot.automatic {
-                (
-                    c.auto,
-                    theme::badge_bg(),
-                    theme::badge_text(),
-                    None,
-                )
+                (c.auto, theme::badge_bg(), theme::badge_text(), None)
             } else {
                 (
                     s().bottle.manual,
@@ -651,11 +661,13 @@ impl WhiskyApp {
                                     },
                                     theme::ICON_SM,
                                 )
-                                .text_color(rgb(if snapshot.readable {
-                                    theme::subtext()
-                                } else {
-                                    theme::danger_fg()
-                                })),
+                                .text_color(rgb(
+                                    if snapshot.readable {
+                                        theme::subtext()
+                                    } else {
+                                        theme::danger_fg()
+                                    },
+                                )),
                             ),
                     )
                     .child(
@@ -687,15 +699,11 @@ impl WhiskyApp {
                                 }
                                 let path = path.clone();
                                 let container = container.clone();
-                                let job = cx
-                                    .background_executor()
-                                    .spawn(async move { saves::open_snapshot(&path) });
+                                let job = smol::unblock(move || saves::open_snapshot(&path));
                                 cx.spawn(async move |this, cx| {
                                     let result = job.await;
                                     let _ = this.update(cx, |this, cx| match result {
-                                        Ok(p) => {
-                                            this.bridge.open(&container, &p.to_string_lossy())
-                                        }
+                                        Ok(p) => this.bridge.open(&container, &p.to_string_lossy()),
                                         Err(e) => {
                                             this.show_notice(s().saves.io_error(&e.to_string()), cx)
                                         }
@@ -731,5 +739,67 @@ impl WhiskyApp {
             .min_h_0()
             .child(self.flex_scroll("saves-scroll", content, cx))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod flow_tests {
+    use super::{Action, Failure, GameKey, Report, SavePage, Status, WhiskyApp, s};
+    #[gpui_kit::test]
+    fn lost_context_reports_failure_and_releases_original_page_behind_nested_sheet(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|app| {
+            gpui_kit::init(app);
+            crate::bind_shortcuts(app);
+        });
+        let (_tx, rx) = smol::channel::unbounded();
+        let view = cx.add_window(|w, cx| {
+            WhiskyApp::new_with_bridge(
+                w,
+                cx,
+                crate::bridge::BridgeSupervisor::disconnected_for_tests(),
+                rx,
+                false,
+            )
+        });
+        let key = GameKey {
+            container: "/synthetic-unopened".into(),
+            id: "fixture".into(),
+        };
+        view.update(cx, |app, _, cx| {
+            app.save_page = Some(SavePage {
+                key: key.clone(),
+                title: "fixture".into(),
+                start: String::new(),
+                picker: "fixture-page".into(),
+                report: Report::default(),
+                busy: false,
+                confirm_empty: false,
+                confirmed_empty_ids: Default::default(),
+            });
+            app.save_action(Action::Inspect, cx);
+            app.preview_sheet_generation = app.preview_sheet_generation.wrapping_add(1);
+        })
+        .unwrap();
+        crate::saves::await_save_worker(cx, view, |app| app.save_page.as_ref().unwrap().busy);
+        view.update(cx, |app, _, cx| {
+            assert!(matches!(
+                app.save_page.as_ref().unwrap().report.state,
+                Status::Failed(Failure::Io(_))
+            ));
+            app.save_job(key, Action::Exit, cx);
+        })
+        .unwrap();
+        crate::saves::await_save_worker(cx, view, |app| app.notice.is_none());
+        view.update(cx, |app, _, _| {
+            assert!(
+                app.notice
+                    .as_ref()
+                    .unwrap()
+                    .contains(s().saves.context_unavailable)
+            )
+        })
+        .unwrap();
     }
 }

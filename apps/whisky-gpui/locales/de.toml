@@ -563,6 +563,7 @@ bangumi_sync_pulled = "Spielstatus von Bangumi aktualisiert."
 bangumi_send_comment = "An Bangumi senden"
 bangumi_comment_pushed = "Notizen an Bangumi gesendet"
 [global_saves]
+warning_inventory = "Geprüft: {items} Einträge · {size}"
 audit_action = "Prüfen und Index neu erstellen"
 audit_result = "Index neu erstellt. Unlesbare Manifeste: {manifests}. Beschädigte oder fehlende Objekte: {objects}. Betroffene Versionen stehen unten. Originaldateien wurden nicht geändert."
 legacy_damaged = "Unlesbare alte Sicherungen (Originale bleiben erhalten): {count}"
@@ -597,6 +598,7 @@ canceled = "Abgebrochen. Es wurde kein neues Bibliotheksverzeichnis veröffentli
 eta = "Schätzung anhand der letzten Sicherung: {seconds} s"
 
 [saves]
+context_unavailable = "Das Speicherprofil des Spiels konnte nicht bestätigt werden. Versuchen Sie es erneut, sobald der Hilfsdienst verbunden ist."
 title = "Spielstandverwaltung"
 pin_hint = "Hefte die Spielstandordner dieses Spiels an."
 pin = "Ordner anheften…"
@@ -2484,11 +2486,12 @@ busy_notice = "Eine andere Winetricks-Installation läuft bereits."
 background_complete_notice = "{title} wurde in {bottle} installiert."
 
 [save_remote]
+detached_transfer = "Die vorherige Übertragung wird im Hintergrund abgeschlossen."
 cloud_callback_received = "Autorisierungsantwort empfangen. Kehre zu Maltoria zurück."
 google_drive_button = "Google Drive"
 onedrive_button = "OneDrive"
 cloud_wait_browser = "Melde dich im Browser an und kehre dann zu Maltoria zurück."
-cloud_not_configured = "Die Cloud-Anmeldung ist in diesem Build nicht eingerichtet."
+cloud_not_configured = "Die Online-Anmeldung ist in dieser Version nicht verfügbar. Wenn das Laufwerk mit diesem Computer synchronisiert ist, wählen Sie den lokalen Ordner."
 cloud_sign_in_failed = "Verbindung fehlgeschlagen. Prüfe die Autorisierung im Browser und den App-Speicher und versuche es erneut."
 cloud_session_hint = "Verwende für OneDrive ein persönliches Microsoft-Konto. Die Sitzung bleibt im Arbeitsspeicher und endet beim Verlassen dieses Tabs."
 title = "Externe Sicherungen"
@@ -2564,6 +2567,9 @@ choose_target = "Gewählte Installation"
 search_candidates = "Installierte Spiele anzeigen"
 
 [cloud_archive]
+sign_in_start_failed = "Die Anmeldung konnte nicht gestartet werden. Prüfe, ob Maltoria einen lokalen Rückruf öffnen kann, und versuche es erneut."
+destination_in_use = "Das Ziel existiert bereits. Um beide Kopien zu behalten, prüfe den neuen Pfad und wähle die ausführbare Datei erneut oder wähle einen anderen Ordner."
+provider_not_in_build = "Diese Version enthält keine Anmeldung bei {provider}. Lokale ZIP-Dateien können weiterhin importiert werden."
 review_binding = "Prüfe die Dateien und alle Teile. Bis zur Bestätigung bleibt die bisherige Verknüpfung erhalten."
 confirm_binding = "Archivverknüpfung bestätigen"
 download_progress = "Download-Fortschritt: {percent} %"

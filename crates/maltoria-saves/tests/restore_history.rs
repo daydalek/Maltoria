@@ -32,13 +32,20 @@ fn committed_safety_version_is_readable_and_restorable_through_history() {
     };
     Registry::update(repo.root(), |reg| {
         reg.remember_import(&game, std::slice::from_ref(&location))?;
-        reg.rebind(
-            &game.install_id,
-            maltoria_saves::identity::EntryKey {
+        let ctx = maltoria_saves::identity::CatalogEntry {
+            key: maltoria_saves::identity::EntryKey {
                 container: bottle.to_str().unwrap().into(),
                 entry: "synthetic".into(),
             },
-        )?;
+            work: Default::default(),
+            container_name: "fixture".into(),
+            executable: None,
+            game_directory: None,
+            backend: game.backend.clone(),
+            scope_path: None,
+            account: game.account.clone(),
+        };
+        reg.bind_catalog(&set_id, &ctx, None)?;
         reg.bind_folder(&set_id, &location.id, &target, repo.root())
     })
     .unwrap();

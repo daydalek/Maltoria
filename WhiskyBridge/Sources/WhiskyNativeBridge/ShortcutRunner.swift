@@ -73,7 +73,8 @@ public enum ShortcutRunner {
                 if executableURL.pathExtension.lowercased() == "bat" {
                     _ = try await Wine.runBatchFile(url: executableURL, bottle: bottle)
                 } else {
-                    let result = try await Program(url: executableURL, bottle: bottle, peFile: nil).launch()
+                    let program = Program(url: executableURL, bottle: bottle, peFile: nil)
+                    let result = try await program.launch(lifetime: lease)
                     return result.exitCode
                 }
                 return 0
@@ -82,9 +83,7 @@ public enum ShortcutRunner {
                 let target = try SteamLauncher.resolveBottle(appId: appId, in: bottles)
                 let lease = try SaveLaunchLease(container: target.url)
                 defer { withExtendedLifetime(lease) {} }
-                let task = try SteamLauncher.launch(appId: appId, bottle: target)
-                let result = try await task.value
-                return result.exitCode
+                return try await launchSteamShortcut(appID: appId, bottle: target)
             }
         } catch {
             let message = error.localizedDescription
@@ -93,6 +92,38 @@ public enum ShortcutRunner {
                 presentAlert(message: message)
             }
             return 1
+        }
+    }
+
+    /// A shortcut process exits once execute returns. Do not hand its coordination
+    /// token off on a successful steam.exe stub exit; wait for the requested game.
+    @MainActor
+    private static func launchSteamShortcut(appID: Int, bottle: Bottle) async throws -> Int32 {
+        guard let game = SteamLibrary.enumerate(bottleURL: bottle.url).first(where: { $0.appId == appID }) else {
+            throw SteamLaunchError.gameNotFound(appId: appID)
+        }
+        let selected = try SteamGameProgram.selectedURL(appID: appID, installURL: game.installURL, bottleURL: bottle.url)
+        let names = SteamLibrary.executableNames(under: game.installURL, selectedURL: selected)
+        let driver = WineSteamClientDriver(bottle: bottle)
+        do {
+            let appeared = try await SteamGameLaunchMonitor.wait(
+                launch: { _, submitted in
+                    try SteamLauncher.launch(
+                        appId: appID, bottle: bottle, installURL: game.installURL, onRequest: submitted
+                    )
+                },
+                isRunning: {
+                    let processes = try await driver.confirmedProcesses()
+                    let ownership = await SteamProcessOwnership.read(bottleURL: bottle.url, processes: processes)
+                    return processes.contains { ownership.matches($0, appID: appID, names: names) }
+                },
+                // Shortcut invocations never resubmit a request.
+                accepted: { true }, prepareRetry: {}
+            )
+            guard appeared else { throw ShortcutRunnerError.unconfirmedSteamGame(appID) }
+            return 0
+        } catch let SteamOrchestratorError.launchRequestFailed(code) {
+            return code
         }
     }
 
@@ -111,9 +142,12 @@ public enum ShortcutRunner {
 private enum ShortcutRunnerError: LocalizedError {
     case bottleNotFound(String)
     case executableMissing(String)
+    case unconfirmedSteamGame(Int)
 
     var errorDescription: String? {
         switch self {
+        case let .unconfirmedSteamGame(id):
+            "Steam did not confirm a running game for App ID \(id)."
         case let .bottleNotFound(name):
             "Bottle \"\(name)\" was not found in Maltoria."
         case let .executableMissing(path):

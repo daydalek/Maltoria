@@ -76,6 +76,11 @@ import WhiskyCore
     #expect(hitode["backend"] == .string("adv-run-custom"))
     #expect(hitode["scope_path"] == .string(custom.path))
     #expect(!FileManager.default.fileExists(atPath: custom.path))
+    for invalid: Any in [42, "", "  ", "a\0b", String(repeating: "x", count: 4_097)] as [Any] {
+        try settings(["executionBackend": "adv-run", "advRunSettings": ["dataDirectory": invalid]])
+        let reply = await service.respond(.init(id: "invalid", method: "library.saveContext", params: fixture.params))
+        #expect(reply.error?.code == "invalid_settings")
+    }
     try Data("not a property list".utf8).write(to: url)
     await #expect(throws: (any Error).self) { try await query() }
     let offline = fixture.root.appendingPathComponent("offline")

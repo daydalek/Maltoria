@@ -355,7 +355,7 @@ public class Wine {
     /// Run a process on a executable file given by the `executableURL`
     private static func runProcess(
         name: String? = nil, args: [String], environment: [String: String], executableURL: URL, directory: URL? = nil,
-        fileHandle: FileHandle?
+        fileHandle: FileHandle?, lifetime: (any Sendable)? = nil
     ) throws -> SpawnedProcessStream {
         let process = Process()
         process.executableURL = executableURL
@@ -374,10 +374,13 @@ public class Wine {
         // exit, then drops it — RAII frees the fd only once every context
         // and waiter ref is gone, so a TaskLocal child that outlives its
         // parent never unlocks while its own context still holds.
-        if let lease = operationContext?.lease {
+        let lease = operationContext?.lease
+        if lease != nil || lifetime != nil {
             Task.detached(priority: .utility) {
                 process.waitUntilExit()
-                withExtendedLifetime(lease) {}
+                // A cancelled stream can finish before the OS process exits.
+                // Keep both the engine and save coordination tied to real exit.
+                withExtendedLifetime((lease, lifetime)) {}
             }
         }
         return SpawnedProcessStream(stream: stream, process: process)
@@ -692,7 +695,7 @@ public class Wine {
     @MainActor
     static func runProgram(
         at url: URL, bottle: Bottle, programSettings: ProgramSettings?,
-        onOutput: (@MainActor (ProcessOutput) -> Void)?,
+        lifetime: (any Sendable)? = nil, onOutput: (@MainActor (ProcessOutput) -> Void)?,
         prepare: @MainActor () async throws -> PreparedLaunch
     ) async throws -> ProgramRunResult {
         // Note: Launcher detection and fix application happen before this method
@@ -755,7 +758,7 @@ public class Wine {
                 name: programName,
                 args: launch.arguments,
                 environment: launch.environment, executableURL: launch.wineBinary,
-                fileHandle: fileHandle
+                fileHandle: fileHandle, lifetime: lifetime
             ).stream {
                 onOutput?(output)
                 if case let .terminated(code) = output {

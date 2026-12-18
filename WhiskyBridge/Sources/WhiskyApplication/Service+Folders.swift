@@ -209,16 +209,22 @@ extension ApplicationService {
         let key = FolderGameLibrary.key(for: folder, bottleURL: container)
         let executableKey = FolderGameLibrary.key(for: executable, bottleURL: container)
         return try Self.mutateFolders(in: container) { library in
-            if let current = library.executables[key], current != executableKey {
+            func normalized(_ stored: String) -> String {
+                let url = FolderGameLibrary.url(for: stored, bottleURL: container)
+                return FolderGameLibrary.key(for: url.resolvingSymlinksInPath().standardizedFileURL, bottleURL: container)
+            }
+            let assigned = library.assignedFolders.first { normalized($0) == key }
+            let existing = library.executables.filter { normalized($0.key) == key }
+            guard existing.values.allSatisfy({ normalized($0) == executableKey }) else {
                 throw BridgeFailure("invalid_params", "An existing entry uses a different executable")
             }
-            guard !library.roots.contains(key), !library.excludedFolders.contains(key) else {
+            guard !library.roots.contains(where: { normalized($0) == key }),
+                  !library.excludedFolders.contains(where: { normalized($0) == key }) else {
                 throw BridgeFailure("invalid_params", "The installed folder is already managed separately")
             }
-            if !library.assignedFolders.contains(key) {
-                library.assignedFolders.append(key)
-            }
-            library.executables[key] = executableKey
+            if assigned == nil { library.assignedFolders.append(key) }
+            // Do not add a duplicate absolute/relative mapping when retrying an old install.
+            if existing.isEmpty { library.executables[assigned ?? key] = executableKey }
         }
     }
 
@@ -275,9 +281,15 @@ extension ApplicationService {
 
     private static func encodeFolders(_ library: FolderGameLibrary, container: URL) throws -> JSONValue {
         let resolve = { (key: String) in FolderGameLibrary.url(for: key, bottleURL: container).path }
-        let executables = Dictionary(uniqueKeysWithValues: library.executables.map { key, value in
-            (resolve(key), JSONValue.string(resolve(value)))
-        })
+        var executables: [String: JSONValue] = [:]
+        for (key, value) in library.executables {
+            let path = resolve(key)
+            let choice = JSONValue.string(resolve(value))
+            if let current = executables[path], current != choice {
+                throw BridgeFailure("invalid_params", "Conflicting executable selections for a folder")
+            }
+            executables[path] = choice
+        }
         let visibility = try LibraryVisibility.load(bottleURL: container)
         // Scan treats a path that is both root and assigned as a container
         // only; the sheet shows the same thing rather than a ghost game row.

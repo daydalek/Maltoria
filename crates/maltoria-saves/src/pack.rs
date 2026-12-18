@@ -1,4 +1,5 @@
 //! Portable, independently verifiable save packs. See docs/save-management/PACK.md.
+use crate::publication::{Destination, PrivateNode};
 use flate2::{Compression, bufread::GzDecoder, write::GzEncoder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -9,7 +10,6 @@ use std::{
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::Path,
 };
-use tempfile::NamedTempFile;
 
 const SINGLE: &[u8; 8] = b"MALTSAV1";
 const LIBRARY: &[u8; 8] = b"MALTBAK1";
@@ -220,7 +220,7 @@ impl PackReader {
     /// Rebuild a self-contained .maltsave without reading any other member.
     pub fn extract(&mut self, id: &str, path: &Path) -> Result<()> {
         let mut g = self.member(id)?;
-        publish(path, false, None, |out| {
+        publish(path, None, false, None, |out| {
             self.file.seek(SeekFrom::Start(g.offset))?;
             let n = io::copy(&mut (&mut self.file).take(g.compressed_bytes), out)?;
             require(n == g.compressed_bytes, "short member")?;
@@ -250,25 +250,23 @@ fn write_footer(
 }
 fn publish(
     path: &Path,
+    repository: Option<&Path>,
     library: bool,
     batch: Option<crate::batch::Batch>,
     write_members: impl FnOnce(&mut File) -> Result<Vec<GameInfo>>,
 ) -> Result<()> {
-    let dir = path
-        .parent()
-        .filter(|x| !x.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut stage = NamedTempFile::new_in(dir)?;
-    let out = stage.as_file_mut();
+    let target = Destination::open(path, repository)?;
+    let mut stage = PrivateNode::new(&target.dir, ".maltoria-pack-", false)?;
+    let out = &mut stage.file;
     out.write_all(if library { LIBRARY } else { SINGLE })?;
     let games = write_members(out)?;
     write_footer(out, games, batch)?;
-    let mut verified = PackReader::from_file(stage.reopen()?)?;
+    let mut verified = PackReader::from_file(stage.file.try_clone()?)?;
     for info in verified.index.games.clone() {
         verified.verify(&info, |_, _, _| Ok(()))?;
     }
-    stage.persist_noclobber(path).map_err(|e| e.error)?;
-    File::open(dir)?.sync_all()
+    target.publish(&stage)?;
+    target.dir.sync_all()
 }
 
 struct HashRead<R> {
@@ -560,17 +558,8 @@ pub fn export_as(
         !sel.is_empty() && sel.len() <= GAMES && (library || sel.len() == 1),
         "invalid game selection",
     )?;
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-        .canonicalize()?;
-    require(
-        !dir.starts_with(repo.root()),
-        "pack destination must be outside repository",
-    )?;
     let _lock = repo.lock()?;
-    publish(path, library, None, |out| {
+    publish(path, Some(repo.root()), library, None, |out| {
         sel.iter().map(|s| write_member(repo, out, s)).collect()
     })
 }
@@ -732,6 +721,8 @@ fn validate_batch(b: &crate::batch::Batch, games: &[GameInfo]) -> Result<()> {
                     .ok_or_else(|| bad("missing library member"))?;
                 require(
                     g.identity.install_id == i.game.install_id
+                        && g.identity.backend == i.game.backend
+                        && g.identity.account == i.game.account
                         && g.versions
                             .iter()
                             .any(|v| v.snapshot_id == *id && v.created_at == time),
@@ -759,17 +750,8 @@ pub fn batch_selection(b: &crate::batch::Batch) -> Vec<GameSelection> {
 pub fn export_batch(path: &Path, b: &crate::batch::Batch, repo: &Repository) -> Result<()> {
     let sel = batch_selection(b);
     require(!sel.is_empty(), "no available games in batch")?;
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-        .canonicalize()?;
-    require(
-        !dir.starts_with(repo.root()),
-        "pack destination must be outside repository",
-    )?;
     let _lock = repo.lock()?;
-    publish(path, true, Some(b.clone()), |out| {
+    publish(path, Some(repo.root()), true, Some(b.clone()), |out| {
         sel.iter().map(|s| write_member(repo, out, s)).collect()
     })
 }

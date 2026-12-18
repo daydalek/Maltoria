@@ -1260,6 +1260,7 @@ pub(crate) struct WhiskyApp {
     pub(crate) cloud_archive_shelf: Option<crate::views::cloud_archive::ArchiveShelf>,
     pub(crate) cloud_archive_view: Option<crate::views::cloud_archive::ArchiveView>,
     pub(crate) save_remote: crate::views::save_remote::SaveRemote,
+    pub(crate) save_remote_in_flight: Option<uuid::Uuid>,
     pub(crate) save_restore: crate::views::save_restore::SaveRestore,
     pub(crate) save_sessions: crate::saves::Sessions,
     /// Per-entry launch state, keyed by bridge entry id.
@@ -1638,6 +1639,7 @@ impl WhiskyApp {
             cloud_archive_shelf: None,
             cloud_archive_view: None,
             save_remote: Default::default(),
+            save_remote_in_flight: None,
             save_restore: Default::default(),
             save_sessions: Default::default(),
             runtime: RuntimeTable::default(),
@@ -1790,6 +1792,7 @@ impl WhiskyApp {
                 if unavailable {
                     self.translation_page.bridge_disconnected(reason.as_deref());
                     self.capture.disconnected(reason.as_deref());
+                    self.archive_bridge_disconnected();
                     cx.notify();
                 }
                 if !connected {
@@ -11641,6 +11644,17 @@ impl WhiskyApp {
             .filter(|id| !id.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| "managed".to_owned())
+    }
+
+    pub(crate) fn preview_back(&mut self, cx: &mut Context<Self>) {
+        if self.preview.sheet == Some(PreviewSheet::CloudArchive) && !self.dismiss_archive_view() {
+            return;
+        }
+        if self.preview.sheet == Some(PreviewSheet::CloudArchiveShelf) {
+            self.cloud_archive_shelf = None;
+        }
+        self.preview.sheet = self.preview.sheet_history.pop();
+        cx.notify();
     }
 
     pub(crate) fn preview_dismiss(&mut self, cx: &mut Context<Self>) {

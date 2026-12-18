@@ -144,3 +144,33 @@ fn ambiguity_never_publishes_a_new_install() {
     assert!(prepare_archives(&[one, two], &root, &cancel).is_err());
     assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
 }
+
+#[test]
+fn a_reviewed_stage_survives_destination_collision_and_recovers_by_exact_transaction() {
+    let (tmp, root, cancel) = library();
+    let zip = tmp.path().join("data.zip");
+    package(&zip, &[("Game.exe", b"MZsynthetic")]);
+    fs::create_dir(root.join("Taken")).unwrap();
+    fs::write(root.join("Taken/original"), b"keep").unwrap();
+    let prepared = prepare_archives(&[zip], &root, &cancel).unwrap();
+    let id = prepared.transaction_id();
+    let exe = Path::new("Game.exe");
+    assert_eq!(
+        prepared.try_commit("Taken", exe).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert!(recover_transaction(&root, id).unwrap().is_none());
+    let committed = prepared.try_commit("Available", exe).unwrap();
+    assert_eq!(
+        recover_transaction(&root, id).unwrap().unwrap().directory(),
+        committed.directory()
+    );
+    assert!(
+        recover_transaction(&root, uuid::Uuid::new_v4())
+            .unwrap()
+            .is_none()
+    );
+    committed.finish_registration().unwrap();
+    assert!(recover_transaction(&root, id).unwrap().is_none());
+    assert_eq!(fs::read(root.join("Taken/original")).unwrap(), b"keep");
+}

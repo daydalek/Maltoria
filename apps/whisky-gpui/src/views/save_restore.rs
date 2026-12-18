@@ -1171,12 +1171,15 @@ mod tests {
         };
         Registry::update(repo.root(), |r| {
             r.remember_import(&game, std::slice::from_ref(&loc))?;
-            r.rebind(
-                &game.install_id,
-                EntryKey {
-                    container: bottle.display().to_string(),
-                    entry: "synthetic".into(),
+            r.bind_catalog(
+                &game.set_id,
+                &maltoria_saves::identity::CatalogEntry {
+                    key: EntryKey { container: bottle.display().to_string(), entry: "synthetic".into() },
+                    work: Default::default(), container_name: "fixture".into(), executable: None,
+                    game_directory: None, backend: game.backend.clone(), scope_path: None,
+                    account: game.account.clone(),
                 },
+                None,
             )?;
             r.bind_folder(&game.set_id, &loc.id, &target, repo.root())
         })
