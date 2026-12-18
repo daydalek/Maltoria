@@ -1,0 +1,45 @@
+name: Recover only Maltoria v0.10.0
+
+on:
+  push:
+    branches: ['ops/release-v0.10.0-promotion']
+
+permissions: {}
+concurrency:
+  group: publish-ci-release
+  cancel-in-progress: false
+
+jobs:
+  recover:
+    if: github.repository == 'daydalek/Maltoria' && github.event_name == 'push' && github.ref == 'refs/heads/ops/release-v0.10.0-promotion'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Check out this recovery operation
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          path: operation
+          persist-credentials: false
+      - name: Check out exact verified release source
+        uses: actions/checkout@v6
+        with:
+          ref: dc26ac680f2ad4cc2f5ad7f3ba2482e256f4daf2
+          path: verified-source
+          # The one leased update uses the same-repository Actions token.
+          persist-credentials: true
+      - name: Verify original publisher and recovery guards
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          python3 -m unittest discover -s verified-source/scripts/distribution -p test_ci_release.py -v
+          python3 -m unittest discover -s operation/scripts/distribution -p test_recover_v0100_release.py -v
+      - name: Promote exactly CI 50201560968 to v0.10.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GIT_TERMINAL_PROMPT: '0'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: python3 operation/scripts/distribution/recover-v0100-release.py --source verified-source
