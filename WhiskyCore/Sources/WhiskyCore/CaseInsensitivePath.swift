@@ -18,24 +18,52 @@
 
 import Foundation
 
-/// Thread-safe `[parentPath: entries]` cache for directory listings.
+/// Cache stable parent *listings*, not permanent results for a pathname. Steam
+/// can create or replace a mixed-case logs directory after startup.
 private final class DirectoryListingCache: @unchecked Sendable {
+    private struct Stamp: Equatable {
+        let device: UInt64
+        let inode: UInt64
+        let modified: Date
+    }
+
+    private struct Cached {
+        let stamp: Stamp
+        let expires: ContinuousClock.Instant
+        let entries: [String]
+    }
+
     private let lock = NSLock()
-    private var cache: [String: [String]] = [:]
+    private var cache: [String: Cached] = [:]
+
+    private func stamp(_ path: String) -> Stamp? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
+              let device = attributes[.systemNumber] as? NSNumber,
+              let inode = attributes[.systemFileNumber] as? NSNumber,
+              let modified = attributes[.modificationDate] as? Date
+        else { return nil }
+        return Stamp(device: device.uint64Value, inode: inode.uint64Value, modified: modified)
+    }
 
     func entries(atPath path: String) -> [String]? {
+        let before = stamp(path)
+        let now = ContinuousClock.now
         lock.lock()
-        if let cached = cache[path] {
+        if let before, let cached = cache[path], cached.stamp == before, cached.expires > now {
             lock.unlock()
-            return cached
+            return cached.entries
         }
+        cache.removeValue(forKey: path)
         lock.unlock()
-        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: path) else {
-            return nil
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: path) else { return nil }
+        if let before, before == stamp(path) {
+            lock.lock()
+            // Bound both the lifetime on coarse-timestamp volumes and memory
+            // when browsing many unrelated installations.
+            if cache.count >= 256 { cache.removeAll(keepingCapacity: true) }
+            cache[path] = Cached(stamp: before, expires: now.advanced(by: .seconds(2)), entries: entries)
+            lock.unlock()
         }
-        lock.lock()
-        cache[path] = entries
-        lock.unlock()
         return entries
     }
 }
