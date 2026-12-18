@@ -1300,6 +1300,23 @@ mod tests {
         assert!(f.r.containers[0].join(MARKER).exists());
     }
     #[test]
+    fn an_unbound_installation_id_is_not_ownership_evidence() {
+        let mut f = fixture();
+        f.r.locations.truncate(1);
+        let target = f.r.locations[0].target.clone();
+        record_existing_claim(&f, &target).unwrap();
+        crate::identity::Registry::update(&f.r.repository, |reg| {
+            let old = &mut reg.installations[0];
+            old.id = f.r.game.to_string();
+            old.key = None;
+            Ok(())
+        })
+        .unwrap();
+        let e = preview(&f.r).unwrap_err();
+        assert!(e.to_string().contains("another installation"));
+        assert_eq!(fs::read(target.join("slot")).unwrap(), b"old");
+    }
+    #[test]
     fn disjoint_claim_in_the_same_container_does_not_block_restore() {
         let mut f = fixture();
         f.r.locations.truncate(1);

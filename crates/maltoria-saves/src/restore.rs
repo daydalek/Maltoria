@@ -35,6 +35,8 @@ pub struct Location {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
+    /// Explicitly selected local installation, never the source manifest's
+    /// asserted installation UUID unless positively rebound to this machine.
     pub game: Uuid,
     pub containers: Vec<PathBuf>,
     pub repository: PathBuf,
@@ -451,7 +453,13 @@ fn check_request(r: &Request, check_sources: bool) -> io::Result<()> {
 }
 fn require_exclusive_targets(registry: &crate::identity::Registry, r: &Request) -> io::Result<()> {
     let paths: Vec<_> = r.locations.iter().map(|l| l.target.clone()).collect();
-    crate::identity::reject_foreign_locations(registry, &r.game.to_string(), &paths)
+    let requested = r.game.to_string();
+    let owner = registry
+        .installations
+        .iter()
+        .find(|i| i.id == requested && i.key.is_some())
+        .map_or("", |i| i.id.as_str());
+    crate::identity::reject_foreign_locations(registry, owner, &paths)
 }
 pub fn validate_batch(requests: &[Request]) -> io::Result<()> {
     let mut paths = Vec::<&Path>::new();
