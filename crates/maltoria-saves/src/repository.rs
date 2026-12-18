@@ -5,7 +5,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -348,28 +348,20 @@ impl Repository {
         let _g = self.lock()?;
         let (entries, _) =
             scan::scan(sources, &self.root, &mut observer, &mut |_, _, _, _| Ok(()))?;
-        let empty = entries.iter().all(|e| e.object.is_none());
-        let now = now_ms();
-        let latest = self.list_snapshots()?.into_iter().rev().find(|s| {
-            s.game.set_id == game.set_id
-                && s.trigger != Trigger::Safety
-                && crate::ordering_ms(s.created_ms, now).is_some()
-        });
+        let state = self.list_snapshots()?;
+        let latest = latest_for_capture(&state, game, now_ms());
         if let Some(s) = latest
-            && same(&s, sources, &entries)
+            && same(s, sources, &entries)
         {
-            for e in s.entries {
-                if let Some(h) = e.object {
-                    self.verify_object(&h, e.size)?
+            for e in &s.entries {
+                if let Some(h) = &e.object {
+                    self.verify_object(h, e.size)?
                 }
             }
             return Ok(Inspection::Current);
         }
-        Ok(if empty {
-            Inspection::Empty
-        } else {
-            Inspection::Changed
-        })
+        enforce_empty_confirmation(&self.root, game, sources, &entries, latest, None)?;
+        Ok(Inspection::Changed)
     }
 }
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -377,6 +369,106 @@ pub enum Inspection {
     Empty,
     Changed,
     Current,
+}
+/// A fresh, set-specific approval request. This value comes from inspection
+/// or a refused capture and is not a boolean permission for future operations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmptyConfirmation {
+    locations: Vec<Location>,
+    affected: Vec<Source>,
+    roots: Vec<Source>,
+    root_proof: Vec<(u64, u64, u64)>,
+    game: GameIdentity,
+    repository: PathBuf,
+    previous: Option<String>,
+}
+impl EmptyConfirmation {
+    pub fn locations(&self) -> &[Location] {
+        &self.locations
+    }
+    pub fn sources(&self) -> &[Source] {
+        &self.affected
+    }
+}
+impl std::fmt::Display for EmptyConfirmation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("empty save set requires confirmation")
+    }
+}
+impl std::error::Error for EmptyConfirmation {}
+fn latest_for_capture<'a>(
+    state: &'a [Snapshot],
+    game: &GameIdentity,
+    now: i64,
+) -> Option<&'a Snapshot> {
+    state.iter().rev().find(|s| {
+        s.game.set_id == game.set_id
+            && s.game.install_id == game.install_id
+            && s.game.backend == game.backend
+            && s.game.account == game.account
+            && s.trigger != Trigger::Safety
+            && crate::ordering_ms(s.created_ms, now).is_some()
+    })
+}
+pub(crate) fn enforce_empty_confirmation(
+    repository: &Path,
+    game: &GameIdentity,
+    sources: &[Source],
+    entries: &[Entry],
+    old: Option<&Snapshot>,
+    approval: Option<&EmptyConfirmation>,
+) -> io::Result<()> {
+    let nonempty: BTreeSet<_> = entries
+        .iter()
+        .filter(|e| e.object.is_some())
+        .map(|e| e.location_id.as_str())
+        .collect();
+    let previously_nonempty: BTreeSet<_> = old
+        .into_iter()
+        .flat_map(|s| &s.entries)
+        .filter(|e| e.object.is_some())
+        .map(|e| e.location_id.as_str())
+        .collect();
+    let mut affected: Vec<_> = sources
+        .iter()
+        .filter(|src| {
+            !nonempty.contains(src.location.id.as_str())
+                && (nonempty.is_empty() || previously_nonempty.contains(src.location.id.as_str()))
+        })
+        .cloned()
+        .collect();
+    if affected.is_empty() {
+        return match approval {
+            None => Ok(()),
+            Some(_) => Err(invalid(
+                "save locations changed since empty-save confirmation",
+            )),
+        };
+    }
+    affected.sort_by(|a, b| a.location.id.cmp(&b.location.id));
+    let mut roots = sources.to_vec();
+    roots.sort_by(|a, b| a.location.id.cmp(&b.location.id));
+    let root_proof = affected
+        .iter()
+        .map(|src| {
+            let pinned = scan::open_abs(&src.physical, true)?;
+            let m = pinned.metadata()?;
+            Ok((m.dev(), m.ino(), scan::mount_id(&pinned)?))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let requested = EmptyConfirmation {
+        locations: affected.iter().map(|s| s.location.clone()).collect(),
+        affected,
+        roots,
+        root_proof,
+        game: game.clone(),
+        repository: repository.to_owned(),
+        previous: old.map(|s| s.id.clone()),
+    };
+    if approval == Some(&requested) {
+        return Ok(());
+    }
+    Err(io::Error::new(io::ErrorKind::InvalidData, requested))
 }
 fn same(s: &Snapshot, src: &[Source], entries: &[Entry]) -> bool {
     let mut loc: Vec<_> = src.iter().map(|s| &s.location).collect();
@@ -500,18 +592,40 @@ impl<'a> Guard<'a> {
     ) -> io::Result<Outcome> {
         self.capture_at(game, sources, trigger, allow_empty, None, observer)
     }
+    /// The legacy positional boolean is retained for API compatibility only;
+    /// approval for live saves must use `capture_confirmed_empty`.
     pub fn capture_at(
         &self,
         game: &GameIdentity,
         sources: &[Source],
         trigger: Trigger,
-        allow_empty: bool,
+        _allow_empty: bool,
         stamp: Option<(String, i64)>,
         observer: impl FnMut(Progress) -> io::Result<()>,
     ) -> io::Result<Outcome> {
-        self.capture_validated(game, sources, trigger, allow_empty, stamp, observer, |_| {
+        self.capture_impl(game, sources, trigger, None, false, stamp, observer, |_| {
             Ok(())
         })
+    }
+    /// Publish a manual backup only if the currently empty locations,
+    /// bindings and previous version still match the user's confirmation.
+    pub fn capture_confirmed_empty(
+        &self,
+        game: &GameIdentity,
+        sources: &[Source],
+        confirmation: &EmptyConfirmation,
+        observer: impl FnMut(Progress) -> io::Result<()>,
+    ) -> io::Result<Outcome> {
+        self.capture_impl(
+            game,
+            sources,
+            Trigger::Manual,
+            Some(confirmation),
+            false,
+            None,
+            observer,
+            |_| Ok(()),
+        )
     }
     pub(crate) fn capture_validated(
         &self,
@@ -519,6 +633,31 @@ impl<'a> Guard<'a> {
         sources: &[Source],
         trigger: Trigger,
         allow_empty: bool,
+        stamp: Option<(String, i64)>,
+        observer: impl FnMut(Progress) -> io::Result<()>,
+        validate: impl FnOnce(&Snapshot) -> io::Result<()>,
+    ) -> io::Result<Outcome> {
+        let verified_legacy = allow_empty
+            && stamp.is_some()
+            && matches!(trigger, Trigger::LegacyManual | Trigger::LegacyExit);
+        self.capture_impl(
+            game,
+            sources,
+            trigger,
+            None,
+            verified_legacy,
+            stamp,
+            observer,
+            validate,
+        )
+    }
+    fn capture_impl(
+        &self,
+        game: &GameIdentity,
+        sources: &[Source],
+        trigger: Trigger,
+        approval: Option<&EmptyConfirmation>,
+        verified_legacy: bool,
         stamp: Option<(String, i64)>,
         mut observer: impl FnMut(Progress) -> io::Result<()>,
         validate: impl FnOnce(&Snapshot) -> io::Result<()>,
@@ -554,9 +693,6 @@ impl<'a> Guard<'a> {
                 Ok(())
             },
         )?;
-        if !allow_empty && entries.iter().all(|e| e.object.is_none()) {
-            return Err(invalid("empty save set requires confirmation"));
-        }
         let mut cb = |p: Progress| {
             observer(Progress {
                 stage: Stage::Verify,
@@ -569,6 +705,10 @@ impl<'a> Guard<'a> {
         }
         let state = self.repo.list_snapshots()?;
         let now = now_ms();
+        let last = latest_for_capture(&state, game, now);
+        if !verified_legacy {
+            enforce_empty_confirmation(self.repo.root(), game, sources, &entries, last, approval)?;
+        }
         let newest = state
             .iter()
             .filter(|s| s.game.set_id == game.set_id)
@@ -576,15 +716,11 @@ impl<'a> Guard<'a> {
             .max();
         if stamp.is_none()
             && trigger != Trigger::Safety
-            && let Some(last) = state.into_iter().rev().find(|s| {
-                s.game.set_id == game.set_id
-                    && s.trigger != Trigger::Safety
-                    && crate::ordering_ms(s.created_ms, now).is_some()
-            })
-            && same(&last, sources, &entries)
+            && let Some(last) = last
+            && same(last, sources, &entries)
         {
             return Ok(Outcome {
-                snapshot: last,
+                snapshot: last.clone(),
                 created: false,
                 scanned,
                 new_bytes: bytes,

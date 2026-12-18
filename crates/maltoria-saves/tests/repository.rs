@@ -144,11 +144,19 @@ fn cancellation_lock_mutation_and_empty_are_fail_closed() {
             ))
             .is_err()
     );
+    let error = locked
+        .capture(&g, std::slice::from_ref(&s), Trigger::Manual, true, |_| {
+            Ok(())
+        })
+        .unwrap_err();
+    let approval = error
+        .get_ref()
+        .unwrap()
+        .downcast_ref::<EmptyConfirmation>()
+        .unwrap();
     assert!(
         locked
-            .capture(&g, std::slice::from_ref(&s), Trigger::Manual, true, |_| Ok(
-                ()
-            ))
+            .capture_confirmed_empty(&g, std::slice::from_ref(&s), approval, |_| Ok(()))
             .is_ok()
     );
     let h = first

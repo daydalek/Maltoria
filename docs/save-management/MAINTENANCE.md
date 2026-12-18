@@ -28,3 +28,17 @@ whose listing changes during the scan is rejected, and the root's
 original path binding and identity are checked again before accepting the scan.
 This is not an atomic filesystem snapshot; active games should be stopped before
 backing up or restoring their saves.
+
+## A previously populated save location is empty
+
+A live backup refuses to publish if a selected location had at least one file in
+the most recent ordinary snapshot for the same save-set owner and now has none.
+An entirely empty save set also needs confirmation; an empty new location can
+coexist with another populated location. A refused library item retains its
+previous usable snapshot rather than claiming a new backup. Removing an explicit
+location from the selected set is not classified as an empty directory.
+
+Manual confirmation covers only the displayed empty locations. If ownership,
+pinned paths, affected directory identities, the prior snapshot, or the set of
+empty locations changes, the previous approval does not authorize publication.
+Exit and library backups never supply that approval.

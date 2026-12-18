@@ -107,6 +107,7 @@ pub enum Reason {
     Unbound,
     Large,
     Growth,
+    EmptyLocation,
     LowSpace,
     Unsafe,
     ReadError,
@@ -323,7 +324,12 @@ fn group(roots: &[Source]) -> Vec<PathBuf> {
     key.sort();
     key
 }
+fn is_empty_confirmation(e: &io::Error) -> bool {
+    e.get_ref()
+        .is_some_and(|inner| inner.is::<crate::EmptyConfirmation>())
+}
 fn from_shared(
+    repository: &Path,
     shared: &Shared,
     game: &GameIdentity,
     roots: &[Source],
@@ -347,6 +353,7 @@ fn from_shared(
         .clone();
     }
     entries.sort_by(|a, b| (&a.location_id, &a.path).cmp(&(&b.location_id, &b.path)));
+    crate::repository::enforce_empty_confirmation(repository, game, roots, &entries, old, None)?;
     let mut locations = roots.iter().map(|r| r.location.clone()).collect::<Vec<_>>();
     locations.sort_by(|a, b| a.id.cmp(&b.id));
     let mut created = true;
@@ -461,7 +468,8 @@ pub fn run(
         let mut job = || {
             let roots = target.sources.as_ref().map_err(Clone::clone)?;
             readiness(&target.game)?;
-            crate::restore::check_capture(repo.root(), &target.game, roots).map_err(|_| Reason::ReadError)?;
+            crate::restore::check_capture(repo.root(), &target.game, roots)
+                .map_err(|_| Reason::ReadError)?;
             let key = group(roots);
             let count = groups.get_mut(&key).ok_or(Reason::Unsafe)?;
             *count -= 1;
@@ -472,6 +480,7 @@ pub fn run(
                 s.proof.warn(old, approved)?;
                 readiness(&target.game)?;
                 let result = from_shared(
+                    repo.root(),
                     s,
                     &target.game,
                     roots,
@@ -479,7 +488,13 @@ pub fn run(
                     newest.get(&target.game.set_id).copied(),
                     &guard,
                 )
-                .map_err(|_| Reason::ReadError)?;
+                .map_err(|e| {
+                    if is_empty_confirmation(&e) {
+                        Reason::EmptyLocation
+                    } else {
+                        Reason::ReadError
+                    }
+                })?;
                 observed = Some(s.observed_ms);
                 if *count == 0 {
                     if let Some(old) = shared.remove(&key) {
@@ -513,7 +528,9 @@ pub fn run(
             });
             let result = result.map_err(|e| {
                 during.unwrap_or_else(|| {
-                    if e.kind() == io::ErrorKind::StorageFull
+                    if is_empty_confirmation(&e) {
+                        Reason::EmptyLocation
+                    } else if e.kind() == io::ErrorKind::StorageFull
                         || e.raw_os_error() == Some(libc::ENOSPC)
                     {
                         Reason::LowSpace
