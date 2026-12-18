@@ -16,19 +16,21 @@
 ---
 ## 下载和安装
 
-目前提供面向macOS(aarch64)和Linux(x86_64)用户的安装包,点击下方链接即可直接下载最新版本
+提供 macOS 15 或更新版本的 Universal2 安装包（Apple Silicon 与 Intel），以及 Linux amd64 安装包。Hitode 后端仅支持 Apple Silicon；Universal2 指 Maltoria 应用本身，不代表所有运行时都支持 Intel。
 
-当前版本：[**v0.9.0（预发布）**](https://github.com/daydalek/Maltoria/releases/tag/v0.9.0) · [官网与界面预览](https://daydalek.github.io/Maltoria/)
+当前版本：[**v0.10.0（预发布）**](https://github.com/daydalek/Maltoria/releases/tag/v0.10.0) · [官网与界面预览](https://daydalek.github.io/Maltoria/)
 
 本版提供三种执行后端、一个统一书架：开箱即用的视觉小说定制 Wine 运行时，绕过 Rosetta 2 的 Hitode ARM64 单进程即时翻译引擎，以及零侵入托管的通用原生引擎（统一刮削与画质增强）。
 
 <!-- 每次发布新版本后,请同步更新下表中的版本号与直链. -->
 | 平台 | 安装包 |
 | --- | --- |
-| macOS (Apple Silicon) | [Maltoria-0.9.0-arm64.zip](https://github.com/daydalek/Maltoria/releases/download/v0.9.0/Maltoria-0.9.0-arm64.zip) |
-| Linux · deb (Ubuntu 24.04) | [whisky_0.9.0_amd64.deb](https://github.com/daydalek/Maltoria/releases/download/v0.9.0/whisky_0.9.0_amd64.deb) |
-| Linux · rpm (Fedora 44) | [whisky-0.9.0-1.x86_64.rpm](https://github.com/daydalek/Maltoria/releases/download/v0.9.0/whisky-0.9.0-1.x86_64.rpm) |
-| Linux · AppImage | [Maltoria-0.9.0-x86_64.AppImage](https://github.com/daydalek/Maltoria/releases/download/v0.9.0/Maltoria-0.9.0-x86_64.AppImage) |
+| macOS · Universal2 | [Maltoria-0.10.0-universal.zip](https://github.com/daydalek/Maltoria/releases/download/v0.10.0/Maltoria-0.10.0-universal.zip) |
+| Linux amd64 · deb | [maltoria_0.10.0_amd64.deb](https://github.com/daydalek/Maltoria/releases/download/v0.10.0/maltoria_0.10.0_amd64.deb) |
+| Linux amd64 · rpm | [maltoria-0.10.0-1.x86_64.rpm](https://github.com/daydalek/Maltoria/releases/download/v0.10.0/maltoria-0.10.0-1.x86_64.rpm) |
+| Linux amd64 · AppImage | [Maltoria-0.10.0-x86_64.AppImage](https://github.com/daydalek/Maltoria/releases/download/v0.10.0/Maltoria-0.10.0-x86_64.AppImage) |
+
+Linux 安装包要求 glibc 2.34 或更新版本，Wine 运行库单独下载。校验文件（SHA-256）见[发布页](https://github.com/daydalek/Maltoria/releases/tag/v0.10.0)。
 
 由于缺少Apple开发者证书,目前应用以ad-hoc方式签名,打开时会提示无法验证应用安全性,请至设置-隐私与安全性中信任应用.
 
@@ -51,7 +53,7 @@
 ### 存储路径与彻底卸载
 
 - **macOS 本地存储路径**：Wine 共享运行库安装在 `~/Library/Application Support/com.daydalek.Maltoria/Libraries/`，可选的 Hitode (`adv-run`) 托管运行时安装在 `~/Library/Application Support/com.daydalek.Maltoria/Runtimes/adv-run/`；默认容器、文件夹游戏库配置（`Folder Games.json`、`Library Visibility.json`）及刮削缓存（`Game Metadata/`）位于 `~/Library/Containers/com.daydalek.Maltoria/`（或您自定义的 Bottle 路径）下。
-- **Linux 本地存储路径**：程序文件安装在 `/opt/whisky/`（启动器为 `/usr/bin/whisky`）；Wine 运行库位于 `$XDG_DATA_HOME/whisky/runtime/wine/`（默认 `~/.local/share/whisky/runtime/wine/`），默认 Bottle、游戏库配置与刮削缓存位于 `~/.local/share/whisky/Bottles/`。
+- **Linux 本地存储路径**：deb/rpm 将程序安装到 `/opt/maltoria/`，启动器为 `/usr/bin/maltoria`。Wine 运行库和默认 Bottle 分别位于 `$XDG_DATA_HOME/maltoria/runtime/wine/` 和 `$XDG_DATA_HOME/maltoria/Bottles/`（默认数据根目录为 `~/.local/share/maltoria/`）；配置位于 `~/.config/maltoria/`，日志位于 `~/.local/state/maltoria/logs/`。
 - **macOS 彻底卸载**：将 `Maltoria.app` 移至废纸篓默认保留运行库与 Bottle 数据。如需彻底清除（**请先备份重要存档与容器**），可删除以下目录：
 
 ```sh
@@ -65,15 +67,11 @@ rm -rf ~/Library/HTTPStorages/com.daydalek.Maltoria
 rm -f  ~/Library/Preferences/com.daydalek.Maltoria.plist
 ```
 
-- **Linux 彻底卸载**：deb 用 `sudo apt remove whisky`、rpm 用 `sudo dnf remove whisky` 卸载（卸载保留用户数据）；AppImage 直接删除文件。如需彻底清除用户数据，可删除：
+- **Linux 卸载**：deb 用 `sudo apt remove maltoria`、rpm 用 `sudo dnf remove maltoria`（卸载保留用户数据）；AppImage 直接删除文件。若还要清除配置、数据与日志，请先备份存档和 Bottle，再删除上面列出的 `maltoria` 目录；如设置了自定义 XDG 或 Bottle 路径，请先确认实际位置。
 
-```sh
-rm -rf ~/.local/share/whisky
-```
+### Linux：从 v0.9.0 或更早版本升级
 
-### 从下一个版本迁移 Linux 包名与数据
-
-上面的下载表和卸载说明对应已发布的 v0.9.0。从下一个版本开始，Linux 的 deb/rpm 包名由 `whisky` 改为 `maltoria`（Debian 包名必须小写）。新的安装包文件名是 `maltoria_X.Y.Z_amd64.deb` 和 `maltoria-X.Y.Z-1.x86_64.rpm`，程序安装到 `/opt/maltoria`，启动器为 `/usr/bin/maltoria`。AppImage 文件名仍是 `Maltoria-X.Y.Z-x86_64.AppImage`。安装新的 deb 或 rpm 时会与旧包 `whisky` 冲突并由包管理器移除旧包；主目录里的数据不会被删除。v0.9.0 自带的更新检查只认 `whisky_*.deb` / `whisky-*.rpm`，不会自动升级到只发布 `maltoria` 包名的版本，请从发布页安装新包。
+v0.10.0 起，Linux 的 deb/rpm 包名从 `whisky` 改为 `maltoria`，AppImage 的文件名规则不变。安装新 deb/rpm 时，包管理器会移除冲突的旧包 `whisky`，不会删除主目录中的数据。v0.9.0 自带的更新检查只认旧包名，请从上面的下载表手动安装 v0.10.0。
 
 v0.9.0 及更早版本的数据在这些目录（`XDG_CONFIG_HOME`、`XDG_DATA_HOME`、`XDG_STATE_HOME` 只有在设成绝对路径时才使用；相对路径会被忽略，并回退到下面的默认位置）：
 
@@ -81,11 +79,11 @@ v0.9.0 及更早版本的数据在这些目录（`XDG_CONFIG_HOME`、`XDG_DATA_H
 - 数据：`~/.local/share/whisky`（`Bottles/`、`runtime/wine/`）
 - 日志：`~/.local/state/whisky/logs`
 
-下一个版本改用同级的 `maltoria` 目录：`~/.config/maltoria`、`~/.local/share/maltoria`（`Bottles/` 与 `runtime/wine/`；翻译缓存本来就在这个数据目录下）、`~/.local/state/maltoria/logs`。macOS 的数据位置不变。
+v0.10.0 使用上面列出的 `maltoria` 目录。macOS 的数据位置不变。
 
 把原目录的数据带到新目录：
 
-1. 安装并打开下一个版本的 Maltoria。如果原来的 `whisky` 目录还在，第一次打开时会询问是否导入。目录不存在则不会询问。
+1. 安装并打开 Maltoria v0.10.0。如果原来的 `whisky` 目录还在，第一次打开时会询问是否导入。目录不存在则不会询问。
 2. 选择 **导入** 后，窗口底部会显示复制进度（百分比和当前项目），界面不会被挡住，可以继续使用。选择 **不导入** 则不会复制，之后也不会再询问。无论当时是否导入，都可以随时打开 **设置 → 通用**，选择 **从原目录导入数据**。
 3. 导入只复制目标里还没有的内容，不修改、不删除原来的 `whisky` 目录。
 4. 目标里已经存在的某个酒瓶目录（`Bottles/<名称>`）或已经存在的 `runtime/wine` 会整份跳过，不会按文件合并。
