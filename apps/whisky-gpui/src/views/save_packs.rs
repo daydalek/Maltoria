@@ -6,7 +6,7 @@ use crate::{
     theme,
 };
 use gpui_kit::component::{
-    Disableable, Sizable,
+    Disableable,
     button::{Button, ButtonVariants},
     input::{Input, InputState},
 };
@@ -52,6 +52,17 @@ pub(crate) struct SavePacks {
     input: Option<Entity<InputState>>,
     page: usize,
     include_history: bool,
+}
+fn trigger_label(reason: &str) -> String {
+    let t = &s().save_packs;
+    match reason {
+        "manual" => s().bottle.manual.into(),
+        "legacy-manual" => t.legacy_reason(s().bottle.manual),
+        "exit" => t.on_exit.into(),
+        "legacy-exit" => t.legacy_reason(t.on_exit),
+        "safety" => t.safety_copy.into(),
+        _ => s().common.unknown.into(),
+    }
 }
 fn stamp(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms)
@@ -423,7 +434,7 @@ impl WhiskyApp {
                         let ts = stamp(v.created_at);
                         view = view.child(muted(format!(
                             "{ts} · {} · {}",
-                            v.reason,
+                            trigger_label(&v.reason),
                             &v.snapshot_id[..8]
                         )));
                     }
@@ -474,5 +485,56 @@ impl WhiskyApp {
             view = view.child(muted(status.clone()));
         }
         view.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PackReader, WhiskyApp};
+
+    #[gpui_kit::test]
+    fn native_picker_preview_and_extract_do_not_require_an_install(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let input = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../crates/maltoria-saves/tests/pack_fixtures/v1.maltbackup");
+        let dir = std::env::temp_dir().join(format!("malt-pack-ui-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let dst = dir.join("selected.maltsave");
+        cx.update(|app| {
+            gpui_kit::init(app);
+            crate::bind_shortcuts(app);
+        });
+        let (_tx, rx) = smol::channel::unbounded();
+        let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
+        let view =
+            cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false));
+        view.update(cx, |app, _, cx| app.open_pack_picker(cx))
+            .unwrap();
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(|opts| {
+            assert!(opts.files && !opts.directories && !opts.multiple);
+            Some(vec![input])
+        });
+        cx.run_until_parked();
+        let desired = view
+            .update(cx, |app, _, cx| {
+                let opened = app.save_packs.opened.as_ref().unwrap();
+                assert_eq!(opened.games.len(), 2);
+                let id = opened.games[1].game_id.clone();
+                assert!(app.save_packs.selected.is_empty());
+                app.save_packs.selected.insert(id.clone());
+                app.save_pack_picker(true, cx);
+                id
+            })
+            .unwrap();
+        assert!(cx.did_prompt_for_new_path());
+        cx.simulate_new_path_selection(|_| Some(dst.clone()));
+        cx.run_until_parked();
+        let packed = PackReader::open(&dst).unwrap();
+        assert_eq!(packed.index().len(), 1);
+        assert_eq!(packed.index()[0].game_id, desired);
+        std::fs::remove_file(dst).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 }

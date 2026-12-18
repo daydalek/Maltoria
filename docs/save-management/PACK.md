@@ -93,3 +93,9 @@ size forecast. Independent compression was chosen to bound selective reads
 and isolate corruption, not because it always creates the smallest archive.
 Linux synthetic fresh-repository tests are not macOS/Linux physical-device
 interoperability or real-game release signoff.
+
+The desktop test
+`views::save_packs::tests::native_picker_preview_and_extract_do_not_require_an_install`
+uses GPUI's simulated native open/save dialogs and the two-game v1 fixture. It
+checks the index has both games, nothing is selected by default, and the
+published standalone output contains only the explicitly chosen second game.
