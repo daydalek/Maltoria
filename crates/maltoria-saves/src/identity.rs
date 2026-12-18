@@ -605,39 +605,9 @@ fn leaf(p: &Path) -> String {
 }
 fn check_target(path: &Path, repo: &Path) -> io::Result<()> {
     let repo = repo.canonicalize()?;
-    if path.parent().is_none()
-        || path.starts_with(&repo)
-        || repo.starts_with(path)
-        || [
-            "/etc",
-            "/usr",
-            "/bin",
-            "/sbin",
-            "/lib",
-            "/lib64",
-            "/dev",
-            "/proc",
-            "/sys",
-            "/boot",
-            "/root",
-            "/System",
-            "/Library",
-            "/Applications",
-            "/private/etc",
-            "/private/var/db",
-        ]
-        .iter()
-        .any(|s| path.starts_with(s))
-    {
+    crate::restore::check_host_target(path)?;
+    if path.parent().is_none() || crate::restore::targets_overlap(path,&repo) {
         return Err(invalid("unsafe save directory"));
-    }
-    if let Some(home) = std::env::var_os("HOME").and_then(|v| PathBuf::from(v).canonicalize().ok())
-        && (home.starts_with(path)
-            || ["Documents", "Desktop", "Downloads", "Library"]
-                .iter()
-                .any(|p| home.join(p) == path))
-    {
-        return Err(invalid("choose a specific save directory"));
     }
     Ok(())
 }

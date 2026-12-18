@@ -235,14 +235,22 @@ fn publish_at(d: &File, x: &CString, y: &CString, exclusive: bool) -> io::Result
     }
     d.sync_all()
 }
-fn locks(containers: &[PathBuf]) -> io::Result<Vec<File>> {
+struct Lease(File);
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // flock is attached to an open file description. A concurrent fork
+        // can momentarily inherit even an O_CLOEXEC fd until its exec.
+        let _ = self.0.unlock();
+    }
+}
+fn locks(containers: &[PathBuf]) -> io::Result<Vec<Lease>> {
     let mut result = vec![];
     for p in containers.iter().collect::<BTreeSet<_>>() {
         let f = open_dir(p)?;
         if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(err("container has an active launch or restore lease"));
         }
-        result.push(f);
+        result.push(Lease(f));
     }
     Ok(result)
 }
@@ -1218,6 +1226,7 @@ mod tests {
         let lease = open_dir(&f.r.containers[0]).unwrap();
         assert_eq!(unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_SH) }, 0);
         assert!(apply(&f.r, &v, &f.a, |_| panic!("must not reach probe")).is_err());
+        lease.unlock().unwrap();
         drop(lease);
         f.r.locations[1].target = f.r.locations[0].target.join("sub");
         assert!(preview(&f.r).is_err());

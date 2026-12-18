@@ -305,14 +305,7 @@ fn preflight(
         if p.parent().is_none() || p.starts_with(repo.root()) || repo.root().starts_with(p) {
             return Err(Reason::Unsafe);
         }
-        if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from)
-            && (home.starts_with(p)
-                || ["Desktop", "Documents", "Downloads", "Library"]
-                    .iter()
-                    .any(|q| home.join(q) == *p))
-        {
-            return Err(Reason::Unsafe);
-        }
+        crate::restore::check_host_target(p).map_err(|_| Reason::Unsafe)?;
         let node = crate::scan::open_abs(p, true).map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
                 Reason::Missing

@@ -254,6 +254,7 @@ pub(crate) fn scan(
     let mut roots = BTreeSet::new();
     for src in sources {
         let root = &src.physical;
+        crate::restore::check_host_target(root)?;
         if root.parent().is_none() || root.starts_with(repository) || repository.starts_with(root) {
             return Err(invalid("source overlaps repository or filesystem root"));
         }

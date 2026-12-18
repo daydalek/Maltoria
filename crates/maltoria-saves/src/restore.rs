@@ -12,7 +12,9 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 use uuid::Uuid;
+mod policy;
 mod transaction;
+pub(crate) use policy::check_host_target;
 pub(crate) use transaction::check_capture;
 pub use transaction::{apply, pending_transactions, recover};
 const MARKER: &str = ".maltoria-restore-pending";
@@ -226,14 +228,20 @@ fn nearest(p: &Path) -> io::Result<PathBuf> {
 }
 fn check_target(r: &Request, p: &Path) -> io::Result<()> {
     clean(p)?;
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    check_host_target(p)?;
     if p.components().count() < 4
         || overlaps(p, &r.repository)
         || r.containers.iter().any(|c| {
             if covers(p, c) {
                 return true;
             }
-            let Ok(under) = p.strip_prefix(c) else {
+            // Conservative folded component comparison, with inode matching
+            // for physical aliases not textually below the container.
+            let under = p
+                .ancestors()
+                .find(|a| covers(c, a) && covers(a, c))
+                .and_then(|root| p.strip_prefix(root).ok());
+            let Some(under) = under else {
                 return false;
             };
             let k = crate::folded_path(&under.to_string_lossy());
@@ -260,49 +268,6 @@ fn check_target(r: &Request, p: &Path) -> io::Result<()> {
                             "appdata/locallow",
                         ]
                         .contains(&k.split('/').skip(3).collect::<Vec<_>>().join("/").as_str())))
-        })
-        || [
-            "/etc",
-            "/usr",
-            "/bin",
-            "/sbin",
-            "/lib",
-            "/lib64",
-            "/dev",
-            "/proc",
-            "/sys",
-            "/boot",
-            "/root",
-            "/System",
-            "/Library",
-            "/Applications",
-            "/private/etc",
-            "/private/var/db",
-        ]
-        .iter()
-        .any(|s| p.starts_with(s))
-        || home.as_ref().is_some_and(|h| {
-            h.starts_with(p)
-                || [
-                    ".ssh",
-                    ".gnupg",
-                    ".aws",
-                    ".config/systemd",
-                    "Library/LaunchAgents",
-                    "Library/Keychains",
-                ]
-                .iter()
-                .any(|v| p.starts_with(h.join(v)))
-                || [
-                    "Documents",
-                    "Desktop",
-                    "Library",
-                    "Downloads",
-                    ".config",
-                    ".local",
-                ]
-                .iter()
-                .any(|v| p == h.join(v))
         })
         || !r.allowed_roots.iter().any(|a| p.starts_with(a) && p != a)
         || p.components()
