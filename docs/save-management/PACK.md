@@ -25,8 +25,8 @@ SHA-256 covers the exact bytes as stored. Unknown version, required feature,
 struct field or trigger is rejected.
 
 1. Eight ASCII magic bytes: `MALTSAV1` (one game) or `MALTBAK1` (library).
-2. One independent RFC 1952 gzip stream per game, level 3 by default. Exactly
-   one stream per member; extra compressed bytes or concatenated gzip streams
+2. One independent RFC 1952 gzip stream per game, level 3 by default. The gzip flags byte must be zero (no optional filename,
+   comment, or metadata fields). Exactly one stream per member; extra compressed bytes or concatenated gzip streams
    are rejected. Extents are contiguous, non-overlapping, and begin at byte 8.
 3. UTF-8 JSON index: `version:1`, `required:[]`, ordered `games`. Each entry
    has the set UUID (`game_id`), title, portable identity, version previews

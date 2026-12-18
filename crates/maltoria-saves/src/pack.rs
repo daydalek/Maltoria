@@ -137,6 +137,7 @@ impl PackReader {
             "invalid number of games",
         )?;
         let mut ids = BTreeSet::new();
+        let mut version_ids = BTreeSet::new();
         let mut next = 8u64;
         let mut total_raw = 0u64;
         for g in &index.games {
@@ -155,7 +156,6 @@ impl PackReader {
                 !g.versions.is_empty() && g.versions.len() <= VERSIONS,
                 "invalid version inventory",
             )?;
-            let mut seen = BTreeSet::new();
             for v in &g.versions {
                 require(
                     safe_id(&v.snapshot_id)
@@ -163,7 +163,7 @@ impl PackReader {
                             v.reason.as_str(),
                             "manual" | "legacy-manual" | "exit" | "legacy-exit" | "safety"
                         )
-                        && seen.insert(&v.snapshot_id),
+                        && version_ids.insert(&v.snapshot_id),
                     "invalid or repeated version",
                 )?;
             }
@@ -501,16 +501,24 @@ pub fn preflight(sel: &[GameSelection], repo: &Repository) -> Result<Preflight> 
     let mut seen = BTreeSet::new();
     for s in sel {
         require(seen.insert(&s.game_id), "duplicate game selection")?;
-        let missing_before = report.missing.len();
+        require(
+            !s.snapshot_ids.is_empty() && s.snapshot_ids.len() <= VERSIONS,
+            "invalid version selection",
+        )?;
+        let mut available = GameSelection {
+            game_id: s.game_id.clone(),
+            snapshot_ids: vec![],
+        };
         for id in &s.snapshot_ids {
-            if let Err(e) = repo.read_snapshot(id) {
-                report.missing.push(format!("{id}: {e}"));
+            match repo.read_snapshot(id) {
+                Err(e) => report.missing.push(format!("{id}: {e}")),
+                Ok(_) => available.snapshot_ids.push(id.clone()),
             }
         }
-        if report.missing.len() != missing_before {
+        if available.snapshot_ids.is_empty() {
             continue;
         }
-        let (m, objs) = load(repo, s)?;
+        let (m, objs) = load(repo, &available)?;
         let raw = raw_size(serde_json::to_vec(&m)?.len() as u64, &objs)?;
         // Conservative gzip bound for random data; final index usually much smaller.
         report.estimated_bytes += raw + raw / 100 + 1024;
@@ -603,6 +611,13 @@ struct Verified {
 }
 impl PackReader {
     fn verify(&mut self, g: &GameInfo) -> Result<Verified> {
+        self.file.seek(SeekFrom::Start(g.offset))?;
+        // The portable profile has no gzip filename, comment or extra fields:
+        // even extracting an untrusted member must not propagate hidden paths.
+        require(g.compressed_bytes >= 18, "short gzip member")?;
+        let mut prefix = [0; 4];
+        self.file.read_exact(&mut prefix)?;
+        require(prefix == [0x1f, 0x8b, 8, 0], "unsupported gzip header")?;
         self.file.seek(SeekFrom::Start(g.offset))?;
         let limited = (&mut self.file).take(g.compressed_bytes);
         let hashed = HashRead {

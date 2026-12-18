@@ -120,6 +120,9 @@ fn explicit_history_preflight_publish_roundtrip() {
     assert_eq!(PackReader::open(&p).unwrap().index()[0].versions.len(), 2);
     fs::remove_file(r.object_path(&hex(b"first\n")).unwrap()).unwrap();
     assert_eq!(preflight(&sel, &r).unwrap().missing.len(), 1);
+    let mut incomplete = sel.clone();
+    incomplete[0].snapshot_ids.push(maltoria_saves::new_id());
+    assert_eq!(preflight(&incomplete, &r).unwrap().missing.len(), 2);
     let absent = t.path().join("unpublished");
     assert!(export(&absent, &sel, &r).is_err());
     assert!(!absent.exists());
