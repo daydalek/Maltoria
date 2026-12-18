@@ -351,3 +351,32 @@ fn disk_reservation_refuses_write_larger_than_available() {
     assert_eq!(err.kind(), io::ErrorKind::StorageFull);
     assert!(r.list_snapshots().unwrap().is_empty());
 }
+
+#[test]
+fn a_foreign_devices_clock_never_drives_local_capture_order() {
+    let (_t, repo, game, source) = setup();
+    let g = repo.lock().unwrap();
+    fs::write(source.physical.join("slot"), b"original").unwrap();
+    let first = g
+        .capture(
+            &game,
+            std::slice::from_ref(&source),
+            Trigger::Manual,
+            false,
+            |_| Ok(()),
+        )
+        .unwrap()
+        .snapshot;
+    let mut foreign = first.clone();
+    foreign.id = new_id();
+    foreign.created_ms = now_ms() + 7 * 24 * 60 * 60 * 1000;
+    g.publish_snapshot(&foreign).unwrap();
+    fs::write(source.physical.join("slot"), b"changed").unwrap();
+    let local = g
+        .capture(&game, &[source], Trigger::Manual, false, |_| Ok(()))
+        .unwrap()
+        .snapshot;
+    assert!(local.created_ms >= first.created_ms && local.created_ms < foreign.created_ms);
+    assert_eq!(repo.read_snapshot(&foreign.id).unwrap(), foreign);
+    assert_eq!(repo.list_snapshots().unwrap().last().unwrap().id, local.id);
+}

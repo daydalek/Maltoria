@@ -53,6 +53,19 @@ pub fn safe_component(s: &str) -> bool {
             })
         })
 }
+/// Preserve the original timestamp on disk/on export, including legacy clocks
+/// and foreign devices. An implausible future time is not a local high-water
+/// mark or the newest automatic backup. Always use one "now" per comparison.
+pub(crate) fn ordering_ms(time: i64, now: i64) -> Option<i64> {
+    const CLOCK_SKEW_MS: i64 = 24 * 60 * 60 * 1000;
+    (time >= 0 && time < now.saturating_add(CLOCK_SKEW_MS)).then_some(time)
+}
+pub(crate) fn next_capture_ms(now: i64, newest: Option<i64>) -> i64 {
+    newest
+        .and_then(|t| t.checked_add(1))
+        .and_then(|t| ordering_ms(t, now))
+        .map_or(now, |t| now.max(t))
+}
 pub fn folded_path(s: &str) -> String {
     s.nfc().case_fold().nfc().collect()
 }

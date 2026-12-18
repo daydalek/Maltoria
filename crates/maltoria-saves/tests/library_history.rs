@@ -290,6 +290,19 @@ fn shared_prefix_coalesces_content_not_ownership_and_invalidates_on_mutation() {
     let (g1, s1) = fixture(tmp.path(), 1);
     let (g2, mut s2) = fixture(tmp.path(), 2);
     s2.physical = s1.physical.clone();
+    // The fast path for the second player shares only content, not chronology.
+    let safety_time = now_ms() + 10_000;
+    repo.lock()
+        .unwrap()
+        .capture_at(
+            &g2,
+            std::slice::from_ref(&s2),
+            Trigger::Safety,
+            false,
+            Some((new_id(), safety_time)),
+            |_| Ok(()),
+        )
+        .unwrap();
     let targets = vec![
         Target {
             game: g1.clone(),
@@ -324,6 +337,9 @@ fn shared_prefix_coalesces_content_not_ownership_and_invalidates_on_mutation() {
             .read_snapshot(b.items[i].snapshot_id.as_ref().unwrap())
             .unwrap();
         assert_eq!(snap.game, *g);
+        if i == 1 {
+            assert!(snap.created_ms > safety_time);
+        }
         let root = tmp.path().join(format!("restore{i}"));
         repo.materialize(&snap, &root).unwrap();
         assert_eq!(
@@ -381,4 +397,35 @@ fn a_conflicting_owner_cannot_publish_a_broken_library_manifest() {
     let history = batch::list(&r).unwrap();
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].id, original.id);
+}
+
+#[test]
+fn automatic_retention_keeps_undated_imports_without_displacing_local_history() {
+    let tmp = tempdir().unwrap();
+    let repo = Repository::open(tmp.path().join("repo")).unwrap();
+    let (game, source) = fixture(tmp.path(), 0);
+    let save = |stamp| {
+        repo.lock()
+            .unwrap()
+            .capture_at(
+                &game,
+                std::slice::from_ref(&source),
+                Trigger::Exit,
+                false,
+                Some((new_id(), stamp)),
+                |_| Ok(()),
+            )
+            .unwrap()
+            .snapshot
+    };
+    let old = save(1);
+    let current = save(now_ms());
+    let foreign = save(i64::MAX);
+    let review = retention::review(&repo, Policy { keep_automatic: 1 }).unwrap();
+    assert_eq!(review.snapshot_ids, [old.id]);
+    assert!(repo.read_snapshot(&current.id).is_ok());
+    assert_eq!(
+        repo.read_snapshot(&foreign.id).unwrap().created_ms,
+        i64::MAX
+    );
 }

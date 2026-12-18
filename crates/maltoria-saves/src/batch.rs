@@ -335,6 +335,7 @@ fn from_shared(
     game: &GameIdentity,
     roots: &[Source],
     old: Option<&Snapshot>,
+    newest: Option<i64>,
     guard: &crate::Guard<'_>,
 ) -> io::Result<crate::Outcome> {
     let mut entries = shared.snapshot.entries.clone();
@@ -370,9 +371,7 @@ fn from_shared(
             version: 1,
             id: crate::new_id(),
             game: game.clone(),
-            created_ms: old.map_or(shared.observed_ms, |p| {
-                shared.observed_ms.max(p.created_ms.saturating_add(1))
-            }),
+            created_ms: crate::next_capture_ms(shared.observed_ms, newest),
             trigger: Trigger::Manual,
             locations,
             entries,
@@ -414,6 +413,8 @@ pub fn run(
         .iter()
         .map(|t| (&t.game.set_id, &t.game.install_id))
         .collect();
+    let now = now_ms();
+    let mut newest = BTreeMap::<String, i64>::new();
     for s in repo.list_snapshots()? {
         if owners
             .get(&s.game.set_id)
@@ -423,10 +424,19 @@ pub fn run(
                 "conflicting save set ownership; resolve before collecting",
             ));
         }
+        let Some(stamp) = crate::ordering_ms(s.created_ms, now) else {
+            continue;
+        };
+        // A safety snapshot advances chronology but must never be reused as
+        // the most recent normal backup.
+        let key = s.game.set_id.clone();
+        newest
+            .entry(key.clone())
+            .and_modify(|n| *n = (*n).max(stamp))
+            .or_insert(stamp);
         if matches!(s.trigger, Trigger::Safety) {
             continue;
         }
-        let key = s.game.set_id.clone();
         if latest
             .get(&key)
             .is_none_or(|old| (old.created_ms, &old.id) < (s.created_ms, &s.id))
@@ -467,8 +477,15 @@ pub fn run(
             {
                 s.proof.warn(old, approved)?;
                 readiness(&target.game)?;
-                let result = from_shared(s, &target.game, roots, old, &guard)
-                    .map_err(|_| Reason::ReadError)?;
+                let result = from_shared(
+                    s,
+                    &target.game,
+                    roots,
+                    old,
+                    newest.get(&target.game.set_id).copied(),
+                    &guard,
+                )
+                .map_err(|_| Reason::ReadError)?;
                 observed = Some(s.observed_ms);
                 if *count == 0 {
                     if let Some(old) = shared.remove(&key) {

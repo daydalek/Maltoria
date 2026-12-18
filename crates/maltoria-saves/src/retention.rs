@@ -151,12 +151,21 @@ fn review_locked(repo: &Repository, policy: &Policy, now: i64) -> io::Result<Rev
         sets.entry(&s.game.set_id).or_default().push(s);
     }
     for history in sets.values_mut() {
-        history.sort_by(|a, b| (b.created_ms, &b.id).cmp(&(a.created_ms, &a.id)));
+        history.sort_by(|a, b| {
+            (crate::ordering_ms(b.created_ms, now), &b.id)
+                .cmp(&(crate::ordering_ms(a.created_ms, now), &a.id))
+        });
         if let Some(s) = history.first() {
             keep.insert(s.id.clone());
         }
         let mut n = 0;
         for s in history {
+            // A foreign clock is not evidence that this automatic backup is
+            // old enough to expire. Preserve it without using a normal slot.
+            if crate::ordering_ms(s.created_ms, now).is_none() {
+                keep.insert(s.id.clone());
+                continue;
+            }
             if matches!(s.trigger, Trigger::Exit | Trigger::LegacyExit) {
                 n += 1;
                 if n <= policy.keep_automatic {

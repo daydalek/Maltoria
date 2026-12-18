@@ -224,7 +224,11 @@ impl Repository {
             }
             v.push(self.read_snapshot(id)?)
         }
-        v.sort_by(|a, b| (a.created_ms, &a.id).cmp(&(b.created_ms, &b.id)));
+        let now = now_ms();
+        v.sort_by(|a, b| {
+            (crate::ordering_ms(a.created_ms, now), &a.id)
+                .cmp(&(crate::ordering_ms(b.created_ms, now), &b.id))
+        });
         Ok(v)
     }
     pub fn object_path(&self, h: &str) -> io::Result<PathBuf> {
@@ -345,11 +349,12 @@ impl Repository {
         let (entries, _) =
             scan::scan(sources, &self.root, &mut observer, &mut |_, _, _, _| Ok(()))?;
         let empty = entries.iter().all(|e| e.object.is_none());
-        let latest = self
-            .list_snapshots()?
-            .into_iter()
-            .rev()
-            .find(|s| s.game.set_id == game.set_id && s.trigger != Trigger::Safety);
+        let now = now_ms();
+        let latest = self.list_snapshots()?.into_iter().rev().find(|s| {
+            s.game.set_id == game.set_id
+                && s.trigger != Trigger::Safety
+                && crate::ordering_ms(s.created_ms, now).is_some()
+        });
         if let Some(s) = latest
             && same(&s, sources, &entries)
         {
@@ -562,17 +567,19 @@ impl<'a> Guard<'a> {
             return Err(invalid("save source changed before publication"));
         }
         let state = self.repo.list_snapshots()?;
+        let now = now_ms();
         let newest = state
             .iter()
             .filter(|s| s.game.set_id == game.set_id)
-            .map(|s| s.created_ms)
+            .filter_map(|s| crate::ordering_ms(s.created_ms, now))
             .max();
         if stamp.is_none()
             && trigger != Trigger::Safety
-            && let Some(last) = state
-                .into_iter()
-                .rev()
-                .find(|s| s.game.set_id == game.set_id && s.trigger != Trigger::Safety)
+            && let Some(last) = state.into_iter().rev().find(|s| {
+                s.game.set_id == game.set_id
+                    && s.trigger != Trigger::Safety
+                    && crate::ordering_ms(s.created_ms, now).is_some()
+            })
             && same(&last, sources, &entries)
         {
             return Ok(Outcome {
@@ -585,16 +592,7 @@ impl<'a> Guard<'a> {
         }
         let (id, created_ms) = match stamp {
             Some(v) => v,
-            None => (
-                new_id(),
-                match newest {
-                    Some(t) => now_ms().max(
-                        t.checked_add(1)
-                            .ok_or_else(|| invalid("snapshot timestamp overflow"))?,
-                    ),
-                    None => now_ms(),
-                },
-            ),
+            None => (new_id(), crate::next_capture_ms(now, newest)),
         };
         let snapshot = Snapshot {
             version: FORMAT_VERSION,
