@@ -17,7 +17,9 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
-pub use transaction::{CommittedInstall, recover_pending, recover_transaction};
+pub use transaction::{
+    CommittedInstall, discard_unpublished, recover_pending, recover_transaction,
+};
 use transaction::{Root, Stage};
 use zip::{
     ZipArchive,
@@ -433,20 +435,24 @@ fn extract(
         return Err(invalid("no Windows .exe entrypoint"));
     }
     preflight(&root, &manifest)?;
-    let stage = Stage::new(root)?;
+    let mut stage = Stage::new(root)?;
     let mut entrypoints = Vec::new();
     // Lexically sorted normalized paths place a directory before its children.
     for node in manifest.by_fold.values() {
         stopped(cancel)?;
         let (parent, leaf) = parent_of(&stage.fd, &node.path)?;
         if node.origin.is_some() {
-            read(node, &mut create_file(&parent, leaf)?)?;
+            let mut file = create_file(&parent, leaf)?;
+            let result = read(node, &mut file);
+            stage.track(&node.path, &file)?;
+            result?;
             let path = Path::new(&node.path);
             if is_exe_name(path) && valid_entrypoint(&stage.fd, &node.path)? {
                 entrypoints.push(path.into());
             }
         } else {
-            mkdir_at(&parent, leaf)?;
+            let dir = mkdir_at(&parent, leaf)?;
+            stage.track(&node.path, &dir)?;
         }
     }
     for node in manifest
@@ -495,6 +501,23 @@ impl PreparedInstall {
     }
     pub fn transaction_id(&self) -> uuid::Uuid {
         self.stage.transaction_id()
+    }
+    pub fn is_unpublished(&self) -> bool {
+        self.stage.verify().is_ok()
+    }
+    pub fn registration_proof(&self, selected: &Path) -> io::Result<String> {
+        if !self
+            .entrypoints
+            .iter()
+            .any(|p| p.as_os_str() == selected.as_os_str())
+        {
+            return Err(invalid("unreviewed entrypoint"));
+        }
+        self.stage.proof(
+            selected
+                .to_str()
+                .ok_or_else(|| invalid("invalid entrypoint"))?,
+        )
     }
     /// Publish a new directory. The app must durably register the entry before
     /// calling finish_registration. This operation never executes the entry.

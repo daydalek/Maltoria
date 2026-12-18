@@ -2,6 +2,8 @@
 use super::{create_file, mkdir_at, valid_entrypoint};
 use crate::{folded_path, invalid, portable_relative, safe_component, scan};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::{
     ffi::CString,
     fs::{self, File},
@@ -9,6 +11,8 @@ use std::{
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
 };
+#[cfg(target_os = "macos")]
+use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 const STAGING: &str = ".maltoria-archive-stage-";
@@ -45,6 +49,7 @@ pub(super) struct Stage {
     pub(super) fd: File,
     id: Uuid,
     stage_name: String,
+    owned: Inventory,
 }
 impl Stage {
     pub(super) fn new(root: Root) -> io::Result<Self> {
@@ -52,7 +57,9 @@ impl Stage {
         let id = Uuid::new_v4();
         let stage_name = format!("{STAGING}{id}");
         let fd = mkdir_at(&root.fd, &stage_name)?;
+        fd.try_lock().map_err(io::Error::from)?;
         let stage = Self {
+            owned: Inventory::new(),
             root,
             id,
             stage_name,
@@ -68,6 +75,17 @@ impl Stage {
             return Err(invalid("staged install directory changed"));
         }
         Ok(())
+    }
+    pub(super) fn track(&mut self, path: &str, file: &File) -> io::Result<()> {
+        self.owned.insert(inventory_key(path), stamp(file)?);
+        Ok(())
+    }
+    pub(super) fn proof(&self, entry: &str) -> io::Result<String> {
+        self.verify()?;
+        if inventory(&self.fd, self.root.mount)? != self.owned {
+            return Err(invalid("staged game contents changed"));
+        }
+        proof(&self.fd, self.id, &self.owned, entry)
     }
     pub(super) fn transaction_id(&self) -> Uuid {
         self.id
@@ -100,7 +118,8 @@ impl Stage {
             }
         }
         let receipt = Receipt {
-            version: 1,
+            version: 2,
+            proof: self.proof(entry)?,
             id: self.id,
             root: identity(&self.root.fd)?,
             staged: identity(&self.fd)?,
@@ -110,13 +129,12 @@ impl Stage {
         write_receipt(&self.root, &receipt)?;
         self.verify()?;
         if let Err(error) = rename_exclusive(&self.root.fd, &self.stage_name, directory) {
-            // A racing destination won after the preflight; it is never overwritten. Undo
-            // only our as-yet-unpublished receipt so the same stage can try another name.
-            if error.kind() == io::ErrorKind::AlreadyExists {
-                self.verify()?;
+            // Release only our unpublished receipt so the same stage can retry.
+            if self.verify().is_ok() {
                 let name = journal_name(self.id);
                 let (got, opened) = read_receipt(&self.root, &name)?;
-                if got.id == self.id
+                if got.proof == receipt.proof
+                    && got.id == self.id
                     && got.root == receipt.root
                     && got.staged == receipt.staged
                     && got.directory == directory
@@ -144,7 +162,8 @@ impl Drop for Stage {
         // A successful rename makes verification fail, so final installs are
         // never recursively deleted. Avoid cleanup of replaced or detached paths.
         if self.verify().is_ok() {
-            if remove_contents(&self.fd, self.root.mount, 0).is_ok() && self.verify().is_ok() {
+            if remove_owned(&self.fd, self.root.mount, &self.owned).is_ok() && self.verify().is_ok()
+            {
                 let _ = unlink(&self.root.fd, &self.stage_name, libc::AT_REMOVEDIR);
             }
         }
@@ -159,26 +178,115 @@ fn unlink(parent: &File, name: &str, flags: libc::c_int) -> io::Result<()> {
         Err(io::Error::last_os_error())
     }
 }
-fn remove_contents(dir: &File, mount: u64, depth: u8) -> io::Result<()> {
-    if depth > 128 || scan::mount_id(dir)? != mount {
-        return Err(invalid("staged cleanup crossed a mount or depth limit"));
+// Capture identities from the descriptors created by extraction. Never infer
+// ownership from the list of children found at cleanup time.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct Stamp {
+    identity: Identity,
+    file: Option<(u64, i64, i64, i64, i64)>,
+}
+type Inventory = BTreeMap<String, Stamp>;
+
+// Preserve the exact spelling on byte-oriented filesystems. Apple filesystems
+// may return a canonically decomposed spelling for a composed input.
+fn inventory_key(path: &str) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        path.nfc().collect()
     }
-    for name in scan::names_native(dir, super::MAX_ENTRIES)? {
-        let node = scan::openat(dir, &name, libc::O_RDONLY)?;
-        if scan::mount_id(&node)? != mount {
-            return Err(invalid("staged cleanup crossed a mount"));
+    #[cfg(not(target_os = "macos"))]
+    {
+        path.to_owned()
+    }
+}
+fn stamp(fd: &File) -> io::Result<Stamp> {
+    let m = fd.metadata()?;
+    let file = if m.is_dir() {
+        None
+    } else if m.is_file() && m.nlink() == 1 {
+        Some((
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        ))
+    } else {
+        return Err(invalid("unexpected staged link or special file"));
+    };
+    Ok(Stamp {
+        identity: identity(fd)?,
+        file,
+    })
+}
+fn inventory(root: &File, mount: u64) -> io::Result<Inventory> {
+    fn walk(
+        dir: &File,
+        mount: u64,
+        prefix: &str,
+        items: &mut Inventory,
+        budget: &mut usize,
+    ) -> io::Result<()> {
+        for name in scan::names_native(dir, super::MAX_ENTRIES)? {
+            let path = format!("{prefix}{name}");
+            *budget = budget
+                .checked_sub(path.len())
+                .ok_or_else(|| invalid("staged path budget exceeded"))?;
+            if items.len() >= super::MAX_ENTRIES || !portable_relative(&path) {
+                return Err(invalid("unexpected staged path"));
+            }
+            let node = scan::openat(dir, &name, libc::O_RDONLY)?;
+            let observed = stamp(&node)?;
+            let is_dir = observed.file.is_none();
+            if scan::mount_id(&node)? != mount
+                || items.insert(inventory_key(&path), observed).is_some()
+            {
+                return Err(invalid("staged mount or name changed"));
+            }
+            if is_dir {
+                walk(&node, mount, &format!("{path}/"), items, budget)?;
+            }
         }
-        let m = node.metadata()?;
-        if m.is_dir() {
-            remove_contents(&node, mount, depth + 1)?;
-        } else if !m.is_file() || m.nlink() != 1 {
-            return Err(invalid("staged cleanup found a link or special file"));
-        }
-        let same = scan::openat(dir, &name, libc::O_RDONLY)?;
-        if identity(&same)? != identity(&node)? {
+        Ok(())
+    }
+    let mut items = Inventory::new();
+    let mut budget = super::MAX_PATH_BYTES;
+    walk(root, mount, "", &mut items, &mut budget)?;
+    Ok(items)
+}
+fn proof(dir: &File, id: Uuid, items: &Inventory, entry: &str) -> io::Result<String> {
+    let mut hash = Sha256::new();
+    hash.update(serde_json::to_vec(&(id, identity(dir)?, items, entry)).map_err(invalid_json)?);
+    let mut file = super::open_relative(dir, entry)?;
+    let initial = stamp(&file)?;
+    if initial.file.is_none() || items.get(&inventory_key(entry)) != Some(&initial) {
+        return Err(invalid("entrypoint identity changed"));
+    }
+    io::copy(&mut file, &mut hash)?;
+    if stamp(&file)? != initial {
+        return Err(invalid("entrypoint changed while hashing"));
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+fn remove_owned(dir: &File, mount: u64, owned: &Inventory) -> io::Result<()> {
+    if inventory(dir, mount)? != *owned {
+        return Err(invalid("unknown contents in staging directory"));
+    }
+    for (path, expected) in owned.iter().rev() {
+        let (parent, leaf) = super::parent_of(dir, path)?;
+        let node = scan::openat(&parent, leaf, libc::O_RDONLY)?;
+        if scan::mount_id(&node)? != mount || stamp(&node)? != *expected {
             return Err(invalid("staged cleanup path changed"));
         }
-        unlink(dir, &name, if m.is_dir() { libc::AT_REMOVEDIR } else { 0 })?;
+        unlink(
+            &parent,
+            leaf,
+            if expected.file.is_none() {
+                libc::AT_REMOVEDIR
+            } else {
+                0
+            },
+        )?;
     }
     Ok(())
 }
@@ -195,10 +303,11 @@ fn identity(file: &File) -> io::Result<Identity> {
         ino: m.ino(),
     })
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Receipt {
     version: u8,
+    proof: String,
     id: Uuid,
     root: Identity,
     staged: Identity,
@@ -222,12 +331,28 @@ fn journal_name(id: Uuid) -> String {
 
 fn write_receipt(root: &Root, r: &Receipt) -> io::Result<()> {
     let name = journal_name(r.id);
-    let draft = format!("{name}.tmp");
-    let mut fd = create_file(&root.fd, &draft)?;
+    // A failed parent sync can leave the exact journal already published.
+    match read_receipt(root, &name) {
+        Ok((existing, _)) if &existing == r => return root.fd.sync_all(),
+        Ok(_) => return Err(invalid("conflicting installation receipt")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+    }
     let data = serde_json::to_vec(r).map_err(invalid_json)?;
-    fd.write_all(&data)?;
-    fd.sync_all()?;
-    rename_exclusive(&root.fd, &draft, &name)?;
+    let draft = format!("{name}.{}.tmp", Uuid::new_v4());
+    let mut fd = create_file(&root.fd, &draft)?;
+    let publish = fd
+        .write_all(&data)
+        .and_then(|()| fd.sync_all())
+        .and_then(|()| rename_exclusive(&root.fd, &draft, &name));
+    if let Err(e) = publish {
+        if let Ok(current) = scan::openat(&root.fd, &draft, libc::O_RDONLY)
+            && identity(&current)? == identity(&fd)?
+        {
+            let _ = unlink(&root.fd, &draft, 0);
+        }
+        return Err(e);
+    }
     root.fd.sync_all()
 }
 
@@ -245,7 +370,7 @@ fn read_receipt(root: &Root, name: &str) -> io::Result<(Receipt, Identity)> {
         return Err(invalid("oversized archive install receipt"));
     }
     let r: Receipt = serde_json::from_slice(&buf).map_err(invalid_json)?;
-    if r.version != 1
+    if r.version != 2
         || r.id.get_version_num() != 4
         || name != journal_name(r.id)
         || r.root != identity(&root.fd)?
@@ -299,6 +424,12 @@ impl CommittedInstall {
         if identity(&fd)? != receipt.staged
             || scan::mount_id(&fd)? != root.mount
             || !valid_entrypoint(&fd, &receipt.entry)?
+            || proof(
+                &fd,
+                receipt.id,
+                &inventory(&fd, root.mount)?,
+                &receipt.entry,
+            )? != receipt.proof
         {
             return Err(invalid("installed game does not match the receipt"));
         }
@@ -310,6 +441,9 @@ impl CommittedInstall {
             entrypoint,
             receipt,
         })
+    }
+    pub fn registration_proof(&self) -> &str {
+        &self.receipt.proof
     }
     pub fn directory(&self) -> &Path {
         &self.directory
@@ -328,7 +462,15 @@ impl CommittedInstall {
             return Err(invalid("install root changed"));
         }
         let guard = root.fd.try_clone()?;
-        guard.try_lock().map_err(io::Error::from)?;
+        for attempt in 0..=6 {
+            match guard.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if attempt < 6 => {
+                    std::thread::sleep(std::time::Duration::from_millis(30 << attempt))
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
         Self::from_receipt(&root, self.receipt.clone())?;
         let name = journal_name(self.receipt.id);
         let (receipt, ident) = match read_receipt(&root, &name) {
@@ -336,7 +478,8 @@ impl CommittedInstall {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
-        if receipt.staged != self.receipt.staged
+        if receipt.proof != self.receipt.proof
+            || receipt.staged != self.receipt.staged
             || receipt.directory != self.receipt.directory
             || receipt.entry != self.receipt.entry
             || identity(&scan::openat(&root.fd, &name, libc::O_RDONLY)?)? != ident
@@ -350,6 +493,66 @@ impl CommittedInstall {
         }
         root.fd.sync_all()
     }
+}
+
+/// Only an app-private intent can authorize removing an unpublished tree.
+/// The stage lock excludes a live preparer, including one waiting for a retry.
+pub fn discard_unpublished(
+    library: &Path,
+    id: Uuid,
+    entry: &str,
+    expected: &str,
+) -> io::Result<bool> {
+    let root = Root::open(library)?;
+    root.fd.try_lock().map_err(io::Error::from)?;
+    let name = format!("{STAGING}{id}");
+    let fd = match scan::openat(&root.fd, &name, libc::O_DIRECTORY) {
+        Ok(fd) => fd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // Publication may have won between the caller's initial lookup and
+            // taking this lock. Never let that race release a valid intent.
+            return match read_receipt(&root, &journal_name(id)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+                _ => Err(invalid(
+                    "installation already published or receipt needs review",
+                )),
+            };
+        }
+        Err(e) => return Err(e),
+    };
+    fd.try_lock().map_err(io::Error::from)?;
+    if scan::mount_id(&fd)? != root.mount {
+        return Err(invalid("staging mount changed"));
+    }
+    let items = inventory(&fd, root.mount)?;
+    if proof(&fd, id, &items, entry)? != expected {
+        return Err(invalid("unpublished staging proof changed"));
+    }
+    let journal = journal_name(id);
+    let receipt = match read_receipt(&root, &journal) {
+        Ok((r, node)) if r.proof == expected && r.staged == identity(&fd)? && r.entry == entry => {
+            Some(node)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        _ => return Err(invalid("unpublished receipt changed")),
+    };
+    root.verify()?;
+    if identity(&scan::openat(&root.fd, &name, libc::O_DIRECTORY)?)? != identity(&fd)? {
+        return Err(invalid("stage changed"));
+    }
+    if let Some(node) = receipt {
+        if identity(&scan::openat(&root.fd, &journal, libc::O_RDONLY)?)? != node {
+            return Err(invalid("journal changed"));
+        }
+        unlink(&root.fd, &journal, 0)?;
+        root.fd.sync_all()?;
+    }
+    remove_owned(&fd, root.mount, &items)?;
+    if identity(&scan::openat(&root.fd, &name, libc::O_DIRECTORY)?)? == identity(&fd)? {
+        unlink(&root.fd, &name, libc::AT_REMOVEDIR)?;
+        root.fd.sync_all()?;
+    }
+    Ok(true)
 }
 
 /// Recover one explicitly bound transaction. A missing receipt is not consent to
@@ -384,12 +587,10 @@ pub fn recover_pending(library_root: &Path) -> io::Result<Vec<CommittedInstall>>
         if candidates > MAX_JOURNALS {
             return Err(invalid("too many pending archive install receipts"));
         }
-        let Ok((r, _)) = read_receipt(&root, &name) else {
-            continue;
-        };
-        if let Ok(install) = CommittedInstall::from_receipt(&root, r) {
-            installs.push(install);
-        }
+        // A caller requesting a complete inventory must know it is incomplete.
+        // Per-work recovery handles failures independently, using private intents.
+        let (r, _) = read_receipt(&root, &name)?;
+        installs.push(CommittedInstall::from_receipt(&root, r)?);
     }
     root.verify()?;
     installs.sort_by_key(CommittedInstall::transaction_id);

@@ -2567,6 +2567,9 @@ choose_target = "Selected installation"
 search_candidates = "Show installed games"
 
 [cloud_archive]
+sign_in_again = "Check access, then retry the download and sign in again. Verified progress is kept."
+quick_xor_notice = "Some files only provide QuickXorHash. It detects transfer errors but cannot verify authenticity. Use a trusted source."
+recovery_warning = "Some installation records could not be verified. Review the installation folder before reinstalling."
 sign_in_start_failed = "Could not start sign-in. Check that Maltoria can open a local callback, then try again."
 destination_in_use = "The destination exists. To keep both copies, review the proposed new path and choose the executable again, or choose another folder."
 provider_not_in_build = "{provider} sign-in is not included in this build. You can import local ZIP files instead."

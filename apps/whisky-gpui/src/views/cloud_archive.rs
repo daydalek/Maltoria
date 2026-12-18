@@ -24,6 +24,7 @@ use gpui_kit::{
 };
 use maltoria_saves::archive_install::{self, CommittedInstall, PreparedInstall};
 use sha2::{Digest, Sha256};
+use std::os::unix::fs::OpenOptionsExt;
 use std::{
     collections::BTreeSet,
     fs, io,
@@ -34,6 +35,66 @@ use std::{
     },
 };
 use uuid::Uuid;
+
+// A timeout releases the sheet but cannot establish the outcome of a write.
+// Keep request IDs scoped to this one committed installation. A single
+// idempotent replay can reconcile a lost reply without retrying forever.
+#[derive(Default)]
+struct Registration {
+    active: Option<Uuid>,
+    awaiting: BTreeSet<Uuid>,
+    replayed: bool,
+}
+impl Registration {
+    fn sent(&mut self, request: Uuid) {
+        self.active = Some(request);
+        self.awaiting.insert(request);
+    }
+    fn timeout(&mut self, request: Uuid) -> bool {
+        if self.active != Some(request) {
+            return false;
+        }
+        self.active = None;
+        !std::mem::replace(&mut self.replayed, true)
+    }
+    fn acknowledge(&mut self, request: Uuid, success: bool) -> bool {
+        if !self.awaiting.remove(&request) || (!success && self.active != Some(request)) {
+            return false;
+        }
+        self.active = None;
+        if success {
+            self.awaiting.clear();
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Registration, Uuid};
+    #[test]
+    fn late_archive_success_wins_over_replay_and_stale_failures() {
+        let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut state = Registration::default();
+        state.sent(first);
+        assert!(state.timeout(first));
+        state.sent(second);
+        assert!(!state.timeout(first));
+        assert_eq!(state.active, Some(second));
+        assert!(state.acknowledge(first, true));
+        assert!(!state.acknowledge(second, false));
+        assert!(!state.acknowledge(first, true));
+        assert!(state.active.is_none());
+        let mut state = Registration::default();
+        state.sent(first);
+        assert!(state.timeout(first));
+        state.sent(second);
+        assert!(!state.acknowledge(first, false));
+        assert_eq!(state.active, Some(second));
+        assert!(!state.timeout(second));
+        assert!(state.acknowledge(second, true));
+    }
+}
 
 pub(crate) struct ArchiveView {
     id: Uuid,
@@ -54,7 +115,10 @@ pub(crate) struct ArchiveView {
     committed: Option<CommittedInstall>,
     recovered: Vec<CommittedInstall>,
     alternate_leaf: Option<String>,
-    registering: Option<Uuid>,
+    registration: Registration,
+    retry_on_connect: bool,
+    recovery_warning: bool,
+    timeout: Option<Task<()>>,
     cancel: Option<Arc<AtomicBool>>,
     picker_pending: bool,
     install_root: Option<PathBuf>,
@@ -67,6 +131,8 @@ pub(crate) struct ArchiveView {
 enum Notice {
     Failed,
     BeforeInstall,
+    LowSpace,
+    SignInAgain,
     OpenOutside,
     Installed,
     RegistrationPending,
@@ -103,6 +169,7 @@ impl Cleanup {
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&side)?;
         let data = match self {
             Self::Ask => "ask",
@@ -190,6 +257,7 @@ fn save_archive_shelf(rows: &[CloudWork]) -> io::Result<()> {
     let tmp = root.join(format!(".works-{}", Uuid::new_v4()));
     let mut f = fs::OpenOptions::new()
         .create_new(true)
+        .mode(0o600)
         .write(true)
         .open(&tmp)?;
     let result = f
@@ -241,6 +309,7 @@ fn data_root() -> io::Result<PathBuf> {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
         Err(error) => return Err(error),
     }
+    archive::dir_safe(&root)?;
     if !fs::symlink_metadata(&root)?.file_type().is_dir() || !local_install_path(&root) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -303,7 +372,7 @@ fn destination_leaf(title: &str) -> String {
 }
 impl ArchiveView {
     fn busy(&self) -> bool {
-        self.cancel.is_some() || self.registering.is_some() || self.picker_pending
+        self.cancel.is_some() || self.registration.active.is_some() || self.picker_pending
     }
     fn installed(&self) -> bool {
         matches!(
@@ -366,7 +435,10 @@ impl WhiskyApp {
             committed: None,
             recovered: vec![],
             alternate_leaf: None,
-            registering: None,
+            registration: Registration::default(),
+            retry_on_connect: false,
+            recovery_warning: false,
+            timeout: None,
             cancel: None,
             picker_pending: false,
             install_root: default_install_root().ok(),
@@ -390,7 +462,8 @@ impl WhiskyApp {
                 let v = this.cloud_archive_view.as_mut().unwrap();
                 match found {
                     Ok(items) => {
-                        v.recovered = items;
+                        v.recovered = items.items;
+                        v.recovery_warning = items.needs_review;
                         if !v.recovered.is_empty() {
                             v.result = Some(Notice::RegistrationPending);
                         }
@@ -538,7 +611,7 @@ impl WhiskyApp {
         if self
             .cloud_archive_view
             .as_ref()
-            .is_some_and(|v| v.registering.is_some() || v.cleanup_choice)
+            .is_some_and(|v| v.registration.active.is_some() || v.cleanup_choice)
         {
             return false;
         }
@@ -655,6 +728,17 @@ impl WhiskyApp {
         let Some(root) = v.install_root.clone().filter(|p| local_install_path(p)) else {
             return;
         };
+        if extracted.is_none()
+            && v.batch
+                .as_ref()
+                .is_some_and(|b| b.opening_entries().is_err())
+        {
+            v.result = Some(Notice::Failed);
+            v.batch = None;
+            v.opening.clear();
+            cx.notify();
+            return;
+        }
         let files = v
             .batch
             .as_ref()
@@ -682,6 +766,9 @@ impl WhiskyApp {
                         if let Some(selected) = single {
                             this.commit_archive(selected, cx);
                         }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::StorageFull => {
+                        v.result = Some(Notice::LowSpace)
                     }
                     Err(e) if e.kind() == io::ErrorKind::Unsupported && !v.opening.is_empty() => {
                         v.result = Some(Notice::OpenOutside);
@@ -748,18 +835,23 @@ impl WhiskyApp {
         };
         // Don't allow cancel/closing once commit is in progress. A lost result
         // remains in the install journal; it never authorizes cache deletion.
-        v.registering = Some(v.id);
+        v.registration.active = Some(v.id);
         let id = v.id;
         let task = cx.background_executor().spawn(async move {
             let transaction = prepared.transaction_id();
             let result = data_root().and_then(|data| {
-                archive::record_registration(&data, &key, &container, &library, transaction)?;
+                archive::record_registration(
+                    &data, &key, &container, &library, &prepared, &selected,
+                )?;
                 let result = prepared.try_commit(&leaf, &selected);
-                if result
-                    .as_ref()
-                    .is_err_and(|e| e.kind() == io::ErrorKind::AlreadyExists)
-                {
-                    let _ = archive::forget_registration(&data, &key, transaction);
+                if result.is_err() {
+                    if prepared.is_unpublished() {
+                        let _ = archive::forget_registration(&data, &key, transaction);
+                    } else if let Ok(Some(committed)) =
+                        archive_install::recover_transaction(&library, transaction)
+                    {
+                        return Ok(committed);
+                    }
                 }
                 result
             });
@@ -769,7 +861,7 @@ impl WhiskyApp {
             let (prepared, result) = task.await;
             let _ = this.update(cx, |this, cx| {
                 if let Some(v) = this.cloud_archive_view.as_mut().filter(|v| v.id == id) {
-                    v.registering = None;
+                    v.registration.active = None;
                     match result {
                         Ok(committed) => {
                             v.committed = Some(committed);
@@ -783,6 +875,10 @@ impl WhiskyApp {
                                 &Uuid::new_v4().simple().to_string()[..8]
                             ));
                             v.result = Some(Notice::DestinationExists);
+                        }
+                        Err(_) if prepared.is_unpublished() => {
+                            v.prepared = Some(prepared);
+                            v.result = Some(Notice::Failed);
                         }
                         Err(_) => v.result = Some(Notice::Failed),
                     }
@@ -812,16 +908,47 @@ impl WhiskyApp {
         let Some(committed) = v.committed.as_ref() else {
             return;
         };
-        if !data_root()
-            .and_then(|root| {
-                archive::current_registration(&root, &v.key, Path::new(&v.container), committed)
-            })
-            .unwrap_or(false)
-        {
-            v.result = Some(Notice::RegistrationPending);
-            cx.notify();
+        // Tree and executable verification can be expensive. Never block GPUI.
+        let (key, container, committed, id) =
+            (v.key.clone(), v.container.clone(), committed.clone(), v.id);
+        v.registration.active = Some(id);
+        v.retry_on_connect = false;
+        let verify = cx.background_executor().spawn(async move {
+            data_root()
+                .and_then(|root| {
+                    archive::current_registration(&root, &key, Path::new(&container), &committed)
+                })
+                .unwrap_or(false)
+        });
+        cx.spawn(async move |this, cx| {
+            let valid = verify.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(v) = this
+                    .cloud_archive_view
+                    .as_mut()
+                    .filter(|v| v.id == id && v.registration.active == Some(id))
+                {
+                    v.registration.active = None;
+                    if valid {
+                        this.send_archive_registration(cx);
+                    } else {
+                        v.result = Some(Notice::RegistrationPending);
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn send_archive_registration(&mut self, cx: &mut Context<Self>) {
+        let Some(v) = self.cloud_archive_view.as_mut() else {
             return;
-        }
+        };
+        let Some(committed) = v.committed.as_ref() else {
+            return;
+        };
         let (Some(path), Some(executable)) = (
             committed.directory().to_str(),
             committed.entrypoint().to_str(),
@@ -839,17 +966,28 @@ impl WhiskyApp {
             },
         );
         if queued {
-            v.registering = Some(request);
+            v.registration.sent(request);
             // Even a helper which neither replies nor disconnects must not lock the sheet forever.
-            cx.spawn(async move |this, cx| {
+            v.timeout = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(60))
                     .await;
                 let _ = this.update(cx, |this, cx| {
-                    this.archive_registration_result(request, false, cx)
+                    if let Some(v) = this
+                        .cloud_archive_view
+                        .as_mut()
+                        .filter(|v| v.registration.active == Some(request))
+                    {
+                        // Unknown result. Accept a later acknowledgement even during a retry.
+                        let reconcile = v.registration.timeout(request);
+                        v.result = Some(Notice::RegistrationPending);
+                        if reconcile {
+                            this.register_archive(cx);
+                        }
+                        cx.notify();
+                    }
                 });
-            })
-            .detach();
+            }));
         } else {
             v.result = Some(Notice::RegistrationPending);
         }
@@ -858,13 +996,24 @@ impl WhiskyApp {
 
     pub(crate) fn archive_bridge_disconnected(&mut self) {
         // A filesystem commit is also non-dismissable, but does not depend on Bridge.
-        if let Some(v) = self
-            .cloud_archive_view
-            .as_mut()
-            .filter(|v| v.committed.is_some())
-            && v.registering.take().is_some()
-        {
+        if let Some(v) = self.cloud_archive_view.as_mut().filter(|v| {
+            v.committed.is_some()
+                && (!v.registration.awaiting.is_empty() || v.registration.active.is_some())
+        }) {
+            v.registration.active = None;
+            v.timeout = None;
+            v.retry_on_connect = true;
             v.result = Some(Notice::RegistrationPending);
+        }
+    }
+
+    pub(crate) fn reconcile_archive(&mut self, cx: &mut Context<Self>) {
+        if self
+            .cloud_archive_view
+            .as_ref()
+            .is_some_and(|v| v.retry_on_connect && !v.busy())
+        {
+            self.register_archive(cx);
         }
     }
 
@@ -877,16 +1026,21 @@ impl WhiskyApp {
         let Some(v) = self
             .cloud_archive_view
             .as_mut()
-            .filter(|v| v.registering == Some(request))
+            .filter(|v| v.committed.is_some())
         else {
             return;
         };
-        v.registering = None;
+        if !v.registration.acknowledge(request, success) {
+            return;
+        }
+        v.timeout = None;
         if !success {
             v.result = Some(Notice::RegistrationPending);
+            v.retry_on_connect = true;
             cx.notify();
             return;
         }
+        v.retry_on_connect = false;
         let Some(committed) = v.committed.clone() else {
             return;
         };
@@ -1028,6 +1182,18 @@ impl WhiskyApp {
                         } else if v.install_root.is_some() {
                             this.prepare_archive(None, cx);
                         }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::StorageFull => {
+                        v.result = Some(Notice::LowSpace)
+                    }
+                    Err(e)
+                        if e.kind() == io::ErrorKind::PermissionDenied
+                            && v.binding
+                                .as_ref()
+                                .is_some_and(|b| b.provider() == Provider::OneDrive) =>
+                    {
+                        v.active_source = None;
+                        v.result = Some(Notice::SignInAgain);
                     }
                     Err(_) => {
                         v.active_source = None;
@@ -1275,6 +1441,9 @@ impl WhiskyApp {
             let mut review = col()
                 .gap(px(theme::SPACE_SM))
                 .child(muted(t.review_binding));
+            if binding.objects().iter().any(|f| f.sha256.is_none()) {
+                review = review.child(muted(t.quick_xor_notice));
+            }
             for file in binding.objects() {
                 review = review.child(muted(file.name.clone()));
             }
@@ -1315,6 +1484,9 @@ impl WhiskyApp {
                 vec![section_card(t.title, None, review).into_any_element()],
                 cx,
             );
+        }
+        if v.recovery_warning {
+            body = body.child(muted(t.recovery_warning));
         }
         if !v.recovered.is_empty() {
             // Never recover a shared library's other installs. Require an explicit retry, with
@@ -1482,6 +1654,9 @@ impl WhiskyApp {
             if let Some(binding) = &v.binding {
                 if let Some(first) = binding.objects().first() {
                     body = body.child(muted(platform_name(first.provider)));
+                    if binding.objects().iter().any(|f| f.sha256.is_none()) {
+                        body = body.child(muted(t.quick_xor_notice));
+                    }
                     for f in binding.objects() {
                         body = body.child(muted(f.name.clone()));
                     }
@@ -1632,6 +1807,8 @@ impl WhiskyApp {
         if let Some(notice) = v.result {
             let label = match notice {
                 Notice::Failed => t.failed,
+                Notice::SignInAgain => t.sign_in_again,
+                Notice::LowSpace => s().global_saves.low_space,
                 Notice::BeforeInstall => t.review,
                 Notice::OpenOutside => t.open_hint,
                 Notice::Installed => t.installed,
@@ -1662,4 +1839,5 @@ fn same_object(a: &archive::RemoteObject, b: &archive::RemoteObject) -> bool {
         && a.name == b.name
         && a.length == b.length
         && a.sha256 == b.sha256
+        && a.quick_xor == b.quick_xor
 }

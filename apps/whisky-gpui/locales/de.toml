@@ -2567,6 +2567,9 @@ choose_target = "Gewählte Installation"
 search_candidates = "Installierte Spiele anzeigen"
 
 [cloud_archive]
+sign_in_again = "Prüfe die Berechtigungen und melde dich beim erneuten Download wieder an. Verifizierte Daten bleiben erhalten."
+quick_xor_notice = "Einige Dateien bieten nur QuickXorHash. Damit lassen sich Übertragungsfehler erkennen, aber keine Echtheit bestätigen. Nutze eine vertrauenswürdige Quelle."
+recovery_warning = "Einige Installationsdaten konnten nicht überprüft werden. Prüfe vor der Neuinstallation den Installationsordner."
 sign_in_start_failed = "Die Anmeldung konnte nicht gestartet werden. Prüfe, ob Maltoria einen lokalen Rückruf öffnen kann, und versuche es erneut."
 destination_in_use = "Das Ziel existiert bereits. Um beide Kopien zu behalten, prüfe den neuen Pfad und wähle die ausführbare Datei erneut oder wähle einen anderen Ordner."
 provider_not_in_build = "Diese Version enthält keine Anmeldung bei {provider}. Lokale ZIP-Dateien können weiterhin importiert werden."

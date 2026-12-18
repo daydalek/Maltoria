@@ -135,7 +135,7 @@ impl Registration {
             .append_pair(
                 "scope",
                 if self.onedrive_archive {
-                    "https://graph.microsoft.com/Files.Read offline_access"
+                    "https://graph.microsoft.com/Files.Read"
                 } else {
                     self.provider.endpoints().2
                 },
@@ -503,7 +503,11 @@ fn exchange(reg: &Registration, fields: &[(&str, &str)]) -> io::Result<Token> {
     Ok(Token {
         bound: false,
         access: v.access_token,
-        refresh: v.refresh_token,
+        refresh: if reg.onedrive_archive {
+            None
+        } else {
+            v.refresh_token
+        },
         expires: Instant::now() + Duration::from_secs(v.expires_in.saturating_sub(30)),
     })
 }
@@ -766,6 +770,50 @@ fn call(
     call_with_range(method, url, headers, bearer, body, cap, rate).map(|(response, _)| response)
 }
 
+/// Archive reads share the bounded transport with Graph. OAuth grants never retry.
+pub fn google_archive_request(
+    url: &Url,
+    token: Option<&str>,
+    range: Option<&str>,
+    form: Option<&str>,
+    cap: usize,
+) -> io::Result<ArchiveHttpResponse> {
+    if cap > 4 * 1024 * 1024 || !valid_https(url) {
+        return Err(bad("invalid archive request"));
+    }
+    let mut headers = vec![("Accept-Encoding", "identity")];
+    let mut content_range = None;
+    let response = match (token, form) {
+        (Some(access), None)
+            if url.host_str() == Some("www.googleapis.com")
+                && url.path().starts_with("/drive/v3/") =>
+        {
+            if let Some(value) = range {
+                headers.push(("Range", value));
+            }
+            retry_graph_get(|| {
+                let (reply, extent) =
+                    call_with_range("GET", url, &headers, Some(access), Body::None, cap, None)?;
+                content_range = extent;
+                Ok(reply)
+            })?
+        }
+        (None, Some(data))
+            if url.as_str() == "https://oauth2.googleapis.com/token" && range.is_none() =>
+        {
+            headers.push(("Content-Type", "application/x-www-form-urlencoded"));
+            call("POST", url, &headers, None, Body::Form(data), cap, None)?
+        }
+        _ => return Err(bad("unexpected archive destination")),
+    };
+    Ok(ArchiveHttpResponse {
+        status: response.status,
+        body: response.body,
+        content_range,
+        location: None,
+    })
+}
+
 fn call_with_range(
     method: &str,
     url: &Url,
@@ -826,8 +874,36 @@ fn call_with_range(
     };
     // Bound small control calls. Bulk transfers use an inactivity cutoff, not
     // a fixed wall clock that rejects a healthy slow connection.
-    let bulk = cap > 1024 * 1024 || length > 1024 * 1024 || rate.is_some();
-    let mut cmd = Command::new("/usr/bin/curl");
+    let bulk = headers
+        .iter()
+        .any(|(key, _)| key.eq_ignore_ascii_case("range"))
+        || cap > 1024 * 1024
+        || length > 1024 * 1024
+        || rate.is_some();
+    let curl = ["/usr/bin/curl", "/bin/curl", "/usr/local/bin/curl"]
+        .into_iter()
+        .find(|path| std::path::Path::new(path).is_file())
+        .ok_or_else(|| bad("curl unavailable"))?;
+    let mut cmd = Command::new(curl);
+    // Keep managed proxy and CA settings. Do not pass loader overrides or unrelated secrets.
+    cmd.env_clear();
+    for name in [
+        "https_proxy",
+        "HTTPS_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+        "no_proxy",
+        "NO_PROXY",
+        "CURL_CA_BUNDLE",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "LANG",
+        "TMPDIR",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
+    }
     cmd.env_remove("SSLKEYLOGFILE").arg("--disable").args([
         "--silent",
         "--globoff",
@@ -843,7 +919,6 @@ fn call_with_range(
         "1",
         "--request",
         method,
-        "--fail",
         "--include",
         "--suppress-connect-headers",
         "--write-out",
@@ -952,6 +1027,19 @@ fn parse_transfer_with_range(
         .and_then(|s| s.parse().ok())
         .filter(|s| (100..=599).contains(s))
         .ok_or_else(|| bad("cloud response status invalid"))?;
+    // Keep error headers for Retry-After. Never expose an error page as object bytes.
+    if success && status >= 400 {
+        return Ok((
+            Response {
+                status,
+                body: Vec::new(),
+                location: None,
+                upload_range: None,
+                retry_after: http_retry_after(&data[..n], status),
+            },
+            None,
+        ));
+    }
     if !success {
         // With --fail, curl versions differ in whether they include error headers.
         // Object/data callers get only the HTTP status, never error page content.
@@ -1036,7 +1124,9 @@ fn parse_transfer_with_range(
                 {
                     return Err(bad("ambiguous cloud Content-Range"));
                 }
-            } else if status == 206 && line[..i].eq_ignore_ascii_case(b"content-encoding") {
+            } else if (status == 200 || status == 206)
+                && line[..i].eq_ignore_ascii_case(b"content-encoding")
+            {
                 let value = std::str::from_utf8(&line[i + 1..])
                     .map_err(|_| bad("invalid cloud Content-Encoding"))?
                     .trim();
@@ -1101,6 +1191,29 @@ mod tests {
     }
     #[test]
     fn errors_are_not_success_and_binary_body_is_bounded() {
+        let busy = parse_transfer(
+            b"HTTP/2 429\r\nRetry-After: 5\r\n\r\nslow down\n429",
+            128,
+            true,
+            Some(0),
+        )
+        .unwrap();
+        assert_eq!(busy.retry_after, Some(5));
+        assert!(busy.body.is_empty());
+        let good=b"HTTP/1.1 100 Continue\r\n\r\nHTTP/2 103\r\n\r\nHTTP/2 206\r\nContent-Range: bytes 4-5/7\r\n\r\n\x00\xff\n206";
+        let (reply, extent) = parse_transfer_with_range(good, 2, true, Some(0)).unwrap();
+        assert_eq!(extent.as_deref(), Some("bytes 4-5/7"));
+        assert_eq!(reply.body, [0, 255]);
+        assert!(parse_transfer(good, 1, true, Some(0)).is_err());
+        for code in [401, 403, 404, 429] {
+            assert_eq!(
+                parse_transfer(format!("\n{code}").as_bytes(), 0, false, Some(22))
+                    .unwrap()
+                    .status,
+                code
+            );
+        }
+
         assert!(parse_transfer(b"HTTP/2 200\r\n\r\n1234\n200", 3, true, Some(0)).is_err());
         assert_eq!(
             parse_transfer(b"\n404", 0, false, Some(22)).unwrap().status,

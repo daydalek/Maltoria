@@ -174,3 +174,112 @@ fn a_reviewed_stage_survives_destination_collision_and_recovers_by_exact_transac
     assert!(recover_transaction(&root, id).unwrap().is_none());
     assert_eq!(fs::read(root.join("Taken/original")).unwrap(), b"keep");
 }
+
+#[test]
+fn only_created_unchanged_content_can_be_removed_or_committed() {
+    let (tmp, root, cancel) = library();
+    let zip = tmp.path().join("game.zip");
+    package(
+        &zip,
+        &[("Game.exe", b"MZoriginal"), ("Assets.dat", b"resources")],
+    );
+    for change in ["insert", "remove", "replace"] {
+        let prepared = prepare_archives(std::slice::from_ref(&zip), &root, &cancel).unwrap();
+        let stage = root.join(format!(
+            ".maltoria-archive-stage-{}",
+            prepared.transaction_id()
+        ));
+        let asset = stage.join("Assets.dat");
+        match change {
+            "insert" => fs::write(stage.join("unknown"), b"external").unwrap(),
+            "remove" => fs::remove_file(&asset).unwrap(),
+            _ => fs::write(&asset, b"different").unwrap(),
+        }
+        assert!(prepared.commit("Game", Path::new("Game.exe")).is_err());
+        assert!(!root.join("Game").exists());
+        if change == "insert" {
+            assert_eq!(fs::read(stage.join("unknown")).unwrap(), b"external");
+        }
+        if change == "replace" {
+            assert_eq!(fs::read(asset).unwrap(), b"different");
+        }
+    }
+}
+#[test]
+fn receipt_rejects_changed_executable_even_in_original_directory() {
+    let (tmp, root, cancel) = library();
+    let zip = tmp.path().join("game.zip");
+    package(&zip, &[("Game.exe", b"MZoriginal")]);
+    let install = prepare_archives(&[zip], &root, &cancel)
+        .unwrap()
+        .commit("Game", Path::new("Game.exe"))
+        .unwrap();
+    fs::rename(install.entrypoint(), tmp.path().join("old")).unwrap();
+    fs::write(install.entrypoint(), b"MZreplaced").unwrap();
+    assert!(recover_transaction(&root, install.transaction_id()).is_err());
+    assert!(install.finish_registration().is_err());
+}
+
+#[test]
+fn busy_library_preserves_retryable_stage() {
+    let (tmp, root, cancel) = library();
+    let zip = tmp.path().join("game.zip");
+    package(&zip, &[("Game.exe", b"MZoriginal")]);
+    let p = prepare_archives(&[zip], &root, &cancel).unwrap();
+    let lock = File::open(&root).unwrap();
+    lock.try_lock().unwrap();
+    assert_eq!(
+        p.try_commit("Game", Path::new("Game.exe"))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(p.is_unpublished());
+    drop(lock);
+    p.commit("Game", Path::new("Game.exe"))
+        .unwrap()
+        .finish_registration()
+        .unwrap();
+}
+
+#[test]
+fn zip_paths_and_link_entries_are_rejected_before_extraction() {
+    let (tmp, root, cancel) = library();
+    let path = tmp.path().join("unsafe.zip");
+    for name in [
+        "../outside.dat",
+        tmp.path().join("outside.dat").to_str().unwrap(),
+        "link",
+    ] {
+        let mut zip = ZipWriter::new(File::create(&path).unwrap());
+        let options = SimpleFileOptions::default();
+        zip.start_file("Game.exe", options).unwrap();
+        zip.write_all(b"MZfixture").unwrap();
+        if name == "link" {
+            zip.add_symlink(name, "Game.exe", options).unwrap();
+        } else {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(b"extra").unwrap();
+        }
+        zip.finish().unwrap();
+        assert!(prepare_archives(std::slice::from_ref(&path), &root, &cancel).is_err());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        assert!(!tmp.path().join("outside.dat").exists());
+    }
+}
+
+#[test]
+fn cleanup_rechecks_for_publication_under_library_lock() {
+    let (tmp, root, cancel) = library();
+    let zip = tmp.path().join("game.zip");
+    package(&zip, &[("Game.exe", b"MZoriginal")]);
+    let prepared = prepare_archives(&[zip], &root, &cancel).unwrap();
+    let id = prepared.transaction_id();
+    let proof = prepared.registration_proof(Path::new("Game.exe")).unwrap();
+    assert!(recover_transaction(&root, id).unwrap().is_none());
+    assert!(discard_unpublished(&root, id, "Game.exe", &proof).is_err());
+    let install = prepared.commit("Game", Path::new("Game.exe")).unwrap();
+    assert!(discard_unpublished(&root, id, "Game.exe", &proof).is_err());
+    assert!(recover_transaction(&root, id).unwrap().is_some());
+    install.finish_registration().unwrap();
+}

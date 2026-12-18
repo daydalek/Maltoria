@@ -2567,6 +2567,9 @@ choose_target = "所选安装实例"
 search_candidates = "显示已安装的游戏"
 
 [cloud_archive]
+sign_in_again = "请检查访问权限，重试下载并重新登录。已验证的下载进度会保留。"
+quick_xor_notice = "部分文件仅提供 QuickXorHash，可检查传输错误，无法证明来源可信。请仅安装可信来源的文件。"
+recovery_warning = "部分安装记录无法验证。重新安装前请检查安装目录。"
 sign_in_start_failed = "未能启动登录。请确认 Maltoria 可以使用本机回调连接，然后重试。"
 destination_in_use = "目标目录已存在。要保留两份，请核对下方的新路径并再次选择可执行文件，也可改选安装目录。"
 provider_not_in_build = "此版本未提供 {provider} 登录。你仍可选择本地 ZIP 文件导入。"

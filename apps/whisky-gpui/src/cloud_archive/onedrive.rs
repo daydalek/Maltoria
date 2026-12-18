@@ -152,6 +152,7 @@ struct File {
 #[serde(rename_all = "camelCase")]
 struct Hashes {
     sha256_hash: Option<String>,
+    quick_xor_hash: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -323,18 +324,39 @@ impl OneDriveArchive {
             .as_deref()
             .filter(|s| !s.is_empty())
             .ok_or_else(|| invalid("OneDrive archive lacks a change token"))?;
-        let versions: Page<Version> = self.get(&format!("{base}/versions"))?;
-        let latest = versions
-            .value
-            .first()
-            .filter(|v| {
-                safe_version(&v.id)
-                    && v.size == Some(length)
-                    && v.last_modified_date_time.as_deref() == Some(stamp)
-            })
-            .ok_or_else(|| {
-                invalid("OneDrive did not return the selected archive's exact version")
-            })?;
+        let stamp_time = chrono::DateTime::parse_from_rfc3339(stamp)
+            .map_err(|_| invalid("invalid OneDrive modification timestamp"))?;
+        let collection = format!("{base}/versions");
+        let mut next = Some(collection.clone());
+        let mut seen = BTreeSet::new();
+        let mut revision = None;
+        while let Some(url) = next.take() {
+            if seen.len() >= MAX_PAGES || !seen.insert(url.clone()) {
+                return Err(invalid("invalid OneDrive version pagination"));
+            }
+            let versions: Page<Version> = self.get(&url)?;
+            for v in versions.value {
+                if v.size == Some(length)
+                    && v.last_modified_date_time
+                        .as_deref()
+                        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                        == Some(stamp_time)
+                {
+                    if !safe_version(&v.id) || revision.replace(v.id).is_some() {
+                        return Err(invalid("ambiguous OneDrive archive version"));
+                    }
+                }
+            }
+            if let Some(link) = versions.next {
+                next = Some(
+                    checked_next(&collection, &link)
+                        .ok_or_else(|| invalid("unexpected OneDrive version continuation"))?,
+                );
+            }
+        }
+        let revision = revision.ok_or_else(|| {
+            invalid("OneDrive did not return the selected archive's exact version")
+        })?;
         // Re-read the mutable head so a concurrent change during binding cannot
         // be hidden by a coincidentally identical size.
         let again: Item = self.get(&item_url)?;
@@ -343,22 +365,35 @@ impl OneDriveArchive {
             || again.name != item.name
             || again.size != Some(length)
             || again.etag.as_deref() != Some(etag)
-            || again.last_modified_date_time.as_deref() != Some(stamp)
+            || again
+                .last_modified_date_time
+                .as_deref()
+                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                != Some(stamp_time)
         {
             return Err(invalid("OneDrive archive changed during selection"));
         }
-        let digest = item
+        let hashes = item
             .file
             .and_then(|f| f.hashes)
-            .and_then(|h| h.sha256_hash)
-            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            .map(|s| s.to_ascii_lowercase());
+            .ok_or_else(|| invalid("OneDrive archive has no source checksum"))?;
+        let digest = hashes.sha256_hash.map(|h| h.to_ascii_lowercase());
+        let quick_xor = hashes.quick_xor_hash;
+        if digest.as_deref().is_some_and(|s| !super::digest(s))
+            || quick_xor
+                .as_deref()
+                .is_some_and(|s| !super::valid_quick_xor(s))
+            || (digest.is_none() && quick_xor.is_none())
+        {
+            return Err(invalid("OneDrive archive has no usable source checksum"));
+        }
         Ok(RemoteObject {
             provider: Provider::OneDrive,
             account: self.drive.clone(),
             drive: self.drive.clone(),
             item: id.to_owned(),
-            revision: latest.id.clone(),
+            revision,
+            quick_xor,
             name: item.name,
             length,
             sha256: digest,
@@ -398,6 +433,7 @@ impl OneDriveArchive {
         if !force && let Some(value) = cache.get(&key) {
             return Ok(value.url.clone());
         }
+        drop(cache);
         let redirect = self
             .transport
             .graph_get(&format!("{version_url}/content"), 4096)?;
@@ -405,6 +441,10 @@ impl OneDriveArchive {
             .location
             .filter(|s| redirect.status == 302 && !s.is_empty())
             .ok_or_else(|| invalid("OneDrive version download unavailable"))?;
+        let mut cache = self
+            .signed_urls
+            .lock()
+            .map_err(|_| invalid("OneDrive download state unavailable"))?;
         if cache.len() >= MAX_PARTS {
             cache.clear();
         }
@@ -485,7 +525,7 @@ mod tests {
         }
     }
     fn item(id: &str, name: &str, parent: &str) -> Value {
-        json!({"id":id, "name":name, "size":6, "file":{}, "parentReference":{"driveId":"drive","id":parent},
+        json!({"id":id, "name":name, "size":6, "file":{"hashes":{"quickXorHash":"MIiBDGZAgxoAAAAABgAAAAAAAAA="}}, "parentReference":{"driveId":"drive","id":parent},
             "lastModifiedDateTime":"2026-05-01T08:00:00Z","eTag":"e1"})
     }
 
@@ -503,7 +543,7 @@ mod tests {
             let archive1 = item("part1", "game.7z.001", "folder");
             let archive2 = item("part2", "game.7z.002", "folder");
             let version = json!({"id":if state.stale_version {"3.0"} else {"2.0"}, "size":6,
-                "lastModifiedDateTime":"2026-05-01T08:00:00Z"});
+                "lastModifiedDateTime":"2026-05-01T10:00:00.000+02:00"});
             match path {
                 "root" => Ok(reply(json!({"id":"root1","name":"root","folder":{}}))),
                 "items/root1/children" => Ok(reply(json!({"value":[folder]}))),
@@ -516,7 +556,13 @@ mod tests {
                 "items/part1" => Ok(reply(archive1)),
                 "items/part2" => Ok(reply(archive2)),
                 "items/part1/versions" | "items/part2/versions" => {
-                    Ok(reply(json!({"value":[version]})))
+                    if params.is_empty() {
+                        Ok(reply(
+                            json!({"value":[{"id":"1.0","size":5}],"@odata.nextLink":format!("{url}?$skiptoken=next")}),
+                        ))
+                    } else {
+                        Ok(reply(json!({"value":[version]})))
+                    }
                 }
                 "items/part1/versions/2.0" | "items/part2/versions/2.0" => Ok(reply(version)),
                 "items/part1/versions/2.0/content" | "items/part2/versions/2.0/content" => {

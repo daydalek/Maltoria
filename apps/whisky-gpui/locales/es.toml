@@ -2567,6 +2567,9 @@ choose_target = "Instalación seleccionada"
 search_candidates = "Mostrar juegos instalados"
 
 [cloud_archive]
+sign_in_again = "Comprueba los permisos, reintenta la descarga e inicia sesión de nuevo. Se conserva el progreso verificado."
+quick_xor_notice = "Algunos archivos solo ofrecen QuickXorHash. Detecta errores de transferencia pero no garantiza la autenticidad. Usa una fuente fiable."
+recovery_warning = "No se pudieron verificar algunos registros. Comprueba la carpeta antes de reinstalar."
 sign_in_start_failed = "No se pudo iniciar el acceso. Comprueba que Maltoria pueda abrir una conexión de retorno local y vuelve a intentarlo."
 destination_in_use = "El destino ya existe. Para conservar ambas copias, revisa la nueva ruta y vuelve a elegir el ejecutable, o elige otra carpeta."
 provider_not_in_build = "Esta versión no incluye el acceso a {provider}. Puedes importar archivos ZIP locales."

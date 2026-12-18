@@ -1930,6 +1930,7 @@ impl WhiskyApp {
             }
             BridgeEvent::Services(methods) => {
                 self.service_methods = methods.into_iter().collect();
+                self.reconcile_archive(cx);
                 if !self.demo && self.service_available("native.engines.list") {
                     self.bridge.load_native_engines();
                 }

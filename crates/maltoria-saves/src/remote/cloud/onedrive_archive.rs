@@ -149,7 +149,7 @@ mod tests {
         let url = Url::parse(browser.url()).unwrap();
         assert_eq!(
             url.query_pairs().find(|(k, _)| k == "scope").unwrap().1,
-            "https://graph.microsoft.com/Files.Read offline_access"
+            "https://graph.microsoft.com/Files.Read"
         );
     }
 

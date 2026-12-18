@@ -8,7 +8,6 @@ use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     ops::Range,
-    process::{Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -26,7 +25,6 @@ const METADATA_LIMIT: usize = 64 * 1024;
 const RANGE_LIMIT: u64 = 4 * 1024 * 1024;
 const CALLBACK_LIMIT: usize = 32 * 1024;
 const MAX_PICKED: usize = 64;
-const HEADER_LIMIT: usize = 32 * 1024;
 
 fn bad(text: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, text)
@@ -364,7 +362,7 @@ fn ephemeral() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
-fn base64_url(data: &[u8]) -> String {
+pub(super) fn base64_url(data: &[u8]) -> String {
     let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for parts in data.chunks(3) {
@@ -616,6 +614,7 @@ impl GoogleArchiveSource {
             name: data.name,
             length,
             sha256: Some(sha256),
+            quick_xor: None,
         })
     }
 }
@@ -638,21 +637,13 @@ impl ArchiveSource for GoogleArchiveSource {
                 "invalid Google archive range",
             ));
         }
-        let current = self.refresh(object)?;
-        if (
-            current.drive,
-            current.item,
-            current.revision,
-            current.length,
-            current.sha256,
-        ) != (
-            object.drive.clone(),
-            object.item.clone(),
-            object.revision.clone(),
-            object.length,
-            object.sha256.clone(),
-        ) {
-            return Err(bad("Google archive changed since selection"));
+        // download() pins current metadata before and after the stream and
+        // requires the selected SHA-256 over all bytes including resumed prefixes.
+        if object.provider != Provider::GoogleDrive
+            || object.account != self.account
+            || object.sha256.is_none()
+        {
+            return Err(denied("invalid Google archive binding"));
         }
         let mut url = self.item_url(&object.item)?;
         url.query_pairs_mut().append_pair("alt", "media");
@@ -676,7 +667,7 @@ impl ArchiveSource for GoogleArchiveSource {
             ));
         }
         // files.get downloads the current blob. A write could race the metadata
-        // check above; the manifest's full SHA-256 MUST be verified over the
+        // check at the start; the manifest's full SHA-256 MUST be verified over the
         // assembled file before any extraction or installation.
         Ok(response.body)
     }
@@ -744,169 +735,14 @@ impl Http for Curl {
         if !permitted || cap > RANGE_LIMIT as usize || token.is_some_and(|s| !token_text(s)) {
             return Err(denied("unexpected Google archive transfer destination"));
         }
-        let mut config = Vec::new();
-        config_line(&mut config, "url", url.as_str())?;
-        if let Some(token) = token {
-            config_line(
-                &mut config,
-                "header",
-                &format!("Authorization: Bearer {token}"),
-            )?;
-        }
-        if let Some(range) = range {
-            config_line(&mut config, "header", &format!("Range: {range}"))?;
-        }
-        if let Some(form) = form {
-            config_line(
-                &mut config,
-                "header",
-                "Content-Type: application/x-www-form-urlencoded",
-            )?;
-            config_line(&mut config, "data-raw", form)?;
-        }
-        config_line(&mut config, "header", "Accept-Encoding: identity")?;
-        let mut child = Command::new("/usr/bin/curl")
-            .env_remove("SSLKEYLOGFILE")
-            .args([
-                "--disable",
-                "--silent",
-                "--fail",
-                "--include",
-                "--suppress-connect-headers",
-                "--globoff",
-                "--proto",
-                "=https",
-                "--max-redirs",
-                "0",
-                "--connect-timeout",
-                "12",
-                "--max-time",
-                "90",
-                "--write-out",
-                "\\n%{http_code}",
-                "--request",
-                method,
-                "--config",
-                "-",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let config_sent = child.stdin.take().unwrap().write_all(&config);
-        let mut bytes = Vec::new();
-        let max = cap + 2 * HEADER_LIMIT + 4;
-        let read = if config_sent.is_ok() {
-            child
-                .stdout
-                .take()
-                .unwrap()
-                .take((max + 1) as u64)
-                .read_to_end(&mut bytes)
-        } else {
-            Err(bad("Google archive request could not be prepared"))
-        };
-        if read.is_err() || bytes.len() > max {
-            let _ = child.kill();
-        }
-        let exit = child.wait()?;
-        read?;
-        if bytes.len() > max {
-            return Err(bad("Google archive transfer exceeds the byte limit"));
-        }
-        parse_curl_output(&bytes, cap, exit.code())
+        let reply =
+            maltoria_saves::remote::cloud::google_archive_request(url, token, range, form, cap)?;
+        Ok(HttpReply {
+            status: reply.status,
+            body: reply.body,
+            content_range: reply.content_range,
+        })
     }
-}
-
-fn parse_curl_output(bytes: &[u8], cap: usize, exit: Option<i32>) -> io::Result<HttpReply> {
-    let tail = bytes
-        .len()
-        .checked_sub(4)
-        .ok_or_else(|| bad("Google archive status unavailable"))?;
-    let status = std::str::from_utf8(&bytes[tail..])
-        .ok()
-        .and_then(|v| v.strip_prefix('\n'))
-        .and_then(|n| n.parse::<u16>().ok())
-        .filter(|n| (100..=599).contains(n))
-        .ok_or_else(|| bad("Google archive status unavailable"))?;
-    if exit == Some(22) && status >= 400 {
-        return Ok(HttpReply {
-            status,
-            content_range: None,
-            body: Vec::new(),
-        });
-    }
-    if exit != Some(0) {
-        return Err(bad("Google archive transport failed"));
-    }
-    let response = parse_http(&bytes[..tail], cap)?;
-    if status != response.status {
-        return Err(bad("Google archive status mismatch"));
-    }
-    Ok(response)
-}
-
-fn config_line(out: &mut Vec<u8>, key: &str, value: &str) -> io::Result<()> {
-    if value.chars().any(char::is_control) {
-        return Err(bad("invalid Google archive transfer parameter"));
-    }
-    writeln!(
-        out,
-        "{key} = \"{}\"",
-        value.replace('\\', "\\\\").replace('"', "\\\"")
-    )
-}
-
-fn parse_http(mut bytes: &[u8], cap: usize) -> io::Result<HttpReply> {
-    // Curl exposes both headers and decoded body on its bounded stdout stream.
-    // Unlike %header{...}, this is also supported by older Linux curl.
-    for _ in 0..2 {
-        let head_len = bytes[..bytes.len().min(HEADER_LIMIT)]
-            .windows(4)
-            .position(|s| s == b"\r\n\r\n")
-            .ok_or_else(|| bad("Google archive HTTP headers missing or too large"))?;
-        let head = std::str::from_utf8(&bytes[..head_len])
-            .map_err(|_| bad("invalid Google archive HTTP headers"))?;
-        bytes = &bytes[head_len + 4..];
-        let mut lines = head.split("\r\n");
-        let mut first = lines.next().unwrap_or_default().split_ascii_whitespace();
-        if !first.next().is_some_and(|s| s.starts_with("HTTP/")) {
-            return Err(bad("invalid Google archive HTTP status line"));
-        }
-        let status: u16 = first
-            .next()
-            .and_then(|s| s.parse().ok())
-            .filter(|n| (100..=599).contains(n))
-            .ok_or_else(|| bad("invalid Google archive HTTP status"))?;
-        if status < 200 {
-            continue;
-        }
-        let mut content_range = None;
-        for line in lines {
-            let (name, value) = line
-                .split_once(':')
-                .ok_or_else(|| bad("invalid Google archive HTTP header"))?;
-            if name.eq_ignore_ascii_case("content-range")
-                && content_range.replace(value.trim().to_owned()).is_some()
-            {
-                return Err(bad("duplicate Google archive Content-Range"));
-            }
-            if name.eq_ignore_ascii_case("content-encoding")
-                && !value.trim().eq_ignore_ascii_case("identity")
-            {
-                return Err(bad("unexpected Google archive content encoding"));
-            }
-        }
-        if bytes.len() > cap {
-            return Err(bad("Google archive response exceeds its byte limit"));
-        }
-        return Ok(HttpReply {
-            status,
-            content_range,
-            body: bytes.to_vec(),
-        });
-    }
-    Err(bad("Google archive HTTP response did not finish"))
 }
 
 #[cfg(test)]
@@ -932,11 +768,13 @@ mod tests {
     }
     struct Fixture {
         mode: Mutex<Mode>,
+        metadata_reads: std::sync::atomic::AtomicUsize,
     }
     impl Fixture {
         fn new() -> Self {
             Self {
                 mode: Mutex::new(Mode::Normal),
+                metadata_reads: Default::default(),
             }
         }
     }
@@ -978,6 +816,9 @@ mod tests {
                     assert_eq!(token, Some("synthetic-access"));
                     let id = p.strip_prefix("/drive/v3/files/").unwrap();
                     assert!(matches!(id, "part-02" | "part-01"));
+                    if range.is_none() {
+                        self.metadata_reads.fetch_add(1, Ordering::Relaxed);
+                    }
                     match range {
                         None => serde_json::to_vec(&json!({
                             "id":id, "name":format!("Game-{id}.zip"), "mimeType":"application/zip",
@@ -1042,7 +883,8 @@ mod tests {
 
     #[test]
     fn actual_picker_ingress_keeps_multiple_selected_ids_and_checks_ranges() {
-        let (source, selected) = complete_picker(Arc::new(Fixture::new()));
+        let fake = Arc::new(Fixture::new());
+        let (source, selected) = complete_picker(fake.clone());
         assert_eq!(
             selected.iter().map(|o| o.item.as_str()).collect::<Vec<_>>(),
             ["part-02", "part-01"]
@@ -1055,6 +897,7 @@ mod tests {
         );
         assert_eq!(source.read_range(&selected[0], 0..6).unwrap(), &BODY[..6]);
 
+        assert_eq!(fake.metadata_reads.load(Ordering::Relaxed), 2);
         let mut outside = selected[0].clone();
         outside.item = "not-picked".into();
         assert_eq!(
@@ -1073,7 +916,18 @@ mod tests {
     fn replacement_wrong_total_or_ignored_partial_gets_no_accepted_bytes() {
         let fake = Arc::new(Fixture::new());
         let (source, selected) = complete_picker(fake.clone());
-        for mode in [Mode::IgnoreRange, Mode::WrongTotal, Mode::ReplaceObject] {
+        *fake.mode.lock().unwrap() = Mode::ReplaceObject;
+        let binding = super::super::Binding::new(selected.clone()).unwrap();
+        let tmp = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(Uuid::new_v4().to_string());
+        assert!(
+            super::super::download(&tmp, &binding, &source, &AtomicBool::new(false), |_, _| {})
+                .is_err()
+        );
+        std::fs::remove_dir_all(tmp).unwrap();
+        for mode in [Mode::IgnoreRange, Mode::WrongTotal] {
             *fake.mode.lock().unwrap() = mode;
             assert!(source.read_range(&selected[0], 0..6).is_err());
         }
@@ -1187,36 +1041,5 @@ mod tests {
         assert_eq!(source.access(None).unwrap(), "next");
         assert!(source.token.lock().unwrap().bound);
         assert_eq!(http.tokens.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn curl_error_status_survives_absent_headers() {
-        for code in [401, 403, 404, 429] {
-            assert_eq!(
-                parse_curl_output(format!("\n{code}").as_bytes(), 0, Some(22))
-                    .unwrap()
-                    .status,
-                code
-            );
-        }
-        assert!(parse_curl_output(b"\n000", 0, Some(7)).is_err());
-    }
-
-    #[test]
-    fn http_header_parser_keeps_body_binary_and_refuses_ambiguous_ranges() {
-        let good = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/2 206\r\nContent-Range: bytes 4-5/7\r\n\r\n\x00\xff";
-        let reply = parse_http(good, 2).unwrap();
-        assert_eq!(reply.status, 206);
-        assert_eq!(reply.content_range.as_deref(), Some("bytes 4-5/7"));
-        assert_eq!(reply.body, [0, 255]);
-        assert!(parse_http(good, 1).is_err());
-        assert!(
-            parse_http(
-                b"HTTP/2 206\r\ncontent-range: bytes 4-5/7\r\nContent-Range: bytes 0-1/8\r\n\r\nxx",
-                2
-            )
-            .is_err()
-        );
-        assert!(parse_http(b"HTTP/2 206\r\nContent-Encoding: gzip\r\n\r\nxx", 2).is_err());
     }
 }
