@@ -62,25 +62,25 @@ jobs:
           python3 scripts/i18n.py check
           python3 -m unittest discover -s scripts -p 'test_i18n.py' -v
 
-      - name: Test save repository and fixture compatibility
-        run: cargo test --locked --manifest-path crates/maltoria-saves/Cargo.toml
-
-      - name: Produce a synthetic portable archive for the other platform
-        shell: bash
-        run: |
-          cargo run --locked --manifest-path crates/maltoria-saves/Cargo.toml \
-            --example platform_exchange -- export "$RUNNER_TEMP/platform-exchange.maltbackup"
-
-      - name: Store the synthetic archive for cross-platform verification
-        uses: actions/upload-artifact@v4
-        with:
-          name: save-exchange-${{ matrix.os }}
-          path: ${{ runner.temp }}/platform-exchange.maltbackup
-          if-no-files-found: error
-          retention-days: 1
-
       - name: Test Swift packages and Bridge SDK with the real helper
         run: python3 scripts/check-gpui-foundation.py --output "$RUNNER_TEMP/save-foundation"
+
+      - name: Show assertion sites if the Swift gate fails
+        if: failure()
+        shell: bash
+        run: |
+          python3 - <<'PYFAIL'
+          import os, re
+          from pathlib import Path
+          directory = Path(os.environ["RUNNER_TEMP"]) / "save-foundation"
+          pattern = re.compile(r"recorded an issue|Expectation failed|\.swift:\d+:.*error:|fatal error:", re.I)
+          for logfile in sorted(directory.glob("*.log")):
+              with logfile.open(errors="replace") as lines:
+                  messages = [line.rstrip()[:850] for line in lines if pattern.search(line)]
+              if messages:
+                  print(f"{logfile.name}: {len(messages)} assertion/compile diagnostics")
+                  print("\n".join(messages[:80]))
+          PYFAIL
 
       - name: Export the verified helper
         shell: bash
@@ -107,10 +107,46 @@ jobs:
             cargo "${args[@]}"
           fi
 
+  portable:
+    if: github.ref == 'refs/heads/feature/save-management'
+    name: Portable save fixture (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, ubuntu-24.04]
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Test save repository and fixture compatibility
+        run: cargo test --locked --manifest-path crates/maltoria-saves/Cargo.toml
+
+      - name: Produce a synthetic portable archive for the other platform
+        shell: bash
+        run: |
+          cargo run --locked --manifest-path crates/maltoria-saves/Cargo.toml \
+            --example platform_exchange -- export "$RUNNER_TEMP/platform-exchange.maltbackup"
+
+      - name: Store the synthetic archive for cross-platform verification
+        uses: actions/upload-artifact@v4
+        with:
+          name: save-exchange-${{ matrix.os }}
+          path: ${{ runner.temp }}/platform-exchange.maltbackup
+          if-no-files-found: error
+          retention-days: 1
+
   exchange:
     if: github.ref == 'refs/heads/feature/save-management'
     name: Archive transfer (${{ matrix.source }} to ${{ matrix.destination }})
-    needs: verify
+    needs: portable
     runs-on: ${{ matrix.destination }}
     timeout-minutes: 25
     strategy:
