@@ -2485,7 +2485,7 @@ background_complete_notice = "{title} è stato installato in {bottle}."
 
 [save_remote]
 title = "Backup esterni"
-privacy_hint = "Scegli una destinazione attendibile. Può leggere i salvataggi, i nomi relativi, i titoli, gli ID, i dati di account e piattaforma, il backend e le date. Percorsi del computer e credenziali non sono inclusi. Maltoria non cifra queste copie. La password WebDAV resta solo in memoria."
+privacy_hint = "Scegli una destinazione attendibile. Può leggere i salvataggi, i nomi relativi, i titoli, gli ID, i dati di account e piattaforma, il backend e le date. Percorsi del computer e credenziali non sono inclusi. Maltoria non cifra queste copie. La password WebDAV resta solo in memoria. Reinseriscila quando torni a questa scheda."
 folder_button = "Scegli cartella esterna"
 dav_button = "Configura WebDAV"
 forget_button = "Dimentica destinazione"

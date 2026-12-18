@@ -153,6 +153,7 @@ struct State {
     fail_history: bool,
     disconnect_digest: Option<String>,
     require_auth: bool,
+    not_found_size: usize,
 }
 struct Server {
     url: String,
@@ -233,7 +234,7 @@ fn serve(mut stream: TcpStream, state: &mut State) {
             "MKCOL" => (201, vec![]),
             "GET" => match state.files.get(path) {
                 Some(data) => (200, data.clone()),
-                None => (404, b"not found".to_vec()),
+                None => (404, vec![b'x'; state.not_found_size]),
             },
             "PUT" => {
                 assert!(path.contains("/.staging-"));
@@ -278,7 +279,10 @@ fn serve(mut stream: TcpStream, state: &mut State) {
         out.len()
     )
     .unwrap();
-    stream.write_all(&out).unwrap();
+    let written = stream.write_all(&out);
+    if code < 400 {
+        written.unwrap();
+    } // A client may discard an error page without reading the body.
 }
 #[test]
 fn loopback_dav_lost_history_commit_retries_verified_chunks_and_keeps_previous() {
@@ -469,4 +473,88 @@ fn retrieval_refuses_reused_set_uuid_with_different_owner() {
     let v = r.publish(&a, &id(), std::slice::from_ref(&s.id)).unwrap();
     assert!(r.retrieve(&b, &v).is_err());
     assert!(b.read_snapshot(&s.id).is_err());
+}
+
+#[test]
+fn dav_history_accepts_equivalent_paths_and_only_successful_entries() {
+    let base = Url::parse("https://example.invalid/%E4%BF%9D%E5%AD%98/history/").unwrap();
+    let good = Version {
+        created_ms: 31,
+        device: id(),
+        digest: sha(b"fixture"),
+    };
+    let missing = Version {
+        created_ms: 32,
+        ..good.clone()
+    };
+    let good_name = good.name().unwrap();
+    let missing_name = missing.name().unwrap();
+    let xml = format!("<d:multistatus xmlns:d='DAV:'>
+        <d:response><d:href>/%e4%bf%9d%e5%ad%98/his<!-- split -->tory/{good_name}</d:href>
+        <d:propstat><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat>
+        <d:propstat><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+        <d:response><d:href>{missing_name}</d:href><d:propstat><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response>
+        <d:response><d:href>{missing_name}</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>
+        <d:response><d:href>/elsewhere/{missing_name}</d:href></d:response>
+        </d:multistatus>");
+    assert_eq!(Dav::history_xml(&base, xml.as_bytes()).unwrap(), vec![good]);
+}
+
+#[test]
+fn missing_object_can_have_a_large_generic_error_page() {
+    let srv = Server::start();
+    srv.state.lock().unwrap().not_found_size = 96 * 1024;
+    let remote = Remote::dav(&srv.url, Some(("u".into(), "p".into())), None, true).unwrap();
+    let object_key = sha(b"x");
+    assert_eq!(remote.get("data", &object_key, 1).unwrap(), None);
+    let Transport::Dav(dav) = &remote.inner else {
+        unreachable!()
+    };
+    let path = dav
+        .url(&format!("data/{object_key}"))
+        .unwrap()
+        .path()
+        .to_string();
+    srv.state
+        .lock()
+        .unwrap()
+        .files
+        .insert(path, b"original".to_vec());
+    assert!(
+        remote.get("data", &object_key, 1).is_err(),
+        "successful objects remain capped"
+    );
+}
+
+#[test]
+fn external_folder_selection_observes_known_container_identity() {
+    use crate::identity::{EntryKey, Installation, Registry};
+    let t = scratch();
+    let container = t.path().join("container");
+    let alias = t.path().join("linked-container");
+    let within = container.join("backups");
+    let outside = t.path().join("external");
+    fs::create_dir_all(&within).unwrap();
+    fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&container, &alias).unwrap();
+    let repo = Repository::open(t.path().join("repo")).unwrap();
+    Registry::update(repo.root(), |r| {
+        r.installations.push(Installation {
+            id: id(),
+            key: Some(EntryKey {
+                container: alias.display().to_string(),
+                entry: "fixture".into(),
+            }),
+            work: Default::default(),
+            container_name: "Fixture".into(),
+            executable: None,
+            sets: vec![],
+            legacy_keys: vec![],
+            selected_set: None,
+        });
+        Ok(())
+    })
+    .unwrap();
+    assert!(Remote::folder(&within).unwrap().distinct(&repo).is_err());
+    Remote::folder(&outside).unwrap().distinct(&repo).unwrap();
 }

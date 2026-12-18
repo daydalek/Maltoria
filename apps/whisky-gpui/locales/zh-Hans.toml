@@ -2485,7 +2485,7 @@ background_complete_notice = "「{title}」已安装到容器「{bottle}」。"
 
 [save_remote]
 title = "外部备份"
-privacy_hint = "仅使用可信目标。目标方可读取存档内容、相对文件名、游戏标题、标识符、账户及平台信息、后端和时间。不包含本机路径或凭据。Maltoria 不加密这些副本，WebDAV 密码仅保存在内存中。"
+privacy_hint = "仅使用可信目标。目标方可读取存档内容、相对文件名、游戏标题、标识符、账户及平台信息、后端和时间。不包含本机路径或凭据。Maltoria 不加密这些副本，WebDAV 密码仅保存在内存中。离开此页签后，再次连接需重新输入密码。"
 folder_button = "选择外部目录"
 dav_button = "配置 WebDAV"
 forget_button = "忘记目标"

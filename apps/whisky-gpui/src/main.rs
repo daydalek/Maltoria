@@ -99,6 +99,13 @@ gpui_kit::actions!(
 
 impl Render for WhiskyApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Some sheet transitions replace the overlay rather than calling
+        // preview_dismiss (e.g. container changes). Do not retain hidden DAV UI.
+        if self.preview.sheet != Some(crate::state::PreviewSheet::GlobalSaves)
+            || !self.global_saves.remote_tab_active()
+        {
+            self.leave_remote_panel();
+        }
         self.artwork_cache.update(cx, |cache, cx| cache.begin_frame(cx));
         crate::theme::sync_theme(self.appearance, Some(window), cx);
         self.sync_localized_inputs(window, cx);

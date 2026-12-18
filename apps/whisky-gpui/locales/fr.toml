@@ -2485,7 +2485,7 @@ background_complete_notice = "{title} a été installé dans {bottle}."
 
 [save_remote]
 title = "Sauvegardes externes"
-privacy_hint = "Choisissez une destination de confiance. Elle peut lire les sauvegardes, les noms relatifs, les titres, les identifiants, les informations de compte et de plateforme, le moteur et les dates. Les chemins de la machine et les identifiants de connexion sont exclus. Maltoria ne chiffre pas ces copies. Le mot de passe WebDAV reste en mémoire."
+privacy_hint = "Choisissez une destination de confiance. Elle peut lire les sauvegardes, les noms relatifs, les titres, les identifiants, les informations de compte et de plateforme, le moteur et les dates. Les chemins de la machine et les identifiants de connexion sont exclus. Maltoria ne chiffre pas ces copies. Le mot de passe WebDAV reste en mémoire. Saisissez-le de nouveau à votre retour dans cet onglet."
 folder_button = "Choisir un dossier externe"
 dav_button = "Configurer WebDAV"
 forget_button = "Oublier la destination"

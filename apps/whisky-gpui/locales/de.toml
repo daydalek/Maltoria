@@ -2485,7 +2485,7 @@ background_complete_notice = "{title} wurde in {bottle} installiert."
 
 [save_remote]
 title = "Externe Sicherungen"
-privacy_hint = "Wähle ein vertrauenswürdiges Ziel. Dort sind Spielstände, relative Dateinamen, Titel, Kennungen, Konto- und Plattformangaben, Backend und Zeitstempel lesbar. Lokale Pfade und Zugangsdaten sind nicht enthalten. Maltoria verschlüsselt diese Kopien nicht. Das WebDAV-Passwort bleibt im Arbeitsspeicher."
+privacy_hint = "Wähle ein vertrauenswürdiges Ziel. Dort sind Spielstände, relative Dateinamen, Titel, Kennungen, Konto- und Plattformangaben, Backend und Zeitstempel lesbar. Lokale Pfade und Zugangsdaten sind nicht enthalten. Maltoria verschlüsselt diese Kopien nicht. Das WebDAV-Passwort bleibt im Arbeitsspeicher. Gib es erneut ein, wenn du zu diesem Tab zurückkehrst."
 folder_button = "Externen Ordner wählen"
 dav_button = "WebDAV einrichten"
 forget_button = "Ziel vergessen"

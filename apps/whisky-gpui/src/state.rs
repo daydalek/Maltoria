@@ -11646,6 +11646,7 @@ impl WhiskyApp {
             return;
         }
         self.create_bottle = None;
+        self.leave_remote_panel();
         self.preview.sheet = None;
         self.preview.sheet_history.clear();
         self.preview_sheet_return_captured_gen = 0;

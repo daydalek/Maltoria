@@ -310,6 +310,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "libc",
+ "percent-encoding",
  "roxmltree",
  "serde",
  "serde_json",

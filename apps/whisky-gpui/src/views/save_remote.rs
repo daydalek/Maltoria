@@ -82,6 +82,19 @@ enum Answer {
     Imported,
 }
 impl WhiskyApp {
+    // Closing, navigating away, and the explicit Forget action end the UI
+    // credential session. A previously confirmed background transfer may finish,
+    // but its completion cannot repopulate a dismissed form or session.
+    pub(crate) fn leave_remote_panel(&mut self) {
+        if self.save_remote.form.is_some()
+            || matches!(self.save_remote.destination, Some(Destination::Dav { .. }))
+        {
+            self.save_remote = SaveRemote {
+                busy: self.save_remote.busy,
+                ..Default::default()
+            };
+        }
+    }
     pub(crate) fn select_save_remote_directory(
         &mut self,
         paths: Vec<String>,
@@ -118,7 +131,9 @@ impl WhiskyApp {
         cx.notify()
     }
     fn accept_remote_dav(&mut self, cx: &mut Context<Self>) {
-        let Some(form) = &self.save_remote.form else {
+        // Take the entire editor, including its undo history. An invalid URL may
+        // itself contain a password, so do not retain it on validation failure.
+        let Some(form) = self.save_remote.form.take() else {
             return;
         };
         let [endpoint, user, password] = form.each_ref().map(|f| f.read(cx).value().to_string());
@@ -179,6 +194,10 @@ impl WhiskyApp {
             let _ = this.update(cx, |this, cx| {
                 let r = &mut this.save_remote;
                 r.busy = false;
+                if r.destination.is_none() {
+                    cx.notify();
+                    return;
+                }
                 match answer {
                     Err(_) => r.notice = Some(Notice::Failure),
                     Ok(Answer::Published(v)) => {
@@ -478,7 +497,24 @@ mod tests {
             this.accept_remote_dav(cx);
             assert!(this.save_remote.destination.is_none());
             assert!(matches!(this.save_remote.notice, Some(Notice::Failure)));
-            this.preview.sheet = None;
+            assert!(
+                this.save_remote.form.is_none(),
+                "invalid forms should not retain input history"
+            );
+            this.edit_remote_dav(window, cx);
+            for (input, value) in this.save_remote.form.as_ref().unwrap().iter().zip([
+                "https://example.invalid/chosen/",
+                "test-user",
+                "synthetic-password",
+            ]) {
+                input.update(cx, |state, cx| state.set_value(value, window, cx));
+            }
+            this.accept_remote_dav(cx);
+            assert!(this.save_remote.destination.is_some());
+            assert!(this.save_remote.form.is_none());
+            this.preview_dismiss(cx);
+            assert!(this.save_remote.destination.is_none());
+            assert!(this.save_remote.form.is_none());
         })
         .unwrap();
         // remove_dir, not remove_dir_all: fails if "browse" created even a namespace.

@@ -228,7 +228,7 @@ impl Remote {
     fn distinct(&self, repo: &Repository) -> io::Result<()> {
         if let Transport::Folder(f) = &self.inner {
             let path = fs::canonicalize(repo.root())?;
-            if f.path.starts_with(&path) || path.starts_with(&f.path) {
+            if crate::restore::targets_overlap(&f.path, &path) {
                 return Err(bad("repository and external folder overlap"));
             }
             let registry = crate::identity::Registry::read(repo.root())?;
@@ -237,11 +237,22 @@ impl Remote {
                     .sets
                     .iter()
                     .flat_map(|s| s.locations.iter().chain(s.retired.iter()))
-                    .filter_map(|l| l.physical.as_deref())
+                    .flat_map(|l| {
+                        l.physical
+                            .as_deref()
+                            .into_iter()
+                            .chain(l.selected.as_deref())
+                    })
+                    .chain(
+                        installation
+                            .sets
+                            .iter()
+                            .filter_map(|s| s.scope_path.as_deref()),
+                    )
                     .chain(installation.key.iter().map(|k| Path::new(&k.container)))
                     .chain(installation.executable.iter().filter_map(|p| p.parent()));
                 for p in protected {
-                    if p.is_absolute() && (f.path.starts_with(p) || p.starts_with(&f.path)) {
+                    if p.is_absolute() && crate::restore::targets_overlap(&f.path, p) {
                         return Err(bad(
                             "external folder overlaps a known game, container or save directory",
                         ));
@@ -883,6 +894,12 @@ impl Dav {
             "--config",
             "-",
         ]);
+        // For GET a 404 means the immutable object is absent. curl suppresses
+        // HTTP error bodies with --fail, so a server's HTML error page need
+        // not be read, retained, or charged against the successful-object cap.
+        if method == "GET" {
+            cmd.arg("--fail");
+        }
         if self.root.scheme() == "http" {
             cmd.args(["--noproxy", "127.0.0.1"]);
         }
@@ -925,13 +942,18 @@ impl Dav {
         drop(file);
         config_ok?;
         let mut b = response?;
-        if !status.success() || b.len() < 4 || b[b.len() - 4] != b'\n' {
+        if b.len() < 4 || b[b.len() - 4] != b'\n' {
             return Err(bad("WebDAV transport failed"));
         }
         let code = std::str::from_utf8(&b[b.len() - 3..])
             .ok()
             .and_then(|s| s.parse().ok())
             .ok_or_else(|| bad("invalid DAV response"))?;
+        if !status.success()
+            && !(method == "GET" && status.code() == Some(22) && (400..=599).contains(&code))
+        {
+            return Err(bad("WebDAV transport failed"));
+        }
         b.truncate(b.len() - 4);
         Ok((code, b))
     }
@@ -951,7 +973,7 @@ impl Dav {
             &self.url(&format!("{bucket}/{key}"))?,
             &[],
             None,
-            cap.max(65536),
+            cap,
         )?;
         match status {
             200 if b.len() <= cap => Ok(Some(b)),
@@ -993,7 +1015,10 @@ impl Dav {
         if status != 207 {
             return Err(bad("WebDAV history listing failed"));
         }
-        let xml = std::str::from_utf8(&b).map_err(|_| bad("invalid DAV history XML"))?;
+        Self::history_xml(&base, &b)
+    }
+    fn history_xml(base: &Url, body: &[u8]) -> io::Result<Vec<Version>> {
+        let xml = std::str::from_utf8(body).map_err(|_| bad("invalid DAV history XML"))?;
         let opts = roxmltree::ParsingOptions {
             nodes_limit: 500_000,
             ..Default::default()
@@ -1009,18 +1034,66 @@ impl Dav {
             .children()
             .filter(|n| n.has_tag_name(("DAV:", "response")))
         {
-            let Some(h) = entry
-                .children()
-                .find(|n| n.has_tag_name(("DAV:", "href")))
-                .and_then(|n| n.text())
-            else {
-                continue;
+            let status_ok = |node: roxmltree::Node<'_, '_>| {
+                let line: String = node
+                    .children()
+                    .filter(|n| n.is_text())
+                    .filter_map(|n| n.text())
+                    .collect();
+                let mut words = line.split_ascii_whitespace();
+                words.next().is_some_and(|s| s.starts_with("HTTP/"))
+                    && words.next().is_some_and(|s| s == "200")
             };
-            let Ok(u) = base.join(h) else { continue };
-            if u.origin() != base.origin() || u.query().is_some() || u.fragment().is_some() {
+            let tag = |n: roxmltree::Node<'_, '_>, name| n.has_tag_name(("DAV:", name));
+            if entry.children().any(|n| tag(n, "status") && !status_ok(n)) {
                 continue;
             }
-            if let Some(r) = u.path().strip_prefix(base.path()).and_then(Version::parse) {
+            let mut props = entry.children().filter(|n| tag(*n, "propstat")).peekable();
+            if props.peek().is_some()
+                && !props.any(|p| p.children().any(|n| tag(n, "status") && status_ok(n)))
+            {
+                continue;
+            }
+            let Some(href) = entry.children().find(|n| tag(*n, "href")) else {
+                continue;
+            };
+            let h: String = href
+                .children()
+                .filter(|n| n.is_text())
+                .filter_map(|n| n.text())
+                .collect();
+            let Ok(u) = base.join(h.trim()) else { continue };
+            if u.origin() != base.origin()
+                || u.query().is_some()
+                || u.fragment().is_some()
+                || !u.username().is_empty()
+                || u.password().is_some()
+            {
+                continue;
+            }
+            // Compare segments, not decoded whole paths: encodings of a UTF-8
+            // byte can vary in case, but an encoded slash is never a separator.
+            let mut segments = u.path_segments().into_iter().flatten();
+            let prefix = base.path().trim_end_matches('/').split('/').skip(1);
+            if !prefix.into_iter().all(|part| {
+                segments.next().is_some_and(|other| {
+                    percent_encoding::percent_decode_str(part)
+                        .eq(percent_encoding::percent_decode_str(other))
+                })
+            }) {
+                continue;
+            }
+            let Some(name) = segments.next() else {
+                continue;
+            };
+            if segments.next().is_some() {
+                continue;
+            }
+            if let Some(r) = percent_encoding::percent_decode_str(name)
+                .decode_utf8()
+                .ok()
+                .and_then(|s| Version::parse(&s))
+            {
                 v.push(r);
                 if v.len() > MAX_ITEMS {
                     return Err(bad("remote history listing exceeds limit"));

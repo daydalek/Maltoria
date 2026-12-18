@@ -152,6 +152,9 @@ pub(crate) struct GlobalSaves {
     page: usize,
 }
 impl GlobalSaves {
+    pub(crate) fn remote_tab_active(&self) -> bool {
+        self.tab == Tab::Remote
+    }
     pub(crate) fn set_count(&self) -> usize {
         self.data.sets.len()
     }
@@ -501,6 +504,9 @@ impl WhiskyApp {
                     .label(title)
                     .when(self.global_saves.tab == tab, |b| b.primary())
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        if tab != Tab::Remote {
+                            this.leave_remote_panel();
+                        }
                         this.global_saves.tab = tab;
                         this.global_saves.page = 0;
                         cx.notify()

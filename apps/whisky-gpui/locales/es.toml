@@ -2485,7 +2485,7 @@ background_complete_notice = "{title} se ha instalado en {bottle}."
 
 [save_remote]
 title = "Copias externas"
-privacy_hint = "Usa un destino de confianza. Allí se pueden leer los datos guardados, los nombres relativos, títulos, identificadores, datos de cuenta y plataforma, motor y fechas. No se incluyen rutas del equipo ni credenciales. Maltoria no cifra estas copias. La contraseña de WebDAV solo se conserva en memoria."
+privacy_hint = "Usa un destino de confianza. Allí se pueden leer los datos guardados, los nombres relativos, títulos, identificadores, datos de cuenta y plataforma, motor y fechas. No se incluyen rutas del equipo ni credenciales. Maltoria no cifra estas copias. La contraseña de WebDAV solo se conserva en memoria. Vuelve a introducirla cuando regreses a esta pestaña."
 folder_button = "Elegir carpeta externa"
 dav_button = "Configurar WebDAV"
 forget_button = "Olvidar destino"
