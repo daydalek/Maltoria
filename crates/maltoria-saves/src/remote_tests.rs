@@ -507,6 +507,8 @@ fn missing_object_can_have_a_large_generic_error_page() {
     let remote = Remote::dav(&srv.url, Some(("u".into(), "p".into())), None, true).unwrap();
     let object_key = sha(b"x");
     assert_eq!(remote.get("data", &object_key, 1).unwrap(), None);
+    let unauthorized = Remote::dav(&srv.url, None, None, true).unwrap();
+    assert!(unauthorized.get("data", &object_key, 1).is_err());
     let Transport::Dav(dav) = &remote.inner else {
         unreachable!()
     };
@@ -520,6 +522,10 @@ fn missing_object_can_have_a_large_generic_error_page() {
         .unwrap()
         .files
         .insert(path, b"original".to_vec());
+    assert_eq!(
+        remote.get("data", &object_key, 8).unwrap().unwrap(),
+        b"original"
+    );
     assert!(
         remote.get("data", &object_key, 1).is_err(),
         "successful objects remain capped"

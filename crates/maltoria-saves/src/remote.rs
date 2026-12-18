@@ -897,8 +897,6 @@ impl Dav {
             "15",
             "--max-time",
             &timeout.to_string(),
-            "--max-filesize",
-            &cap.max(1).to_string(),
             "--request",
             method,
             "--write-out",
@@ -906,11 +904,15 @@ impl Dav {
             "--config",
             "-",
         ]);
-        // For GET a 404 means the immutable object is absent. curl suppresses
-        // HTTP error bodies with --fail, so a server's HTML error page need
-        // not be read, retained, or charged against the successful-object cap.
+        // On GET, apply the cap to the successful body, not to an HTTP error's
+        // advertised Content-Length. Some curl versions check --max-filesize
+        // before --fail and lose the useful 404. --fail discards error bodies;
+        // bounded(stdout, cap + 4) below limits even lengthless successful
+        // responses and kills the transfer on overflow.
         if method == "GET" {
             cmd.arg("--fail");
+        } else {
+            cmd.arg("--max-filesize").arg(cap.max(1).to_string());
         }
         if self.root.scheme() == "http" {
             cmd.args(["--noproxy", "127.0.0.1"]);
