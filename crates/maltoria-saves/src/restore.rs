@@ -506,6 +506,9 @@ fn verify_anchors(anchors: &[(PathBuf, u64, u64)]) -> io::Result<()> {
     Ok(())
 }
 pub fn preview(r: &Request) -> io::Result<Preview> {
+    preview_bounded(r, MAX_ITEMS)
+}
+fn preview_bounded(r: &Request, item_limit: usize) -> io::Result<Preview> {
     check_request(r, true)?;
     let mut v = Preview {
         request: r.clone(),
@@ -568,7 +571,7 @@ pub fn preview(r: &Request) -> io::Result<Preview> {
             }
             if kind != Kind::Remove {
                 retained += 1;
-                check_inventory_size(retained, MAX_ITEMS)?;
+                check_inventory_size(retained, item_limit)?;
             }
             v.changes.push(Change {
                 location: l.id,

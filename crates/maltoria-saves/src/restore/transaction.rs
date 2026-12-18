@@ -1236,8 +1236,20 @@ mod tests {
     }
     #[test]
     fn item_bound_is_inclusive_for_the_final_kept_union() {
-        assert!(check_inventory_size(3, 3).is_ok());
-        assert!(check_inventory_size(4, 3).is_err());
+        let mut f = fixture();
+        f.r.locations.truncate(1);
+        // Each side contains root plus two entries. Preserving the unmanaged
+        // sibling gives FOUR entries after merge, not three on either side.
+        assert_eq!(scan(&f.r.locations[0].target).unwrap().len(), 3);
+        assert_eq!(scan(&f.r.locations[0].source).unwrap().len(), 3);
+        assert!(
+            preview_bounded(&f.r, 3)
+                .unwrap_err()
+                .to_string()
+                .contains("merged restore inventory")
+        );
+        assert!(preview_bounded(&f.r, 4).is_ok());
+        assert!(!log_root(&f.r).exists());
     }
     #[test]
     fn unstarted_transaction_can_clear_its_own_marker_despite_independent_unreadable_journal() {
