@@ -7,6 +7,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     fs::File,
     io::{self, Write},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -182,11 +183,16 @@ impl Default for Registry {
 }
 impl Registry {
     pub fn read(root: &Path) -> io::Result<Self> {
-        let file = match File::open(root.join("identity-v1.json")) {
+        let file = match File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(root.join("identity-v1.json"))
+        {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             other => other?,
         };
-        if file.metadata()?.len() > 64 * 1024 * 1024 {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() > 64 * 1024 * 1024 {
             return Err(invalid("oversized identity registry"));
         }
         let r: Self = serde_json::from_reader(file)?;
@@ -221,7 +227,12 @@ impl Registry {
             .create(true)
             .truncate(false)
             .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .mode(0o600)
             .open(root.join(".identity.lock"))?;
+        if !lock.metadata()?.is_file() {
+            return Err(invalid("invalid registry lock"));
+        }
         lock.lock()?;
         let mut r = Self::read(root)?;
         let before = r.clone();
@@ -231,6 +242,9 @@ impl Registry {
             let mut tmp = tempfile::NamedTempFile::new_in(root)?;
             serde_json::to_writer(&mut tmp, &r)?;
             tmp.flush()?;
+            if tmp.as_file().metadata()?.len() > 64 * 1024 * 1024 {
+                return Err(invalid("oversized identity registry"));
+            }
             tmp.as_file().sync_all()?;
             tmp.persist(root.join("identity-v1.json"))
                 .map_err(|e| e.error)?;
@@ -695,6 +709,48 @@ fn current_install<'a>(r: &'a Registry, ctx: &CatalogEntry) -> Option<&'a Instal
     r.installations
         .iter()
         .find(|i| i.key.as_ref() == Some(&ctx.key))
+}
+/// Infer a profile only from the *newly selected* directories, never from a
+/// scraper binding or the last account that happened to play this title. A
+/// mixed picker selection is ambiguous and must be split into separate pins.
+pub fn account_for_selection(
+    ctx: &CatalogEntry,
+    folders: &[PathBuf],
+) -> io::Result<Option<String>> {
+    let mut account: Option<String> = None;
+    let mut unscoped = false;
+    for p in folders {
+        if let Some((a, _)) = steam_scope(p, ctx.work.launch_steam_app_id.as_deref()) {
+            if account.as_deref().is_some_and(|old| old != a)
+                || ctx.account.as_deref().is_some_and(|old| old != a)
+            {
+                return Err(invalid("mixed Steam accounts"));
+            }
+            account = Some(a.into());
+        } else {
+            unscoped = true;
+        }
+    }
+    if unscoped && account.is_some() {
+        return Err(invalid("pin account-scoped and other locations separately"));
+    }
+    Ok(account)
+}
+/// A manual profile choice is not evidence of which account just exited.
+pub fn account_ambiguous(root: &Path, ctx: &CatalogEntry) -> io::Result<bool> {
+    if ctx.account.is_some() || ctx.work.launch_steam_app_id.is_none() {
+        return Ok(false);
+    }
+    let registry = Registry::read(root)?;
+    Ok(current_install(&registry, ctx).is_some_and(|i| {
+        i.sets.iter().any(|s| {
+            !s.imported_only
+                && s.backend == ctx.backend
+                && s.scope_path == ctx.scope_path
+                && s.account.is_some()
+                && !s.locations.is_empty()
+        })
+    }))
 }
 pub fn current(
     root: &Path,

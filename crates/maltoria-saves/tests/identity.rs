@@ -246,3 +246,54 @@ fn identity_mutation_never_touches_unrelated_files() {
         .is_err()
     );
 }
+
+#[test]
+fn pinning_another_account_does_not_reconfigure_the_first_or_assume_who_exited() {
+    let (_tmp, repo, base) = fixture();
+    let u = Path::new(&base.key.container).join("Steam/userdata");
+    let a = dir(u.join("111/007/remote"));
+    let b = dir(u.join("222/007/remote"));
+    assert!(account_for_selection(&base, &[a.clone(), b.clone()]).is_err());
+    assert!(
+        account_for_selection(&base, &[a.clone(), base.game_directory.clone().unwrap()]).is_err()
+    );
+    assert_eq!(
+        account_for_selection(&base, &[u.join("111/124/remote")]).unwrap(),
+        None
+    );
+    let mut ga = None;
+    for p in [a.clone(), b.clone()] {
+        let mut ctx = base.clone();
+        ctx.account = account_for_selection(&ctx, std::slice::from_ref(&p)).unwrap();
+        assert!(current(&repo, &ctx).unwrap().is_none());
+        let (g, _) = resolve_current(&repo, &ctx, &[p]).unwrap();
+        if ga.is_none() {
+            ga = Some(g.set_id);
+        }
+        assert!(!account_ambiguous(&repo, &ctx).unwrap());
+    }
+    assert!(account_ambiguous(&repo, &base).unwrap());
+    let mut ctx = base;
+    ctx.account = Some("111".into());
+    let (game, folders) = current(&repo, &ctx).unwrap().unwrap();
+    assert_eq!(Some(game.set_id), ga);
+    assert_eq!(folders, vec![a]);
+}
+
+#[test]
+fn unbound_new_set_from_same_installation_never_adopts_local_paths() {
+    let (_tmp, repo, c) = fixture();
+    let p = dir(c.game_directory.clone().unwrap().join("saves"));
+    let (g, src) = resolve_current(&repo, &c, std::slice::from_ref(&p)).unwrap();
+    let mut foreign = g.clone();
+    foreign.set_id = uuid::Uuid::new_v4().to_string();
+    let mut l = src[0].location.clone();
+    l.id = uuid::Uuid::new_v4().to_string();
+    Registry::update(&repo, |r| r.remember_import(&foreign, &[l])).unwrap();
+    let r = Registry::read(&repo).unwrap();
+    assert_eq!(r.installations.len(), 1);
+    assert_eq!(r.installations[0].sets.len(), 2);
+    assert!(r.installations[0].sets[1].sources().is_err());
+    assert_eq!(current(&repo, &c).unwrap().unwrap().0.set_id, g.set_id);
+    assert!(Registry::update(&repo, |r| r.bind_catalog(&foreign.set_id, &c, None)).is_err());
+}

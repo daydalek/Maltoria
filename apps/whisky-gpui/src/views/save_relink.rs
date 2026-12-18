@@ -147,8 +147,17 @@ impl WhiskyApp {
         w.error = None;
         let generation = w.generation;
         let next = set.clone();
+        let verify = candidate
+            .as_ref()
+            .map(|c| self.bridge.save_context(&c.key.container, &c.key.entry));
         let root = self.global_store_root();
         let job = cx.background_executor().spawn(async move {
+            if let Some(rx) = verify {
+                let live = rx.recv().await.ok();
+                if live.is_none() || live != candidate {
+                    return Err(io::Error::other("installation changed; select it again"));
+                }
+            }
             let repo = maltoria_saves::Repository::open(root?)?;
             let _guard = repo.lock()?;
             Registry::update(repo.root(), |registry| {

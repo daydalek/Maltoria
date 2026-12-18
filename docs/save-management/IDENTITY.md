@@ -33,7 +33,10 @@ Custom locations keep a label, not a remote write target. Local registry
 selection and canonical destination are stored separately; if a link has
 changed since confirmation, the next read fails rather than following it.
 Account isolation is based on an actual matching Steam userdata path or an
-explicitly selected profile, not a scraper ID.
+explicitly selected profile, not a scraper ID. Pinning folders belonging to a
+second Steam account selects a separate profile without unpinning the first.
+When the helper cannot attest which Steam account just exited, automatic exit
+capture is deferred; use the named profile and manual backup.
 
 ## Headless maintenance (same local registry as GPUI)
 

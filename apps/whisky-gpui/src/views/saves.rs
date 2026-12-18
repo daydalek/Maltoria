@@ -347,7 +347,12 @@ impl WhiskyApp {
             .child(
                 section_card(
                     page.title.clone(),
-                    None,
+                    report.game.as_ref().map(|g| match &g.account {
+                        Some(account) => {
+                            s().save_identity.account_scope(account, &g.backend).into()
+                        }
+                        None => g.backend.clone().into(),
+                    }),
                     col()
                         .gap(px(theme::SPACE_MD))
                         .child(
