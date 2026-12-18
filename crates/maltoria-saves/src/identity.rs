@@ -470,11 +470,17 @@ impl Registry {
         if !p.is_dir() || p.parent().is_none() || p.starts_with(&root) || root.starts_with(&p) {
             return Err(invalid("unsafe save directory"));
         }
-        let owner = self
+        let index = self
             .installations
-            .iter_mut()
-            .find(|i| i.sets.iter().any(|s| s.id == set_id))
+            .iter()
+            .position(|i| i.sets.iter().any(|s| s.id == set_id))
             .ok_or_else(missing)?;
+        reject_foreign_locations(
+            self,
+            &self.installations[index].id,
+            std::slice::from_ref(&p),
+        )?;
+        let owner = &mut self.installations[index];
         let account =
             verified_steam_account(folder, &p, owner.work.launch_steam_app_id.as_deref())?;
         let s = owner
@@ -873,12 +879,32 @@ pub fn resolve_current(
             });
             r.installations.len() - 1
         };
+        let verified = verified_folders(folders)?;
+        let account = selection_account(ctx, &verified)?.or_else(|| ctx.account.clone());
+        let existing = r.installations[idx].sets.iter().position(|s| {
+            !s.imported_only
+                && s.backend == ctx.backend
+                && s.account == account
+                && s.scope_path == ctx.scope_path
+        });
+        let prior = existing.map(|index| &r.installations[idx].sets[index].locations);
+        let changed = verified
+            .iter()
+            .filter(|(selected, physical)| {
+                !prior.is_some_and(|locations| {
+                    locations.iter().any(|loc| {
+                        loc.selected.as_ref() == Some(*selected)
+                            && loc.physical.as_ref() == Some(physical)
+                    })
+                })
+            })
+            .map(|(_, physical)| physical.clone())
+            .collect::<Vec<_>>();
+        reject_foreign_locations(r, &r.installations[idx].id, &changed)?;
         let i = &mut r.installations[idx];
         i.work = ctx.work.clone();
         i.container_name = ctx.container_name.clone();
         i.executable = ctx.executable.clone();
-        let verified = verified_folders(folders)?;
-        let account = selection_account(ctx, &verified)?.or_else(|| ctx.account.clone());
         // Verify every previously bound selected spelling before deduplicating
         // physical aliases or selecting an account. A later choice must not
         // consume another record just because it now has the same destination.
@@ -900,12 +926,7 @@ pub fn resolve_current(
                 return Err(invalid("save directory was redirected"));
             }
         }
-        let index = if let Some(x) = i.sets.iter().position(|s| {
-            !s.imported_only
-                && s.backend == ctx.backend
-                && s.account == account
-                && s.scope_path == ctx.scope_path
-        }) {
+        let index = if let Some(x) = existing {
             x
         } else {
             i.sets
@@ -971,6 +992,88 @@ pub fn resolve_current(
         let sources = s.sources_for_app(ctx.work.launch_steam_app_id.as_deref())?;
         Ok((i.game(&i.sets[index]), sources))
     })
+}
+/// Check local directory ownership, without mutating existing associations.
+/// New/rebound pins and restore share this rule while holding the registry
+/// lock. A set of the same installation may have verified native/Wine aliases;
+/// neither a parent nor a subset of another installation's claim is writable.
+/// Retired locations and imported metadata with no local physical path are not
+/// claims. Preserve legacy conflicts in the registry so they can be unpinned.
+pub(crate) fn reject_foreign_locations(
+    registry: &Registry,
+    owner: &str,
+    targets: &[PathBuf],
+) -> io::Result<()> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let overlaps = |path: &Path| {
+        targets
+            .iter()
+            .any(|target| crate::restore::targets_overlap(path, target))
+    };
+    let conflict = || invalid("save directory overlaps another installation's registered folder");
+    for loc in registry
+        .installations
+        .iter()
+        .filter(|install| install.id != owner)
+        .flat_map(|install| &install.sets)
+        .flat_map(|set| &set.locations)
+    {
+        let Some(physical) = loc.physical.as_deref() else {
+            continue;
+        };
+        // The last verified directory remains reserved even if offline. Check
+        // the selected spelling too, because a user can move a symlink after
+        // registration; a stale spelling must not hide another game's files.
+        for path in std::iter::once(physical).chain(
+            loc.selected
+                .as_deref()
+                .filter(|selected| *selected != physical),
+        ) {
+            if !path.is_absolute()
+                || path.parent().is_none()
+                || path
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir))
+            {
+                return Err(invalid("invalid registered save directory"));
+            }
+            if overlaps(path) {
+                return Err(conflict());
+            }
+            let resolved = resolve_registry_claim(path)?;
+            if resolved != path && overlaps(&resolved) {
+                return Err(conflict());
+            }
+        }
+    }
+    Ok(())
+}
+fn resolve_registry_claim(path: &Path) -> io::Result<PathBuf> {
+    // Ordinary missing components retain their claim relative to a verified
+    // ancestor. A broken symlink gives no proof that the unresolved path
+    // remains under that ancestor; remove or rebind it before writing.
+    for ancestor in path.ancestors() {
+        match ancestor.canonicalize() {
+            Ok(prefix) => return Ok(prefix.join(path.strip_prefix(ancestor).unwrap())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                match std::fs::symlink_metadata(ancestor) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e),
+                    Ok(_) => {
+                        return Err(invalid(
+                            "cannot resolve a registered save directory; unpin or rebind it",
+                        ));
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(invalid(
+        "cannot resolve the parent of a registered save directory",
+    ))
 }
 /// Historical v0 packages lack backend/account/title proof. Preserve stable
 /// location IDs even across missing folders; never open any path from v0 JSON.

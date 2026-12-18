@@ -51,7 +51,8 @@ fn same_work_different_installs_rename_and_move_require_explicit_confirmation() 
     let mut b = a.clone();
     b.key.container = dir(tmp.path().join("B")).display().to_string();
     assert!(current(&repo, &b).unwrap().is_none());
-    let (gb, sb) = resolve_current(&repo, &b, std::slice::from_ref(&path)).unwrap();
+    let b_save = dir(Path::new(&b.key.container).join("save"));
+    let (gb, sb) = resolve_current(&repo, &b, &[b_save]).unwrap();
     assert_ne!(ga.install_id, gb.install_id);
     assert_ne!(ga.set_id, gb.set_id);
     assert_ne!(sa[0].location.id, sb[0].location.id);
@@ -376,4 +377,114 @@ fn resolving_prior_selections_does_not_consume_another_locations_binding() {
     assert!(resolve_current(&repo, &c, &[a, b]).is_err());
     assert_eq!(before, fs::read(repo.join("identity-v1.json")).unwrap());
     assert_ne!(initial[0].location.id, initial[1].location.id);
+}
+
+#[test]
+fn distinct_installs_require_disjoint_active_save_roots() {
+    let (tmp, repo, one) = fixture();
+    let base = tmp.path().join("save-files");
+    let outer = dir(base.join("shared"));
+    let inner = dir(outer.join("two"));
+    let sibling = dir(base.join("shared-other"));
+    let alias = tmp.path().join("alias");
+    symlink(&outer, &alias).unwrap();
+    let mut two = one.clone();
+    two.key.entry = "another game".into();
+
+    resolve_current(&repo, &one, std::slice::from_ref(&outer)).unwrap();
+    let prior = fs::read(repo.join("identity-v1.json")).unwrap();
+    for candidate in [&outer, &inner, &alias] {
+        let error = resolve_current(&repo, &two, std::slice::from_ref(candidate)).unwrap_err();
+        assert!(error.to_string().contains("another installation"));
+        assert_eq!(fs::read(repo.join("identity-v1.json")).unwrap(), prior);
+    }
+
+    let (game, sources) = resolve_current(&repo, &two, &[sibling]).unwrap();
+    let loc = &sources[0].location.id;
+    let error =
+        Registry::update(&repo, |r| r.bind_folder(&game.set_id, loc, &inner, &repo)).unwrap_err();
+    assert!(error.to_string().contains("another installation"));
+
+    resolve_current(&repo, &one, &[]).unwrap();
+    // A retired path no longer reserves a folder; either selection order
+    // protects the remaining active installation.
+    Registry::update(&repo, |r| r.bind_folder(&game.set_id, loc, &inner, &repo)).unwrap();
+    let error = resolve_current(&repo, &one, &[outer]).unwrap_err();
+    assert!(error.to_string().contains("another installation"));
+}
+
+#[test]
+fn existing_overlaps_remain_readable_and_can_be_removed_without_rewriting_history() {
+    let (tmp, repo, one) = fixture();
+    let parent = dir(tmp.path().join("save-files"));
+    let child = dir(parent.join("child"));
+    let separate = dir(tmp.path().join("separate"));
+    let other = dir(tmp.path().join("other"));
+    let mut two = one.clone();
+    two.key.entry = "another game".into();
+    let (first, _) = resolve_current(&repo, &one, &[separate.clone(), parent.clone()]).unwrap();
+    let (second, _) = resolve_current(&repo, &two, &[other]).unwrap();
+    Registry::update(&repo, |r| {
+        let loc = &mut r.installations[1].sets[0].locations[0];
+        loc.selected = Some(child.clone());
+        loc.physical = Some(child.clone());
+        Ok(())
+    })
+    .unwrap();
+    let prior = fs::read(repo.join("identity-v1.json")).unwrap();
+    let (existing, _) = resolve_current(&repo, &one, &[separate.clone(), parent]).unwrap();
+    assert_eq!(existing.set_id, first.set_id);
+    assert_eq!(prior, fs::read(repo.join("identity-v1.json")).unwrap());
+    resolve_current(&repo, &one, &[separate]).unwrap();
+    let (other, locations) = resolve_current(&repo, &two, &[child.clone()]).unwrap();
+    assert_eq!(other.set_id, second.set_id);
+    assert_eq!(locations[0].physical, child);
+}
+
+#[test]
+fn a_selected_shortcut_claims_its_verified_root_and_its_current_directory() {
+    let (tmp, repo, one) = fixture();
+    let original = dir(tmp.path().join("original"));
+    let alternate = dir(tmp.path().join("alternate"));
+    let alias = tmp.path().join("shortcut");
+    symlink(&original, &alias).unwrap();
+    let mut two = one.clone();
+    two.key.entry = "another game".into();
+    resolve_current(&repo, &one, std::slice::from_ref(&alias)).unwrap();
+
+    // A replacement or a user move can invalidate a stored shortcut. Both
+    // paths remain unavailable to another game until the operator rebinds.
+    fs::remove_file(&alias).unwrap();
+    symlink(&alternate, &alias).unwrap();
+    let prior = fs::read(repo.join("identity-v1.json")).unwrap();
+    for path in [original, alternate] {
+        let err = resolve_current(&repo, &two, &[path]).unwrap_err();
+        assert!(err.to_string().contains("another installation"));
+    }
+    assert_eq!(prior, fs::read(repo.join("identity-v1.json")).unwrap());
+}
+
+#[test]
+fn offline_paths_are_reserved_but_a_broken_selected_shortcut_requires_rebinding() {
+    let (tmp, repo, one) = fixture();
+    let available = dir(tmp.path().join("available"));
+    let away = dir(tmp.path().join("external/away"));
+    let anchor = away.parent().unwrap();
+    let link = tmp.path().join("shortcut");
+    let mut two = one.clone();
+    two.key.entry = "another game".into();
+
+    resolve_current(&repo, &one, std::slice::from_ref(&away)).unwrap();
+    fs::remove_dir(&away).unwrap();
+    assert!(resolve_current(&repo, &two, &[anchor.to_owned()]).is_err());
+    assert!(resolve_current(&repo, &two, std::slice::from_ref(&available)).is_ok());
+    fs::create_dir(&away).unwrap();
+    symlink(&away, &link).unwrap();
+    resolve_current(&repo, &one, std::slice::from_ref(&link)).unwrap();
+    fs::remove_dir(&away).unwrap();
+    let next = dir(tmp.path().join("more-saves"));
+    let err = resolve_current(&repo, &two, std::slice::from_ref(&next)).unwrap_err();
+    assert!(err.to_string().contains("unpin or rebind"));
+    resolve_current(&repo, &one, &[]).unwrap();
+    assert!(resolve_current(&repo, &two, &[next]).is_ok());
 }
