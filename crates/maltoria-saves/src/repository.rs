@@ -42,10 +42,14 @@ pub fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 pub(crate) fn directory(dir: &Path) -> io::Result<()> {
-    if let Err(e) = fs::DirBuilder::new().mode(0o700).create(dir) {
-        if e.kind() != io::ErrorKind::AlreadyExists {
-            return Err(e);
-        }
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => File::open(
+            dir.parent()
+                .ok_or_else(|| invalid("missing directory parent"))?,
+        )?
+        .sync_all()?,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e),
     }
     if !fs::symlink_metadata(dir)?.is_dir() {
         return Err(invalid("repository entry is not a directory"));
@@ -245,7 +249,7 @@ impl Repository {
         let _guard = self.lock()?;
         self.materialize_locked(s, dest)
     }
-    pub fn materialize_locked(&self, s: &Snapshot, dest: &Path) -> io::Result<()> {
+    fn materialize_locked(&self, s: &Snapshot, dest: &Path) -> io::Result<()> {
         s.validate()?;
         let parent = dest
             .parent()
@@ -265,7 +269,7 @@ impl Repository {
             .tempdir_in(&parent)?;
         let mut entries = s.entries.iter().collect::<Vec<_>>();
         entries.sort_by_key(|e| (e.path.matches('/').count(), e.object.is_some(), &e.path));
-        for e in entries {
+        for e in &entries {
             let root = t.path().join(&e.location_id);
             let p = if e.path.is_empty() {
                 root
@@ -284,6 +288,12 @@ impl Repository {
                 fs::create_dir(p)?
             }
         }
+        // A synced file is not a persisted directory entry. Flush all
+        // containing directories, leaves first, before publishing the tree.
+        for e in entries.iter().rev().filter(|e| e.object.is_none()) {
+            File::open(t.path().join(&e.location_id).join(&e.path))?.sync_all()?;
+        }
+        File::open(t.path())?.sync_all()?;
         // An exclusive create reserves a new destination; never replace a pre-existing directory.
         let leaf = dest
             .file_name()
@@ -431,6 +441,9 @@ impl<'a> Guard<'a> {
             }
             return Err(invalid("immutable snapshot collision"));
         }
+        // Also cover a shard left behind by an interrupted publisher that
+        // created a directory but never established the parent fsync barrier.
+        File::open(self.repo.root.join("objects"))?.sync_all()?;
         let stage = Builder::new()
             .prefix(".cas-manifest-")
             .tempfile_in(self.repo.root.join("staging"))?;
