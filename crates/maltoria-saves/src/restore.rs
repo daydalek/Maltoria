@@ -77,6 +77,7 @@ pub struct Preview {
     /// Bind user approval to the existing directory inodes, including the nearest existing parent.
     anchors: Vec<(PathBuf, u64, u64)>,
     directories: Vec<DirectoryIds>,
+    binding: Option<crate::identity::Installation>,
 }
 impl Preview {
     pub fn changes(&self) -> &[Change] {
@@ -284,6 +285,9 @@ fn check_target(r: &Request, p: &Path) -> io::Result<()> {
 }
 fn check_request(r: &Request, check_sources: bool) -> io::Result<()> {
     canonical_existing(&r.repository)?;
+    if r.locations.len() > crate::MAX_LOCATIONS {
+        return Err(err("too many restore locations"));
+    }
     if r.containers.is_empty() || r.allowed_roots.is_empty() || r.locations.is_empty() {
         return Err(err("no approved scope"));
     }
@@ -510,6 +514,10 @@ pub fn preview(r: &Request) -> io::Result<Preview> {
         new: vec![],
         anchors: vec![],
         directories: vec![],
+        binding: crate::identity::Registry::read(&r.repository)?
+            .installations
+            .into_iter()
+            .find(|i| i.id == r.game.to_string()),
     };
     for l in &r.locations {
         let nearest = nearest(&l.target)?;

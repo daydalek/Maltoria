@@ -365,8 +365,40 @@ pub(crate) fn check_capture(
     }
     Ok(())
 }
-fn verify_scopes(r: &Request) -> io::Result<()> {
+fn verify_scopes(
+    r: &Request,
+    expected: Option<&Option<crate::identity::Installation>>,
+) -> io::Result<Lease> {
+    // Repository -> identity is the same acquisition order used by import.
+    // Do not allow the registry to gain a new shared owner between this
+    // verification and the last mutation/marker cleanup.
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(r.repository.join(".identity.lock"))?;
+    if !f.metadata()?.is_file() {
+        return Err(err("invalid identity lock"));
+    }
+    f.try_lock_shared()
+        .map_err(|_| err("save bindings are being updated; retry after the update"))?;
+    let lease = Lease(f);
     let registry = crate::identity::Registry::read(&r.repository)?;
+    if let Some(binding) = expected
+        && registry
+            .installations
+            .iter()
+            .find(|i| i.id == r.game.to_string())
+            != binding.as_ref()
+    {
+        return Err(err(
+            "selected installation bindings changed; review the destination again",
+        ));
+    }
     let paths: Vec<_> = r.locations.iter().map(|l| l.target.clone()).collect();
     let required = required_containers(&registry, r.game, &r.containers, &paths)?;
     if required.iter().any(|c| !r.containers.contains(c)) {
@@ -374,7 +406,7 @@ fn verify_scopes(r: &Request) -> io::Result<()> {
             "restore scope changed; review container ownership again",
         ));
     }
-    Ok(())
+    Ok(lease)
 }
 fn absent(p: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(p) {
@@ -746,7 +778,7 @@ fn apply_inner(
     space(r, v)?;
     let repo = crate::Repository::open(&r.repository)?;
     let _guard = repo.lock()?;
-    verify_scopes(r)?;
+    let _identity_lease = verify_scopes(r, Some(&v.binding))?;
     for id in pending_transactions(&r.repository)? {
         let f = log_root(r).join(id.to_string()).join("pending.json");
         let pending = read_record(&f)?;
@@ -825,13 +857,17 @@ fn apply_inner(
 }
 fn journal(r: &Request, v: &Preview, id: Uuid) -> Record {
     let mut new = v.old.clone(); // retain extra files by default
-    for (i, l) in r.locations.iter().enumerate() {
-        new[i].extend(v.new[i].clone());
-        for c in &v.changes {
-            if c.location == l.id && c.kind == Kind::Remove {
-                new[i].remove(&c.path);
-            }
-        }
+    let indices: BTreeMap<_, _> = r
+        .locations
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (l.id, i))
+        .collect();
+    for (i, tree) in v.new.iter().enumerate() {
+        new[i].extend(tree.clone());
+    }
+    for c in v.changes.iter().filter(|c| c.kind == Kind::Remove) {
+        new[indices[&c.location]].remove(&c.path);
     }
     Record {
         version: 3,
@@ -847,6 +883,17 @@ fn journal(r: &Request, v: &Preview, id: Uuid) -> Record {
 }
 const MAX_JOURNAL: usize = 64 << 20;
 pub(super) fn preflight_journal(r: &Request, v: &Preview) -> io::Result<()> {
+    // If a portable safety version is applicable it must fit the same
+    // manifest entry budget as a normal snapshot, across all locations.
+    let preserved = v
+        .old
+        .iter()
+        .flat_map(|tree| tree.keys())
+        .filter(|p| p.to_str().is_some_and(crate::portable_relative))
+        .count();
+    if preserved > crate::MAX_ENTRIES {
+        return Err(err("safety inventory exceeds snapshot entry limit"));
+    }
     struct Counter(usize);
     impl Write for Counter {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -984,7 +1031,7 @@ pub fn recover(
     }
     let repo = crate::Repository::open(&r.repository)?;
     let _guard = repo.lock()?;
-    verify_scopes(r)?;
+    let _identity_lease = verify_scopes(r, None)?;
     let mut ids = pending_transactions(&r.repository)?;
     let mut marked = BTreeSet::new();
     for c in &r.containers {
@@ -1011,7 +1058,7 @@ pub fn recover(
             .into_iter()
             .find(|s| dir.join(s).is_file())
             .ok_or_else(|| err("missing recovery journal"))?;
-        let rec = read_record(&dir.join(name))?;
+        let mut rec = read_record(&dir.join(name))?;
         if rec.game != r.game {
             continue;
         }
@@ -1026,6 +1073,25 @@ pub fn recover(
             return Err(err("journal differs from trusted local bindings"));
         }
         if name == "pending.json" {
+            if rec.containers != eligible {
+                // A pre-fix journal may lack a second physical owner. Keep
+                // the widened marker list durable before resuming rollback.
+                // A second crash must not discard protection on that scope.
+                rec.containers = eligible;
+                let bytes = serde_json::to_vec(&rec).map_err(err)?;
+                if bytes.len() > MAX_JOURNAL {
+                    return Err(err("expanded journal exceeds recovery limit"));
+                }
+                let fence = serde_json::to_vec(&Fence::from_record(&rec)).map_err(err)?;
+                for (name, data) in [
+                    ("scope.json", fence.as_slice()),
+                    ("pending.json", bytes.as_slice()),
+                ] {
+                    let tmp = dir.join(format!("scope-update-{}", Uuid::new_v4()));
+                    write_new(&tmp, data)?;
+                    rename_local(&tmp, &dir.join(name))?;
+                }
+            }
             if rec.version >= 2 && absent(&dir.join("apply.started"))? {
                 // v2 never mutates a save until every marker and the start
                 // sentinel are durable. No need to recreate partial markers.
@@ -1092,7 +1158,7 @@ mod tests {
     #[test]
     fn custom_folder_also_requires_unpinned_physical_container() {
         use crate::identity::{EntryKey, Installation, Registry};
-        let f = fixture();
+        let mut f = fixture();
         let other = f.r.repository.parent().unwrap().join("other");
         fs::create_dir(&other).unwrap();
         let targets = [other.join("custom-folder")];
@@ -1123,8 +1189,35 @@ mod tests {
         assert_eq!(
             required_containers(&Registry::default(), f.r.game, &[other.clone()], &targets)
                 .unwrap(),
-            [other].into()
+            [other.clone()].into()
         );
+        Registry::update(&f.r.repository, |r| {
+            *r = registry.clone();
+            Ok(())
+        })
+        .unwrap();
+        f.r.locations.truncate(1);
+        f.r.locations[0].target = targets[0].clone();
+        f.r.allowed_roots.push(other.clone());
+        let stale = preview(&f.r).unwrap();
+        assert!(apply(&f.r, &stale, &f.a, |_| Ok(())).is_err());
+        assert!(!targets[0].exists());
+        f.r.containers = required_containers(&registry, f.r.game, &[], &targets)
+            .unwrap()
+            .into_iter()
+            .collect();
+        let v = preview(&f.r).unwrap();
+        let mut probes = BTreeSet::new();
+        apply(&f.r, &v, &f.a, |c| {
+            probes.insert(c.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            probes,
+            [f.r.containers[0].clone(), f.r.containers[1].clone()].into()
+        );
+        assert_eq!(fs::read(targets[0].join("slot")).unwrap(), b"new");
     }
     #[test]
     fn exclusive_publication_preserves_the_existing_file_and_stage() {
