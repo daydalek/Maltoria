@@ -872,6 +872,7 @@ enum Command {
         entry_id: String,
         reply: smol::channel::Sender<maltoria_saves::identity::CatalogEntry>,
     },
+    RestoreProbe { container: String, reply: mpsc::Sender<Result<(), String>> },
     DiscoverContainers { request: u64, root: Option<String> },
     ImportCandidates { request: u64, candidates: Vec<crate::container_import::Candidate> },
     Retry,
@@ -1352,6 +1353,18 @@ impl BridgeSupervisor {
     /// Ask the worker to discard the current session and connect again now.
     pub(crate) fn retry(&self) {
         let _ = self.commands.send(Command::Retry);
+    }
+
+    /// Blocking callback for a background save worker only. The same live helper
+    /// that manages launches must give affirmative, container-bound evidence.
+    pub(crate) fn restore_probe(&self) -> impl FnMut(&Path) -> std::io::Result<()> + Send + 'static {
+        let commands = self.commands.clone();
+        move |path| {
+            let container = path.to_str().ok_or_else(|| std::io::Error::other("invalid container path"))?.to_owned();
+            let (reply, result) = mpsc::channel();
+            commands.send(Command::RestoreProbe { container, reply }).map_err(|_| std::io::Error::other("helper unavailable"))?;
+            result.recv_timeout(Duration::from_secs(45)).map_err(std::io::Error::other)?.map_err(std::io::Error::other)
+        }
     }
 
     pub(crate) fn translation_request(&self, request: u64, method: &str, params: serde_json::Value) -> Result<(), String> {
@@ -2512,6 +2525,15 @@ fn run_with_spawner_and_backoff<F, B>(
             };
             let mut reconnect: Option<String> = None;
             match command {
+                Some(Command::RestoreProbe { container, reply }) => {
+                    let result = client.call("runtime.restoreStatus", json!({"container": &container}))
+                        .map_err(|e| e.to_string())
+                        .and_then(|v| if v.get("stopped").and_then(|v| v.as_bool()) == Some(true)
+                            && v.get("container").and_then(|v| v.as_str()) == Some(container.as_str()) {
+                            Ok(())
+                        } else { Err("helper did not verify the requested container is stopped".to_owned()) });
+                    let _ = reply.send(result);
+                }
                 // The poll timer fired.
                 None => {
                     let mut pending_records = Vec::new();

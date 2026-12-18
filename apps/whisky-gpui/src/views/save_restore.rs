@@ -1,0 +1,722 @@
+//! Local bindings, user approvals and archive metadata are intentionally separate.
+//! A pack can suggest a label, never a physical target or a deletion.
+use crate::{
+    controls::{col, muted, row},
+    i18n::s,
+    state::WhiskyApp,
+    theme,
+};
+use gpui_kit::component::{
+    Disableable, Sizable,
+    button::{Button, ButtonVariants},
+};
+use gpui_kit::{prelude::*, *};
+use maltoria_saves::{
+    Snapshot,
+    identity::{Installation, Registry},
+    restore::{self, Approval, Kind, Location, Preview, Request},
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+
+#[derive(Default)]
+pub(crate) struct SaveRestore {
+    versions: Vec<Snapshot>,
+    registry: Registry,
+    root: PathBuf,
+    version: Option<usize>,
+    target: Option<(usize, usize)>,
+    paths: BTreeMap<String, PathBuf>,
+    picker: Option<(String, String, bool)>,
+    owned: BTreeSet<(Uuid, PathBuf)>,
+    preview: Option<(Request, Preview)>,
+    approval: Approval,
+    queued: Vec<(Request, Preview, Approval, Installation)>,
+    page: usize,
+    busy: bool,
+    message: Option<String>,
+}
+fn invalid(s: &str) -> io::Error {
+    io::Error::other(s)
+}
+fn date(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|d| {
+            d.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+impl SaveRestore {
+    fn invalidate(&mut self) {
+        self.owned.clear();
+        self.preview = None;
+        self.approval = Approval::default();
+        self.picker = None;
+        self.page = 0
+    }
+    fn select_version(&mut self, i: usize) {
+        self.invalidate();
+        self.paths.clear();
+        self.target = None;
+        self.version = Some(i);
+    }
+    fn select_target(&mut self, i: usize, j: usize) {
+        self.invalidate();
+        self.paths.clear();
+        self.target = Some((i, j));
+        let Some(s) = self.version.and_then(|v| self.versions.get(v)) else {
+            return;
+        };
+        let set = &self.registry.installations[i].sets[j];
+        for loc in &s.locations {
+            if let Some(l) = set.locations.iter().find(|x| x.id == loc.id)
+                && let (Some(p), Some(selected)) = (&l.physical, &l.selected)
+                && (selected.canonicalize().ok().as_ref() == Some(p)
+                    || (selected == p && !p.exists()))
+            {
+                self.paths.insert(loc.id.clone(), p.clone());
+            }
+        }
+    }
+    fn request(&self) -> io::Result<Request> {
+        let s = self
+            .versions
+            .get(self.version.ok_or_else(|| invalid("choose a snapshot"))?)
+            .ok_or_else(|| invalid("missing snapshot"))?;
+        let (i, j) = self
+            .target
+            .ok_or_else(|| invalid("choose the target installation and account"))?;
+        let install = &self.registry.installations[i];
+        let set = &install.sets[j];
+        let container = PathBuf::from(
+            &install
+                .key
+                .as_ref()
+                .ok_or_else(|| invalid("installation is not bound"))?
+                .container,
+        )
+        .canonicalize()?;
+        let mut containers: BTreeSet<_> = [container.clone()].into();
+        let mut roots = BTreeSet::new();
+        let mut locations = vec![];
+        for l in &s.locations {
+            let Some(p) = self.paths.get(&l.id) else {
+                continue;
+            };
+            let parent = p
+                .parent()
+                .ok_or_else(|| invalid("unsafe restore target"))?
+                .canonicalize()?;
+            // Reject changed selectors rather than silently canonicalizing a redirected target.
+            if p.parent() != Some(parent.as_path()) {
+                return Err(invalid(
+                    "redirected restore target; reselect its physical directory",
+                ));
+            }
+            roots.insert(parent);
+            for other in &self.registry.installations {
+                let overlaps = other
+                    .sets
+                    .iter()
+                    .flat_map(|s| s.locations.iter())
+                    .filter_map(|l| l.physical.as_ref())
+                    .any(|o| p.starts_with(o) || o.starts_with(p));
+                if overlaps {
+                    containers.insert(
+                        PathBuf::from(
+                            &other
+                                .key
+                                .as_ref()
+                                .ok_or_else(|| invalid("shared target has an unbound owner"))?
+                                .container,
+                        )
+                        .canonicalize()?,
+                    );
+                }
+            }
+            // An imported manifest is never sufficient evidence of deletion ownership.
+            // Only per-file ownership declarations in this live preview may opt in.
+            locations.push(Location {
+                id: Uuid::parse_str(&l.id).map_err(io::Error::other)?,
+                source: self.root.join("snapshots").join(format!("{}.json", s.id)),
+                target: p.clone(),
+                owned_files: self
+                    .owned
+                    .iter()
+                    .filter(|(id, _)| id.to_string() == l.id)
+                    .map(|(_, p)| p.clone())
+                    .collect(),
+                sensitive: true,
+            });
+        }
+        if locations.is_empty() {
+            return Err(invalid("no restore location selected"));
+        }
+        let _ = set;
+        Ok(Request {
+            game: Uuid::parse_str(&install.id).map_err(io::Error::other)?,
+            containers: containers.into_iter().collect(),
+            repository: self.root.clone(),
+            allowed_roots: roots.into_iter().collect(),
+            locations,
+            exact: !self.owned.is_empty(),
+        })
+    }
+}
+impl WhiskyApp {
+    fn restore_load(&mut self, cx: &mut Context<Self>) {
+        if self.demo || self.save_restore.busy {
+            return;
+        }
+        let mut ids = self.global_saves.selected_snapshots();
+        if let Some(b) = &self.global_saves.selected_batch {
+            ids.extend(b.items.iter().filter_map(|i| i.snapshot_id.clone()))
+        }
+        self.save_restore.busy = true;
+        let job = cx.background_executor().spawn(async move {
+            let repo = crate::saves::store()?;
+            let registry = Registry::read(repo.root())?;
+            let mut list = repo.list_snapshots()?;
+            list.reverse();
+            if !ids.is_empty() {
+                list.retain(|s| ids.contains(&s.id))
+            }
+            let pending = restore::pending_transactions(repo.root())?;
+            Ok::<_, io::Error>((repo.root().to_owned(), registry, list, pending))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                let w = &mut this.save_restore;
+                w.busy = false;
+                w.invalidate();
+                w.paths.clear();
+                w.version = None;
+                w.target = None;
+                match result {
+                    Ok((root, registry, versions, pending)) => {
+                        w.root = root;
+                        w.registry = registry;
+                        w.versions = versions;
+                        w.message = (!pending.is_empty()).then(|| {
+                            format!(
+                                "{}: {}",
+                                s().save_restore.recover,
+                                pending
+                                    .iter()
+                                    .map(Uuid::to_string)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        })
+                    }
+                    Err(e) => w.message = Some(e.to_string()),
+                }
+                cx.notify()
+            });
+        })
+        .detach();
+        cx.notify()
+    }
+    pub(crate) fn receive_restore_folder(
+        &mut self,
+        purpose: &str,
+        paths: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        let w = &mut self.save_restore;
+        let Some((token, id, create)) = w.picker.clone() else {
+            return;
+        };
+        if token != purpose {
+            return;
+        }
+        w.picker = None;
+        if paths.len() != 1 || w.busy {
+            return;
+        }
+        let mut p = PathBuf::from(&paths[0]);
+        if create {
+            let Some(loc) = w
+                .version
+                .and_then(|i| w.versions.get(i))
+                .and_then(|s| s.locations.iter().find(|l| l.id == id))
+            else {
+                return;
+            };
+            // Do not append raw archive path components; the user sees this final
+            // canonical path before authorizing creation. UUID avoids label collisions.
+            p = p.join(format!("save-{}", loc.id));
+        }
+        w.paths.insert(id, p);
+        w.invalidate();
+        cx.notify()
+    }
+    fn restore_preview_job(&mut self, recover: bool, cx: &mut Context<Self>) {
+        let w = &mut self.save_restore;
+        if w.busy || self.demo {
+            return;
+        }
+        let mut probe = self.bridge.restore_probe();
+        let request = match w.request() {
+            Ok(v) => v,
+            Err(e) => {
+                w.message = Some(e.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        w.busy = true;
+        w.preview = None;
+        w.approval = Approval::default();
+        w.message = None;
+        let job = cx.background_executor().spawn(async move {
+            if recover {
+                return restore::recover(&request, &mut probe)
+                    .map(|ids| (None, Some(format!("{}: {}", s().common.done, ids.len()))));
+            }
+            let p = restore::preview(&request)?;
+            Ok::<_, io::Error>((Some((request, p)), None))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                let w = &mut this.save_restore;
+                w.busy = false;
+                match result {
+                    Ok((p, message)) => {
+                        w.preview = p;
+                        w.message = message
+                    }
+                    Err(e) => w.message = Some(e.to_string()),
+                }
+                cx.notify()
+            });
+        })
+        .detach();
+        cx.notify()
+    }
+    fn apply_restore_queue(&mut self, cx: &mut Context<Self>) {
+        let w = &mut self.save_restore;
+        if self.demo || w.busy || w.queued.is_empty() {
+            return;
+        }
+        let queue = std::mem::take(&mut w.queued);
+        w.busy = true;
+        w.message = None;
+        let mut probe = self.bridge.restore_probe();
+        let job = cx.background_executor().spawn(async move {
+            let requests = queue
+                .iter()
+                .map(|(r, _, _, _)| r.clone())
+                .collect::<Vec<_>>();
+            restore::validate_batch(&requests)?;
+            // Re-read local ownership. If another game now shares a target but its
+            // launch scope was not in the approved plan, do not run the stale plan.
+            for (r, _, _, owner) in &queue {
+                let registry = Registry::read(&r.repository)?;
+                if !registry.installations.iter().any(|i| i == owner) {
+                    return Err(invalid(
+                        "installation or account binding changed; review again",
+                    ));
+                }
+                for install in registry.installations {
+                    if install
+                        .sets
+                        .iter()
+                        .flat_map(|s| &s.locations)
+                        .filter_map(|l| l.physical.as_ref())
+                        .any(|p| {
+                            r.locations
+                                .iter()
+                                .any(|l| p.starts_with(&l.target) || l.target.starts_with(p))
+                        })
+                    {
+                        let c = Path::new(
+                            &install
+                                .key
+                                .as_ref()
+                                .ok_or_else(|| invalid("shared target no longer bound"))?
+                                .container,
+                        )
+                        .canonicalize()?;
+                        if !r.containers.contains(&c) {
+                            return Err(invalid("shared target scope changed"));
+                        }
+                    }
+                }
+            }
+            let mut results = vec![];
+            for (r, v, a, _) in queue {
+                let msg = match restore::apply(&r, &v, &a, &mut probe) {
+                    Ok(id) => r
+                        .repository
+                        .join("restores")
+                        .join(id.to_string())
+                        .join("before")
+                        .display()
+                        .to_string(),
+                    Err(e) => format!("{}: {e}", s().common.error),
+                };
+                results.push(format!("{}: {msg}", r.game))
+            }
+            Ok::<_, io::Error>(results.join("\n"))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                let w = &mut this.save_restore;
+                w.busy = false;
+                w.message = Some(result.unwrap_or_else(|e| e.to_string()));
+                cx.notify()
+            });
+        })
+        .detach();
+        cx.notify()
+    }
+    pub(crate) fn save_restore_controls(&self, cx: &Context<Self>) -> AnyElement {
+        let w = &self.save_restore;
+        let t = &s().save_restore;
+        let c = &s().common;
+        let mut body = col()
+            .gap(px(theme::SPACE_SM))
+            .child(muted(t.warning))
+            .child(
+                Button::new("restore-open")
+                    .label(t.choose_version)
+                    .disabled(w.busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.restore_load(cx))),
+            );
+        if w.busy {
+            return body.child(muted(c.processing)).into_any_element();
+        }
+        if let Some(m) = &w.message {
+            body = body.child(muted(m.clone()))
+        }
+        for (i, snap) in w.versions.iter().enumerate() {
+            let label = format!(
+                "{} · {} · {} · {}",
+                snap.game.title,
+                date(snap.created_ms),
+                snap.game.backend,
+                snap.id
+            );
+            body = body.child(
+                Button::new(("restore-ver", i))
+                    .small()
+                    .label(label)
+                    .when(w.version == Some(i), |b| b.primary())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.save_restore.select_version(i);
+                        cx.notify()
+                    })),
+            );
+        }
+        if let Some(snap) = w.version.and_then(|i| w.versions.get(i)) {
+            body = body.child(muted(format!(
+                "{} · {} · {} · {} · {}",
+                snap.game.title,
+                snap.game.container_label.as_deref().unwrap_or(c.unknown),
+                snap.game.backend,
+                snap.game.account.as_deref().unwrap_or(c.unknown),
+                snap.game.set_id
+            )));
+            let mut choices = vec![];
+            for (i, install) in w.registry.installations.iter().enumerate() {
+                if install.key.is_none() {
+                    continue;
+                }
+                for (j, set) in install.sets.iter().enumerate() {
+                    let rank = if install.id == snap.game.install_id && set.id == snap.game.set_id {
+                        0
+                    } else if install.id == snap.game.install_id {
+                        1
+                    } else if snap
+                        .game
+                        .bindings
+                        .iter()
+                        .any(|(k, v)| install.work.bindings.get(k) == Some(v))
+                    {
+                        2
+                    } else if install.work.title == snap.game.title {
+                        3
+                    } else {
+                        4
+                    };
+                    choices.push((rank, i, j));
+                }
+            }
+            choices.sort();
+            body = body.child(muted(t.choose_install));
+            for (idx, (_, i, j)) in choices.into_iter().enumerate() {
+                let install = &w.registry.installations[i];
+                let set = &install.sets[j];
+                let label = format!(
+                    "{} · {} · {} · {} · {}",
+                    install.work.title,
+                    install.container_name,
+                    set.backend,
+                    set.account.as_deref().unwrap_or(c.unknown),
+                    set.id
+                );
+                body = body.child(
+                    Button::new(("restore-bind", idx))
+                        .small()
+                        .label(label)
+                        .when(w.target == Some((i, j)), |b| b.primary())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.save_restore.select_target(i, j);
+                            cx.notify()
+                        })),
+                );
+            }
+            if w.target.is_some() {
+                for (i, l) in snap.locations.iter().enumerate() {
+                    let id = l.id.clone();
+                    let skip = id.clone();
+                    body = body.child(muted(format!(
+                        "{} · {}/{} → {}",
+                        l.label,
+                        l.root,
+                        l.relative,
+                        w.paths
+                            .get(&id)
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| c.skipped.into())
+                    )));
+                    let mut buttons = row().gap(px(theme::SPACE_SM)).flex_wrap();
+                    for (create, label) in [(false, t.choose_folder), (true, t.create_folder)] {
+                        let id = id.clone();
+                        buttons = buttons.child(
+                            Button::new((
+                                if create {
+                                    "restore-create"
+                                } else {
+                                    "restore-pick"
+                                },
+                                i,
+                            ))
+                            .small()
+                            .label(label)
+                            .disabled(!self.service_available("system.chooseFolders"))
+                            .on_click(cx.listener(
+                                move |this, _, _, _| {
+                                    let token = format!("save-restore-{}", Uuid::new_v4());
+                                    let w = &mut this.save_restore;
+                                    let start = w
+                                        .paths
+                                        .get(&id)
+                                        .map(|p| p.display().to_string())
+                                        .unwrap_or_default();
+                                    w.picker = Some((token.clone(), id.clone(), create));
+                                    this.bridge.choose_folders(&token, &start);
+                                },
+                            )),
+                        );
+                    }
+                    body = body.child(
+                        buttons.child(
+                            Button::new(("restore-skip", i))
+                                .small()
+                                .label(t.keep_in_repo)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.save_restore.paths.remove(&skip);
+                                    this.save_restore.invalidate();
+                                    cx.notify()
+                                })),
+                        ),
+                    );
+                }
+                body =
+                    body.child(
+                        row()
+                            .gap(px(theme::SPACE_SM))
+                            .child(
+                                Button::new("restore-diff")
+                                    .label(t.preview)
+                                    .disabled(w.paths.is_empty())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.restore_preview_job(false, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("restore-recover")
+                                    .label(t.recover)
+                                    .disabled(w.paths.is_empty())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.restore_preview_job(true, cx)
+                                    })),
+                            ),
+                    );
+            }
+        }
+        if let Some((r, p)) = &w.preview {
+            for (idx, change) in p.changes().iter().enumerate().skip(w.page * 40).take(40) {
+                let kind = match change.kind {
+                    Kind::Add => c.add,
+                    Kind::Replace => t.replace,
+                    Kind::Keep => t.keep,
+                    Kind::Remove => c.remove,
+                };
+                if let Some(l) = r.locations.iter().find(|l| l.id == change.location) {
+                    body = body.child(muted(format!(
+                        "{kind} · {}",
+                        l.target.join(&change.path).display()
+                    )))
+                }
+                if p.live_extra_file(change) {
+                    let own = (change.location, change.path.clone());
+                    if change.kind == Kind::Keep {
+                        body = body.child(
+                            Button::new(("restore-owned", idx))
+                                .small()
+                                .label(t.own_file)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.save_restore.owned.insert(own.clone());
+                                    this.restore_preview_job(false, cx);
+                                })),
+                        );
+                    } else if change.kind == Kind::Remove {
+                        let undo = own.clone();
+                        body = body.child(
+                            row()
+                                .gap(px(theme::SPACE_SM))
+                                .child(
+                                    Button::new(("restore-preserve", idx))
+                                        .small()
+                                        .label(t.keep)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.save_restore.owned.remove(&undo);
+                                            this.restore_preview_job(false, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("restore-delete", idx))
+                                        .small()
+                                        .label(t.confirm_delete)
+                                        .disabled(w.approval.remove.contains(&own))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.save_restore.approval.remove.insert(own.clone());
+                                            cx.notify()
+                                        })),
+                                ),
+                        );
+                    }
+                }
+            }
+            body = body.child(
+                row()
+                    .gap(px(theme::SPACE_SM))
+                    .child(
+                        Button::new("restore-prev")
+                            .label(c.previous_page)
+                            .disabled(w.page == 0)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_restore.page = this.save_restore.page.saturating_sub(1);
+                                cx.notify()
+                            })),
+                    )
+                    .child(
+                        Button::new("restore-next")
+                            .label(c.next_page)
+                            .disabled((w.page + 1) * 40 >= p.changes().len())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_restore.page += 1;
+                                cx.notify()
+                            })),
+                    ),
+            );
+            for (i, l) in r.locations.iter().enumerate() {
+                let id = l.id;
+                let accepted = w.approval.confirmed.contains(&id);
+                body = body.child(
+                    row()
+                        .gap(px(theme::SPACE_SM))
+                        .child(muted(l.target.display().to_string()))
+                        .child(
+                            Button::new(("restore-approve", i))
+                                .small()
+                                .label(c.confirm)
+                                .disabled(accepted)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.save_restore.approval.confirmed.insert(id);
+                                    cx.notify()
+                                })),
+                        )
+                        .child(
+                            Button::new(("restore-risk", i))
+                                .small()
+                                .label(t.confirm_risk)
+                                .disabled(!accepted || w.approval.sensitive.contains(&id))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.save_restore.approval.sensitive.insert(id);
+                                    cx.notify()
+                                })),
+                        ),
+                );
+            }
+            body = body.child(
+                Button::new("restore-queue")
+                    .label(t.queue)
+                    .disabled(
+                        !r.locations
+                            .iter()
+                            .all(|l| w.approval.sensitive.contains(&l.id))
+                            || p.changes().iter().any(|c| {
+                                c.kind == Kind::Remove
+                                    && !w.approval.remove.contains(&(c.location, c.path.clone()))
+                            }),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let w = &mut this.save_restore;
+                        if let Some((r, p)) = w.preview.take() {
+                            if let Some((i, _)) = w.target {
+                                w.queued.push((
+                                    r,
+                                    p,
+                                    std::mem::take(&mut w.approval),
+                                    w.registry.installations[i].clone(),
+                                ));
+                            }
+                            w.target = None;
+                            w.version = None;
+                            w.paths.clear();
+                        }
+                        cx.notify()
+                    })),
+            );
+        }
+        if !w.queued.is_empty() {
+            for (r, _, _, _) in &w.queued {
+                for l in &r.locations {
+                    body = body.child(muted(format!("{} · {}", r.game, l.target.display())))
+                }
+            }
+            body = body.child(
+                row()
+                    .gap(px(theme::SPACE_SM))
+                    .child(
+                        Button::new("restore-clear")
+                            .label(c.cancel)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_restore.queued.clear();
+                                cx.notify()
+                            })),
+                    )
+                    .child(
+                        Button::new("restore-apply")
+                            .primary()
+                            .label(t.apply)
+                            .on_click(cx.listener(|this, _, _, cx| this.apply_restore_queue(cx))),
+                    ),
+            );
+        }
+        body.into_any_element()
+    }
+}

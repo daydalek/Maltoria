@@ -21,6 +21,11 @@ import Testing
 import WhiskyApplication
 import WhiskyBridgeProtocol
 import WhiskyCore
+#if os(Linux)
+import Glibc
+#else
+import Darwin
+#endif
 
 private extension JSONValue {
     var arrayValues: [JSONValue]? {
@@ -125,6 +130,19 @@ private struct RegistrationFixture {
     }
 }
 
+@MainActor
+private final class RestoreProcessProbe: ProcessSnapshotProviding {
+    var stopped = true
+    var checked = 0
+    func confirmStoppedForRestore(in container: URL) async throws {
+        checked += 1
+        if !stopped { throw BridgeFailure("container_busy", "Synthetic active process") }
+    }
+    func listProcesses(in container: URL) async throws -> [ProcessRecord] { [] }
+    func terminateProcess(in container: URL, pid: Int32, force: Bool) async throws {}
+    func terminateAllProcesses(in container: URL) async throws {}
+}
+
 @Suite("Runtime launch registration", .timeLimit(.minutes(1)))
 struct RuntimeLaunchRegistrationTests {
     @Test(arguments: ["pinned", "folder", "steam"], ["firstLaunch", "newEntry", "invalidated", "configured"])
@@ -162,6 +180,57 @@ struct RuntimeLaunchRegistrationTests {
         #expect(started == entry.id)
         let snapshot = try await service.call("runtime.snapshot", params: [:])
         #expect(snapshot.object?["entries"]?.arrayValues?.contains { $0.object?["id"] == .string(entry.id) } == true)
+    }
+
+    @Test @MainActor func saveRestoreBlocksLaunchWithKernelLeaseAndRecoveryMarker() async throws {
+        let fixture = try RegistrationFixture()
+        defer { fixture.remove() }
+        let driver = RegistrationDriver()
+        let runtime = RuntimeService(driver: driver)
+        let service = ApplicationService(workspace: fixture.workspace, runtime: runtime)
+        defer { runtime.stopTracking() }
+        let entry = try await fixture.addEntry("folder")
+        let fd = open(fixture.container.path, O_RDONLY | O_DIRECTORY)
+        try #require(fd >= 0)
+        defer { close(fd) }
+        try #require(flock(fd, LOCK_EX | LOCK_NB) == 0)
+        let request = BridgeRequest(id: "launch", method: "runtime.launch", params: [
+            "container": .string(fixture.container.path), "entryID": .string(entry.id)
+        ])
+        let locked = await service.respond(request)
+        #expect(locked.error?.code == "container_busy")
+        try #require(flock(fd, LOCK_UN) == 0)
+        try Data("interrupted".utf8).write(to: fixture.container.appendingPathComponent(".maltoria-restore-pending"))
+        let pending = await service.respond(request)
+        #expect(pending.error?.code == "recovery_pending")
+        let status = await service.respond(.init(id: "probe", method: "runtime.restoreStatus", params: [
+            "container": .string(fixture.container.path)
+        ]))
+        #expect(status.error != nil)
+        #expect(status.result == nil)
+    }
+
+    @Test @MainActor func restoreStatusRequiresFreshContainerBoundEvidence() async throws {
+        let fixture = try RegistrationFixture()
+        defer { fixture.remove() }
+        _ = try await fixture.addEntry("folder")
+        let runtime = RuntimeService(driver: RegistrationDriver())
+        let probe = RestoreProcessProbe()
+        let service = ApplicationService(
+            workspace: fixture.workspace, runtime: runtime, processes: ProcessService(host: probe)
+        )
+        defer { runtime.stopTracking() }
+        let request = BridgeRequest(id: "status", method: "runtime.restoreStatus", params: [
+            "container": .string(fixture.container.path)
+        ])
+        let stopped = await service.respond(request)
+        #expect(stopped.result?.object?["stopped"] == .bool(true))
+        #expect(stopped.result?.object?["container"] == .string(fixture.container.resolvingSymlinksInPath().path))
+        probe.stopped = false
+        let running = await service.respond(request)
+        #expect(running.result == nil)
+        #expect(running.error?.code == "container_busy")
+        #expect(probe.checked == 2)
     }
 
     @Test @MainActor func unknownEntryKeepsWorkspaceValidation() async throws {

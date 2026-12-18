@@ -407,6 +407,15 @@ private final class WineProcessHost: ProcessSnapshotProviding {
         self.bottle = bottle
     }
 
+    func confirmStoppedForRestore(in container: URL) async throws {
+        guard let bottle = bottle(container) else {
+            throw BridgeFailure("invalid_container", "Wine settings are unreadable")
+        }
+        guard try await !Wine.probeWineserver(for: bottle) else {
+            throw BridgeFailure("container_busy", "Exit all Wine processes in the container before restoring saves")
+        }
+    }
+
     func listProcesses(in container: URL) async throws -> [ProcessRecord] {
         guard let bottle = bottle(container) else { throw BridgeFailure(
             "invalid_container",

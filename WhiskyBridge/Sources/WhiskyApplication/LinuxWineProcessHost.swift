@@ -50,6 +50,13 @@ public final class LinuxWineProcessHost: ProcessSnapshotProviding {
         }
     }
 
+    public func confirmStoppedForRestore(in container: URL) async throws {
+        let host = try resolveHost(container)
+        guard try await !host.probeServer(prefix: container) else {
+            throw BridgeFailure("container_busy", "Exit all Wine processes in the container before restoring saves")
+        }
+    }
+
     public func listProcesses(in container: URL) async throws -> [ProcessRecord] {
         let host = try resolveHost(container)
         guard try await host.probeServer(prefix: container) else { return [] }

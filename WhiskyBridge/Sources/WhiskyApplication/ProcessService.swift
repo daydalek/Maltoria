@@ -68,10 +68,18 @@ public struct ProcessRecord: Sendable, Equatable {
 public protocol ProcessSnapshotProviding: AnyObject {
     /// One snapshot of the container's Windows processes.
     func listProcesses(in container: URL) async throws -> [ProcessRecord]
+    /// A fresh non-starting OS probe for mutations, not a cached task list.
+    func confirmStoppedForRestore(in container: URL) async throws
     /// Deliver one termination request (`taskkill.exe`, with `/F` when `force`).
     func terminateProcess(in container: URL, pid: Int32, force: Bool) async throws
     /// Terminate all processes running in the container.
     func terminateAllProcesses(in container: URL) async throws
+}
+
+public extension ProcessSnapshotProviding {
+    func confirmStoppedForRestore(in container: URL) async throws {
+        throw BridgeFailure("capability_unavailable", "The process provider cannot verify a stopped container")
+    }
 }
 
 /// Portable bridge adapter for `processes.list` and `processes.kill`.
@@ -89,6 +97,11 @@ public final class ProcessService {
 
     public init(host: (any ProcessSnapshotProviding)? = nil) {
         self.host = host
+    }
+
+    func confirmStoppedForRestore(in container: URL) async throws {
+        guard let host else { throw BridgeFailure("capability_unavailable", "No process provider") }
+        try await host.confirmStoppedForRestore(in: container)
     }
 
     public func call(

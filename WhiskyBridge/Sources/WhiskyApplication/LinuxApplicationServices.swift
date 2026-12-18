@@ -441,7 +441,9 @@ public final class LinuxApplicationServices: NativeApplicationServices {
         }
         let lease = try resolved.engine.map { try engineStore!.acquireSharedLease(for: $0.id) }
         do {
+            let saveLease = try SaveLaunchLease(container: container)
             return try jobs.start(name: "programs.run") { _ in
+                defer { withExtendedLifetime(saveLease) {} }
                 defer { lease?.release() }
                 let snapshot = registerClient
                     ? InstalledClientRegistration.snapshot(container: container) : nil

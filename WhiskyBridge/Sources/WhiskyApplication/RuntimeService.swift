@@ -33,6 +33,7 @@ public final class RuntimeService {
     public static let methods = [
         "runtime.configure",
         "runtime.snapshot",
+        "runtime.restoreStatus",
         "runtime.events",
         "runtime.launch",
         "runtime.cancel",
@@ -91,6 +92,8 @@ public final class RuntimeService {
     private var sequence: UInt64 = 0
     private var eventBuffer: [(UInt64, JSONValue)] = []
     private var observer: Task<Void, Never>?
+    private var launchLeases: [String: SaveLaunchLease] = [:]
+    private var observedLeaseActivity: Set<String> = []
     private var trackedActiveEntryIDs: Set<String> = []
 
     public init(
@@ -176,6 +179,15 @@ public final class RuntimeService {
     private func handleRuntimeEvent(_ event: LibraryRuntimeEvent) {
         switch event {
         case let .state(state):
+            for id in Array(launchLeases.keys) {
+                guard let entry = configured[id] else { continue }
+                if state.launch.state(for: entry) != .idle {
+                    observedLeaseActivity.insert(id)
+                } else if observedLeaseActivity.contains(id), runtime.state.launch.state(for: entry) == .idle {
+                    observedLeaseActivity.remove(id)
+                    launchLeases.removeValue(forKey: id)
+                }
+            }
             let currentActive = Set(
                 configured.values
                     .filter { state.launch.state(for: $0) != .idle }
@@ -192,6 +204,10 @@ public final class RuntimeService {
                 }
             }
         case let .launchResult(entryID, .launchFailed):
+            if let entry = configured[entryID], runtime.state.launch.state(for: entry) == .idle {
+                launchLeases.removeValue(forKey: entryID)
+                observedLeaseActivity.remove(entryID)
+            }
             trackedActiveEntryIDs.remove(entryID)
             if let entry = configured[entryID] {
                 onEntriesEnded?([(id: entryID, bottleURL: entry.bottleURL)])
@@ -275,6 +291,8 @@ public final class RuntimeService {
         if nativeBackend == nil, let prompt = try await clipboardPreflight(params, entry: entry) {
             return prompt
         }
+        let lease = try SaveLaunchLease(container: entry.bottleURL)
+        launchLeases[entry.id] = lease
         beforeLaunch?(entry)
         if let executable {
             try? workspace.recordLastExecutable(executable, entry: entry)

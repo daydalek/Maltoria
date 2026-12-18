@@ -52,7 +52,9 @@ extension MacOSApplicationServices {
         if let unavailable = resolution.unavailable {
             extra["backendFrom"] = .string(unavailable.displayName)
         }
+        let saveLease = try SaveLaunchLease(container: container)
         return try jobs.start(name: "programs.run", extra: extra) { _ in
+            defer { withExtendedLifetime(saveLease) {} }
             let snapshot = registerClient
                 ? InstalledClientRegistration.snapshot(container: container) : nil
             let succeeded: Bool
@@ -61,7 +63,7 @@ extension MacOSApplicationServices {
                 succeeded = true
             } else {
                 let result = try await Program(url: executable, bottle: bottle, peFile: nil)
-                    .launch(wait: registerClient)
+                    .launch(wait: true)
                 succeeded = result.exitCode == 0
             }
             var response: [String: JSONValue] = ["path": .string(executable.path)]

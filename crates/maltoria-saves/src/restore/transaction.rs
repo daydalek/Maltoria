@@ -1,0 +1,843 @@
+//! Write-ahead log. `pending.json` is durable before any marker or target write.
+//! A completed transaction retains its preimage inventory + data as a private safety
+//! snapshot. Rollback only touches paths whose current state is the recorded pre- or
+//! post-image. A third state indicates external changes: retain log and refuse to clobber.
+use super::*;
+use std::os::fd::FromRawFd;
+#[derive(Clone, Serialize, Deserialize)]
+struct Record {
+    version: u32,
+    txn: Uuid,
+    game: Uuid,
+    containers: Vec<PathBuf>,
+    targets: Vec<(Uuid, PathBuf)>,
+    anchors: Vec<(PathBuf, u64, u64)>,
+    old: Vec<Tree>,
+    new: Vec<Tree>,
+}
+fn create_dir(path: &Path) -> io::Result<()> {
+    let (dir, name) = parent_name(path)?;
+    if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    dir.sync_all()
+}
+fn ensure_dir(path: &Path) -> io::Result<()> {
+    match create_dir(path) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => canonical_existing(path),
+        v => v,
+    }
+}
+fn exclusive(path: &Path) -> io::Result<File> {
+    let (d, n) = parent_name(path)?;
+    let fd = unsafe {
+        libc::openat(
+            d.as_raw_fd(),
+            n.as_ptr(),
+            libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_WRONLY,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+fn write_new(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut f = exclusive(path)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    open_dir(path.parent().unwrap())?.sync_all()
+}
+fn rename_local(a: &Path, b: &Path) -> io::Result<()> {
+    if a.parent() != b.parent() {
+        return Err(err("cross-directory stage"));
+    }
+    let (d, x) = parent_name(a)?;
+    let y = descriptor(Path::new(b.file_name().unwrap()))?;
+    if unsafe { libc::renameat(d.as_raw_fd(), x.as_ptr(), d.as_raw_fd(), y.as_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    d.sync_all()
+}
+fn remove(p: &Path, dir: bool) -> io::Result<()> {
+    let (d, n) = parent_name(p)?;
+    if unsafe {
+        libc::unlinkat(
+            d.as_raw_fd(),
+            n.as_ptr(),
+            if dir { libc::AT_REMOVEDIR } else { 0 },
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    d.sync_all()
+}
+fn copy_checked(src: &Path, to: &Path, node: &Node) -> io::Result<()> {
+    let Node::File { size, sha256 } = node else {
+        return Err(err("not a file"));
+    };
+    let mut s = anchored_open(src)?;
+    if !s.metadata()?.is_file() {
+        return Err(err("source is not regular"));
+    }
+    let mut d = exclusive(to)?;
+    let mut hash = Sha256::new();
+    let mut total = 0u64;
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = s.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total
+            .checked_add(n as u64)
+            .ok_or_else(|| err("length overflow"))?;
+        if total > *size {
+            return Err(err("source grew"));
+        }
+        hash.update(&buf[..n]);
+        d.write_all(&buf[..n])?;
+    }
+    if total != *size || format!("{:x}", hash.finalize()) != *sha256 {
+        return Err(err("source digest changed"));
+    }
+    d.sync_all()?;
+    open_dir(to.parent().unwrap())?.sync_all()
+}
+fn current(p: &Path) -> io::Result<Option<Node>> {
+    match anchored_open(p) {
+        Ok(f) => {
+            if f.metadata()?.is_dir() {
+                Ok(Some(Node::Dir))
+            } else {
+                fingerprint(f).map(Some)
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+fn locks(containers: &[PathBuf]) -> io::Result<Vec<File>> {
+    let mut result = vec![];
+    for p in containers.iter().collect::<BTreeSet<_>>() {
+        let f = open_dir(p)?;
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(err("container has an active launch or restore lease"));
+        }
+        result.push(f);
+    }
+    Ok(result)
+}
+fn space(r: &Request, v: &Preview) -> io::Result<()> {
+    let mut totals = BTreeMap::<u64, (PathBuf, u128)>::new();
+    let mut add = |p: &Path, tree: &Tree| {
+        let dev = fs::metadata(p)?.dev();
+        let sum: u128 = tree
+            .values()
+            .map(|n| match n {
+                Node::File { size, .. } => u128::from(*size) + 8192,
+                Node::Dir => 8192,
+            })
+            .sum();
+        totals.entry(dev).or_insert_with(|| (p.into(), 1048576)).1 += sum;
+        Ok::<(), io::Error>(())
+    };
+    for i in 0..r.locations.len() {
+        add(&r.repository, &v.old[i])?;
+        add(&r.repository, &v.old[i])?;
+        add(&v.anchors[i].0, &v.new[i])?;
+        add(&v.anchors[i].0, &v.old[i])?
+    }
+    for (_, (p, required)) in totals {
+        let f = open_dir(&p)?;
+        let mut info = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        if unsafe { libc::fstatvfs(f.as_raw_fd(), info.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let st = unsafe { info.assume_init() };
+        if u128::from(st.f_bavail) * u128::from(st.f_frsize) < required {
+            return Err(err("insufficient free space for restore and rollback"));
+        }
+    }
+    Ok(())
+}
+fn scopes(r: &Request) -> Vec<PathBuf> {
+    r.containers
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+fn targets(r: &Request) -> Vec<(Uuid, PathBuf)> {
+    r.locations
+        .iter()
+        .map(|l| (l.id, l.target.clone()))
+        .collect()
+}
+fn log_root(r: &Request) -> PathBuf {
+    r.repository.join("restores")
+}
+fn absent(p: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(p) {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+fn prior_path(dir: &Path, i: usize, k: &Path) -> PathBuf {
+    dir.join("before").join(i.to_string()).join(k)
+}
+fn make_safety(dir: &Path, r: &Request, v: &Preview) -> io::Result<()> {
+    create_dir(&dir.join("before"))?;
+    for (i, l) in r.locations.iter().enumerate() {
+        for (k, n) in &v.old[i] {
+            let out = prior_path(dir, i, k);
+            match n {
+                Node::Dir => create_dir(&out)?,
+                Node::File { .. } => copy_checked(&l.target.join(k), &out, n)?,
+            }
+        }
+    }
+    Ok(())
+}
+/// Also publish to regular protected history if every target has a unique
+/// locally verified binding. Never attribute a custom/unbound directory to an
+/// installation just because an archive supplied a matching name.
+fn publish_bound_safety(
+    dir: &Path,
+    r: &Request,
+    v: &Preview,
+    guard: &crate::Guard<'_>,
+    id: Uuid,
+) -> io::Result<()> {
+    let registry = crate::identity::Registry::read(&r.repository)?;
+    let Some(install) = registry
+        .installations
+        .iter()
+        .find(|i| i.id == r.game.to_string())
+    else {
+        return Ok(());
+    };
+    let sets = install
+        .sets
+        .iter()
+        .filter(|s| {
+            r.locations.iter().all(|l| {
+                s.locations
+                    .iter()
+                    .any(|b| b.physical.as_ref() == Some(&l.target))
+            })
+        })
+        .collect::<Vec<_>>();
+    let [set] = sets.as_slice() else {
+        return Ok(());
+    };
+    let mut entries = vec![];
+    let mut locations = vec![];
+    for (i, l) in r.locations.iter().enumerate() {
+        if v.old[i].is_empty() {
+            continue;
+        }
+        let loc = set
+            .locations
+            .iter()
+            .find(|b| b.physical.as_ref() == Some(&l.target))
+            .unwrap()
+            .portable();
+        for (k, n) in &v.old[i] {
+            let (size, object) = match n {
+                Node::Dir => (0, None),
+                Node::File { size, sha256 } => {
+                    guard.put_object(anchored_open(&prior_path(dir, i, k))?, sha256, *size)?;
+                    (*size, Some(sha256.clone()))
+                }
+            };
+            entries.push(crate::Entry {
+                location_id: loc.id.clone(),
+                path: k
+                    .to_str()
+                    .ok_or_else(|| err("invalid safety path"))?
+                    .to_string(),
+                object,
+                size,
+            });
+        }
+        locations.push(loc);
+    }
+    if !locations.is_empty() {
+        guard.publish_snapshot(&crate::Snapshot {
+            version: 1,
+            id: id.to_string(),
+            game: install.game(set),
+            created_ms: crate::now_ms(),
+            trigger: crate::Trigger::Safety,
+            locations,
+            entries,
+        })?;
+    }
+    Ok(())
+}
+fn operations(rec: &Record) -> Vec<(usize, PathBuf, Option<Node>, Option<Node>)> {
+    let mut ops = vec![];
+    for i in 0..rec.targets.len() {
+        for k in rec.old[i]
+            .keys()
+            .chain(rec.new[i].keys())
+            .collect::<BTreeSet<_>>()
+        {
+            let old = rec.old[i].get(k);
+            let new = rec.new[i].get(k);
+            if old != new {
+                ops.push((i, k.clone(), old.cloned(), new.cloned()));
+            }
+        }
+    }
+    ops
+}
+fn stage(p: &Path, id: Uuid, idx: usize) -> PathBuf {
+    p.with_file_name(format!(".maltoria-restore-{id}-{idx}"))
+}
+fn mutate(
+    path: &Path,
+    tmp: &Path,
+    from: Option<&Node>,
+    to: Option<&Node>,
+    src: &Path,
+) -> io::Result<()> {
+    if current(path)?.as_ref() != from {
+        return Err(err("target changed since confirmation"));
+    }
+    match to {
+        Some(Node::Dir) => create_dir(path),
+        Some(n) => {
+            copy_checked(src, tmp, n)?;
+            if current(path)?.as_ref() != from {
+                return Err(err("target changed during staging"));
+            }
+            rename_local(tmp, path)
+        }
+        None => remove(path, from == Some(&Node::Dir)),
+    }
+}
+fn marker_value(p: &Path) -> io::Result<Option<Uuid>> {
+    match anchored_open(p) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+        Ok(f) => {
+            let mut s = String::new();
+            f.take(64).read_to_string(&mut s)?;
+            Ok(Some(Uuid::parse_str(&s).map_err(err)?))
+        }
+    }
+}
+fn clear_markers(rec: &Record) -> io::Result<()> {
+    for c in &rec.containers {
+        let p = c.join(MARKER);
+        if marker_value(&p)? == Some(rec.txn) {
+            remove(&p, false)?;
+        }
+    }
+    Ok(())
+}
+fn install_markers(rec: &Record) -> io::Result<()> {
+    for c in &rec.containers {
+        let p = c.join(MARKER);
+        match marker_value(&p)? {
+            Some(id) if id == rec.txn => (),
+            Some(_) => return Err(err("another interrupted restore requires recovery")),
+            None => {
+                // Publish fully written marker atomically; stale temp files are
+                // private to this transaction and never authorize a launch.
+                let tmp = c.join(format!(".maltoria-restore-marker-{}", rec.txn));
+                if !absent(&tmp)? {
+                    remove(&tmp, false)?;
+                }
+                write_new(&tmp, rec.txn.to_string().as_bytes())?;
+                rename_local(&tmp, &p)?;
+            }
+        }
+    }
+    Ok(())
+}
+fn finish(folder: &Path, rec: &Record, name: &str) -> io::Result<()> {
+    rename_local(&folder.join("pending.json"), &folder.join(name))?;
+    clear_markers(rec)
+}
+fn rollback(dir: &Path, rec: &Record) -> io::Result<()> {
+    verify_anchors(&rec.anchors)?;
+    for (idx, (i, k, old, new)) in operations(rec).into_iter().enumerate().rev() {
+        let p = rec.targets[i].1.join(&k);
+        let tmp = stage(&p, rec.txn, idx);
+        if !absent(&tmp)? {
+            remove(&tmp, false)?;
+        }
+        let state = current(&p)?;
+        if state == old {
+            continue;
+        }
+        if state != new {
+            return Err(err(
+                "rollback refused: external change; safety snapshot retained",
+            ));
+        }
+        mutate(
+            &p,
+            &tmp,
+            new.as_ref(),
+            old.as_ref(),
+            &prior_path(dir, i, &k),
+        )?;
+    }
+    finish(dir, rec, "rolled-back.json")
+}
+pub fn apply(
+    r: &Request,
+    v: &Preview,
+    a: &Approval,
+    stopped: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<Uuid> {
+    apply_inner(r, v, a, stopped, |_| Ok(()))
+}
+fn apply_inner(
+    r: &Request,
+    v: &Preview,
+    a: &Approval,
+    mut stopped: impl FnMut(&Path) -> io::Result<()>,
+    mut after: impl FnMut(usize) -> io::Result<()>,
+) -> io::Result<Uuid> {
+    if &v.request != r {
+        return Err(err("approval belongs to another request"));
+    }
+    for (i, l) in r.locations.iter().enumerate() {
+        let unfamiliar = l.sensitive
+            || (!v.old[i].is_empty() && l.owned_files.is_empty())
+            || !r.containers.iter().any(|c| l.target.starts_with(c));
+        if !a.confirmed.contains(&l.id) || (unfamiliar && !a.sensitive.contains(&l.id)) {
+            return Err(err("location requires explicit confirmation"));
+        }
+    }
+    for c in &v.changes {
+        if c.kind == Kind::Remove && !a.remove.contains(&(c.location, c.path.clone())) {
+            return Err(err("file removal requires separate confirmation"));
+        }
+    }
+    check_request(r, true)?;
+    let _leases = locks(&r.containers)?;
+    for c in &r.containers {
+        if !absent(&c.join(MARKER))? {
+            return Err(err("interrupted restore requires recovery"));
+        }
+        stopped(c)?;
+    }
+    if preview(r)? != *v {
+        return Err(err("restore preview is stale"));
+    }
+    space(r, v)?;
+    let repo = crate::Repository::open(&r.repository)?;
+    let _guard = repo.lock()?;
+    for id in pending_transactions(&r.repository)? {
+        let f = log_root(r).join(id.to_string()).join("pending.json");
+        let pending = read_record(&f)?;
+        if pending.game == r.game
+            || pending
+                .targets
+                .iter()
+                .any(|(_, p)| r.locations.iter().any(|l| overlaps(&l.target, p)))
+        {
+            return Err(err("recover overlapping interrupted transaction first"));
+        }
+    }
+    let id = Uuid::new_v4();
+    let root = log_root(r);
+    ensure_dir(&root)?;
+    let dir = root.join(id.to_string());
+    create_dir(&dir)?;
+    make_safety(&dir, r, v)?;
+    publish_bound_safety(&dir, r, v, &_guard, id)?;
+    let mut new = v.old.clone(); // retain extra files by default
+    for (i, l) in r.locations.iter().enumerate() {
+        new[i].extend(v.new[i].clone());
+        for c in &v.changes {
+            if c.location == l.id && c.kind == Kind::Remove {
+                new[i].remove(&c.path);
+            }
+        }
+    }
+    let rec = Record {
+        version: 1,
+        txn: id,
+        game: r.game,
+        containers: scopes(r),
+        targets: targets(r),
+        anchors: v.anchors.clone(),
+        old: v.old.clone(),
+        new,
+    };
+    if preview(r)? != *v {
+        return Err(err("restore input changed before commit"));
+    }
+    let log = serde_json::to_vec(&rec).map_err(err)?;
+    if log.len() > 64 << 20 {
+        return Err(err("restore inventory exceeds journal size limit"));
+    }
+    write_new(&dir.join("prepared.tmp"), &log)?;
+    rename_local(&dir.join("prepared.tmp"), &dir.join("pending.json"))?;
+    install_markers(&rec)?;
+    let changes = (|| {
+        for (idx, (i, k, old, new)) in operations(&rec).into_iter().enumerate() {
+            verify_anchors(&rec.anchors)?;
+            let p = rec.targets[i].1.join(&k);
+            let tmp = stage(&p, id, idx);
+            mutate(
+                &p,
+                &tmp,
+                old.as_ref(),
+                new.as_ref(),
+                &payload(r, &r.locations[i], &k, new.as_ref()),
+            )?;
+            after(idx)?;
+        }
+        for (i, (_, p)) in rec.targets.iter().enumerate() {
+            if scan(p)? != rec.new[i] {
+                return Err(err("post-restore verification failed"));
+            }
+        }
+        Ok::<(), io::Error>(())
+    })();
+    if let Err(e) = changes {
+        rollback(&dir, &rec).map_err(|rb| err(format!("{e}; recovery required: {rb}")))?;
+        return Err(e);
+    }
+    finish(&dir, &rec, "committed.json")?;
+    Ok(id)
+}
+fn read_record(path: &Path) -> io::Result<Record> {
+    let f = anchored_open(path)?;
+    if !f.metadata()?.is_file() || f.metadata()?.len() > 64 << 20 {
+        return Err(err("invalid restore journal"));
+    }
+    let r: Record = serde_json::from_reader(f).map_err(err)?;
+    if r.version != 1
+        || r.old.len() != r.targets.len()
+        || r.new.len() != r.targets.len()
+        || r.anchors.len() != r.targets.len()
+    {
+        return Err(err("invalid restore journal shape"));
+    }
+    for tree in r.old.iter().chain(&r.new) {
+        if tree.len() > MAX_ITEMS {
+            return Err(err("invalid restore journal size"));
+        }
+        for k in tree.keys() {
+            rel(k)?
+        }
+    }
+    Ok(r)
+}
+pub fn pending_transactions(repository: &Path) -> io::Result<Vec<Uuid>> {
+    let root = repository.join("restores");
+    if absent(&root)? {
+        return Ok(vec![]);
+    }
+    canonical_existing(&root)?;
+    let mut out = vec![];
+    for item in fs::read_dir(root)? {
+        let item = item?;
+        let p = item.path();
+        canonical_existing(&p)?;
+        if !absent(&p.join("pending.json"))? {
+            out.push(
+                Uuid::parse_str(
+                    item.file_name()
+                        .to_str()
+                        .ok_or_else(|| err("invalid journal name"))?,
+                )
+                .map_err(err)?,
+            );
+        }
+    }
+    Ok(out)
+}
+/// Only recover against independently selected *local* target bindings. Never accept
+/// paths in a journal as authority to touch a directory.
+pub fn recover(
+    r: &Request,
+    mut stopped: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<Vec<Uuid>> {
+    check_request(r, false)?;
+    let _leases = locks(&r.containers)?;
+    for c in &r.containers {
+        stopped(c)?
+    }
+    let repo = crate::Repository::open(&r.repository)?;
+    let _guard = repo.lock()?;
+    let mut ids = pending_transactions(&r.repository)?;
+    for c in &r.containers {
+        if let Some(id) = marker_value(&c.join(MARKER))? {
+            if !ids.contains(&id) {
+                ids.push(id)
+            }
+        }
+    }
+    let mut done = vec![];
+    for id in ids {
+        let dir = log_root(r).join(id.to_string());
+        let name = ["pending.json", "committed.json", "rolled-back.json"]
+            .into_iter()
+            .find(|s| dir.join(s).is_file())
+            .ok_or_else(|| err("missing recovery journal"))?;
+        let rec = read_record(&dir.join(name))?;
+        if rec.game != r.game {
+            continue;
+        }
+        if rec.txn != id || rec.targets != targets(r) || rec.containers != scopes(r) {
+            return Err(err("journal differs from trusted local bindings"));
+        }
+        if name == "pending.json" {
+            install_markers(&rec)?;
+            rollback(&dir, &rec)?
+        } else {
+            clear_markers(&rec)?
+        }
+        done.push(id);
+    }
+    Ok(done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        r: Request,
+        a: Approval,
+    }
+    fn fixture() -> Fixture {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let c = root.join("container");
+        fs::create_dir(&c).unwrap();
+        let mut r = Request {
+            game: Uuid::new_v4(),
+            repository: root.join("repo"),
+            containers: vec![c.clone()],
+            allowed_roots: vec![c.clone()],
+            locations: vec![],
+            exact: false,
+        };
+        crate::Repository::open(&r.repository).unwrap();
+        let mut a = Approval::default();
+        for i in 0..2 {
+            let id = Uuid::new_v4();
+            let source = root.join(format!("source{i}"));
+            let target = c.join(format!("save{i}"));
+            fs::create_dir(&source).unwrap();
+            fs::write(source.join("slot"), b"new").unwrap();
+            fs::create_dir(source.join("empty")).unwrap();
+            if i == 0 {
+                fs::create_dir(&target).unwrap();
+                fs::write(target.join("slot"), b"old").unwrap();
+                fs::write(target.join("extra"), b"keep").unwrap();
+            }
+            r.locations.push(Location {
+                id,
+                source,
+                target,
+                owned_files: [PathBuf::from("slot")].into(),
+                sensitive: false,
+            });
+            a.confirmed.insert(id);
+            a.sensitive.insert(id);
+        }
+        Fixture { _temp: t, r, a }
+    }
+    #[test]
+    fn approval_running_and_stale_previews_do_not_write() {
+        let f = fixture();
+        let v = preview(&f.r).unwrap();
+        let target = &f.r.locations[1].target;
+        assert!(!target.exists());
+        assert!(apply(&f.r, &v, &Approval::default(), |_| panic!("no approval")).is_err());
+        assert!(apply(&f.r, &v, &f.a, |_| Err(err("cannot verify exit"))).is_err());
+        assert!(!target.exists() && !log_root(&f.r).exists());
+        fs::write(f.r.locations[0].target.join("slot"), b"other").unwrap();
+        assert!(apply(&f.r, &v, &f.a, |_| Ok(())).is_err());
+        assert!(!target.exists() && !log_root(&f.r).exists());
+    }
+    #[test]
+    fn rollback_preserves_data_across_roots_and_removes_created_directories() {
+        let f = fixture();
+        let v = preview(&f.r).unwrap();
+        let result = apply_inner(
+            &f.r,
+            &v,
+            &f.a,
+            |_| Ok(()),
+            |i| {
+                if i == 3 {
+                    Err(err("simulated ENOSPC"))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(result.is_err());
+        let old = &f.r.locations[0].target;
+        assert_eq!(fs::read(old.join("slot")).unwrap(), b"old");
+        assert_eq!(fs::read(old.join("extra")).unwrap(), b"keep");
+        assert!(!old.join("empty").exists() && !f.r.locations[1].target.exists());
+        assert!(pending_transactions(&f.r.repository).unwrap().is_empty());
+        assert!(!f.r.containers[0].join(MARKER).exists());
+    }
+    #[test]
+    fn interrupted_game_recovers_without_affecting_another_game() {
+        let f = fixture();
+        let v = preview(&f.r).unwrap();
+        let interrupted = std::panic::catch_unwind(|| {
+            apply_inner(
+                &f.r,
+                &v,
+                &f.a,
+                |_| Ok(()),
+                |i| {
+                    if i == 3 {
+                        panic!("simulated worker exit")
+                    }
+                    Ok(())
+                },
+            )
+        });
+        assert!(interrupted.is_err());
+        assert!(f.r.containers[0].join(MARKER).exists());
+        assert_eq!(pending_transactions(&f.r.repository).unwrap().len(), 1);
+        assert!(recover(&f.r, |_| Err(err("still running"))).is_err());
+        let unselected = f.r.containers[0].join("unselected");
+        fs::create_dir(&unselected).unwrap();
+        fs::write(unselected.join("slot"), b"untouched").unwrap();
+        let ids = recover(&f.r, |_| Ok(())).unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(
+            fs::read(f.r.locations[0].target.join("slot")).unwrap(),
+            b"old"
+        );
+        assert!(!f.r.locations[1].target.exists());
+        assert_eq!(fs::read(unselected.join("slot")).unwrap(), b"untouched");
+        assert!(!f.r.containers[0].join(MARKER).exists());
+    }
+    // Run a real second process with its own leases and no unwinding.
+    #[test]
+    fn killed_worker_leaves_recoverable_durable_preimage() {
+        const NAME: &str = "MALTORIA_RESTORE_SYNTHETIC_CHILD";
+        if let Some(root) = std::env::var_os(NAME) {
+            let root = PathBuf::from(root);
+            let c = root.join("container");
+            let ids: Vec<Uuid> =
+                serde_json::from_slice(&fs::read(root.join("fixture-ids")).unwrap()).unwrap();
+            let mut a = Approval::default();
+            let locations = (0..2)
+                .map(|i| {
+                    a.confirmed.insert(ids[i + 1]);
+                    a.sensitive.insert(ids[i + 1]);
+                    Location {
+                        id: ids[i + 1],
+                        source: root.join(format!("source{i}")),
+                        target: c.join(format!("save{i}")),
+                        sensitive: false,
+                        owned_files: [PathBuf::from("slot")].into(),
+                    }
+                })
+                .collect();
+            let r = Request {
+                game: ids[0],
+                containers: vec![c.clone()],
+                repository: root.join("repo"),
+                allowed_roots: vec![c],
+                locations,
+                exact: false,
+            };
+            let v = preview(&r).unwrap();
+            let _ = apply_inner(
+                &r,
+                &v,
+                &a,
+                |_| Ok(()),
+                |i| {
+                    if i == 3 {
+                        std::process::exit(71)
+                    }
+                    Ok(())
+                },
+            );
+            panic!("fault not reached");
+        }
+        let f = fixture();
+        let root = f.r.repository.parent().unwrap();
+        let mut ids = vec![f.r.game];
+        ids.extend(f.r.locations.iter().map(|l| l.id));
+        fs::write(root.join("fixture-ids"), serde_json::to_vec(&ids).unwrap()).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("restore::transaction::tests::killed_worker_leaves_recoverable_durable_preimage")
+            .env(NAME, root)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(71));
+        assert!(f.r.containers[0].join(MARKER).exists());
+        recover(&f.r, |_| Ok(())).unwrap();
+        assert_eq!(
+            fs::read(f.r.locations[0].target.join("slot")).unwrap(),
+            b"old"
+        );
+        assert!(!f.r.locations[1].target.exists());
+    }
+    #[test]
+    fn create_only_approved_selected_roots_and_keep_unknown_files() {
+        let mut f = fixture();
+        let skipped = f.r.locations.pop().unwrap();
+        let v = preview(&f.r).unwrap();
+        let id = apply(&f.r, &v, &f.a, |_| Ok(())).unwrap();
+        assert!(
+            log_root(&f.r)
+                .join(id.to_string())
+                .join("committed.json")
+                .is_file()
+        );
+        let target = &f.r.locations[0].target;
+        assert_eq!(fs::read(target.join("slot")).unwrap(), b"new");
+        assert_eq!(fs::read(target.join("extra")).unwrap(), b"keep");
+        assert!(!skipped.target.exists());
+        assert_eq!(
+            fs::read(log_root(&f.r).join(id.to_string()).join("before/0/slot")).unwrap(),
+            b"old"
+        );
+    }
+    #[test]
+    fn exact_needs_positive_ownership_and_second_confirmation() {
+        let mut f = fixture();
+        f.r.exact = true;
+        f.r.locations[0].owned_files.insert("extra".into());
+        let v = preview(&f.r).unwrap();
+        assert!(apply(&f.r, &v, &f.a, |_| Ok(())).is_err());
+        f.a.remove.insert((f.r.locations[0].id, "extra".into()));
+        apply(&f.r, &v, &f.a, |_| Ok(())).unwrap();
+        assert!(!f.r.locations[0].target.join("extra").exists());
+    }
+    #[test]
+    fn overlapping_scopes_symlinks_and_launch_lock_are_denied() {
+        let mut f = fixture();
+        let v = preview(&f.r).unwrap();
+        let lease = open_dir(&f.r.containers[0]).unwrap();
+        assert_eq!(unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_SH) }, 0);
+        assert!(apply(&f.r, &v, &f.a, |_| panic!("must not reach probe")).is_err());
+        drop(lease);
+        f.r.locations[1].target = f.r.locations[0].target.join("sub");
+        assert!(preview(&f.r).is_err());
+        f.r.locations[1].target = f.r.containers[0].join("redirect");
+        std::os::unix::fs::symlink(&f.r.repository, &f.r.locations[1].target).unwrap();
+        assert!(preview(&f.r).is_err());
+        assert!(validate_batch(&[f.r.clone(), f.r]).is_err());
+    }
+}

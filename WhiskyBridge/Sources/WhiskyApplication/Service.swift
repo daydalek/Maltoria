@@ -354,6 +354,20 @@ extension ApplicationService {
     }
 
     private func runtimeCall(_ method: String, params: [String: JSONValue]) async throws -> JSONValue {
+        if method == "runtime.restoreStatus" {
+            let container = try workspace.resolve(params)
+            guard let runtime, let processes, !jobs.isRunningProgram, !jobs.hasLifecycleOperation,
+                  !runtime.containerIsBusy(container) else {
+                throw BridgeFailure("container_busy", "A stopped container cannot be verified")
+            }
+            let entries = try await workspace.entries(in: container)
+            try await SaveLaunchLease.checkNativeBackends(entries: entries, container: container)
+            try await processes.confirmStoppedForRestore(in: container)
+            guard !jobs.isRunningProgram, !jobs.hasLifecycleOperation, !runtime.containerIsBusy(container) else {
+                throw BridgeFailure("container_busy", "An application is running or its state is unknown")
+            }
+            return .object(["stopped": .bool(true), "container": .string(container.resolvingSymlinksInPath().path)])
+        }
         if let runtime {
             let result = try await runtime.call(method, params: params, workspace: workspace)
             if method == "runtime.launch",

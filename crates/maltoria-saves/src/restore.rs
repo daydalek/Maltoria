@@ -1,0 +1,497 @@
+//! Explicit, per-game save restoration. Callers must validate the entire selected batch
+//! before running a transaction for each game. Skipped/import-only locations never enter
+//! the request. Approval, ownership, roots and process probes come from local state, not a pack.
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::CString,
+    fs::{self, File},
+    io::{self, Read, Write},
+    os::unix::{ffi::OsStrExt, fs::MetadataExt, io::AsRawFd},
+    path::{Component, Path, PathBuf},
+};
+use uuid::Uuid;
+mod transaction;
+pub use transaction::{apply, pending_transactions, recover};
+const MARKER: &str = ".maltoria-restore-pending";
+const MAX_ITEMS: usize = 100_000;
+const MAX_DEPTH: usize = 128;
+fn err(s: impl ToString) -> io::Error {
+    io::Error::other(s.to_string())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Location {
+    pub id: Uuid,
+    pub source: PathBuf,
+    pub target: PathBuf,
+    /// Positive local ownership evidence; never inferred from filenames or a foreign archive.
+    pub owned_files: BTreeSet<PathBuf>,
+    pub sensitive: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub game: Uuid,
+    pub containers: Vec<PathBuf>,
+    pub repository: PathBuf,
+    pub allowed_roots: Vec<PathBuf>,
+    pub locations: Vec<Location>,
+    pub exact: bool,
+}
+#[derive(Clone, Debug, Default)]
+pub struct Approval {
+    pub confirmed: BTreeSet<Uuid>,
+    pub sensitive: BTreeSet<Uuid>,
+    pub remove: BTreeSet<(Uuid, PathBuf)>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Add,
+    Replace,
+    Keep,
+    Remove,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub location: Uuid,
+    pub path: PathBuf,
+    pub kind: Kind,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+enum Node {
+    Dir,
+    File { size: u64, sha256: String },
+}
+type Tree = BTreeMap<PathBuf, Node>;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preview {
+    request: Request,
+    changes: Vec<Change>,
+    old: Vec<Tree>,
+    new: Vec<Tree>,
+    /// Bind user approval to the existing directory inodes, including the nearest existing parent.
+    anchors: Vec<(PathBuf, u64, u64)>,
+}
+impl Preview {
+    pub fn changes(&self) -> &[Change] {
+        &self.changes
+    }
+    /// True only for an existing regular file not present in this snapshot.
+    pub fn live_extra_file(&self, change: &Change) -> bool {
+        self.request
+            .locations
+            .iter()
+            .position(|l| l.id == change.location)
+            .is_some_and(|i| {
+                matches!(self.old[i].get(&change.path), Some(Node::File { .. }))
+                    && !self.new[i].contains_key(&change.path)
+            })
+    }
+}
+
+fn overlaps(a: &Path, b: &Path) -> bool {
+    let a = PathBuf::from(crate::folded_path(&a.to_string_lossy()));
+    let b = PathBuf::from(crate::folded_path(&b.to_string_lossy()));
+    a.starts_with(&b) || b.starts_with(&a)
+}
+fn clean(p: &Path) -> io::Result<()> {
+    if !p.is_absolute()
+        || p.components()
+            .any(|c| !matches!(c, Component::RootDir | Component::Normal(_)))
+    {
+        return Err(err("expected an absolute local path without traversal"));
+    }
+    Ok(())
+}
+fn rel(p: &Path) -> io::Result<()> {
+    if p.components().count() > MAX_DEPTH
+        || p.components().any(|c| match c {
+            Component::Normal(n) => n
+                .to_str()
+                .is_none_or(|s| s.starts_with(".maltoria-restore-") || s.contains('\\')),
+            _ => true,
+        })
+    {
+        return Err(err("unsafe relative path"));
+    }
+    Ok(())
+}
+fn canonical_existing(p: &Path) -> io::Result<()> {
+    clean(p)?;
+    if fs::canonicalize(p)? != p || !fs::metadata(p)?.is_dir() {
+        return Err(err("expected a canonical directory"));
+    }
+    Ok(())
+}
+/// Reject symlinks even when the leaf does not yet exist. The user may deliberately
+/// select the canonical destination as a new sensitive location, never follow a link.
+fn nearest(p: &Path) -> io::Result<PathBuf> {
+    clean(p)?;
+    let mut cur = PathBuf::from("/");
+    for c in p.components().skip(1) {
+        let next = cur.join(c);
+        match fs::symlink_metadata(&next) {
+            Ok(m) if m.is_dir() && !m.is_symlink() => cur = next,
+            Ok(_) => return Err(err("non-directory or redirected restore target")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(cur)
+}
+fn check_target(r: &Request, p: &Path) -> io::Result<()> {
+    clean(p)?;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if p.components().count() < 4
+        || overlaps(p, &r.repository)
+        || r.containers.iter().any(|c| {
+            if c.starts_with(p) {
+                return true;
+            }
+            let Ok(under) = p.strip_prefix(c) else {
+                return false;
+            };
+            let k = crate::folded_path(&under.to_string_lossy());
+            [
+                "drive_c",
+                "dosdevices",
+                "drive_c/users",
+                "drive_c/program files",
+                "drive_c/program files (x86)",
+            ]
+            .contains(&k.as_str())
+                || k == "drive_c/windows"
+                || k.starts_with("drive_c/windows/")
+                || k.starts_with("dosdevices/")
+                || (k.starts_with("drive_c/users/")
+                    && (k.split('/').count() == 3
+                        || [
+                            "documents",
+                            "desktop",
+                            "appdata",
+                            "saved games",
+                            "appdata/roaming",
+                            "appdata/local",
+                            "appdata/locallow",
+                        ]
+                        .contains(&k.split('/').skip(3).collect::<Vec<_>>().join("/").as_str())))
+        })
+        || [
+            "/etc",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib64",
+            "/dev",
+            "/proc",
+            "/sys",
+            "/boot",
+            "/root",
+            "/System",
+            "/Library",
+            "/Applications",
+            "/private/etc",
+            "/private/var/db",
+        ]
+        .iter()
+        .any(|s| p.starts_with(s))
+        || home.as_ref().is_some_and(|h| {
+            h.starts_with(p)
+                || [
+                    ".ssh",
+                    ".gnupg",
+                    ".aws",
+                    ".config/systemd",
+                    "Library/LaunchAgents",
+                    "Library/Keychains",
+                ]
+                .iter()
+                .any(|v| p.starts_with(h.join(v)))
+                || [
+                    "Documents",
+                    "Desktop",
+                    "Library",
+                    "Downloads",
+                    ".config",
+                    ".local",
+                ]
+                .iter()
+                .any(|v| p == h.join(v))
+        })
+        || !r.allowed_roots.iter().any(|a| p.starts_with(a) && p != a)
+        || p.components()
+            .any(|c| c.as_os_str().as_bytes().starts_with(b".maltoria-restore-"))
+    {
+        return Err(err(
+            "target outside approved narrow roots or protected path",
+        ));
+    }
+    nearest(p)?;
+    Ok(())
+}
+fn check_request(r: &Request, check_sources: bool) -> io::Result<()> {
+    canonical_existing(&r.repository)?;
+    if r.containers.is_empty() || r.allowed_roots.is_empty() || r.locations.is_empty() {
+        return Err(err("no approved scope"));
+    }
+    for p in r.containers.iter().chain(&r.allowed_roots) {
+        canonical_existing(p)?;
+    }
+    let mut ids = BTreeSet::new();
+    for (i, l) in r.locations.iter().enumerate() {
+        check_target(r, &l.target)?;
+        if !ids.insert(l.id)
+            || r.locations[..i]
+                .iter()
+                .any(|o| overlaps(&l.target, &o.target))
+        {
+            return Err(err("duplicate or overlapping restore targets"));
+        }
+        if check_sources {
+            if !manifest_source(r, l) {
+                canonical_existing(&l.source)?;
+            }
+            if r.locations.iter().any(|o| overlaps(&l.source, &o.target)) {
+                return Err(err("target overlaps snapshot source"));
+            }
+        }
+        for owned in &l.owned_files {
+            rel(owned)?;
+            if owned.as_os_str().is_empty() {
+                return Err(err("invalid owned file"));
+            }
+        }
+    }
+    Ok(())
+}
+pub fn validate_batch(requests: &[Request]) -> io::Result<()> {
+    let mut paths = Vec::<&Path>::new();
+    let mut games = BTreeSet::new();
+    for r in requests {
+        check_request(r, true)?;
+        if !games.insert(r.game) {
+            return Err(err("duplicate game transaction"));
+        }
+        for l in &r.locations {
+            if paths.iter().any(|p| overlaps(p, &l.target)) {
+                return Err(err("overlapping batch targets"));
+            }
+            paths.push(&l.target);
+        }
+    }
+    Ok(())
+}
+fn descriptor(p: &Path) -> io::Result<CString> {
+    CString::new(p.as_os_str().as_bytes()).map_err(err)
+}
+fn fingerprint(mut f: File) -> io::Result<Node> {
+    let meta = f.metadata()?;
+    if !meta.is_file() {
+        return Err(err("special file"));
+    }
+    let mut hash = Sha256::new();
+    let size = io::copy(&mut f, &mut hash)?;
+    if size != meta.len() || f.metadata()?.len() != size {
+        return Err(err("file changed while hashing"));
+    }
+    Ok(Node::File {
+        size,
+        sha256: format!("{:x}", hash.finalize()),
+    })
+}
+fn scan(base: &Path) -> io::Result<Tree> {
+    let mut result = Tree::new();
+    if nearest(base)? != base {
+        return Ok(result);
+    }
+    let mut stack = vec![PathBuf::new()];
+    while let Some(key) = stack.pop() {
+        rel(&key)?;
+        if result.len() >= MAX_ITEMS {
+            return Err(err("restore item limit exceeded"));
+        }
+        let path = base.join(&key);
+        let m = fs::symlink_metadata(&path)?;
+        let n = if m.is_dir() {
+            for child in fs::read_dir(&path)? {
+                if stack.len() + result.len() >= MAX_ITEMS {
+                    return Err(err("restore item limit exceeded"));
+                }
+                stack.push(key.join(child?.file_name()));
+            }
+            Node::Dir
+        } else if m.is_file() {
+            fingerprint(anchored_open(&path)?)?
+        } else {
+            return Err(err("links or special files cannot be restored"));
+        };
+        result.insert(key, n);
+    }
+    Ok(result)
+}
+/// Open every ancestor with O_NOFOLLOW. Mutations below use *at on the pinned
+/// parent directory, not a second path resolution following an attacker-changed link.
+fn open_dir(p: &Path) -> io::Result<File> {
+    use std::os::fd::FromRawFd;
+    clean(p)?;
+    let mut dir = File::open("/")?;
+    for c in p.components().skip(1) {
+        let name = descriptor(Path::new(c.as_os_str()))?;
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        dir = unsafe { File::from_raw_fd(fd) };
+    }
+    Ok(dir)
+}
+fn parent_name(p: &Path) -> io::Result<(File, CString)> {
+    Ok((
+        open_dir(p.parent().ok_or_else(|| err("no parent"))?)?,
+        descriptor(Path::new(p.file_name().ok_or_else(|| err("no filename"))?))?,
+    ))
+}
+fn anchored_open(p: &Path) -> io::Result<File> {
+    use std::os::fd::FromRawFd;
+    let (d, n) = parent_name(p)?;
+    let fd = unsafe {
+        libc::openat(
+            d.as_raw_fd(),
+            n.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn manifest_source(r: &Request, l: &Location) -> bool {
+    l.source.parent() == Some(r.repository.join("snapshots").as_path())
+        && l.source.extension().is_some_and(|x| x == "json")
+}
+/// A location's source may be a canonical materialized tree, or the repository's
+/// snapshots/<uuid>.json manifest. The latter previews and verifies without ever
+/// materializing files or creating a temporary directory.
+fn desired(r: &Request, l: &Location) -> io::Result<Tree> {
+    if !manifest_source(r, l) {
+        return scan(&l.source);
+    }
+    let s: crate::Snapshot = crate::load(&l.source)?;
+    s.validate()?;
+    if l.source.file_stem().and_then(|x| x.to_str()) != Some(s.id.as_str()) {
+        return Err(err("snapshot identity mismatch"));
+    }
+    let mut t = Tree::new();
+    for e in s
+        .entries
+        .into_iter()
+        .filter(|e| e.location_id == l.id.to_string())
+    {
+        let path = PathBuf::from(e.path);
+        rel(&path)?;
+        let n = if let Some(h) = e.object {
+            let n = Node::File {
+                size: e.size,
+                sha256: h.clone(),
+            };
+            if fingerprint(anchored_open(
+                &r.repository.join("objects").join(&h[..2]).join(&h),
+            )?)? != n
+            {
+                return Err(err("corrupt restore object"));
+            }
+            n
+        } else {
+            Node::Dir
+        };
+        t.insert(path, n);
+    }
+    Ok(t)
+}
+fn payload(r: &Request, l: &Location, k: &Path, node: Option<&Node>) -> PathBuf {
+    if manifest_source(r, l)
+        && let Some(Node::File { sha256, .. }) = node
+    {
+        return r.repository.join("objects").join(&sha256[..2]).join(sha256);
+    }
+    l.source.join(k)
+}
+fn verify_anchors(anchors: &[(PathBuf, u64, u64)]) -> io::Result<()> {
+    for (p, dev, ino) in anchors {
+        let m = open_dir(p)?.metadata()?;
+        if (m.dev(), m.ino()) != (*dev, *ino) {
+            return Err(err("restore directory was replaced; review required"));
+        }
+    }
+    Ok(())
+}
+pub fn preview(r: &Request) -> io::Result<Preview> {
+    check_request(r, true)?;
+    let mut v = Preview {
+        request: r.clone(),
+        changes: vec![],
+        old: vec![],
+        new: vec![],
+        anchors: vec![],
+    };
+    for l in &r.locations {
+        let nearest = nearest(&l.target)?;
+        // Only the selected leaf may be created. Missing intermediate directories
+        // require a separately reviewed target; never invent unjournaled ancestors.
+        if nearest != l.target && l.target.parent() != Some(nearest.as_path()) {
+            return Err(err("choose an existing parent for the new save folder"));
+        }
+        let m = open_dir(&nearest)?.metadata()?;
+        v.anchors.push((nearest, m.dev(), m.ino()));
+        let old = scan(&l.target)?;
+        let new = desired(r, l)?;
+        if new.is_empty() {
+            return Err(err("missing snapshot source"));
+        }
+        // Case/Unicode aliases across the live directory and the snapshot are
+        // ambiguous even when the preview happens to run on a case-sensitive host.
+        let mut spellings = BTreeMap::new();
+        for key in old.keys().chain(new.keys()) {
+            let folded =
+                crate::folded_path(key.to_str().ok_or_else(|| err("invalid path encoding"))?);
+            if spellings
+                .insert(folded, key)
+                .is_some_and(|prior| prior != key)
+            {
+                return Err(err("ambiguous normalized filename"));
+            }
+        }
+        let keys: BTreeSet<_> = old.keys().chain(new.keys()).cloned().collect();
+        for path in keys {
+            let kind = match (old.get(&path), new.get(&path)) {
+                (Some(a), Some(b)) if a == b => Kind::Keep,
+                (Some(Node::File { .. }), Some(Node::File { .. })) => Kind::Replace,
+                (Some(_), Some(_)) => return Err(err("file/directory type conflict")),
+                (Some(Node::File { .. }), None) if r.exact && l.owned_files.contains(&path) => {
+                    Kind::Remove
+                }
+                (Some(_), None) => Kind::Keep,
+                (None, Some(_)) => Kind::Add,
+                _ => unreachable!(),
+            };
+            v.changes.push(Change {
+                location: l.id,
+                path,
+                kind,
+            });
+        }
+        v.old.push(old);
+        v.new.push(new);
+    }
+    Ok(v)
+}
