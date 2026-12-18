@@ -11,7 +11,7 @@ use std::{
 use tempfile::tempdir;
 
 fn fixture(root: &std::path::Path, i: usize) -> (GameIdentity, Source) {
-    let src = root.join(format!("game{i}"));
+    let src = root.canonicalize().unwrap().join(format!("game{i}"));
     fs::create_dir(&src).unwrap();
     fs::write(src.join("slot1"), format!("game data {i}")).unwrap();
     (

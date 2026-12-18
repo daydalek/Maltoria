@@ -132,6 +132,8 @@ enum Tab {
 
 #[derive(Default)]
 pub(crate) struct GlobalSaves {
+    #[cfg(test)]
+    fixture_repository: Option<PathBuf>,
     data: Inventory,
     checked: HashSet<String>,
     tab: Tab,
@@ -142,6 +144,7 @@ pub(crate) struct GlobalSaves {
     progress: Arc<Mutex<Option<(usize, usize, Progress)>>>,
     error: Option<String>,
     review: Option<Review>,
+    audit: Option<maltoria_saves::Inventory>,
     filter: String,
     filter_input: Option<Entity<InputState>>,
     note_input: Option<Entity<InputState>>,
@@ -196,6 +199,7 @@ enum ResultPage {
     Data(Inventory),
     Completed(Inventory, Batch),
     Reviewed(Review),
+    Audited(maltoria_saves::Inventory),
 }
 fn date(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms)
@@ -263,6 +267,10 @@ impl WhiskyApp {
                     *p = None
                 }
                 match result {
+                    Ok(ResultPage::Audited(v)) => {
+                        g.audit = Some(v);
+                        g.review = None;
+                    }
                     Ok(ResultPage::Reviewed(r)) => g.review = Some(r),
                     Ok(ResultPage::Data(data)) => {
                         g.data = data;
@@ -297,9 +305,17 @@ impl WhiskyApp {
         .detach();
         cx.notify()
     }
+    fn global_store_root(&self) -> io::Result<PathBuf> {
+        #[cfg(test)]
+        if let Some(root) = &self.global_saves.fixture_repository {
+            return Ok(root.clone());
+        }
+        crate::saves::store_root()
+    }
     pub(crate) fn refresh_global_saves(&mut self, cx: &mut Context<Self>) {
-        self.global_job(cx, || {
-            let repo = crate::saves::store()?;
+        let root = self.global_store_root();
+        self.global_job(cx, move || {
+            let repo = Repository::open(root?)?;
             let report = maltoria_saves::legacy::migrate_all(
                 &repo,
                 repo.root()
@@ -368,8 +384,9 @@ impl WhiskyApp {
             }
         })
         .detach();
+        let root = self.global_store_root();
         self.global_job(cx, move || {
-            let repo = crate::saves::store()?;
+            let repo = Repository::open(root?)?;
             // Re-resolve local paths and ownership instead of acting on a stale preview.
             let all = inventory(&repo)?;
             let mut targets = Vec::new();
@@ -817,6 +834,37 @@ impl WhiskyApp {
                 body = body.child(self.save_pager(count, cx));
             }
             Tab::Clean => {
+                body = body.child(
+                    Button::new("global-integrity")
+                        .label(t.audit_action)
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let root = this.global_store_root();
+                            this.global_job(cx, move || {
+                                Ok(ResultPage::Audited(
+                                    Repository::open(root?)?.rebuild_index()?,
+                                ))
+                            })
+                        })),
+                );
+                if let Some(a) = &self.global_saves.audit {
+                    let mut ids = a
+                        .damaged_manifests
+                        .keys()
+                        .cloned()
+                        .collect::<std::collections::BTreeSet<_>>();
+                    for members in a.damaged_objects.values() {
+                        ids.extend(members.iter().cloned())
+                    }
+                    body = body.child(muted(
+                        t.audit_result(a.damaged_manifests.len(), a.damaged_objects.len()),
+                    ));
+                    let count = ids.len();
+                    for id in ids.into_iter().skip(self.global_saves.page * 50).take(50) {
+                        body = body.child(muted(id))
+                    }
+                    body = body.child(self.save_pager(count, cx));
+                }
                 body = body.child(muted(t.retention_hint)).child(
                     Button::new("global-gc-review")
                         .label(t.estimate)
@@ -889,5 +937,97 @@ impl WhiskyApp {
                 )
             })
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::PreviewSheet;
+    use maltoria_saves::{Location, Source, new_id};
+
+    /// Enter the same sheet as the sidebar, render it with no installed games,
+    /// run "Back Up All", and show that the offline item retains its old date.
+    /// Never read the test machine's normal repository or application prefix.
+    #[gpui_kit::test]
+    fn global_sheet_lists_and_retries_an_uninstalled_game(cx: &mut gpui_kit::TestAppContext) {
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let fixture = Fixture(
+            std::env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(format!("maltoria-global-test-{}", new_id())),
+        );
+        std::fs::create_dir(&fixture.0).unwrap();
+        let root = fixture.0.join("repository-v1");
+        let repo = Repository::open(&root).unwrap();
+        let source = fixture.0.join("synthetic");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("s"), b"synthetic").unwrap();
+        let g = GameIdentity {
+            install_id: new_id(),
+            set_id: new_id(),
+            title: "Fixture".into(),
+            ..Default::default()
+        };
+        let snap = repo
+            .lock()
+            .unwrap()
+            .capture(
+                &g,
+                &[Source {
+                    physical: source,
+                    location: Location {
+                        id: new_id(),
+                        root: "custom".into(),
+                        ..Default::default()
+                    },
+                }],
+                Trigger::Manual,
+                false,
+                |_| Ok(()),
+            )
+            .unwrap()
+            .snapshot;
+        cx.update(|app| {
+            gpui_kit::init(app);
+            crate::bind_shortcuts(app)
+        });
+        let (_tx, rx) = smol::channel::unbounded();
+        let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
+        let w =
+            cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false));
+        w.update(cx, |this, _, cx| {
+            this.global_saves.fixture_repository = Some(root);
+            this.open_preview_sheet(PreviewSheet::GlobalSaves, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(w.into(), |_, win, cx| win.draw(cx).clear(cx))
+            .unwrap();
+        w.update(cx, |this, _, cx| {
+            assert!(this.preview.sheet == Some(PreviewSheet::GlobalSaves));
+            assert_eq!(this.global_saves.set_count(), 1);
+            this.run_global_batch([g.set_id.clone()].into(), false, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(w.into(), |_, win, cx| win.draw(cx).clear(cx))
+            .unwrap();
+        w.update(cx, |this, _, cx| {
+            let b = this.global_saves.selected_batch.as_ref().unwrap();
+            assert_eq!(b.items[0].status, Status::Previous);
+            assert_eq!(b.items[0].snapshot_ms, Some(snap.created_ms));
+            let ids = b.retry_sets().into_iter().collect();
+            this.run_global_batch(ids, false, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(batch::list(&repo).unwrap().len(), 2);
     }
 }

@@ -488,7 +488,17 @@ pub fn run(
                 observe(i, targets.len(), &p);
                 Ok(())
             });
-            let result = result.map_err(|_| during.unwrap_or(Reason::ReadError))?;
+            let result = result.map_err(|e| {
+                during.unwrap_or_else(|| {
+                    if e.kind() == io::ErrorKind::StorageFull
+                        || e.raw_os_error() == Some(libc::ENOSPC)
+                    {
+                        Reason::LowSpace
+                    } else {
+                        Reason::ReadError
+                    }
+                })
+            })?;
             let stamp = now_ms();
             observed = Some(stamp);
             if record {
