@@ -33,6 +33,8 @@ extension MacOSApplicationServices {
         let source = try workspace.resolve(params)
         let targetPath = try params.path("targetContainer")
         let target = try workspace.resolve(["container": .string(targetPath.path)])
+        let leases = try [source, target].map(SaveLaunchLease.init(container:))
+        defer { withExtendedLifetime(leases) {} }
         guard source != target else {
             throw BridgeFailure("invalid_params", "The source and target containers are the same")
         }

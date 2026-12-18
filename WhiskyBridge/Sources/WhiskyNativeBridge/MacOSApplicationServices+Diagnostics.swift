@@ -38,7 +38,7 @@ extension MacOSApplicationServices {
         }
         switch method {
         case "bottle.diagnostics":
-            return try jobs.start(name: "bottle.diagnostics") { _ in
+            return try jobs.start(name: "bottle.diagnostics", guarding: container) { _ in
                 let report = await StabilityDiagnostics.generateDiagnosticReport(for: bottle)
                 return .object(["report": .string(report)])
             }
@@ -47,13 +47,13 @@ extension MacOSApplicationServices {
             guard !FileManager.default.fileExists(atPath: destination.path) else {
                 throw BridgeFailure("destination_exists", "A file already exists at the destination")
             }
-            return try jobs.start(name: "bottle.exportDiagnostics") { _ in
+            return try jobs.start(name: "bottle.exportDiagnostics", guarding: container) { _ in
                 let report = await StabilityDiagnostics.generateDiagnosticReport(for: bottle)
                 try report.write(to: destination, atomically: true, encoding: .utf8)
                 return .object(["path": .string(destination.path)])
             }
         case "bottle.checks":
-            return try jobs.start(name: "bottle.checks") { progress in
+            return try jobs.start(name: "bottle.checks", guarding: container) { progress in
                 progress(.object(["stage": .string("preflight")]))
                 let preflight = await PreflightCollector.collect(bottle: bottle, program: nil)
                 let context = CheckContext.create(
@@ -100,7 +100,7 @@ extension MacOSApplicationServices {
             guard let executable = Self.audioTestExecutable() else {
                 throw BridgeFailure("runtime_missing", "WhiskyAudioTest.exe is not bundled")
             }
-            return try jobs.start(name: "audio.test") { _ in
+            return try jobs.start(name: "audio.test", guarding: container) { _ in
                 let probe = WineAudioTestProbe(bottle: bottle, testExeURL: executable)
                 let result = beep ? await probe.runWithBeep() : await probe.run()
                 return .object([

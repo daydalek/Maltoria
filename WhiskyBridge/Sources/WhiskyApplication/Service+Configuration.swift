@@ -53,6 +53,8 @@ extension ApplicationService {
             resolution = nil
         }
         try requireContainerIdleForHitodeSharing(container)
+        let lease = try SaveLaunchLease(container: container)
+        defer { withExtendedLifetime(lease) {} }
 
         guard let field = Self.containerFields.first(where: { $0.id == "shareHitodeUserData" }) else {
             throw BridgeFailure("operation_failed", "shareHitodeUserData configuration field is missing")
@@ -104,6 +106,8 @@ extension ApplicationService {
 
     private func setConfiguration(_ params: [String: JSONValue]) async throws -> JSONValue {
         let container = try workspace.resolve(params)
+        let lease = try SaveLaunchLease(container: container)
+        defer { withExtendedLifetime(lease) {} }
         let fieldID = try params.text("field")
         let fields = Self.fields(params)
         guard let field = fields.first(where: { $0.id == fieldID }), let input = params["value"] else {

@@ -169,6 +169,8 @@ public final class LinuxApplicationServices: NativeApplicationServices {
         values: [String: ConfigurationValue],
         container: URL
     ) async throws {
+        let saveLease = try SaveLaunchLease(container: container)
+        defer { withExtendedLifetime(saveLease) {} }
         let resolved = try resolveContainerHost(for: container, missingCapability: true)
         let lease = try resolved.engine.map { try engineStore!.acquireSharedLease(for: $0.id) }
         defer { lease?.release() }
@@ -228,7 +230,10 @@ public final class LinuxApplicationServices: NativeApplicationServices {
                 return try bottleCreation.create(params: params, workspace: workspace)
             }
             if method == "bottle.cleanCache" {
-                return try cleanShaderCaches(container: workspace.resolve(params))
+                let container = try workspace.resolve(params)
+                let lease = try SaveLaunchLease(container: container)
+                defer { withExtendedLifetime(lease) {} }
+                return try cleanShaderCaches(container: container)
             }
             return try bottleTool(params: params, workspace: workspace)
         case "programs":
@@ -367,8 +372,10 @@ public final class LinuxApplicationServices: NativeApplicationServices {
     private func bottleTool(params: [String: JSONValue], workspace: ApplicationWorkspace) throws -> JSONValue {
         let container = try workspace.resolve(params)
         let tool = try params.text("tool")
+        let saveLease = try SaveLaunchLease(container: container)
         switch tool {
         case "terminal":
+            defer { withExtendedLifetime(saveLease) {} }
             let wineEnv = resolveOptionalHost(for: container)?.environment(prefix: container) ?? [:]
             return try terminals.open(
                 container: container,
@@ -387,7 +394,11 @@ public final class LinuxApplicationServices: NativeApplicationServices {
             )
             process.standardOutput = FileHandle.nullDevice
             process.standardError = FileHandle.nullDevice
-            process.terminationHandler = { _ in lease?.release() }
+            let retention = SaveProcessLifetime(saveLease)
+            process.terminationHandler = { _ in
+                lease?.release()
+                retention.finished()
+            }
             do {
                 try process.run()
             } catch {
@@ -441,9 +452,7 @@ public final class LinuxApplicationServices: NativeApplicationServices {
         }
         let lease = try resolved.engine.map { try engineStore!.acquireSharedLease(for: $0.id) }
         do {
-            let saveLease = try SaveLaunchLease(container: container)
-            return try jobs.start(name: "programs.run") { _ in
-                defer { withExtendedLifetime(saveLease) {} }
+            return try jobs.start(name: "programs.run", guarding: container) { _ in
                 defer { lease?.release() }
                 let snapshot = registerClient
                     ? InstalledClientRegistration.snapshot(container: container) : nil
@@ -501,6 +510,7 @@ public final class LinuxApplicationServices: NativeApplicationServices {
     public func launchTranslationHelper(
         executable: URL, container: URL, environment: [String: String]
     ) throws -> TranslationHelperHandle {
+        let saveLease = try SaveLaunchLease(container: container)
         let resolved = try resolveContainerHost(for: container, missingCapability: true)
         let lease = try resolved.engine.map { try engineStore!.acquireSharedLease(for: $0.id) }
         let process = resolved.host.process(
@@ -512,7 +522,11 @@ public final class LinuxApplicationServices: NativeApplicationServices {
         process.currentDirectoryURL = executable.deletingLastPathComponent()
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
-        process.terminationHandler = { _ in lease?.release() }
+        let retention = SaveProcessLifetime(saveLease)
+        process.terminationHandler = { _ in
+            lease?.release()
+            retention.finished()
+        }
         do { try process.run() } catch { lease?.release()
             throw error
         }

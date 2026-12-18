@@ -36,6 +36,8 @@ extension MacOSApplicationServices {
         case "winetricks.installed":
             let bottle = try winetricksBottle(params: params, workspace: workspace)
             let known = try knownVerbs()
+            let lease = try SaveLaunchLease(container: bottle.url)
+            defer { withExtendedLifetime(lease) {} }
             let result = await WinetricksService.loadInstalledVerbs(for: bottle)
             // `winetricks list-installed` writes its banner and warnings to
             // stdout too, so keep only names the catalog actually knows.
@@ -50,7 +52,7 @@ extension MacOSApplicationServices {
             if let unknown = verbs.first(where: { !known.contains($0) }) {
                 throw BridgeFailure("invalid_params", "Unknown winetricks verb: \(unknown)")
             }
-            return try jobs.start(name: "winetricks.install") { progress in
+            return try jobs.start(name: "winetricks.install", guarding: bottle.url) { progress in
                 // SwiftUI validates the prefix before running winetricks and
                 // offers a repair; fail fast with the same distinction so the
                 // frontend can point at the repair action instead of a raw

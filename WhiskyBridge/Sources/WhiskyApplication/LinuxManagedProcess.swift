@@ -41,6 +41,7 @@ public final class LinuxManagedProcess: @unchecked Sendable {
     private let lock = NSLock()
     private var _terminationHandler: (@Sendable (LinuxManagedProcess) -> Void)?
     private var _terminationStatus: Int32 = 0
+    private var _terminationWasSignalled = false
     private var _isRunning = false
     private var _processIdentifier: Int32 = 0
     private var hasStarted = false
@@ -52,6 +53,10 @@ public final class LinuxManagedProcess: @unchecked Sendable {
 
     public var terminationStatus: Int32 {
         lock.withLock { _terminationStatus }
+    }
+
+    public var terminationWasSignalled: Bool {
+        lock.withLock { _terminationWasSignalled }
     }
 
     public var isRunning: Bool {
@@ -157,6 +162,7 @@ public final class LinuxManagedProcess: @unchecked Sendable {
                 _isRunning = false
                 let reapErr = whisky_linux_reap_nowait(spawnedPID, &status, &signalled)
                 if reapErr == 0 {
+                    _terminationWasSignalled = signalled != 0
                     _terminationStatus = signalled != 0 ? (status != 0 ? status : 1) : status
                 } else {
                     _terminationStatus = -1
@@ -217,6 +223,10 @@ public final class LinuxManagedProcess: @unchecked Sendable {
 
     public var terminationStatus: Int32 {
         underlying.terminationStatus
+    }
+
+    public var terminationWasSignalled: Bool {
+        underlying.terminationReason == .uncaughtSignal
     }
 
     public var isRunning: Bool {

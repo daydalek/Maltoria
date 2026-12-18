@@ -46,7 +46,7 @@ extension LibraryMetadataService {
         let sources = enabled.filter { $0 == preferred } + enabled.filter { $0 != preferred }
         let providers = sources.map { metadataProvider($0, language: language) }
         let automatic = params["automatic"]?.bool ?? false
-        return try jobs.start(name: "metadata.sync") { [self] progress in
+        return try jobs.start(name: "metadata.sync", guarding: container) { [self] progress in
             guard !providers.isEmpty else {
                 return .object(["matched": .integer(0), "failed": .integer(0), "scanned": .integer(0)])
             }

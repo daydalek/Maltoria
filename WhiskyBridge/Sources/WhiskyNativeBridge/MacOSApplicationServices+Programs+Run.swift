@@ -52,9 +52,7 @@ extension MacOSApplicationServices {
         if let unavailable = resolution.unavailable {
             extra["backendFrom"] = .string(unavailable.displayName)
         }
-        let saveLease = try SaveLaunchLease(container: container)
-        return try jobs.start(name: "programs.run", extra: extra) { _ in
-            defer { withExtendedLifetime(saveLease) {} }
+        return try jobs.start(name: "programs.run", extra: extra, guarding: container) { _ in
             let snapshot = registerClient
                 ? InstalledClientRegistration.snapshot(container: container) : nil
             let succeeded: Bool

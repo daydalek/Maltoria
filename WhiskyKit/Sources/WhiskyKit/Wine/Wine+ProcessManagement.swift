@@ -70,7 +70,9 @@ public extension Wine {
     /// - Throws: A spawn, timeout, output-decoding or helper error.
     @MainActor
     static func listProcesses(for bottle: Bottle) async throws -> [WineProcess] {
-        try await withEngineOperation(bottle: bottle) {
+        let coordination = try ContainerSaveCoordination(container: bottle.url)
+        defer { withExtendedLifetime(coordination) {} }
+        return try await withEngineOperation(bottle: bottle) {
             let engine = try engine(for: bottle)
             var environment = try constructWineEnvironment(for: bottle, environment: [:], engine: engine)
             environment["WINEDEBUG"] = "-all"
@@ -110,6 +112,9 @@ public extension Wine {
     /// an UNKNOWN state, not "idle": callers deciding whether mutation is
     /// safe must fail closed, so it throws with the captured diagnostics.
     internal static func interpretProbeExit(_ result: WineProcessQuery.Result) throws -> Bool {
+        guard result.terminationReason == .exit else {
+            throw WineProcessQuery.Failure.commandFailed(result.exitCode, String(result.diagnostics.prefix(2_048)))
+        }
         switch result.exitCode {
         case 0: return true
         case 1: return false

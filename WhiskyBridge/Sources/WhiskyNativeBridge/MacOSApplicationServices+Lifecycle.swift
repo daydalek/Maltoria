@@ -37,6 +37,8 @@ extension MacOSApplicationServices {
         let container = try workspace.resolve(params)
         switch method {
         case "bottle.rename":
+            let lease = try SaveLaunchLease(container: container)
+            defer { withExtendedLifetime(lease) {} }
             return try renameBottle(container: container, params: params)
         case "bottle.remove":
             return try removeBottle(container: container, params: params, workspace: workspace)
@@ -66,6 +68,8 @@ extension MacOSApplicationServices {
         let source = try workspace.resolve(params)
         let targetPath = try params.path("targetContainer")
         let target = try workspace.resolve(["container": .string(targetPath.path)])
+        let leases = try [source, target].map(SaveLaunchLease.init(container:))
+        defer { withExtendedLifetime(leases) {} }
         guard source.standardizedFileURL != target.standardizedFileURL else {
             throw BridgeFailure("invalid_params", "Source and target containers are the same")
         }
@@ -101,7 +105,7 @@ extension MacOSApplicationServices {
         let deleteFiles = params["deleteFiles"] == nil ? false : try params.flag("deleteFiles")
         let stopProcesses = params["stopProcesses"] == nil ? true : try params.flag("stopProcesses")
         let name = bottle(container)?.settings.name ?? container.lastPathComponent
-        return try jobs.start(name: "bottle.remove") { [self] progress in
+        return try jobs.start(name: "bottle.remove", guarding: container) { [self] progress in
             progress(.object(["stage": .string("stopping")]))
             if stopProcesses, let bottle = bottle(container) {
                 Wine.killBottle(bottle: bottle)
@@ -158,7 +162,7 @@ extension MacOSApplicationServices {
         guard !FileManager.default.fileExists(atPath: destination.path) else {
             throw BridgeFailure("destination_exists", "A bottle already exists at the destination")
         }
-        return try jobs.start(name: "bottle.move") { [self] progress in
+        return try jobs.start(name: "bottle.move", guarding: container) { [self] progress in
             progress(.object(["stage": .string("moving")]))
             let registry = WorkspaceBottleRegistry(registryURL: workspace.registry) { [weak self] url in
                 self?.bottle(url)
@@ -183,7 +187,7 @@ extension MacOSApplicationServices {
     ) throws -> JSONValue {
         let name = try params.text("name").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { throw BridgeFailure("invalid_params", "Bottle name is required") }
-        return try jobs.start(name: "bottle.duplicate") { [self] progress in
+        return try jobs.start(name: "bottle.duplicate", guarding: container) { [self] progress in
             progress(.object(["stage": .string("copying")]))
             let registry = WorkspaceBottleRegistry(registryURL: workspace.registry) { [weak self] url in
                 self?.bottle(url)
@@ -210,7 +214,7 @@ extension MacOSApplicationServices {
         guard !FileManager.default.fileExists(atPath: destination.path) else {
             throw BridgeFailure("destination_exists", "A file already exists at the destination")
         }
-        return try jobs.start(name: "bottle.export") { [self] progress in
+        return try jobs.start(name: "bottle.export", guarding: container) { [self] progress in
             progress(.object(["stage": .string("archiving")]))
             let registry = WorkspaceBottleRegistry(registryURL: workspace.registry) { [weak self] url in
                 self?.bottle(url)
@@ -228,7 +232,7 @@ extension MacOSApplicationServices {
         guard let bottle = bottle(container) else {
             throw BridgeFailure("invalid_container", "Wine settings are unreadable")
         }
-        return try jobs.start(name: "bottle.repair") { progress in
+        return try jobs.start(name: "bottle.repair", guarding: container) { progress in
             progress(.object(["stage": .string("repairing")]))
             _ = try await Wine.repairPrefix(bottle: bottle)
             let result = WinePrefixValidation.validatePrefix(for: bottle)
@@ -253,7 +257,7 @@ extension MacOSApplicationServices {
         } ?? true
 
         let d3dmPath: URL? = try usesD3DMetal ? resolveUserCacheD3DM() : nil
-        return try jobs.start(name: "bottle.cleanCache") { _ in
+        return try jobs.start(name: "bottle.cleanCache", guarding: container) { _ in
             let removed = try await Task.detached(priority: .utility) {
                 let manager = FileManager.default
                 var removed = 0
@@ -307,10 +311,12 @@ extension MacOSApplicationServices {
             throw BridgeFailure("invalid_container", "Wine settings are unreadable")
         }
         let tool = try params.text("tool")
+        let lease = try SaveLaunchLease(container: container)
         switch tool {
         case "winecfg", "regedit", "control", "taskmgr":
-            try launchWineTool(tool, bottle: bottle)
+            try launchWineTool(tool, bottle: bottle, lease: lease)
         case "terminal":
+            defer { withExtendedLifetime(lease) {} }
             try openTerminal(bottle: bottle)
         default:
             throw BridgeFailure("invalid_params", "Unknown Wine tool: \(tool)")
@@ -323,9 +329,10 @@ extension MacOSApplicationServices {
     /// cannot spawn the tool, which surfaces to the caller instead of a log
     /// line. The stream is drained in the background so the pipe never
     /// stalls the tool, and a nonzero exit still reaches the log.
-    private func launchWineTool(_ tool: String, bottle: Bottle) throws {
+    private func launchWineTool(_ tool: String, bottle: Bottle, lease: SaveLaunchLease) throws {
         let stream = try Wine.runWineProcess(name: tool, args: [tool], bottle: bottle)
         Task.detached {
+            defer { withExtendedLifetime(lease) {} }
             for await output in stream {
                 if case let .terminated(code) = output, code != 0 {
                     NSLog("Whisky: %@ exited with code %d", tool, code)

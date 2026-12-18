@@ -445,7 +445,7 @@ public class Wine {
     /// no log file: environment tokens and game dialogue must never be logged.
     @MainActor
     public static func runTranslationHelper(
-        at executable: URL, bottle: Bottle, environment: [String: String]
+        at executable: URL, bottle: Bottle, environment: [String: String], lifetime: (any Sendable)? = nil
     ) throws -> Process {
         try withEngineOperation(bottle: bottle) {
             let engine = try engine(for: bottle)
@@ -463,7 +463,7 @@ public class Wine {
             let lease = operationContext?.lease
             Task.detached(priority: .utility) {
                 process.waitUntilExit()
-                withExtendedLifetime(lease) {}
+                withExtendedLifetime((lease, lifetime)) {}
             }
             return process
         }

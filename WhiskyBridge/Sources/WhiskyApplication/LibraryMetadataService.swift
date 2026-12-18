@@ -77,7 +77,7 @@ public final class LibraryMetadataService {
         let store = GameMetadataStore(directory: entry.metadataDirectory, networkAccess: networkAccess)
         if params["background"]?.bool == true,
            method == "metadata.refresh" || method == "metadata.configuration.save" {
-            return try jobs.start(name: method) { [self] progress in
+            return try jobs.start(name: method, guarding: entry.bottleURL) { [self] progress in
                 progress(.object(["stage": .string("fetching")]))
                 return try await configuration(method, params: params, entry: entry, store: store)
             }
@@ -89,7 +89,7 @@ public final class LibraryMetadataService {
             return try search(params: params, store: store)
         case "metadata.apply":
             if params["background"]?.bool == true {
-                return try jobs.start(name: "metadata.apply") { [self] progress in
+                return try jobs.start(name: "metadata.apply", guarding: entry.bottleURL) { [self] progress in
                     progress(.object(["stage": .string("applying")]))
                     _ = try await apply(params: params, entry: entry, store: store)
                     return .object(["applied": .bool(true)])

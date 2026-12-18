@@ -230,6 +230,14 @@ public struct LinuxWineHost: Sendable {
         public let status: Int32
         public let output: String
         public let timedOut: Bool
+        public let signalled: Bool
+
+        init(status: Int32, output: String, timedOut: Bool, signalled: Bool = false) {
+            self.status = status
+            self.output = output
+            self.timedOut = timedOut
+            self.signalled = signalled
+        }
     }
 
     /// Runs a runtime executable to completion, capturing combined output.
@@ -300,7 +308,7 @@ public struct LinuxWineHost: Sendable {
         try? log.synchronize()
         let data = (try? Data(contentsOf: logURL)) ?? Data()
         let output = String(decoding: data.suffix(outputLimit), as: UTF8.self)
-        return Output(status: status, output: output, timedOut: box.value)
+        return Output(status: status, output: output, timedOut: box.value, signalled: process.terminationWasSignalled)
     }
 
     /// Whether a wineserver is running for `prefix`, without starting one.
@@ -310,7 +318,11 @@ public struct LinuxWineHost: Sendable {
 
     public func probeServer(prefix: URL) async throws -> Bool {
         let result = try await run(wineserver, arguments: ["-k0"], prefix: prefix, timeout: .seconds(5))
-        guard !result.timedOut, result.status == 0 || result.status == 1 else {
+        return try Self.classifyProbe(result)
+    }
+
+    static func classifyProbe(_ result: Output) throws -> Bool {
+        guard !result.timedOut, !result.signalled, result.status == 0 || result.status == 1 else {
             throw BridgeFailure("process_query_failed", "Could not query the Wine server: \(result.output.suffix(500))")
         }
         return result.status == 0

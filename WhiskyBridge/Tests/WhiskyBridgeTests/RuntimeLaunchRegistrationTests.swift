@@ -18,7 +18,7 @@
 
 import Foundation
 import Testing
-import WhiskyApplication
+@testable import WhiskyApplication
 import WhiskyBridgeProtocol
 import WhiskyCore
 #if os(Linux)
@@ -246,9 +246,9 @@ struct RuntimeLaunchRegistrationTests {
         let continuation = try #require(driver.releaseLaunch)
         driver.releaseLaunch = nil
         continuation.resume()
-        for _ in 0 ..< 128 {
+        for _ in 0 ..< 100 {
             if flock(descriptor, LOCK_EX | LOCK_NB) == 0 { return }
-            await Task.yield()
+            try await Task.sleep(for: .milliseconds(10))
         }
         Issue.record("A finished launch must not retain a save lease")
     }
@@ -315,5 +315,20 @@ struct RuntimeLaunchRegistrationTests {
         ]))
         #expect(response.error?.code == "unknown_entry")
         #expect(driver.configurations.isEmpty)
+    }
+}
+
+@Test func restoreSupportsOnlyTheKnownInProcessHitodeDistribution() throws {
+    let managed = AdvRunInstallation(
+        executableURL: URL(fileURLWithPath: "/sample/bin/adv-run"), wineDistURL: nil, source: "application-support"
+    )
+    let external = AdvRunInstallation(
+        executableURL: managed.executableURL, wineDistURL: nil, source: "path"
+    )
+    try SaveLaunchLease.requireManagedHitode(managed, environment: [:])
+    #expect(throws: BridgeFailure.self) { try SaveLaunchLease.requireManagedHitode(external, environment: [:]) }
+    #expect(throws: BridgeFailure.self) { try SaveLaunchLease.requireManagedHitode(nil, environment: [:]) }
+    #expect(throws: BridgeFailure.self) {
+        try SaveLaunchLease.requireManagedHitode(managed, environment: ["MALTORIA_ADV_RUN_WINE_DIST": "/sample"])
     }
 }

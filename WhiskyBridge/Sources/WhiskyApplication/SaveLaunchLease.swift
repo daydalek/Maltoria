@@ -20,43 +20,30 @@ import Foundation
 import Synchronization
 import WhiskyBridgeProtocol
 import WhiskyCore
-#if os(Linux)
-import Glibc
-#else
-import Darwin
-#endif
 
 /// Shared across helper processes and the Rust restore worker. Lock the directory
 /// inode itself; neither a launch nor a denied restore creates a lock file.
 public final class SaveLaunchLease: Sendable {
-    private let descriptor: Int32
+    private let coordination: ContainerSaveCoordination
 
     public init(container: URL) throws {
-        let path = container.resolvingSymlinksInPath().standardizedFileURL.path
-        let descriptor = open(path, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW)
-        guard descriptor >= 0
-        else { throw BridgeFailure("container_unavailable", "Cannot open save coordination scope") }
-        guard flock(descriptor, LOCK_SH | LOCK_NB) == 0 else {
-            close(descriptor)
-            throw BridgeFailure("container_busy", "A save restore is in progress", retryable: true)
-        }
-        var info = stat()
-        let marker = ".maltoria-restore-pending"
-        guard fstatat(descriptor, marker, &info, AT_SYMLINK_NOFOLLOW) == -1, errno == ENOENT else {
-            close(descriptor)
+        do {
+            coordination = try ContainerSaveCoordination(container: container)
+        } catch ContainerSaveCoordination.Failure.recoveryPending {
             throw BridgeFailure("recovery_pending", "Recover the interrupted save restore before launching")
+        } catch ContainerSaveCoordination.Failure.busy {
+            throw BridgeFailure("container_busy", "A save restore is in progress", retryable: true)
+        } catch {
+            throw BridgeFailure("container_unavailable", "Cannot open save coordination scope")
         }
-        self.descriptor = descriptor
     }
 
-    /// A Wine probe alone cannot see Hitode (including children surviving a
-    /// helper restart). Known Hitode launches run adv-run directly. Use the
-    /// fixed host pgrep, not a command supplied by a manifest or a shell.
+    /// Wine cannot observe Hitode. Only the supported managed distribution
+    /// promises the game and its runtime are in the same host process. An
+    /// arbitrary override or external data root has no verifiable stop contract.
     @MainActor static func checkNativeBackends(entries: [LibraryEntry], container: URL) async throws {
         let options = try LibraryLaunchOptions.load(bottleURL: container)
-        #if os(Linux)
         var needsHitode = false
-        #endif
         for entry in entries {
             var executables = options.resolvedExecutables(for: entry)
             if let selected = CompositeRuntimeDriver.targetExecutableURL(for: entry, override: nil) {
@@ -72,11 +59,16 @@ public final class SaveLaunchLease: Sendable {
                 switch settings.executionBackend {
                 case .wine: break
                 case .advRun:
-                    #if os(Linux)
+                    let prefix = container.resolvingSymlinksInPath().standardizedFileURL.path
+                    let data = AdvRunCommandBuilder.defaultDataDirectory(containerURL: container, entryID: entry.id)
+                        .resolvingSymlinksInPath().standardizedFileURL.path
+                    guard settings.advRunSettings.dataDirectory == nil, data.hasPrefix(prefix + "/") else {
+                        throw BridgeFailure(
+                            "capability_unavailable",
+                            "Cannot verify that an independent Hitode save directory is stopped"
+                        )
+                    }
                     needsHitode = true
-                    #else
-                    break
-                    #endif
                 case .native:
                     // User engines can be shell wrappers with detached children.
                     throw BridgeFailure("capability_unavailable", "Cannot verify an arbitrary native engine is stopped")
@@ -84,16 +76,14 @@ public final class SaveLaunchLease: Sendable {
             }
         }
         #if os(macOS)
-        if let installation = AdvRunRuntimeLocator.locate() {
-            guard installation.executableURL.resolvingSymlinksInPath().lastPathComponent == "adv-run" else {
-                throw BridgeFailure("capability_unavailable", "Cannot verify a renamed Hitode executable")
-            }
+        if needsHitode {
+            try requireManagedHitode(AdvRunRuntimeLocator.locate(), environment: ProcessInfo.processInfo.environment)
         }
-        // Installed game/engine records can disappear while a known Hitode
-        // process still exists. Query on macOS even for an empty library.
+        // Match known in-process runners as a conservative machine-wide busy
+        // signal. It is not proof that an external runtime is stopped.
         let probe = try await HostCommand.run(
             executable: URL(fileURLWithPath: "/usr/bin/pgrep"),
-            arguments: ["-x", "adv-run"], environment: [:], timeout: 5
+            arguments: ["-x", "adv-run|adv-run64|hitode64"], environment: [:], timeout: 5
         )
         guard !probe.signalled, probe.status == 1 else {
             throw BridgeFailure("container_busy", "Hitode is running or could not be checked")
@@ -105,8 +95,14 @@ public final class SaveLaunchLease: Sendable {
         #endif
     }
 
-    deinit {
-        close(descriptor)
+    static func requireManagedHitode(_ installation: AdvRunInstallation?, environment: [String: String]) throws {
+        guard let installation, ["bundle", "application-support"].contains(installation.source),
+              environment["MALTORIA_ADV_RUN_BIN"]?.isEmpty != false,
+              environment["MALTORIA_ADV_RUN_WINE_DIST"]?.isEmpty != false,
+              installation.executableURL.resolvingSymlinksInPath().lastPathComponent == "adv-run"
+        else {
+            throw BridgeFailure("capability_unavailable", "Cannot verify a missing, external, or custom Hitode runtime")
+        }
     }
 }
 

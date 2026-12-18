@@ -68,8 +68,12 @@ public final class RuntimeService {
     /// (`queryFailureBottles`, fail-closed). Callers use this to refuse
     /// mutations that must not race a launch, like engine re-selection.
     public func containerIsBusy(_ container: URL) -> Bool {
+        containerIsBusy(container, excludingCachedProbeFailure: false)
+    }
+
+    func containerIsBusy(_ container: URL, excludingCachedProbeFailure: Bool) -> Bool {
         let launch = runtime.state.launch
-        if launch.queryFailureBottles.contains(container) {
+        if !excludingCachedProbeFailure, launch.queryFailureBottles.contains(container) {
             return true
         }
         if launch.steamRunning[container]?.isEmpty == false
@@ -244,6 +248,8 @@ public final class RuntimeService {
             ) }
             runtime.cancelLaunch(for: entry)
         default:
+            let lease = try SaveLaunchLease(container: entry.bottleURL)
+            defer { withExtendedLifetime(lease) {} }
             guard capabilities.contains(.stop) else { throw BridgeFailure(
                 "capability_unavailable",
                 "Stop is unavailable for this entry"

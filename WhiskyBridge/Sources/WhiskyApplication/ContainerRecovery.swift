@@ -29,6 +29,11 @@ enum ContainerRecovery {
         }
         let registry = try ContainerRegistry.Document(workspace)
         let journal = try ContainerJournal.read(workspace.registry)
+        let leases = try [journal.source, journal.destination].compactMap { path -> SaveLaunchLease? in
+            guard try DirectoryIdentity.read(path) != nil else { return nil }
+            return try SaveLaunchLease(container: path)
+        }
+        defer { withExtendedLifetime(leases) {} }
         let committed = registry.committedTransaction == journal.id.uuidString
         guard committed || registry.paths.map(\.absoluteString) == journal.originalPaths.map(\.absoluteString) else {
             throw BridgeFailure("recovery_required", "The registry changed after the interrupted operation")

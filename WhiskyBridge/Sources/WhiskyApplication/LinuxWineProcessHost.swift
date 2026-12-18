@@ -60,6 +60,8 @@ public final class LinuxWineProcessHost: ProcessSnapshotProviding {
     public func listProcesses(in container: URL) async throws -> [ProcessRecord] {
         let host = try resolveHost(container)
         guard try await host.probeServer(prefix: container) else { return [] }
+        let lease = try SaveLaunchLease(container: container)
+        defer { withExtendedLifetime(lease) {} }
         let result = try await host.run(
             host.loader,
             arguments: ["tasklist.exe", "/FO", "CSV", "/NH"],
@@ -84,6 +86,8 @@ public final class LinuxWineProcessHost: ProcessSnapshotProviding {
 
     public func terminateProcess(in container: URL, pid: Int32, force: Bool) async throws {
         let host = try resolveHost(container)
+        let lease = try SaveLaunchLease(container: container)
+        defer { withExtendedLifetime(lease) {} }
         var arguments = ["taskkill.exe", "/PID", String(pid)]
         if force {
             arguments.append("/F")
@@ -100,6 +104,8 @@ public final class LinuxWineProcessHost: ProcessSnapshotProviding {
 
     public func terminateAllProcesses(in container: URL) async throws {
         let host = try resolveHost(container)
+        let lease = try SaveLaunchLease(container: container)
+        defer { withExtendedLifetime(lease) {} }
         let result = try await host.run(
             host.wineserver,
             arguments: ["-k"],

@@ -118,6 +118,8 @@ public final class ProcessService {
             "Process method is unavailable: \(method)"
         ) }
         let container = try workspace.resolve(params)
+        let lease = try SaveLaunchLease(container: container)
+        defer { withExtendedLifetime(lease) {} }
         switch method {
         case "processes.list":
             return try await list(host: host, container: container)

@@ -20,6 +20,11 @@ import Foundation
 import Testing
 @testable import WhiskyApplication
 import WhiskyBridgeProtocol
+#if os(Linux)
+import Glibc
+#else
+import Darwin
+#endif
 
 @MainActor private func waitForJob(_ store: BridgeJobStore, _ id: String, status: String) async throws -> JSONValue {
     for _ in 0 ..< 2_000 {
@@ -88,4 +93,34 @@ import WhiskyBridgeProtocol
     let id = try #require(next.object?["jobID"]?.string)
     let done = try await waitForJob(store, id, status: "completed")
     #expect(done.object?["progress"]?.object?["truncated"] == .bool(true))
+}
+
+@Test @MainActor func scopedJobsHoldTheLeaseUntilCancellationUnwinds() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("job-save-scope-\(UUID())")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = BridgeJobStore()
+    let fd = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    try #require(fd >= 0)
+    defer { close(fd) }
+
+    var finish: CheckedContinuation<Void, Never>?
+    defer { finish?.resume() }
+    let response = try store.start(name: "fixture", guarding: root) { _ in
+        await withCheckedContinuation { finish = $0 }
+        return .null
+    }
+    let id = try #require(response.object?["jobID"]?.string)
+    #expect(store.hasSaveOperation(in: root))
+    #expect(flock(fd, LOCK_EX | LOCK_NB) != 0)
+    _ = try await waitForJob(store, id, status: "running")
+    _ = try store.call("jobs.cancel", params: ["jobID": .string(id)])
+    #expect(store.hasSaveOperation(in: root))
+    #expect(flock(fd, LOCK_EX | LOCK_NB) != 0)
+    let continuation = try #require(finish)
+    finish = nil
+    continuation.resume()
+    _ = try await waitForJob(store, id, status: "cancelled")
+    #expect(!store.hasSaveOperation(in: root))
+    #expect(flock(fd, LOCK_EX | LOCK_NB) == 0)
 }

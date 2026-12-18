@@ -37,8 +37,12 @@ extension ApplicationService {
     }
 
     func lifecycleCall(_ method: String, params: [String: JSONValue]) async throws -> JSONValue {
-        if ["bottle.remove", "bottle.move"].contains(method) {
-            try await capture.prepareContainerRemoval(workspace.resolve(params))
+        let movingOrRemoving = ["bottle.remove", "bottle.move"].contains(method)
+        let container = try movingOrRemoving ? workspace.resolve(params) : nil
+        let lease = try container.map(SaveLaunchLease.init(container:))
+        defer { withExtendedLifetime(lease) {} }
+        if let container {
+            await capture.prepareContainerRemoval(container)
         }
         if portableDiagnosticsMethods.contains(method) {
             return try diagnosticsService.call(method, params: params, workspace: workspace)
@@ -52,6 +56,24 @@ extension ApplicationService {
             try await native?.prepareContainerRemoval(workspace.resolve(params))
         }
         return try await lifecycleService.call(method, params: params, workspace: workspace)
+    }
+
+    /// Mutations that are performed entirely within this RPC (queued jobs
+    /// instead retain their own scope from admission until completion).
+    func acquireSaveMutationLease(for method: String, params: [String: JSONValue]) throws -> SaveLaunchLease? {
+        switch method {
+        case "programs.settings.set", "programs.pin", "programs.block", "programs.history.delete",
+             "environment.set", "launchers.setAutoStart",
+             "entry.rating", "entry.playStatus", "entry.hidden", "entry.tags", "entry.launchOptions",
+             "folders.addRoot", "folders.addRoots", "folders.automaticMetadata", "folders.visibility",
+             "folders.removeRoot", "folders.assign", "folders.exclude", "folders.executable",
+             "metadata.apply", "metadata.clear", "metadata.cover.import", "metadata.cover.reset",
+             "metadata.configuration.save", "metadata.refresh", "gameConfig.apply",
+             "wine.engines.select", "wine.engines.setFeatureOverride":
+            try SaveLaunchLease(container: workspace.resolve(params))
+        default:
+            nil
+        }
     }
 
     func acquireWorkspaceLease(for method: String) throws -> Int32? {

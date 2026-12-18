@@ -258,6 +258,8 @@ public final class ApplicationService {
         let scope = method.prefix(while: { $0 != "." })
         let lease = try acquireWorkspaceLease(for: method)
         defer { if let lease { ContainerRegistry.release(lease) } }
+        let saveLease = try acquireSaveMutationLease(for: method, params: params)
+        defer { withExtendedLifetime(saveLease) {} }
         switch scope {
         case "appUpdate": return try appUpdate.call(method, params: params)
         case "bridge": return try await bridgeCall(method, params: params)
@@ -356,15 +358,20 @@ extension ApplicationService {
     private func runtimeCall(_ method: String, params: [String: JSONValue]) async throws -> JSONValue {
         if method == "runtime.restoreStatus" {
             let container = try workspace.resolve(params)
-            guard let runtime, let processes, !jobs.isRunningProgram, !jobs.hasLifecycleOperation,
-                  !runtime.containerIsBusy(container)
+            guard let runtime, let processes, !jobs.hasSaveOperation(in: container),
+                  !runtime.containerIsBusy(container, excludingCachedProbeFailure: true)
             else {
                 throw BridgeFailure("container_busy", "A stopped container cannot be verified")
             }
             let entries = try await workspace.entries(in: container)
             try await SaveLaunchLease.checkNativeBackends(entries: entries, container: container)
             try await processes.confirmStoppedForRestore(in: container)
-            guard !jobs.isRunningProgram, !jobs.hasLifecycleOperation, !runtime.containerIsBusy(container) else {
+            // Runtime observation may have been refused by the restore's own
+            // exclusive lease. A fresh non-starting probe above still must
+            // succeed; don't mistake a cached failure for new evidence.
+            guard !jobs.hasSaveOperation(in: container),
+                  !runtime.containerIsBusy(container, excludingCachedProbeFailure: true)
+            else {
                 throw BridgeFailure("container_busy", "An application is running or its state is unknown")
             }
             return .object(["stopped": .bool(true), "container": .string(container.resolvingSymlinksInPath().path)])
@@ -529,10 +536,9 @@ extension ApplicationService {
     }
 
     private func scanLibrary(_ params: [String: JSONValue]) throws -> JSONValue {
-        _ = try workspace.resolve(params)
-        return try jobs.start(name: "library.scan") { [self] progress in
+        let container = try workspace.resolve(params)
+        return try jobs.start(name: "library.scan", guarding: container) { [self] progress in
             progress(.object(["stage": .string("scanning")]))
-            let container = try workspace.resolve(params)
             let workspace = workspace
             let scan = Task.detached {
                 let visibility = try LibraryVisibility.load(bottleURL: container)
@@ -568,7 +574,7 @@ extension ApplicationService {
             }
             catalogueOrder.append(id)
             catalogues[id] = records
-            schedulePortraitRepair(repairs)
+            schedulePortraitRepair(repairs, container: container)
             return .object(["snapshotID": .string(id), "total": .integer(Int64(records.count))])
         }
     }
@@ -613,7 +619,7 @@ extension ApplicationService {
             }
             return record
         }
-        schedulePortraitRepair(repairs)
+        schedulePortraitRepair(repairs, container: container)
         return try .encoded(records)
     }
 
@@ -629,7 +635,7 @@ extension ApplicationService {
 
     /// Backfill missing portraits in the background; the next scan picks up
     /// whatever finished. Cached files are skipped, so steady-state cost is nil.
-    private func schedulePortraitRepair(_ repairs: [(URL, GameMetadata)]) {
+    private func schedulePortraitRepair(_ repairs: [(URL, GameMetadata)], container: URL) {
         portraitRepair?.cancel()
         guard !repairs.isEmpty else {
             portraitRepair = nil
@@ -649,7 +655,10 @@ extension ApplicationService {
         portraitRepair = Task.detached(priority: .utility) {
             for (directory, metadata) in repairs {
                 guard !Task.isCancelled else { return }
-                guard let store = stores[directory] else { continue }
+                guard let store = stores[directory], let lease = try? SaveLaunchLease(container: container) else {
+                    continue
+                }
+                defer { withExtendedLifetime(lease) {} }
                 await service.cacheCharacterImages(metadata, store: store)
             }
         }

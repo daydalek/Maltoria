@@ -630,7 +630,7 @@ private final class LaunchHUDDriver: LibraryRuntimeDriver {
         AsyncStream { $0.yield(.changed(self.snapshot)) }
     }
 
-    func capabilities(for entry: LibraryEntry) -> LibraryRuntimeCapabilities { [.launch] }
+    func capabilities(for entry: LibraryEntry) -> LibraryRuntimeCapabilities { [.launch, .cancelLaunch] }
     func retainContainers(_ urls: Set<URL>) {}
     func configure(entries: [LibraryEntry], containerURL: URL) async {}
     func launchProgram(
@@ -708,6 +708,7 @@ private final class LaunchHUDNativeStub: NativeApplicationServices {
     // No preset yet -> launch does not trigger HUD.
     _ = try await service.call("runtime.launch", params: fixture.params)
     #expect(native.presentedLaunches.isEmpty)
+    _ = try await service.call("runtime.cancel", params: fixture.params)
 
     // Save preset with translationEnabled = true, promptAttachOnLaunch = true -> triggers HUD.
     _ = try await service.call("translation.capture.preset/save", params: [
@@ -718,7 +719,8 @@ private final class LaunchHUDNativeStub: NativeApplicationServices {
     ])
     _ = try await service.call("runtime.launch", params: fixture.params)
     #expect(native.presentedLaunches.count == 1)
-    #expect(native.presentedLaunches[0].entryID == fixture.entryID)
+    #expect(native.presentedLaunches.first?.entryID == fixture.entryID)
+    _ = try await service.call("runtime.cancel", params: fixture.params)
 
     // Turn off promptAttachOnLaunch -> launch does not trigger HUD.
     _ = try await service.call("translation.capture.preset/save", params: [

@@ -21,6 +21,11 @@ import Testing
 @testable import WhiskyApplication
 import WhiskyBridgeProtocol
 import WhiskyCore
+#if os(Linux)
+import Glibc
+#else
+import Darwin
+#endif
 
 @Test func asfTimestampBaseEnvironment() {
     for mode in [nil, "auto", "first", "legacy", "unknown"] as [String?] {
@@ -129,6 +134,99 @@ private struct ParityFixture {
 
 @Suite("Linux production wiring regressions") @MainActor
 struct LinuxParityTests {
+    @Test func onlyANormalStoppedProbeConfirmsWineIsIdle() throws {
+        #expect(try LinuxWineHost.classifyProbe(.init(status: 0, output: "", timedOut: false)))
+        #expect(try !LinuxWineHost.classifyProbe(.init(status: 1, output: "", timedOut: false)))
+        #expect(throws: BridgeFailure.self) {
+            try LinuxWineHost.classifyProbe(.init(status: 1, output: "", timedOut: false, signalled: true))
+        }
+        #expect(throws: BridgeFailure.self) {
+            try LinuxWineHost.classifyProbe(.init(status: 1, output: "", timedOut: true))
+        }
+    }
+
+    @Test func toolsConfigurationAndTranslationRespectTheSameRestoreScope() async throws {
+        let fixture = try ParityFixture()
+        defer { fixture.cleanup() }
+        let native = LinuxApplicationServices(host: fixture.host)
+        let service = ApplicationService(workspace: .init(containers: [fixture.bottle]), native: native)
+        let container: [String: JSONValue] = ["container": .string(fixture.bottle.path)]
+        let tool = container.merging(["tool": .string("winecfg")]) { _, right in right }
+        let config = container.merging(["field": .string("windowsVersion"), "value": .string("win11")]) { _, right in
+            right
+        }
+        let path = fixture.bottle.appendingPathComponent("drive_c/helper.exe")
+        try Data().write(to: path)
+
+        let fd = open(fixture.bottle.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        try #require(fd >= 0)
+        defer { close(fd) }
+        try #require(flock(fd, LOCK_EX | LOCK_NB) == 0)
+        for (method, params) in [("bottle.tools", tool), ("configuration.set", config)] {
+            let response = await service.respond(.init(id: method, method: method, params: params))
+            #expect(response.error?.code == "container_busy")
+        }
+        #expect(throws: BridgeFailure.self) {
+            try native.launchTranslationHelper(executable: path, container: fixture.bottle, environment: [:])
+        }
+        #expect(!FileManager.default.fileExists(atPath: fixture.bottle.appendingPathComponent("commands").path))
+        try #require(flock(fd, LOCK_UN) == 0)
+
+        let updated = try await service.call("configuration.set", params: config)
+        #expect(updated.object?["windowsVersion"] == .string("win11"))
+        #expect(try String(
+            contentsOf: fixture.bottle.appendingPathComponent("commands"), encoding: .utf8
+        ).contains("winecfg\n-v\nwin11"))
+        let started = try await service.call("bottle.tools", params: tool)
+        #expect(started.object?["accepted"] == .bool(true))
+        let helper = try native.launchTranslationHelper(executable: path, container: fixture.bottle, environment: [:])
+        defer { helper.stop() }
+        #expect(flock(fd, LOCK_EX | LOCK_NB) != 0)
+        helper.stop()
+        await service.shutdown()
+
+        for _ in 0 ..< 100 {
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        Issue.record("The finished helper must release the shared lease")
+    }
+
+    @Test func winetricksJobRunsNormallyOnceRestoreCompletes() async throws {
+        let fixture = try ParityFixture()
+        defer { fixture.cleanup() }
+        let script = fixture.runtime.appendingPathComponent("bin/winetricks")
+        try "#!/bin/sh\nprintf '%s\\n' corefonts >> \"$WINEPREFIX/winetricks.log\"\n"
+            .write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+        let jobs = BridgeJobStore()
+        let native = LinuxApplicationServices(searchPaths: [], jobs: jobs, host: fixture.host)
+        let service = ApplicationService(workspace: .init(containers: [fixture.bottle]), native: native, jobs: jobs)
+        let params: [String: JSONValue] = [
+            "container": .string(fixture.bottle.path), "verbs": .array([.string("corefonts")])
+        ]
+        let marker = fixture.bottle.appendingPathComponent(".maltoria-restore-pending")
+        try Data().write(to: marker)
+        let blocked = await service.respond(.init(id: "blocked", method: "winetricks.install", params: params))
+        #expect(blocked.error?.code == "recovery_pending")
+        try FileManager.default.removeItem(at: marker)
+        let started = try await service.call("winetricks.install", params: params)
+        let id = try #require(started.object?["jobID"]?.string)
+        for _ in 0 ..< 100 {
+            let state = try await service.call("jobs.get", params: ["jobID": .string(id)])
+            if let status = state.object?["status"]?.string,
+               ["completed", "failed", "cancelled"].contains(status) {
+                #expect(status == "completed")
+                #expect(try String(
+                    contentsOf: fixture.bottle.appendingPathComponent("winetricks.log"), encoding: .utf8
+                ).contains("corefonts"))
+                return
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        Issue.record("Winetricks did not finish")
+    }
+
     @Test func desktopConfigurationFailurePreservesStoredValue() async throws {
         let fixture = try ParityFixture()
         defer { fixture.cleanup() }

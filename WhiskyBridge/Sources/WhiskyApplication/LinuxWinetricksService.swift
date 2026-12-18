@@ -165,7 +165,7 @@ public final class LinuxWinetricksService {
             lease?.release()
             throw error
         }
-        return try jobs.start(name: "winetricks.install") { progress in
+        return try jobs.start(name: "winetricks.install", guarding: container) { progress in
             defer { lease?.release() }
             return try await Self.runInstall(
                 verbs: verbs,

@@ -191,7 +191,10 @@ public final class MacOSApplicationServices: NativeApplicationServices {
                 "Text capture requires an enabled Wine runtime and valid bottle"
             )
         }
-        let process = try Wine.runTranslationHelper(at: executable, bottle: bottle, environment: environment)
+        let lease = try SaveLaunchLease(container: container)
+        let process = try Wine.runTranslationHelper(
+            at: executable, bottle: bottle, environment: environment, lifetime: lease
+        )
         return TranslationHelperHandle { if process.isRunning { process.terminate() } }
     }
 
@@ -253,6 +256,8 @@ public final class MacOSApplicationServices: NativeApplicationServices {
         container: URL
     ) async throws {
         guard wineEnabled else { throw BridgeFailure("capability_unavailable", "Wine effects require --enable-wine") }
+        let saveLease = try SaveLaunchLease(container: container)
+        defer { withExtendedLifetime(saveLease) {} }
         guard let bottle = bottle(container) else { throw BridgeFailure(
             "invalid_container",
             "Wine settings are unreadable"
@@ -335,7 +340,12 @@ public final class MacOSApplicationServices: NativeApplicationServices {
         SettingsPersistence.shared.flush()
         if applyExitPolicy {
             let globalKill = WhiskyPreferences.userDefaults.object(forKey: "killOnTerminate") as? Bool ?? true
-            ApplicationShutdownService.apply(to: bottles.values.map(\.1), globalKill: globalKill)
+            let allowed = bottles.values.compactMap { _, bottle -> (Bottle, SaveLaunchLease)? in
+                guard let lease = try? SaveLaunchLease(container: bottle.url) else { return nil }
+                return (bottle, lease)
+            }
+            defer { withExtendedLifetime(allowed) {} }
+            ApplicationShutdownService.apply(to: allowed.map(\.0), globalKill: globalKill)
         }
     }
 }

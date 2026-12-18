@@ -26,6 +26,7 @@ public final class BridgeJobStore {
     public typealias Operation = @MainActor (@escaping Progress) async throws -> JSONValue
     private struct Record {
         let name: String
+        let saveContainer: String?
         var status = "queued"
         var progress: JSONValue = .null
         var result: JSONValue?
@@ -63,6 +64,14 @@ public final class BridgeJobStore {
         }
     }
 
+    func hasSaveOperation(in container: URL) -> Bool {
+        let scope = container.resolvingSymlinksInPath().standardizedFileURL.path
+        return tasks.keys.contains { id in
+            guard let record = records[id] else { return true }
+            return record.saveContainer == scope || record.name == "workspace.recover"
+        }
+    }
+
     public var hasLifecycleOperation: Bool {
         tasks.keys.contains {
             records[$0]?.name.hasPrefix("bottle.") == true || records[$0]?.name == "workspace.recover"
@@ -73,6 +82,7 @@ public final class BridgeJobStore {
     public func start(
         name: String,
         extra: [String: JSONValue] = [:],
+        guarding container: URL? = nil,
         acquiresRegistryLease: Bool = true,
         operation: @escaping Operation
     ) throws -> JSONValue {
@@ -80,10 +90,14 @@ public final class BridgeJobStore {
             records[order.remove(at: index)] = nil
         }
         guard records.count < 32 else { throw BridgeFailure("busy", "Operation queue is full", retryable: true) }
+        // Claim while queued. Cancellation doesn't release the lease until the
+        // actual operation and its process cleanup have returned.
+        let saveLease = try container.map(SaveLaunchLease.init(container:))
         let id = UUID().uuidString
-        records[id] = Record(name: name)
+        records[id] = Record(name: name, saveContainer: container?.resolvingSymlinksInPath().standardizedFileURL.path)
         order.append(id)
         tasks[id] = Task { [weak self] in
+            defer { withExtendedLifetime(saveLease) {} }
             guard let self else { return }
             do {
                 try Task.checkCancellation()

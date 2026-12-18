@@ -68,6 +68,8 @@ public enum ShortcutRunner {
                 guard FileManager.default.fileExists(atPath: executableURL.path(percentEncoded: false)) else {
                     throw ShortcutRunnerError.executableMissing(executableURL.path(percentEncoded: false))
                 }
+                let lease = try SaveLaunchLease(container: bottle.url)
+                defer { withExtendedLifetime(lease) {} }
                 if executableURL.pathExtension.lowercased() == "bat" {
                     _ = try await Wine.runBatchFile(url: executableURL, bottle: bottle)
                 } else {
@@ -78,6 +80,8 @@ public enum ShortcutRunner {
 
             case let .launch(appId):
                 let target = try SteamLauncher.resolveBottle(appId: appId, in: bottles)
+                let lease = try SaveLaunchLease(container: target.url)
+                defer { withExtendedLifetime(lease) {} }
                 let task = try SteamLauncher.launch(appId: appId, bottle: target)
                 let result = try await task.value
                 return result.exitCode

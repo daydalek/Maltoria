@@ -48,7 +48,8 @@ final class ContainerLifecycleService {
         if method == "bottle.rename" {
             return try await Self.detached { try Self.mutate(method, params: params, workspace: workspace) }
         }
-        return try jobs.start(name: method) { progress in
+        let container = try workspace.resolve(params)
+        return try jobs.start(name: method, guarding: container) { progress in
             progress(.object(["stage": .string(method == "bottle.export" ? "archiving" : "updating")]))
             if method == "bottle.export" {
                 return try await Self.export(params, workspace: workspace)
@@ -91,6 +92,8 @@ final class ContainerLifecycleService {
     ) throws -> JSONValue {
         var registry = try ContainerRegistry.Document(workspace)
         let source = try registry.resolve(params)
+        let saveLease = try SaveLaunchLease(container: source)
+        defer { withExtendedLifetime(saveLease) {} }
         if method == "bottle.remove" {
             return try remove(source, params: params, registry: &registry)
         }
