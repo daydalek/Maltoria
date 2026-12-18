@@ -70,7 +70,9 @@ fn inventory(repo: &Repository) -> io::Result<Inventory> {
             let sources = match &container {
                 None => Err(Reason::Unbound),
                 Some(p) if !p.is_dir() => Err(Reason::Offline),
-                _ => set.sources().map_err(|_| Reason::Missing),
+                _ => set
+                    .sources_for_app(install.work.launch_steam_app_id.as_deref())
+                    .map_err(|_| Reason::Missing),
             };
             let paths = set
                 .locations
