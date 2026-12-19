@@ -260,6 +260,12 @@ impl WhiskyApp {
                 if !matches_client(&fp, client_fingerprint.as_deref(), silent) {
                     return Ok((None, Lookup::ClientChanged));
                 }
+                // BYOC keyring access may have waited while another window
+                // changed the device policy. Read again at the restore boundary.
+                let prefs = CloudPreferences::load();
+                if silent && !prefs.resume_downloads_on_startup {
+                    return Ok((None, Lookup::Skipped));
+                }
                 let restored = match expected.as_ref() {
                     Some(b) => picker.clone().restore(b, prefs.remember_login),
                     None => Ok(None),
@@ -390,6 +396,10 @@ impl WhiskyApp {
                     return Ok(Lookup::ClientChanged);
                 }
                 let account = expected.as_ref().map(|b| b.objects()[0].account.as_str());
+                let prefs = CloudPreferences::load();
+                if silent && !prefs.resume_downloads_on_startup {
+                    return Ok(Lookup::Skipped);
+                }
                 resolve(picker.restore(account, prefs.remember_login), prefs.remember_login, silent)
             },
             move |this, result, cx| {

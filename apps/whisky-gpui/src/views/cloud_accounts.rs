@@ -4,7 +4,7 @@ use crate::{
         google_drive::GoogleArchiveConsent,
         onedrive::{OneDriveArchiveAuthorization, OneDriveArchivePicker},
     },
-    cloud_preferences::CloudPreferences,
+    cloud_preferences::{CloudPreference, CloudPreferences},
     controls::{col, divider_line, muted, row, section_card},
     google_byoc::DesktopClient,
     i18n::s,
@@ -251,14 +251,17 @@ impl WhiskyApp {
         {
             return;
         }
-        let Some(mut value) = self.cloud_accounts.prefs else {
+        let Some(displayed) = self.cloud_accounts.prefs else {
             return;
         };
-        if login {
-            value.remember_login = !value.remember_login;
+        let (key, desired) = if login {
+            (CloudPreference::RememberLogin, !displayed.remember_login)
         } else {
-            value.resume_downloads_on_startup = !value.resume_downloads_on_startup;
-        }
+            (
+                CloudPreference::ResumeDownloads,
+                !displayed.resume_downloads_on_startup,
+            )
+        };
         self.cloud_accounts.pref_pending = true;
         self.cloud_accounts.notice = None;
         if login {
@@ -267,6 +270,10 @@ impl WhiskyApp {
             }
         }
         let task = smol::unblock(move || {
+            let edit = key
+                .edit()
+                .map_err(|_| s().cloud_accounts.preference_failed)?;
+            let previous = edit.value();
             // Enable only after legacy remembered grants are erased or
             // durably fenced. A crash on the previous OFF action cannot
             // otherwise resurrect a still-saved account.
@@ -279,7 +286,7 @@ impl WhiskyApp {
                     },
                 )
             }
-            let cleanup = if login && value.remember_login {
+            let cleanup = if login && desired && !previous {
                 let (pending, unfenced) = remove_saved_grants();
                 if unfenced {
                     return Err(s().cloud_accounts.cleanup_pending);
@@ -288,19 +295,19 @@ impl WhiskyApp {
             } else {
                 false
             };
-            value
-                .save()
+            edit.write(desired)
                 .map_err(|_| s().cloud_accounts.preference_failed)?;
             // OFF is committed before attempting to remove the old copies;
             // provider restores enforce OFF even if cleanup never runs.
-            Ok(cleanup || (login && !value.remember_login && remove_saved_grants().0))
+            let pending = cleanup || (login && !desired && remove_saved_grants().0);
+            Ok((CloudPreferences::load(), pending))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.cloud_accounts.pref_pending = false;
                 match result {
-                    Ok(cleanup) => {
+                    Ok((value, cleanup)) => {
                         this.cloud_accounts.prefs = Some(value);
                         if !value.resume_downloads_on_startup {
                             this.disable_archive_startup();
