@@ -1,0 +1,406 @@
+//! Machine-local job metadata. No provider sessions or signed URLs can be stored here.
+use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Phase {
+    Downloading,
+    Paused,
+    Cancelled,
+    NeedsLogin,
+    LowSpace,
+    SourceChanged,
+    AwaitingReview,
+    Installing,
+    Complete,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Cleanup {
+    #[default]
+    Ask,
+    Keep,
+    Auto,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Job {
+    pub id: Uuid,
+    pub key: String,
+    pub title: String,
+    pub cloud_work: Option<Uuid>,
+    pub container: PathBuf,
+    pub destination: Option<PathBuf>,
+    pub cleanup: Cleanup,
+    pub binding: Binding,
+    pub client: Option<String>,
+    pub phase: Phase,
+    container_node: (u64, u64),
+    destination_node: Option<(u64, u64)>,
+}
+impl Job {
+    pub(crate) fn new(
+        key: String,
+        title: String,
+        cloud_work: Option<Uuid>,
+        container: PathBuf,
+        destination: Option<PathBuf>,
+        cleanup: Cleanup,
+        binding: Binding,
+        client: Option<String>,
+    ) -> io::Result<Self> {
+        let job = Self {
+            id: Uuid::new_v4(),
+            key,
+            title,
+            cloud_work,
+            container_node: container_identity(&container)?,
+            destination_node: destination.as_deref().map(container_identity).transpose()?,
+            container,
+            destination,
+            cleanup,
+            binding,
+            client,
+            phase: Phase::Downloading,
+        };
+        job.validate()?;
+        Ok(job)
+    }
+
+    fn validate(&self) -> io::Result<()> {
+        self.binding.verify()?;
+        if !digest(&self.key)
+            || self.id.get_version_num() != 4
+            || self.title.trim().is_empty()
+            || self.title.len() > 4096
+            || self.title.chars().any(char::is_control)
+            || !self.container.is_absolute()
+            || self.destination.as_ref().is_some_and(|p| !p.is_absolute())
+            || self.destination.is_some() != self.destination_node.is_some()
+            || self.client.as_deref().is_some_and(|x| !digest(x))
+            || self.binding.objects().iter().any(|o| {
+                [&o.account, &o.drive, &o.item, &o.revision]
+                    .iter()
+                    .any(|s| s.contains("://"))
+            })
+        {
+            return Err(invalid("invalid download job"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn matches(
+        &self,
+        key: &str,
+        binding: &Binding,
+        container: &Path,
+        work: Option<Uuid>,
+    ) -> bool {
+        self.key == key
+            && self.cloud_work == work
+            && self.container == container
+            && self.binding.id == binding.id
+            && self.binding.objects == binding.objects
+            && container_identity(container).ok() == Some(self.container_node)
+    }
+
+    pub(crate) fn can_auto_resume(&self) -> bool {
+        self.phase == Phase::Downloading
+            && self.client.is_some()
+            && self.destination_valid()
+            && container_identity(&self.container).ok() == Some(self.container_node)
+    }
+
+    pub(crate) fn transition(&mut self, phase: Phase) -> io::Result<()> {
+        // Only an explicit subsequent start can reactivate a cancelled job.
+        if self.phase == Phase::Cancelled && phase != Phase::Cancelled {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        self.phase = phase;
+        Ok(())
+    }
+
+    pub(crate) fn approved_install(&self, library: &Path) -> io::Result<InstallApproval> {
+        if self.destination.as_deref() != Some(library) {
+            return Err(invalid("choose the installation destination again"));
+        }
+        let approved = InstallApproval {
+            container: self.container.clone(),
+            library: library.into(),
+            container_node: self.container_node,
+            library_node: self
+                .destination_node
+                .ok_or_else(|| invalid("no approved installation directory"))?,
+        };
+        approved.check()?;
+        Ok(approved)
+    }
+
+    pub(crate) fn destination(&mut self, path: PathBuf) -> io::Result<()> {
+        if container_identity(&self.container)? != self.container_node {
+            return Err(invalid("approved install container changed"));
+        }
+        self.destination_node = Some(container_identity(&path)?);
+        self.destination = Some(path);
+        Ok(())
+    }
+    pub(crate) fn destination_valid(&self) -> bool {
+        match (&self.destination, self.destination_node) {
+            (None, None) => true,
+            (Some(p), Some(id)) => container_identity(p).ok() == Some(id),
+            _ => false,
+        }
+    }
+}
+fn directory(data: &Path) -> io::Result<PathBuf> {
+    dir_safe(data)?;
+    let dir = data.join("download-jobs-v1");
+    match fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => File::open(data)?.sync_all()?,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e),
+    }
+    dir_safe(&dir)?;
+    Ok(dir)
+}
+pub(crate) fn load(data: &Path, key: &str) -> io::Result<Option<Job>> {
+    if !digest(key) {
+        return Err(invalid("invalid download work identity"));
+    }
+    let value = read_json::<Job>(&directory(data)?.join(format!("{key}.json")), 1024 * 1024)?;
+    if let Some(job) = &value {
+        job.validate()?;
+        if job.key != key {
+            return Err(invalid("wrong download work key"));
+        }
+    }
+    Ok(value)
+}
+pub(crate) fn pending(data: &Path) -> io::Result<Vec<Job>> {
+    let mut jobs = Vec::new();
+    for e in fs::read_dir(directory(data)?)?.take(16384) {
+        let path = e?.path();
+        if path.extension().is_some_and(|e| e == "json")
+            && let Some(key) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| digest(s))
+            && let Ok(Some(job)) = load(data, key)
+            && !matches!(job.phase, Phase::Cancelled | Phase::Complete)
+        {
+            jobs.push(job);
+        }
+    }
+    jobs.sort_by_cached_key(|j| (!j.can_auto_resume(), j.id));
+    Ok(jobs)
+}
+pub(crate) struct Lease {
+    dir: PathBuf,
+    key: String,
+    _lock: File,
+}
+impl Lease {
+    pub(crate) fn acquire(data: &Path, key: &str) -> io::Result<Self> {
+        if !digest(key) {
+            return Err(invalid("invalid download work identity"));
+        }
+        let dir = directory(data)?;
+        let path = dir.join(format!("{key}.lock"));
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)?;
+        let m = lock.metadata()?;
+        if !m.is_file()
+            || m.nlink() != 1
+            || m.permissions().mode() & 0o077 != 0
+            || !same_node(&m, &fs::symlink_metadata(path)?)
+        {
+            return Err(invalid("invalid job lock"));
+        }
+        lock.try_lock().map_err(io::Error::from)?;
+        Ok(Self {
+            dir,
+            key: key.into(),
+            _lock: lock,
+        })
+    }
+    pub(crate) fn save(&self, j: &Job) -> io::Result<()> {
+        j.validate()?;
+        if j.key != self.key {
+            return Err(invalid("different download work"));
+        }
+        dir_safe(&self.dir)?;
+        atomic_json(&self.dir.join(format!("{}.json", self.key)), j)
+    }
+    pub(crate) fn cancel_pending(&self, data: &Path) -> io::Result<()> {
+        if let Some(mut job) = load(data, &self.key)? {
+            match job.phase {
+                Phase::Installing => return Err(invalid("registration must be resolved first")),
+                Phase::Complete | Phase::Cancelled => (),
+                _ => {
+                    job.transition(Phase::Cancelled)?;
+                    self.save(&job)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn fixture() -> (Vec<u8>, Binding) {
+        let mut bytes = vec![42; CHUNK as usize + 37];
+        bytes[..4].copy_from_slice(b"PK\x03\x04");
+        let obj = RemoteObject {
+            provider: Provider::GoogleDrive,
+            account: "fixture-user".into(),
+            drive: "drive".into(),
+            item: "file".into(),
+            revision: "one".into(),
+            name: "fixture.zip".into(),
+            length: bytes.len() as u64,
+            sha256: Some(format!("{:x}", Sha256::digest(&bytes))),
+            quick_xor: None,
+        };
+        (bytes, Binding::new(vec![obj]).unwrap())
+    }
+    fn key() -> String {
+        "a".repeat(64)
+    }
+    fn job(root: &Path, binding: Binding) -> Job {
+        Job::new(
+            key(),
+            "Fixture".into(),
+            None,
+            root.into(),
+            Some(root.into()),
+            Cleanup::Keep,
+            binding,
+            Some("b".repeat(64)),
+        )
+        .unwrap()
+    }
+    struct Source {
+        bytes: Vec<u8>,
+        offset: u64,
+        requests: std::sync::Mutex<Vec<Range<u64>>>,
+    }
+    impl ArchiveSource for Source {
+        fn refresh(&self, o: &RemoteObject) -> io::Result<RemoteObject> {
+            Ok(o.clone())
+        }
+        fn read_range(&self, _: &RemoteObject, r: Range<u64>) -> io::Result<Vec<u8>> {
+            assert!(r.start >= self.offset, "retransferred a verified chunk");
+            self.requests.lock().unwrap().push(r.clone());
+            Ok(self.bytes[r.start as usize..r.end as usize].to_vec())
+        }
+    }
+    #[test]
+    fn subprocess_worker() {
+        let Some(root) = std::env::var_os("MALTORIA_DOWNLOAD_STATE_TEST_DIR") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let lease = Lease::acquire(&root, &key()).unwrap();
+        let (bytes, binding) = fixture();
+        let mut j = load(&root, &key())
+            .unwrap()
+            .unwrap_or_else(|| job(&root, binding));
+        let first = std::env::var_os("MALTORIA_DOWNLOAD_STATE_TEST_RESUME").is_none();
+        assert_eq!(j.phase, Phase::Downloading);
+        lease.save(&j).unwrap();
+        let source = Source {
+            bytes,
+            offset: if first { 0 } else { CHUNK },
+            requests: Default::default(),
+        };
+        let batch = download(
+            &root.join("downloads"),
+            &j.binding,
+            &source,
+            &AtomicBool::new(false),
+            |done, _| {
+                if first && done == CHUNK {
+                    std::process::exit(0);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(source.requests.into_inner().unwrap(), [CHUNK..CHUNK + 37]);
+        assert_eq!(batch.opening_entries().unwrap().len(), 1);
+        j.transition(Phase::AwaitingReview).unwrap();
+        lease.save(&j).unwrap();
+    }
+    fn root() -> PathBuf {
+        let p = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("maltoria-job-test-{}", Uuid::new_v4()));
+        owned_directory(&p).unwrap();
+        p
+    }
+    #[test]
+    fn real_process_restart_reuses_checkpoint_without_installing() {
+        let p = root();
+        for first in [true, false] {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "cloud_archive::queue::tests::subprocess_worker"])
+                .env("MALTORIA_DOWNLOAD_STATE_TEST_DIR", &p);
+            if first {
+                cmd.env_remove("MALTORIA_DOWNLOAD_STATE_TEST_RESUME");
+            } else {
+                cmd.env("MALTORIA_DOWNLOAD_STATE_TEST_RESUME", "1");
+            }
+            assert!(cmd.status().unwrap().success());
+            assert_eq!(
+                load(&p, &key()).unwrap().unwrap().phase,
+                if first {
+                    Phase::Downloading
+                } else {
+                    Phase::AwaitingReview
+                }
+            );
+        }
+        let j = load(&p, &key()).unwrap().unwrap();
+        let batch =
+            reopen_batch(&p.join("downloads"), &j.binding, &AtomicBool::new(false)).unwrap();
+        assert_eq!(batch.opening_entries().unwrap().len(), 1);
+        assert!(!p.join("registration-intents-v1").exists());
+        drop(batch);
+        fs::remove_dir_all(p).unwrap();
+    }
+    #[test]
+    fn lease_and_terminal_state_protect_cancelled_jobs_and_pending_receipts() {
+        let p = root();
+        let (_, binding) = fixture();
+        let mut j = job(&p, binding);
+        let lock = Lease::acquire(&p, &key()).unwrap();
+        assert!(Lease::acquire(&p, &key()).is_err());
+        j.transition(Phase::Paused).unwrap();
+        lock.save(&j).unwrap();
+        assert!(!pending(&p).unwrap()[0].can_auto_resume());
+        j.transition(Phase::Installing).unwrap();
+        lock.save(&j).unwrap();
+        assert!(lock.cancel_pending(&p).is_err());
+        assert_eq!(load(&p, &key()).unwrap().unwrap().phase, Phase::Installing);
+        j.transition(Phase::AwaitingReview).unwrap();
+        lock.save(&j).unwrap();
+        lock.cancel_pending(&p).unwrap();
+        assert!(pending(&p).unwrap().is_empty());
+        let mut cancelled = load(&p, &key()).unwrap().unwrap();
+        for stale in [Phase::Downloading, Phase::Paused, Phase::AwaitingReview] {
+            assert!(cancelled.transition(stale).is_err());
+        }
+        assert_eq!(cancelled.phase, Phase::Cancelled);
+        drop(lock);
+        fs::remove_dir_all(p).unwrap();
+    }
+}

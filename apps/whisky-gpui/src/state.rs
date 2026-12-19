@@ -73,16 +73,18 @@ pub(crate) enum SettingsSection {
     Metadata,
     Runtime,
     Network,
+    Cloud,
 }
 
 impl SettingsSection {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::General,
         Self::Library,
         Self::Translation,
         Self::Metadata,
         Self::Runtime,
         Self::Network,
+        Self::Cloud,
     ];
 
     pub(crate) fn id(self) -> &'static str {
@@ -93,6 +95,7 @@ impl SettingsSection {
             Self::Metadata => "metadata",
             Self::Runtime => "runtime",
             Self::Network => "network",
+            Self::Cloud => "cloud",
         }
     }
 
@@ -105,6 +108,7 @@ impl SettingsSection {
             Self::Metadata => s.section_metadata,
             Self::Runtime => s.section_runtime,
             Self::Network => s.section_network,
+            Self::Cloud => crate::i18n::s().cloud_accounts.title,
         }
     }
 
@@ -116,6 +120,7 @@ impl SettingsSection {
             Self::Metadata => "book-open",
             Self::Runtime => "cpu",
             Self::Network => "globe",
+            Self::Cloud => "cloud",
         }
     }
 
@@ -127,6 +132,7 @@ impl SettingsSection {
             Self::Metadata => "settings-section-metadata",
             Self::Runtime => "settings-section-runtime",
             Self::Network => "settings-section-network",
+            Self::Cloud => "settings-section-cloud",
         }
     }
 }
@@ -1172,6 +1178,7 @@ pub(crate) struct WhiskyApp {
     pub(crate) sidebar_collapsed_style: SidebarMode,
     pub(crate) settings: bool,
     pub(crate) settings_section: SettingsSection,
+    pub(crate) cloud_accounts: crate::views::cloud_accounts::CloudAccounts,
     pub(crate) settings_window: DetachedWindow,
     pub(crate) capture_window: DetachedWindow,
     /// The About panel; independent of the settings page and sheets.
@@ -1407,6 +1414,11 @@ impl WhiskyApp {
                 false
             }
         });
+        if !demo && !cfg!(test) {
+            cx.spawn(async move |this,cx| {
+                let _=this.update(cx,|this,cx|this.restore_archive_startup(cx));
+            }).detach();
+        }
         cx.spawn(async move |this, cx| {
             while let Ok(event) = bridge_events.recv().await {
                 let _ = this.update(cx, |this, cx| this.apply_bridge_event(event, cx));
@@ -1583,6 +1595,7 @@ impl WhiskyApp {
             sidebar_collapsed_style: SidebarMode::Icons,
             settings: false,
             settings_section: SettingsSection::default(),
+            cloud_accounts: Default::default(),
             settings_window: DetachedWindow::Closed,
             capture_window: DetachedWindow::Closed,
             about: false,
@@ -3873,7 +3886,7 @@ impl WhiskyApp {
                             results,
                         } => {
                             if entry_id == "cloud:search" {
-                                self.cloud_search_reply(&container, generation, request, Ok(results));
+                                self.cloud_search_reply(&container, generation, request, Ok(results), cx);
                                 cx.notify();
                                 return;
                             }
@@ -3905,7 +3918,7 @@ impl WhiskyApp {
                             container, entry_id, generation, request, reason,
                         } => {
                             if entry_id == "cloud:search" {
-                                self.cloud_search_reply(&container, generation, request, Err(reason));
+                                self.cloud_search_reply(&container, generation, request, Err(reason), cx);
                                 cx.notify();
                                 return;
                             }
@@ -4437,6 +4450,9 @@ impl WhiskyApp {
     /// Per-bottle caches keep every `(container, id)` record; only identical
     /// title+artwork cards are collapsed, and the first bottle wins.
     pub(crate) fn rebuild_entries(&mut self) {
+        let cloud_work = self.detail
+            .and_then(|index| self.game(index))
+            .and_then(|game| crate::model::cloud_work_id(&game.id));
         // Editing must address each installation, including duplicates that
         // normally collapse to a single cover across bottles.
         self.entries = if self.cloud_library.editing() {
@@ -4446,6 +4462,12 @@ impl WhiskyApp {
             library_view::merge_bottles(&self.bottles, &self.bottle_entries)
         };
         self.append_cloud_cards();
+        if let Some(work) = cloud_work {
+            self.detail = self.cloud_detail_target(work);
+            if self.detail.is_none() {
+                self.detail_open = false;
+            }
+        }
         self.invalidate_view();
     }
 
@@ -4566,7 +4588,7 @@ impl WhiskyApp {
             self.select_card(index, cx);
             return;
         }
-        if self.open_cloud_card(index, cx) { return; }
+        let cloud_work = self.game(index).and_then(|game| crate::model::cloud_work_id(&game.id));
         self.preview.sheet = None;
         if self.detail != Some(index) {
             self.detail_scroll.set_offset(point(px(0.), px(0.)));
@@ -4576,6 +4598,7 @@ impl WhiskyApp {
         self.detail_open = true;
         self.detail_tags_expanded = false;
         self.detail_open_generation = self.detail_open_generation.wrapping_add(1);
+        self.prepare_cloud_detail(cloud_work, cx);
         self.hovered = None;
         self.notice = None;
         if !self.demo
@@ -5394,6 +5417,9 @@ impl WhiskyApp {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        if self.settings_section == SettingsSection::Cloud && section != SettingsSection::Cloud {
+            self.close_cloud_accounts();
+        }
         if self.settings_section == SettingsSection::Translation
             && section != SettingsSection::Translation
         {
@@ -5448,6 +5474,7 @@ impl WhiskyApp {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        if self.settings_section == SettingsSection::Cloud { self.close_cloud_accounts(); }
         self.clear_settings_scroll_handles();
         let handle = self.settings_window.handle();
         self.settings_window = DetachedWindow::Closed;
@@ -5477,6 +5504,7 @@ impl WhiskyApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.settings_section == SettingsSection::Cloud { self.close_cloud_accounts(); }
         self.clear_settings_scroll_handles();
         self.translation_page.close(window, cx);
         self.settings = false;
@@ -6888,6 +6916,9 @@ impl WhiskyApp {
     /// Sidebar presentation changes go through here so the user's choice
     /// reaches `librarySidebarMode`, not just the frame's layout.
     pub(crate) fn set_sidebar(&mut self, mode: SidebarMode, cx: &mut Context<Self>) {
+        if mode == SidebarMode::Hidden {
+            self.collapse_archive_download_details();
+        }
         self.sidebar = mode;
         self.sidebar_dirty = true;
         self.persist(preferences::SIDEBAR_MODE, json!(mode.raw()), cx);
@@ -10895,6 +10926,9 @@ impl WhiskyApp {
     /// runtime state, but the entry is launchable: the click configures the
     /// bottle first and the next snapshot replaces this optimistic action.
     pub(crate) fn primary_action(&self, index: usize) -> PrimaryAction {
+        if self.game(index).is_some_and(|game| crate::model::cloud_work_id(&game.id).is_some()) {
+            return PrimaryAction::unavailable();
+        }
         if let Some(entry) = self
             .game(index)
             .and_then(|game| self.runtime.entry(&game.id))
@@ -10924,7 +10958,9 @@ impl WhiskyApp {
             self.select_card(index, cx);
             return;
         }
-        if self.open_cloud_card(index, cx) { return; }
+        if self.game(index).is_some_and(|game| crate::model::cloud_work_id(&game.id).is_some()) {
+            return;
+        }
         let Some(action) = action else { return };
         let (Some(container), Some(entry_id)) = (
             self.bottle_path(index),
@@ -11682,8 +11718,13 @@ impl WhiskyApp {
     }
 
     pub(crate) fn preview_back(&mut self, cx: &mut Context<Self>) {
-        if self.preview.sheet == Some(PreviewSheet::CloudArchive) && !self.dismiss_archive_view() {
-            return;
+        if self.preview.sheet == Some(PreviewSheet::CloudArchive) {
+            if !self.dismiss_archive_view() {
+                return;
+            }
+            if self.return_to_cloud_detail(cx) {
+                return;
+            }
         }
         if self.preview.sheet == Some(PreviewSheet::GlobalSaves) {
             self.leave_remote_panel();
@@ -11710,8 +11751,13 @@ impl WhiskyApp {
         {
             return;
         }
-        if self.preview.sheet == Some(PreviewSheet::CloudArchive) && !self.dismiss_archive_view() {
-            return;
+        if self.preview.sheet == Some(PreviewSheet::CloudArchive) {
+            if !self.dismiss_archive_view() {
+                return;
+            }
+            if self.return_to_cloud_detail(cx) {
+                return;
+            }
         }
         self.cloud_archive_shelf = None;
         self.create_bottle = None;
@@ -12890,6 +12936,9 @@ impl WhiskyApp {
         executable: &str,
         cx: &mut Context<Self>,
     ) {
+        if crate::model::cloud_work_id(entry_id).is_some() {
+            return;
+        }
         let exe_name = std::path::Path::new(executable)
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())

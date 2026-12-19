@@ -203,25 +203,24 @@ extension ApplicationService {
 
     /// Acknowledged, idempotent publication after the frontend's exclusive filesystem commit.
     private func registerArchiveInstall(_ params: [String: JSONValue], container: URL) throws -> JSONValue {
-        let folder = try Self.validatedDirectory(params.path("path")).standardizedFileURL
+        let folder = try params.path("path").standardizedFileURL
         let executable = try params.path("executable").standardizedFileURL
         let prefix = folder.pathComponents
-        let resolvedFolder = folder.resolvingSymlinksInPath()
-        let resolvedExecutable = executable.resolvingSymlinksInPath()
-        let values = try executable.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-        guard executable.pathComponents.starts(with: prefix),
-              executable.pathComponents.count > prefix.count,
-              resolvedFolder.path == folder.path,
-              resolvedExecutable.path == executable.path,
-              executable.pathExtension.lowercased() == "exe",
-              values.isRegularFile == true, values.isSymbolicLink != true
-        else {
-            throw BridgeFailure("invalid_params", "Expected an existing executable below the installed game")
-        }
+        guard executable.pathComponents.starts(with: prefix), executable.pathComponents.count > prefix.count,
+              executable.pathExtension.lowercased() == "exe"
+        else { throw BridgeFailure("invalid_params", "Expected an existing executable below the installed game") }
+        let destinationPath = folder.deletingLastPathComponent()
+        let bottle = try ArchiveRegistrationRoot(container, expected: params["containerNode"])
+        let destination = try ArchiveRegistrationRoot(destinationPath, expected: params["libraryNode"])
+        var current = try destination.directory(folder.lastPathComponent)
+        let executableSuffix = executable.pathComponents.dropFirst(prefix.count)
+        for segment in executableSuffix.dropLast() { current = try current.directory(segment) }
+        try current.checkRegular(executable.lastPathComponent)
         let key = FolderGameLibrary.key(for: folder, bottleURL: container)
         let executableKey = FolderGameLibrary.key(for: executable, bottleURL: container)
         let profile = try params["migrationProfile"].map(ArchiveProfile.read)
-        let reply = try Self.mutateFolders(in: container) { library in
+        let updated = try bottle.withLock("Folder Games.json.lock") { () -> FolderGameLibrary in
+            var library = try bottle.load("Folder Games.json", fallback: FolderGameLibrary())
             func normalized(_ stored: String) -> String {
                 let url = FolderGameLibrary.url(for: stored, bottleURL: container)
                 return FolderGameLibrary.key(for: url.resolvingSymlinksInPath().standardizedFileURL, bottleURL: container)
@@ -238,15 +237,21 @@ extension ApplicationService {
             if assigned == nil { library.assignedFolders.append(key) }
             // Do not add a duplicate absolute/relative mapping when retrying an old install.
             if existing.isEmpty { library.executables[assigned ?? key] = executableKey }
+            try bottle.save(library, as: "Folder Games.json")
+            return library
         }
         if let profile {
             let entry = LibraryEntry(
                 id: "folder:\(container.path):\(key)", name: folder.lastPathComponent, iconURL: executable,
                 bottleURL: container, source: .folder, launch: .program(folder)
             )
-            try profile.restore(for: entry)
+            try profile.restore(for: entry, in: bottle)
         }
-        return reply
+        // A rename cannot redirect writes. Don't acknowledge the name while
+        // it no longer resolves to the original receipt directories.
+        try bottle.checkVisible(at: container)
+        try destination.checkVisible(at: destinationPath)
+        return try Self.encodeFolders(updated, container: container)
     }
 
     /// Every `.exe` under a folder, for a frontend that offers its own picker

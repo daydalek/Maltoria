@@ -1,4 +1,4 @@
-//! Explicit remote copies only; no background traffic or startup credentials.
+//! Selecting a cloud account restores the destination, not an operation.
 use super::google_setup::{GoogleUse, google_auth_hint};
 use crate::{
     controls::{TypeExt, col, divider_line, icon, muted, pill_badge, row, section_card},
@@ -71,12 +71,17 @@ pub(crate) struct SaveRemote {
     limited: bool,
     busy: bool,
     transfer: Option<uuid::Uuid>,
-    sign_in: Option<(uuid::Uuid, CancelAuthorization)>,
+    sign_in: Option<SaveSignIn>,
     notice: Option<Notice>,
     history: Vec<Version>,
     page: usize,
     preview: Option<ImportReview>,
     pending: Option<(Vec<String>, Option<String>)>,
+}
+struct SaveSignIn {
+    id: uuid::Uuid,
+    provider: Provider,
+    browser: Option<CancelAuthorization>,
 }
 struct ImportReview {
     version: Version,
@@ -148,9 +153,14 @@ impl WhiskyApp {
             self.save_remote = SaveRemote::default();
         }
     }
+    pub(crate) fn save_login_active(&self) -> bool {
+        self.save_remote.sign_in.is_some()
+    }
     fn cancel_cloud_sign_in(&mut self) -> bool {
-        if let Some((_, cancel)) = self.save_remote.sign_in.take() {
-            cancel.cancel();
+        if let Some(operation) = self.save_remote.sign_in.take() {
+            if let Some(cancel) = operation.browser {
+                cancel.cancel();
+            }
             self.save_remote = SaveRemote::default();
             true
         } else {
@@ -159,14 +169,19 @@ impl WhiskyApp {
     }
 
     pub(crate) fn clear_google_save_session(&mut self) {
-        if matches!(&self.save_remote.destination, Some(Destination::Cloud(s)) if s.provider() == Provider::GoogleDrive)
-        {
+        self.clear_save_cloud_for(Provider::GoogleDrive);
+    }
+
+    pub(crate) fn clear_save_cloud_for(&mut self, provider: Provider) {
+        if self.save_remote.sign_in.as_ref().is_some_and(|op| op.provider == provider) {
+            self.cancel_cloud_sign_in();
+        } else if matches!(&self.save_remote.destination, Some(Destination::Cloud(s)) if s.provider() == provider) {
             self.save_remote = SaveRemote::default();
         }
     }
 
     fn connect_save_cloud(&mut self, provider: Provider, cx: &mut Context<Self>) {
-        if self.save_remote.busy || self.google_setup.busy() {
+        if self.cloud_pref_pending() || self.save_remote.busy || self.google_setup.busy() {
             return;
         }
         if provider == Provider::GoogleDrive {
@@ -187,50 +202,74 @@ impl WhiskyApp {
         google: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.save_remote.busy || self.save_remote_in_flight.is_some() {
+        if self.cloud_pref_pending() || self.save_remote.busy || self.save_remote_in_flight.is_some() {
             return;
         }
-        let t = &s().save_remote;
-        let Ok(auth) = registration.start(t.cloud_callback_received, t.cloud_sign_in_failed) else {
-            self.save_remote.notice = Some(if google {
-                Notice::GoogleAuth(s().google_setup.callback_failed)
-            } else {
-                Notice::SignInFailed
-            });
-            cx.notify();
-            return;
-        };
         let id = uuid::Uuid::new_v4();
+        let provider = if google { Provider::GoogleDrive } else { Provider::OneDrive };
         self.save_remote = SaveRemote {
             busy: true,
-            sign_in: Some((id, auth.cancellation())),
+            sign_in: Some(SaveSignIn { id, provider, browser: None }),
             ..Default::default()
         };
-        cx.open_url(auth.url());
-        let task = smol::unblock(move || auth.complete());
+        let task = smol::unblock(move || {
+            let remember = crate::cloud_preferences::CloudPreferences::load().remember_login;
+            let restored = registration.restore(None);
+            (registration, remember, restored)
+        });
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            let (registration, remember, restored) = task.await;
             let _ = this.update(cx, |this, cx| {
-                let r = &mut this.save_remote;
-                if r.sign_in.as_ref().map(|(id, _)| *id) != Some(id) {
-                    return;
-                }
-                r.sign_in = None;
-                r.busy = false;
-                match result {
-                    Ok(session) => r.destination = Some(Destination::Cloud(session)),
-                    Err(error) => {
-                        r.notice = Some(if google {
-                            Notice::GoogleAuth(google_auth_hint(&error))
-                        } else {
-                            Notice::SignInFailed
-                        })
+                if !this.accepts_save_login(id) { return; }
+                use maltoria_saves::remote::cloud::persist;
+                let remember = match restored {
+                    Ok(Some(session)) => {
+                        this.finish_save_login(id, google, Ok(session), cx);
+                        return;
+                    }
+                    Ok(None) => remember,
+                    Err(e) if persist::store_unavailable(&e) => false,
+                    Err(e) if persist::needs_reauthorization(&e) => remember,
+                    Err(e) => {
+                        this.finish_save_login(id, google, Err(e), cx);
+                        return;
+                    }
+                };
+                // Neither a dismissed surface nor a background transfer may open consent.
+                let t = &s().save_remote;
+                match registration.start_with_policy(t.cloud_callback_received, t.cloud_sign_in_failed, remember) {
+                    Err(e) => this.finish_save_login(id, google, Err(e), cx),
+                    Ok(auth) => {
+                        this.save_remote.sign_in.as_mut().unwrap().browser = Some(auth.cancellation());
+                        cx.open_url(auth.url());
+                        let task = smol::unblock(move || auth.complete());
+                        cx.spawn(async move |this, cx| {
+                            let result = task.await;
+                            let _ = this.update(cx, |this, cx| this.finish_save_login(id, google, result, cx));
+                        }).detach();
+                        cx.notify();
                     }
                 }
-                cx.notify();
             });
-        })
-        .detach();
+        }).detach();
+        cx.notify();
+    }
+
+    fn accepts_save_login(&self, id: uuid::Uuid) -> bool {
+        self.save_remote.sign_in.as_ref().is_some_and(|op| op.id == id)
+            && self.preview.sheet == Some(PreviewSheet::GlobalSaves)
+            && self.global_saves.remote_tab_active()
+    }
+
+    fn finish_save_login(&mut self, id: uuid::Uuid, google: bool, result: io::Result<Session>, cx: &mut Context<Self>) {
+        if !self.accepts_save_login(id) { return; }
+        let r = &mut self.save_remote;
+        r.sign_in = None;
+        r.busy = false;
+        match result {
+            Ok(session) => r.destination = Some(Destination::Cloud(session)),
+            Err(error) => r.notice = Some(if google { Notice::GoogleAuth(google_auth_hint(&error)) } else { Notice::SignInFailed }),
+        }
         cx.notify();
     }
 
@@ -385,6 +424,14 @@ impl WhiskyApp {
         r.busy = false;
         match answer {
             Err(error) => {
+                if matches!(r.destination, Some(Destination::Cloud(_)))
+                    && maltoria_saves::remote::cloud::persist::needs_reauthorization(&error)
+                {
+                    // Reconnect explicitly. Do not replay a publish, list, or restore.
+                    *r = SaveRemote { notice: Some(Notice::SignInFailed), ..Default::default() };
+                    cx.notify();
+                    return;
+                }
                 r.notice = Some(
                     if maltoria_saves::remote::cloud::GoogleAuthIssue::from_io(&error).is_some() {
                         Notice::GoogleAuth(google_auth_hint(&error))
@@ -445,7 +492,7 @@ impl WhiskyApp {
                     .typ_leading(theme::TypeRole::LabelLarge),
             );
 
-        let mut dest_body = col().gap(px(theme::SPACE_MD)).child(
+        let mut dest_body = col().gap(px(theme::SPACE_MD)).child(self.cloud_login_preference(cx)).child(
             row()
                 .flex_wrap()
                 .gap(px(theme::SPACE_SM))
@@ -509,6 +556,10 @@ impl WhiskyApp {
                 .child(muted(t.cloud_session_hint).typ_leading(theme::TypeRole::LabelLarge));
         }
 
+        if let Some(Destination::Cloud(session)) = &r.destination {
+            let labels = &s().cloud_accounts;
+            dest_body = dest_body.child(muted(if session.remembered() { labels.remembered } else { labels.session_only }));
+        }
         if let Some(form) = &r.form {
             let mut form_box = col()
                 .gap(px(theme::SPACE_SM))
@@ -929,7 +980,7 @@ impl WhiskyApp {
                         div()
                             .typ(theme::TypeRole::BodyMedium)
                             .text_color(rgb(theme::accent_fg()))
-                            .child(if r.sign_in.is_some() {
+                            .child(if r.sign_in.as_ref().is_some_and(|op| op.browser.is_some()) {
                                 t.cloud_wait_browser
                             } else if transfer_active && r.transfer.is_none() {
                                 t.detached_transfer
@@ -1041,6 +1092,29 @@ mod tests {
         assert_eq!(review_range(41, usize::MAX), 40..41);
         let actual: Vec<_> = (0..3).flat_map(|p| review_range(41, p)).collect();
         assert_eq!(actual, (0..41).collect::<Vec<_>>());
+    }
+
+    #[gpui_kit::test]
+    fn stale_save_login_does_not_replace_a_new_destination(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|app| { gpui_kit::init(app); crate::bind_shortcuts(app); });
+        let (_tx, rx) = smol::channel::unbounded();
+        let view = cx.add_window(|w, cx| WhiskyApp::new_with_bridge(w, cx, crate::bridge::BridgeSupervisor::disconnected_for_tests(), rx, false));
+        view.update(cx, |app, _, cx| {
+            use maltoria_saves::remote::cloud::{Provider, persist::Role};
+            app.preview.sheet = Some(PreviewSheet::GlobalSaves);
+            app.global_saves.remote_for_migration("fixture".into(), Default::default());
+            let id = uuid::Uuid::new_v4();
+            app.save_remote.sign_in = Some(super::SaveSignIn { id, provider: Provider::GoogleDrive, browser: None });
+            app.save_remote.busy = true;
+            app.clear_cloud_role(Role::OneDriveSaves);
+            assert!(app.accepts_save_login(id));
+            app.clear_cloud_role(Role::GoogleSaves);
+            app.save_remote.destination = Some(Destination::Folder("/fixture/new".into()));
+            app.finish_save_login(id, true, Err(std::io::ErrorKind::Interrupted.into()), cx);
+            assert!(matches!(&app.save_remote.destination, Some(Destination::Folder(p)) if p == std::path::Path::new("/fixture/new")));
+            assert!(app.save_remote.notice.is_none());
+            assert!(app.save_remote_in_flight.is_none());
+        }).unwrap();
     }
 
     #[gpui_kit::test]

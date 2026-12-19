@@ -1,7 +1,9 @@
 //! Google desktop Picker for game archives. The registration is user-provided;
 //! no appDataFolder token or session is shared. Drive grants drive.file; we only read.
-use super::{ArchiveSource, Provider, RemoteObject};
-use maltoria_saves::remote::cloud::GoogleAuthIssue;
+use super::{ArchiveSource, Binding, Provider, RemoteObject};
+use maltoria_saves::remote::cloud::{
+    GoogleAuthIssue, persist::{self, Lease, Role, Ticket},
+};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -29,6 +31,21 @@ const MAX_PICKED: usize = 64;
 
 fn bad(text: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, text)
+}
+#[derive(Debug)]
+struct Changed;
+impl std::fmt::Display for Changed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("bound archive no longer matches")
+    }
+}
+impl std::error::Error for Changed {}
+pub(crate) fn binding_changed(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound
+        || error.get_ref().is_some_and(|cause| cause.is::<Changed>())
+}
+fn changed() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, Changed)
 }
 fn denied(text: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, text)
@@ -71,7 +88,77 @@ impl GoogleArchivePicker {
         Self { id, desktop_secret }
     }
 
+    pub(crate) fn client_fingerprint(&self) -> String {
+        persist::client_fingerprint(&self.id)
+    }
+
     pub(crate) fn start(self) -> io::Result<GoogleArchiveConsent> {
+        self.start_selection(false)
+    }
+
+    pub(crate) fn start_selection(self, remember: bool) -> io::Result<GoogleArchiveConsent> {
+        self.authorize(Intent::Select, remember)
+    }
+
+    pub(crate) fn start_sign_in(
+        self,
+        binding: Option<&Binding>,
+        remember: bool,
+    ) -> io::Result<GoogleArchiveConsent> {
+        if let Some(binding) = binding {
+            validate_binding(binding)?;
+        }
+        self.authorize(Intent::SignIn(binding.cloned()), remember)
+    }
+
+    pub(crate) fn restore(self, binding: &Binding) -> io::Result<Option<GoogleArchiveSource>> {
+        validate_binding(binding)?;
+        let account = &binding.objects()[0].account;
+        let ticket = Ticket::new(Role::GoogleArchives, &self.id, true)?;
+        let Some((saved, lease)) = ticket.restore(Some(account))? else {
+            return Ok(None);
+        };
+        self.from_saved(binding, &saved, lease, Arc::new(Curl)).map(Some)
+    }
+
+    fn from_saved(
+        self,
+        binding: &Binding,
+        account: &str,
+        lease: Lease,
+        http: Arc<dyn Http>,
+    ) -> io::Result<GoogleArchiveSource> {
+        if account != binding.objects()[0].account {
+            return Err(GoogleAuthIssue::WrongAccount.error());
+        }
+        let mut token = Token::expired();
+        if let Some((access, expires)) = lease.cached_access()? {
+            match account_id(http.as_ref(), &access, &|| lease.check()) {
+                Ok(remote) if remote == account => {
+                    token.access = access;
+                    token.expires = expires;
+                    token.bound = true;
+                }
+                Ok(_) => return Err(persist::reauthorize()),
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
+                Err(e) => return Err(e),
+            }
+        }
+        lease.check()?;
+        let source = GoogleArchiveSource {
+            registration: self,
+            account: account.into(),
+            lease,
+            token: Mutex::new(token),
+            chosen: binding.objects().iter().map(|object| object.item.clone()).collect(),
+            http,
+        };
+        source.check_binding(binding)?;
+        Ok(source)
+    }
+
+    fn authorize(self, intent: Intent, remember: bool) -> io::Result<GoogleArchiveConsent> {
+        let ticket = Ticket::new(Role::GoogleArchives, &self.id, remember)?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
         let callback = Url::parse(&format!(
@@ -88,17 +175,23 @@ impl GoogleArchivePicker {
             .append_pair("response_type", "code")
             .append_pair("scope", SCOPE)
             .append_pair("prompt", "consent")
-            .append_pair("trigger_onepick", "true")
-            .append_pair("allow_multiple", "true")
             .append_pair("include_granted_scopes", "false")
-            .append_pair("access_type", "offline")
+            .append_pair("access_type", if remember { "offline" } else { "online" })
             .append_pair("state", &state)
             .append_pair(
                 "code_challenge",
                 &base64_url(&Sha256::digest(verifier.as_bytes())),
             )
             .append_pair("code_challenge_method", "S256");
+        if matches!(&intent, Intent::Select) {
+            url.query_pairs_mut()
+                .append_pair("trigger_onepick", "true")
+                .append_pair("allow_multiple", "true");
+        }
         Ok(GoogleArchiveConsent {
+            intent,
+            ticket,
+            remember,
             listener,
             callback,
             state,
@@ -109,7 +202,25 @@ impl GoogleArchivePicker {
     }
 }
 
+enum Intent {
+    Select,
+    SignIn(Option<Binding>),
+}
+
+fn validate_binding(binding: &Binding) -> io::Result<()> {
+    binding.verify()?;
+    if binding.provider() != Provider::GoogleDrive || binding.objects().iter().any(|object| {
+        !identifier(&object.account) || !file_id(&object.item)
+    }) {
+        return Err(denied("not a valid Google archive binding"));
+    }
+    Ok(())
+}
+
 pub(crate) struct GoogleArchiveConsent {
+    intent: Intent,
+    ticket: Ticket,
+    remember: bool,
     listener: TcpListener,
     callback: Url,
     state: String,
@@ -119,6 +230,7 @@ pub(crate) struct GoogleArchiveConsent {
 }
 
 struct Pick {
+    scope_attested: bool,
     code: String,
     ids: Vec<String>,
 }
@@ -163,7 +275,9 @@ impl GoogleArchiveConsent {
             if stream.set_nonblocking(false).is_err() {
                 continue;
             }
-            let selection = match read_callback(&mut stream, &self.callback, &self.state) {
+            let selection = match read_callback(
+                &mut stream, &self.callback, &self.state, matches!(&self.intent, Intent::Select),
+            ) {
                 Ok(Some(selection)) if !stopped() => selection,
                 Ok(_) => {
                     reply(&mut stream, false);
@@ -179,40 +293,61 @@ impl GoogleArchiveConsent {
             if stopped() {
                 break;
             }
+            let before_attempt = || {
+                if stopped() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                self.ticket.check()
+            };
             let mut token = exchange(
                 http.as_ref(),
                 &self.registration,
+                !selection.scope_attested,
                 &[
                     ("grant_type", "authorization_code"),
                     ("code", &selection.code),
                     ("code_verifier", &self.verifier),
                     ("redirect_uri", self.callback.as_str()),
                 ],
+                &before_attempt,
             )?;
-            if stopped() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "Google Picker cancelled",
-                ));
+            let account = account_id(http.as_ref(), &token.access, &before_attempt)?;
+            if let Intent::SignIn(Some(binding)) = &self.intent
+                && binding.objects()[0].account != account
+            {
+                return Err(GoogleAuthIssue::WrongAccount.error());
             }
-            let account = account_id(http.as_ref(), &token.access)?;
+            before_attempt()?;
+            let ids = match &self.intent {
+                Intent::Select => selection.ids,
+                Intent::SignIn(None) => Vec::new(),
+                Intent::SignIn(Some(binding)) => {
+                    binding.objects().iter().map(|object| object.item.clone()).collect()
+                }
+            };
+            if !self.remember {
+                token.refresh = None;
+            }
+            let lease = self.ticket.bind(&account, token.refresh.as_deref())?;
+            lease.cache_access(&token.access, token.expires)?;
             token.bound = true;
             let source = GoogleArchiveSource {
                 registration: self.registration,
                 token: Mutex::new(token),
                 account,
-                chosen: selection.ids.iter().cloned().collect(),
+                chosen: ids.iter().cloned().collect(),
+                lease,
                 http,
             };
             let mut objects = Vec::new();
-            for id in selection.ids {
+            for id in ids {
                 if stopped() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        "Google Picker cancelled",
-                    ));
+                    return Err(io::ErrorKind::Interrupted.into());
                 }
                 objects.push(source.metadata(&id)?);
+            }
+            if let Intent::SignIn(Some(binding)) = self.intent && binding.objects() != objects.as_slice() {
+                return Err(changed());
             }
             return Ok((source, objects));
         }
@@ -239,7 +374,9 @@ fn reply(stream: &mut TcpStream, accepted: bool) {
     );
 }
 
-fn read_callback(stream: &mut TcpStream, callback: &Url, state: &str) -> io::Result<Option<Pick>> {
+fn read_callback(
+    stream: &mut TcpStream, callback: &Url, state: &str, select: bool,
+) -> io::Result<Option<Pick>> {
     let deadline = Instant::now() + Duration::from_secs(2);
     if stream
         .set_write_timeout(Some(Duration::from_secs(1)))
@@ -282,10 +419,17 @@ fn read_callback(stream: &mut TcpStream, callback: &Url, state: &str) -> io::Res
     else {
         return Ok(None);
     };
-    parse_callback(target, callback, state)
+    parse_callback_for(target, callback, state, select)
 }
 
+#[cfg(test)]
 fn parse_callback(target: &str, callback: &Url, state: &str) -> io::Result<Option<Pick>> {
+    parse_callback_for(target, callback, state, true)
+}
+
+fn parse_callback_for(
+    target: &str, callback: &Url, state: &str, select: bool,
+) -> io::Result<Option<Pick>> {
     if !target.starts_with("/?") || target.chars().any(char::is_control) {
         return Ok(None);
     }
@@ -321,12 +465,20 @@ fn parse_callback(target: &str, callback: &Url, state: &str) -> io::Result<Optio
             "Google Picker access was not granted",
         ));
     }
-    if !single("scope").is_some_and(|scope| exactly_archive_scope(&scope)) {
-        return Err(denied("Google Picker returned an unexpected scope"));
+    let scope = single("scope");
+    let scope_attested = scope.as_deref().is_some_and(exactly_archive_scope);
+    if !scope_attested && (select || url.query_pairs().any(|(k, _)| k == "scope")) {
+        return Err(persist::reauthorize());
     }
     let code = single("code")
         .filter(|value| token_text(value))
         .ok_or_else(|| bad("Google Picker returned no valid authorization code"))?;
+    if !select {
+        if url.query_pairs().any(|(k, _)| k == "picked_file_ids") {
+            return Err(bad("unexpected selections during account sign-in"));
+        }
+        return Ok(Some(Pick { scope_attested, code, ids: Vec::new() }));
+    }
     let picks = single("picked_file_ids")
         .ok_or_else(|| bad("Google Picker returned no file selections"))?;
     let mut ids = Vec::new();
@@ -337,7 +489,7 @@ fn parse_callback(target: &str, callback: &Url, state: &str) -> io::Result<Optio
         }
         ids.push(item.to_owned());
     }
-    Ok(Some(Pick { code, ids }))
+    Ok(Some(Pick { scope_attested, code, ids }))
 }
 
 fn ephemeral() -> String {
@@ -370,10 +522,18 @@ struct Token {
     expires: Instant,
 }
 
+impl Token {
+    fn expired() -> Self {
+        Self { bound: false, access: String::new(), refresh: None, expires: Instant::now() }
+    }
+}
+
 fn exchange(
     http: &dyn Http,
     reg: &GoogleArchivePicker,
+    require_scope: bool,
     args: &[(&str, &str)],
+    before_attempt: &dyn Fn() -> io::Result<()>,
 ) -> io::Result<Token> {
     #[derive(Deserialize)]
     struct Reply {
@@ -389,19 +549,15 @@ fn exchange(
     for (k, v) in args {
         form.append_pair(k, v);
     }
-    let response = http.request(
-        "POST",
-        &Url::parse(TOKEN).unwrap(),
-        None,
-        None,
-        Some(&form.finish()),
-        METADATA_LIMIT,
+    let response = http.request_checked(
+        "POST", &Url::parse(TOKEN).unwrap(), None, None, Some(&form.finish()),
+        METADATA_LIMIT, before_attempt,
     )?;
     if response.status != 200 {
         return Err(
             GoogleAuthIssue::from_response(response.status, &response.body)
                 .map(GoogleAuthIssue::error)
-                .unwrap_or_else(|| denied("Google Picker token request rejected")),
+                .unwrap_or_else(|| http_error(response.status)),
         );
     }
     let reply: Reply = serde_json::from_slice(&response.body)
@@ -409,11 +565,12 @@ fn exchange(
     // OAuth token responses may omit scope when unchanged. The initial code
     // was bound to this exact scope by the Picker callback above; refreshes
     // also send this exact scope. Reject any explicit broader grant.
-    if reply
-        .scope
-        .as_ref()
-        .is_some_and(|s| !exactly_archive_scope(s))
-        || !reply.token_type.eq_ignore_ascii_case("bearer")
+    if (require_scope && reply.scope.is_none())
+        || reply.scope.as_deref().is_some_and(|scope| !exactly_archive_scope(scope))
+    {
+        return Err(persist::reauthorize());
+    }
+    if !reply.token_type.eq_ignore_ascii_case("bearer")
         || !token_text(&reply.access_token)
         || reply.refresh_token.as_ref().is_some_and(|v| !token_text(v))
         || reply.expires_in == 0
@@ -433,11 +590,13 @@ fn exchange(
 fn drive_url(path: &str) -> Url {
     Url::parse(DRIVE).unwrap().join(path).unwrap()
 }
-fn account_id(http: &dyn Http, token: &str) -> io::Result<String> {
+fn account_id(
+    http: &dyn Http, token: &str, before_attempt: &dyn Fn() -> io::Result<()>,
+) -> io::Result<String> {
     let mut url = drive_url("/drive/v3/about");
     url.query_pairs_mut()
         .append_pair("fields", "user(permissionId)");
-    let response = http.request("GET", &url, Some(token), None, None, METADATA_LIMIT)?;
+    let response = http.request_checked("GET", &url, Some(token), None, None, METADATA_LIMIT, before_attempt)?;
     if response.status != 200 {
         return Err(
             GoogleAuthIssue::from_response(response.status, &response.body)
@@ -456,6 +615,7 @@ fn account_id(http: &dyn Http, token: &str) -> io::Result<String> {
 }
 
 pub(crate) struct GoogleArchiveSource {
+    lease: Lease,
     registration: GoogleArchivePicker,
     token: Mutex<Token>,
     account: String,
@@ -484,58 +644,82 @@ struct Capabilities {
 }
 
 impl GoogleArchiveSource {
+    pub(crate) fn client_fingerprint(&self) -> String { self.registration.client_fingerprint() }
+    pub(crate) fn account(&self) -> &str { &self.account }
+    pub(crate) fn remembered(&self) -> bool { self.lease.remembered() }
+
+    fn check_binding(&self, binding: &Binding) -> io::Result<()> {
+        for pinned in binding.objects() {
+            if self.refresh(pinned)? != *pinned {
+                return Err(changed());
+            }
+        }
+        Ok(())
+    }
+
     fn access(&self, rejected: Option<&str>) -> io::Result<String> {
-        let mut token = self
-            .token
-            .lock()
-            .map_err(|_| bad("Google archive token state unavailable"))?;
-        if Instant::now() >= token.expires || rejected == Some(token.access.as_str()) {
-            let refresh = token
-                .refresh
-                .as_deref()
-                .ok_or_else(|| denied("Google Picker authorization expired; select files again"))?;
-            let mut next = exchange(
-                self.http.as_ref(),
-                &self.registration,
-                &[
-                    ("grant_type", "refresh_token"),
-                    ("refresh_token", refresh),
-                    ("scope", SCOPE),
-                ],
-            )?;
-            if next.refresh.is_none() {
-                next.refresh = token.refresh.take();
-            }
-            *token = next;
+        let check = || self.lease.check();
+        check()?;
+        let mut token = self.token.lock().map_err(|_| bad("Google archive token state unavailable"))?;
+        if !token.bound || Instant::now() >= token.expires || rejected == Some(token.access.as_str()) {
+            token.bound = false;
+            let next = self.lease.refresh(token.refresh.as_deref(), |prior| {
+                let candidate = match self.lease.take_candidate(prior)? {
+                    Some(candidate) if Instant::now() < candidate.expires => candidate,
+                    expired => {
+                        let input = expired.as_ref().map_or(prior, |value| value.refresh.as_str());
+                        let result = exchange(
+                            self.http.as_ref(), &self.registration, false,
+                            &[("grant_type", "refresh_token"), ("refresh_token", input), ("scope", SCOPE)],
+                            &check,
+                        );
+                        let value = match result {
+                            Ok(value) => value,
+                            Err(error) => {
+                                if !persist::needs_reauthorization(&error) && let Some(c) = expired {
+                                    self.lease.park_candidate(prior, c)?;
+                                }
+                                return Err(error);
+                            }
+                        };
+                        persist::Candidate {
+                            access: value.access, expires: value.expires,
+                            refresh: value.refresh.unwrap_or_else(|| input.to_owned()),
+                        }
+                    }
+                };
+                match account_id(self.http.as_ref(), &candidate.access, &check) {
+                    Ok(account) if account == self.account => {}
+                    Ok(_) => return Err(persist::reauthorize()),
+                    Err(error) => {
+                        if !persist::needs_reauthorization(&error) {
+                            self.lease.park_candidate(prior, candidate)?;
+                        }
+                        return Err(error);
+                    }
+                }
+                let rotated = (candidate.refresh != prior).then(|| candidate.refresh.clone());
+                Ok((candidate, rotated))
+            })?;
+            self.lease.cache_access(&next.access, next.expires)?;
+            *token = Token {
+                bound: true, access: next.access, refresh: Some(next.refresh), expires: next.expires,
+            };
         }
-        if !token.bound {
-            if account_id(self.http.as_ref(), &token.access)? != self.account {
-                token.refresh = None;
-                token.access.clear();
-                token.expires = Instant::now();
-                return Err(denied("Google Picker account changed"));
-            }
-            token.bound = true;
-        }
+        check()?;
         Ok(token.access.clone())
     }
 
     fn get(&self, url: &Url, range: Option<&str>, cap: usize) -> io::Result<HttpReply> {
+        let check = || self.lease.check();
         let access = self.access(None)?;
-        let response = self
-            .http
-            .request("GET", url, Some(&access), range, None, cap)?;
-        if response.status != 401 {
-            return Ok(response);
+        let mut reply = self.http.request_checked("GET", url, Some(&access), range, None, cap, &check)?;
+        if reply.status == 401 {
+            let refreshed = self.access(Some(&access))?;
+            reply = self.http.request_checked("GET", url, Some(&refreshed), range, None, cap, &check)?;
         }
-        self.http.request(
-            "GET",
-            url,
-            Some(&self.access(Some(&access))?),
-            range,
-            None,
-            cap,
-        )
+        check()?;
+        Ok(reply)
     }
 
     fn item_url(&self, item: &str) -> io::Result<Url> {
@@ -670,6 +854,8 @@ fn http_error(status: u16) -> io::Error {
             io::ErrorKind::NotFound,
             "selected Google Drive archive not found",
         ),
+        408 => io::ErrorKind::TimedOut.into(),
+        500..=599 => io::ErrorKind::ConnectionAborted.into(),
         429 => io::Error::new(
             io::ErrorKind::WouldBlock,
             "Google Drive archive requests rate limited",
@@ -693,6 +879,15 @@ trait Http: Send + Sync {
         form: Option<&str>,
         cap: usize,
     ) -> io::Result<HttpReply>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn request_checked(
+        &self, method: &str, url: &Url, token: Option<&str>, range: Option<&str>,
+        form: Option<&str>, cap: usize, before_attempt: &dyn Fn() -> io::Result<()>,
+    ) -> io::Result<HttpReply> {
+        before_attempt()?;
+        self.request(method, url, token, range, form, cap)
+    }
 }
 struct Curl;
 impl Http for Curl {
@@ -704,6 +899,13 @@ impl Http for Curl {
         range: Option<&str>,
         form: Option<&str>,
         cap: usize,
+    ) -> io::Result<HttpReply> {
+        self.request_checked(method, url, token, range, form, cap, &|| Ok(()))
+    }
+
+    fn request_checked(
+        &self, method: &str, url: &Url, token: Option<&str>, range: Option<&str>,
+        form: Option<&str>, cap: usize, before_attempt: &dyn Fn() -> io::Result<()>,
     ) -> io::Result<HttpReply> {
         let permitted = url.scheme() == "https"
             && url.port().is_none()
@@ -726,7 +928,7 @@ impl Http for Curl {
             return Err(denied("unexpected Google archive transfer destination"));
         }
         let reply =
-            maltoria_saves::remote::cloud::google_archive_request(url, token, range, form, cap)?;
+            maltoria_saves::remote::cloud::google_archive_request(url, token, range, form, cap, before_attempt)?;
         Ok(HttpReply {
             status: reply.status,
             body: reply.body,
@@ -741,6 +943,7 @@ mod tests {
     use serde_json::json;
 
     const BODY: &[u8] = b"binary archive fixture";
+    static TEST_CONNECTION: Mutex<()> = Mutex::new(());
 
     fn registration() -> GoogleArchivePicker {
         GoogleArchivePicker {
@@ -888,6 +1091,7 @@ mod tests {
     }
     #[test]
     fn actual_picker_ingress_keeps_multiple_selected_ids_and_checks_ranges() {
+        let _guard = TEST_CONNECTION.lock().unwrap();
         let fake = Arc::new(Fixture::new());
         let (source, selected) = complete_picker(fake.clone());
         assert_eq!(
@@ -919,6 +1123,7 @@ mod tests {
 
     #[test]
     fn replacement_wrong_total_or_ignored_partial_gets_no_accepted_bytes() {
+        let _guard = TEST_CONNECTION.lock().unwrap();
         let fake = Arc::new(Fixture::new());
         let (source, selected) = complete_picker(fake.clone());
         *fake.mode.lock().unwrap() = Mode::ReplaceObject;
@@ -978,6 +1183,7 @@ mod tests {
 
     #[test]
     fn rotated_grant_is_quarantined_until_identity_lookup_succeeds() {
+        let _guard = TEST_CONNECTION.lock().unwrap();
         use std::sync::atomic::{AtomicUsize, Ordering};
         struct Rotates {
             tokens: AtomicUsize,
@@ -1022,7 +1228,10 @@ mod tests {
             tokens: 0.into(),
             profiles: 0.into(),
         });
+        let lease = Ticket::new(Role::GoogleArchives, "synthetic-client", false)
+            .unwrap().bind("account", Some("before")).unwrap();
         let source = GoogleArchiveSource {
+            lease: lease.clone(),
             registration: registration(),
             account: "account".to_owned(),
             chosen: BTreeSet::new(),
@@ -1038,13 +1247,67 @@ mod tests {
             source.access(None).unwrap_err().kind(),
             io::ErrorKind::TimedOut
         );
-        {
-            let t = source.token.lock().unwrap();
-            assert!(!t.bound);
-            assert_eq!(t.refresh.as_deref(), Some("after"));
-        }
-        assert_eq!(source.access(None).unwrap(), "next");
-        assert!(source.token.lock().unwrap().bound);
+        assert!(lease.cached_access().unwrap().is_none());
+        drop(source);
+        let (_, restored) = Ticket::new(Role::GoogleArchives, "synthetic-client", false)
+            .unwrap().restore(Some("account")).unwrap().unwrap();
+        let fresh = GoogleArchiveSource {
+            lease: restored, registration: registration(), token: Mutex::new(Token::expired()),
+            account: "account".into(), chosen: BTreeSet::new(), http: http.clone(),
+        };
+        assert_eq!(fresh.access(None).unwrap(), "next");
         assert_eq!(http.tokens.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn same_account_with_only_an_online_session_reopens_pinned_files() {
+        let _guard = TEST_CONNECTION.lock().unwrap();
+        let provider = Arc::new(Fixture::new());
+        let (source, objects) = complete_picker(provider.clone());
+        assert!(!source.remembered());
+        assert!(source.token.lock().unwrap().refresh.is_none());
+        drop(source);
+        let binding = Binding::new(objects).unwrap();
+        let (account, lease) = Ticket::new(Role::GoogleArchives, "synthetic-client", false)
+            .unwrap().restore(Some("test-account")).unwrap().unwrap();
+        let reopened = registration().from_saved(&binding, &account, lease, provider).unwrap();
+        assert!(reopened.item_url("unbound").is_err());
+        assert_eq!(reopened.read_range(&binding.objects()[0], 0..6).unwrap(), &BODY[..6]);
+    }
+
+    #[test]
+    fn provider_reauthorization_invalidates_the_lease_before_any_archive_data() {
+        let _guard = TEST_CONNECTION.lock().unwrap();
+        struct Revoked;
+        impl Http for Revoked {
+            fn request(&self, method: &str, url: &Url, _: Option<&str>,
+                       _: Option<&str>, _: Option<&str>, _: usize) -> io::Result<HttpReply> {
+                assert_eq!((method, url.as_str()), ("POST", TOKEN));
+                Err(persist::reauthorize())
+            }
+        }
+        let lease = Ticket::new(Role::GoogleArchives, "synthetic-client", false)
+            .unwrap().bind("test-account", Some("synthetic-refresh")).unwrap();
+        let source = GoogleArchiveSource {
+            lease: lease.clone(), registration: registration(), token: Mutex::new(Token::expired()),
+            account: "test-account".into(), chosen: BTreeSet::new(), http: Arc::new(Revoked),
+        };
+        assert!(persist::needs_reauthorization(&source.access(None).unwrap_err()));
+        assert!(lease.check().is_err());
+    }
+
+    #[test]
+    fn picker_and_plain_connection_obey_remember_and_exact_scope() {
+        for (remember, expected) in [(false, "online"), (true, "offline")] {
+            let pick = registration().start_selection(remember).unwrap();
+            let connect = registration().start_sign_in(None, remember).unwrap();
+            for (auth, picks_files) in [(pick, true), (connect, false)] {
+                let params: std::collections::BTreeMap<_, _> = auth.url().query_pairs().collect();
+                assert_eq!(params["access_type"], expected);
+                assert_eq!(params["scope"], SCOPE);
+                assert_eq!(params.contains_key("trigger_onepick"), picks_files);
+                assert_eq!(params.contains_key("allow_multiple"), picks_files);
+            }
+        }
     }
 }

@@ -24,6 +24,7 @@ mod controls;
 mod create_bottle;
 mod container_import;
 mod cloud_archive;
+mod cloud_preferences;
 mod google_byoc;
 mod immersive;
 mod library_layout;
@@ -516,7 +517,7 @@ impl Render for WhiskyApp {
                     .child(message),
             );
         }
-        if let Some(widget) = self.archive_download_widget(cx) {
+        if let Some(widget) = self.archive_download_widget(sw + 12., ww - sw - 24., cx) {
             root = root.child(widget);
         }
         if self.scroll_needs_measurement.get() {
@@ -1031,6 +1032,7 @@ fn main() {
             }
         });
     }
+    google_byoc::init_grant_store();
     application.run(move |cx| {
             gpui_kit::init(cx);
             let language = ui_state::load_language();

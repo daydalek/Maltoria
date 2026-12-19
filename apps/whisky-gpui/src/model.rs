@@ -87,6 +87,11 @@ pub(crate) struct BangumiSyncInfo {
     pub(crate) last_error_message: Option<String>,
 }
 
+/// Cloud shelf placeholders encode a work identity, never a runtime entry.
+pub(crate) fn cloud_work_id(id: &str) -> Option<uuid::Uuid> {
+    id.strip_prefix("cloud:")?.parse().ok()
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Game {
     pub(crate) metadata: Option<crate::bridge::dto::MetadataDto>,

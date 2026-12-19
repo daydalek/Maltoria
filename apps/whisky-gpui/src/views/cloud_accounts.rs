@@ -1,0 +1,550 @@
+//! Cloud account management without a save transfer, archive Picker or launch.
+use crate::{
+    cloud_archive::{
+        google_drive::GoogleArchiveConsent,
+        onedrive::{OneDriveArchiveAuthorization, OneDriveArchivePicker},
+    },
+    cloud_preferences::CloudPreferences,
+    controls::{col, divider_line, muted, row, section_card},
+    google_byoc::{self, DesktopClient},
+    i18n::s,
+    state::{SettingsSection, WhiskyApp},
+    theme,
+    views::google_setup::GoogleUse,
+};
+use gpui_kit::{
+    component::{
+        Disableable,
+        button::{Button, ButtonVariants},
+        spinner::Spinner,
+        switch::Switch,
+    },
+    prelude::*,
+    *,
+};
+use maltoria_saves::remote::cloud::{
+    Authorization, CancelAuthorization, Provider, Registration,
+    persist::{self, ConnectionInfo, Role},
+};
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use uuid::Uuid;
+
+const ROLES: [Role; 4] = [
+    Role::GoogleSaves,
+    Role::GoogleArchives,
+    Role::OneDriveSaves,
+    Role::OneDriveArchives,
+];
+
+#[derive(Default)]
+pub(crate) struct CloudAccounts {
+    prefs: Option<CloudPreferences>,
+    pref_pending: bool,
+    load: Option<Uuid>,
+    rows: Option<[LocalStatus; 4]>,
+    operation: Option<(Role, Uuid, Stop)>,
+    notice: Option<&'static str>,
+}
+
+#[derive(Clone)]
+enum Stop {
+    Pending,
+    Save(CancelAuthorization),
+    Archive(Arc<AtomicBool>),
+}
+impl Stop {
+    fn cancel(self) {
+        match self {
+            Self::Pending => (),
+            Self::Save(cancel) => cancel.cancel(),
+            Self::Archive(cancel) => cancel.store(true, Ordering::Release),
+        }
+    }
+}
+
+enum LocalStatus {
+    Disconnected,
+    Connected(ConnectionInfo),
+    Cleanup,
+    Unavailable,
+}
+
+enum Consent {
+    Save(Authorization),
+    Google(GoogleArchiveConsent),
+    One(OneDriveArchiveAuthorization),
+}
+impl Consent {
+    fn prepare(role: Role, google: Option<DesktopClient>, remember: bool) -> io::Result<Self> {
+        let sign = &s().save_remote;
+        let archives = &s().cloud_archive;
+        match role {
+            Role::GoogleSaves | Role::OneDriveSaves => {
+                let registration = if role == Role::GoogleSaves {
+                    google.ok_or(io::ErrorKind::NotFound)?.save_registration()
+                } else {
+                    Registration::configured(Provider::OneDrive)?
+                };
+                Ok(Self::Save(registration.start_with_policy(
+                    sign.cloud_callback_received,
+                    sign.cloud_sign_in_failed,
+                    remember,
+                )?))
+            }
+            Role::GoogleArchives => Ok(Self::Google(
+                google
+                    .ok_or(io::ErrorKind::NotFound)?
+                    .archive_picker()
+                    .start_sign_in(None, remember)?,
+            )),
+            Role::OneDriveArchives => Ok(Self::One(
+                OneDriveArchivePicker::configured()?.start_with_policy(
+                    archives.auth_received,
+                    archives.failed,
+                    remember,
+                )?,
+            )),
+        }
+    }
+
+    fn url(&self) -> &str {
+        match self {
+            Self::Save(auth) => auth.url(),
+            Self::Google(auth) => auth.url().as_str(),
+            Self::One(auth) => auth.url(),
+        }
+    }
+
+    fn complete(self, flag: Arc<AtomicBool>) -> io::Result<()> {
+        match self {
+            Self::Save(auth) => auth.complete().map(drop),
+            Self::Google(auth) => auth.finish(&flag).map(drop),
+            Self::One(auth) => auth.finish(&flag).map(drop),
+        }
+    }
+}
+
+impl WhiskyApp {
+    pub(crate) fn cloud_accounts_open(&self) -> bool {
+        self.settings && self.settings_section == SettingsSection::Cloud
+    }
+
+    pub(crate) fn close_cloud_accounts(&mut self) {
+        if let Some((_, _, stop)) = self.cloud_accounts.operation.take() {
+            stop.cancel();
+        }
+        self.cloud_accounts.load = None;
+        self.cloud_accounts.rows = None;
+        self.dismiss_google_setup(None);
+    }
+
+    pub(crate) fn cloud_pref_pending(&self) -> bool {
+        self.cloud_accounts.pref_pending
+    }
+
+    pub(crate) fn cloud_login_preference(&self, cx: &Context<Self>) -> AnyElement {
+        self.cloud_preference(true, cx)
+    }
+
+    fn cloud_preference(&self, login: bool, cx: &Context<Self>) -> AnyElement {
+        let t = &s().cloud_accounts;
+        let (id, title, description, checked) = if login {
+            (
+                "remember-cloud",
+                t.remember,
+                t.remember_hint,
+                self.cloud_accounts.prefs.unwrap_or_default().remember_login,
+            )
+        } else {
+            (
+                "resume-cloud",
+                t.resume,
+                t.resume_hint,
+                self.cloud_accounts
+                    .prefs
+                    .unwrap_or_default()
+                    .resume_downloads_on_startup,
+            )
+        };
+        row()
+            .items_center()
+            .gap(px(theme::SPACE_XL))
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(theme::SPACE_XS))
+                    .child(title)
+                    .child(muted(description).line_height(relative(1.35))),
+            )
+            .child(
+                Switch::new(id)
+                    .accessibility_label(title)
+                    .checked(checked)
+                    .disabled(
+                        self.cloud_pref_pending()
+                            || self.cloud_accounts.prefs.is_none()
+                            || self.cloud_accounts.operation.is_some()
+                            || self.save_login_active()
+                            || self.archive_login_active(),
+                    )
+                    .on_change(
+                        cx.listener(move |this, _, _, cx| this.write_cloud_preferences(login, cx)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    pub(crate) fn refresh_cloud_accounts(&mut self, cx: &mut Context<Self>) {
+        if self.cloud_accounts.load.is_some() {
+            return;
+        }
+        if self.demo {
+            self.cloud_accounts.prefs = Some(CloudPreferences::default());
+            self.cloud_accounts.rows = Some(ROLES.map(|_| LocalStatus::Disconnected));
+            return;
+        }
+        let id = Uuid::new_v4();
+        self.cloud_accounts.load = Some(id);
+        let task = smol::unblock(|| {
+            let prefs = CloudPreferences::load();
+            let rows = ROLES.map(|role| match persist::status(role) {
+                Ok(None) => LocalStatus::Disconnected,
+                Ok(Some(info)) => LocalStatus::Connected(info),
+                Err(err) if persist::cleanup_pending(&err) => LocalStatus::Cleanup,
+                Err(_) => LocalStatus::Unavailable,
+            });
+            (prefs, rows)
+        });
+        cx.spawn(async move |this, cx| {
+            let (prefs, rows) = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.cloud_accounts.load != Some(id) {
+                    return;
+                }
+                this.cloud_accounts.load = None;
+                if !this.cloud_pref_pending() {
+                    this.cloud_accounts.prefs = Some(prefs);
+                }
+                this.cloud_accounts.rows = Some(rows);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn write_cloud_preferences(&mut self, login: bool, cx: &mut Context<Self>) {
+        if self.demo
+            || self.cloud_pref_pending()
+            || self.cloud_accounts.operation.is_some()
+            || self.save_login_active()
+            || self.archive_login_active()
+        {
+            return;
+        }
+        let Some(mut value) = self.cloud_accounts.prefs else {
+            return;
+        };
+        if login {
+            value.remember_login = !value.remember_login;
+        } else {
+            value.resume_downloads_on_startup = !value.resume_downloads_on_startup;
+        }
+        let revoke = login && !value.remember_login;
+        self.cloud_accounts.pref_pending = true;
+        self.cloud_accounts.notice = None;
+        if revoke {
+            for role in ROLES {
+                self.clear_cloud_role(role);
+            }
+        }
+        let task = smol::unblock(move || {
+            value.save()?;
+            let cleanup = revoke
+                && ROLES
+                    .into_iter()
+                    .map(persist::forget)
+                    .fold(false, |failed, result| result.is_err() || failed);
+            Ok::<_, io::Error>(cleanup)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.cloud_accounts.pref_pending = false;
+                match result {
+                    Ok(cleanup) => {
+                        this.cloud_accounts.prefs = Some(value);
+                        if cleanup {
+                            this.cloud_accounts.notice = Some(s().cloud_accounts.cleanup_pending);
+                        }
+                    }
+                    Err(_) => {
+                        this.cloud_accounts.notice = Some(s().cloud_accounts.preference_failed)
+                    }
+                }
+                this.cloud_accounts.load = None;
+                this.refresh_cloud_accounts(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn cloud_action_available(&self) -> bool {
+        !self.demo
+            && self.cloud_accounts_open()
+            && !self.cloud_pref_pending()
+            && self.cloud_accounts.operation.is_none()
+            && !self.save_login_active()
+            && !self.archive_login_active()
+    }
+
+    pub(crate) fn start_cloud_account(
+        &mut self,
+        role: Role,
+        google: Option<DesktopClient>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.cloud_action_available() || self.offline() {
+            return;
+        }
+        let id = Uuid::new_v4();
+        self.cloud_accounts.operation = Some((role, id, Stop::Pending));
+        self.cloud_accounts.notice = None;
+        let prepare = smol::unblock(move || {
+            Consent::prepare(role, google, CloudPreferences::load().remember_login)
+        });
+        cx.spawn(async move |this, cx| {
+            let prepared = prepare.await;
+            let task = this
+                .update(cx, |this, cx| {
+                    if !this.accepts_cloud_account(id) || !this.cloud_accounts_open() {
+                        return None;
+                    }
+                    let Ok(consent) = prepared else {
+                        this.cloud_accounts.operation = None;
+                        this.cloud_accounts.notice = Some(s().cloud_accounts.sign_in_failed);
+                        cx.notify();
+                        return None;
+                    };
+                    let flag = Arc::new(AtomicBool::new(false));
+                    let stop = match &consent {
+                        Consent::Save(auth) => Stop::Save(auth.cancellation()),
+                        _ => Stop::Archive(flag.clone()),
+                    };
+                    this.cloud_accounts.operation = Some((role, id, stop));
+                    cx.open_url(consent.url());
+                    cx.notify();
+                    Some(smol::unblock(move || consent.complete(flag)))
+                })
+                .ok()
+                .flatten();
+            let Some(task) = task else {
+                return;
+            };
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.accepts_cloud_account(id) {
+                    return;
+                }
+                if result.is_ok() {
+                    this.clear_cloud_role(role);
+                }
+                let notice = result.err().map(|_| s().cloud_accounts.sign_in_failed);
+                this.finish_cloud_account(notice, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn accepts_cloud_account(&self, id: Uuid) -> bool {
+        self.cloud_accounts
+            .operation
+            .as_ref()
+            .is_some_and(|(_, expected, _)| *expected == id)
+    }
+
+    fn finish_cloud_account(&mut self, notice: Option<&'static str>, cx: &mut Context<Self>) {
+        self.cloud_accounts.operation = None;
+        self.cloud_accounts.notice = notice;
+        self.cloud_accounts.load = None;
+        self.refresh_cloud_accounts(cx);
+        cx.notify();
+    }
+
+    fn disconnect_cloud_account(&mut self, role: Role, cx: &mut Context<Self>) {
+        if !self.cloud_action_available() {
+            return;
+        }
+        self.clear_cloud_role(role);
+        let id = Uuid::new_v4();
+        self.cloud_accounts.operation = Some((role, id, Stop::Pending));
+        let task = smol::unblock(move || persist::forget(role));
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.accepts_cloud_account(id) {
+                    return;
+                }
+                let notice = result.err().map(|err| {
+                    if persist::cleanup_pending(&err) {
+                        s().cloud_accounts.cleanup_pending
+                    } else {
+                        s().cloud_accounts.disconnect_failed
+                    }
+                });
+                this.finish_cloud_account(notice, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn cloud_accounts_section(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if self.cloud_accounts.rows.is_none() {
+            self.refresh_cloud_accounts(cx);
+        }
+        let t = &s().cloud_accounts;
+        let mut content = vec![
+            section_card(
+                t.title,
+                Some(t.hint.into()),
+                col()
+                    .gap(px(theme::SPACE_LG))
+                    .child(self.cloud_login_preference(cx))
+                    .child(divider_line())
+                    .child(self.cloud_preference(false, cx))
+                    .when_some(self.cloud_accounts.notice, |body, notice| {
+                        body.child(muted(notice))
+                    })
+                    .child(
+                        Button::new("reload-cloud-accounts")
+                            .ghost()
+                            .label(t.refresh)
+                            .disabled(
+                                self.cloud_accounts.load.is_some()
+                                    || self.cloud_accounts.operation.is_some(),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_cloud_accounts(cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .into_any_element(),
+        ];
+        if let Some(card) = self.google_setup_card(None, cx) {
+            content.push(card);
+        }
+        if let Some(rows) = &self.cloud_accounts.rows {
+            for (offset, provider) in [(0, "Google Drive"), (2, "OneDrive")] {
+                content.push(
+                    section_card(
+                        provider,
+                        None,
+                        col()
+                            .gap(px(theme::SPACE_MD))
+                            .child(self.cloud_account_row(offset, &rows[offset], cx))
+                            .child(divider_line())
+                            .child(self.cloud_account_row(offset + 1, &rows[offset + 1], cx)),
+                    )
+                    .into_any_element(),
+                );
+            }
+        } else {
+            content.push(Spinner::new().into_any_element());
+        }
+        content
+    }
+
+    fn cloud_account_row(
+        &self,
+        index: usize,
+        state: &LocalStatus,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let t = &s().cloud_accounts;
+        let role = ROLES[index];
+        let label = if index % 2 == 0 { t.saves } else { t.archives };
+        let (status, name, connect, disconnect) = match state {
+            LocalStatus::Disconnected => (t.not_connected, None, Some(t.connect), false),
+            LocalStatus::Connected(info) => (
+                if info.remembered {
+                    t.remembered
+                } else {
+                    t.session_only
+                },
+                Some(info.account.clone()),
+                Some(t.switch_account),
+                true,
+            ),
+            LocalStatus::Cleanup => (t.cleanup_pending, None, None, true),
+            LocalStatus::Unavailable => (t.store_unavailable, None, Some(t.connect), true),
+        };
+        let allow = self.cloud_action_available();
+        let pending = self
+            .cloud_accounts
+            .operation
+            .as_ref()
+            .is_some_and(|(active, _, _)| *active == role);
+        row()
+            .items_center()
+            .flex_wrap()
+            .gap(px(theme::SPACE_MD))
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(theme::SPACE_XS))
+                    .child(label)
+                    .when_some(name, |body, account| {
+                        body.child(div().truncate().child(account))
+                    })
+                    .child(muted(status)),
+            )
+            .when(pending, |body| body.child(Spinner::new()))
+            .when_some(connect, |body, text| {
+                body.child(
+                    Button::new(("connect-cloud", index))
+                        .label(text)
+                        .disabled(!allow || self.offline())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if index < 2 {
+                                this.connect_google_from(
+                                    GoogleUse::Settings {
+                                        archives: index == 1,
+                                    },
+                                    cx,
+                                );
+                            } else {
+                                this.start_cloud_account(role, None, cx);
+                            }
+                        })),
+                )
+            })
+            .when(disconnect, |body| {
+                body.child(
+                    Button::new(("disconnect-cloud", index))
+                        .ghost()
+                        .label(if matches!(state, LocalStatus::Cleanup) {
+                            t.retry_disconnect
+                        } else {
+                            t.disconnect
+                        })
+                        .disabled(!allow)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.disconnect_cloud_account(role, cx)
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+}

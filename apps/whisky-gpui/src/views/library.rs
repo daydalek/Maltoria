@@ -964,6 +964,7 @@ impl WhiskyApp {
                     .items_center()
                     .gap(px(theme::SPACE_SM))
                     .pb(px(theme::SPACE_MD))
+                    .when_some(self.archive_download_indicator(true, cx), |footer, chip| footer.child(chip))
                     .child(self.bridge_dot(cx))
                     .child(
                         round_button("appearance-toggle", self.appearance.icon_name())
@@ -1158,6 +1159,7 @@ impl WhiskyApp {
                     .gap(px(theme::SPACE_XXS))
                     .px(px(theme::SPACE_MD))
                     .pb(px(theme::SPACE_MD))
+                    .when_some(self.archive_download_indicator(false, cx), |footer, chip| footer.child(chip))
                     .child(self.bridge_pill(cx))
                     .child(
                         row()
@@ -3417,6 +3419,7 @@ impl WhiskyApp {
         let Some(g) = self.game(index) else {
             return div().into_any_element();
         };
+        let cloud_work = crate::model::cloud_work_id(&g.id);
         // The hero backdrop follows the user's backdrop-fill preference.
         let backdrop = if self.flag("backdrop-fill") {
             self.ambient_art(index).or_else(|| self.artwork(index))
@@ -3611,6 +3614,7 @@ impl WhiskyApp {
                                             .gap(px(theme::SPACE_4XL))
                                             .child(
                                                 div()
+                                                    .relative()
                                                     .w(px(196.))
                                                     .h(px(286.))
                                                     .flex_shrink_0()
@@ -3638,6 +3642,11 @@ impl WhiskyApp {
                                                         )
                                                         .into_any_element(),
                                                     })
+                                                    .when(cloud_work.is_some(), |poster| poster.child(
+                                                        div().absolute().top(px(8.)).right(px(8.))
+                                                            .rounded_full().p(px(5.)).bg(rgba(0x161311d9))
+                                                            .child(icon("cloud", theme::ICON_SM).text_color(rgb(0xffffff))),
+                                                    ))
                                                     .into_any_element(),
                                             )
                                             .child(
@@ -3691,24 +3700,25 @@ impl WhiskyApp {
                                                                     .gap(px(theme::SPACE_LG))
                                                                     .child(
                                                                         div().flex_shrink_0().min_w(px(140.)).child(
-                                                                            self.play_button(
-                                                                                "detail-play",
-                                                                                index,
-                                                                                crate::i18n::s().library.resume_play,
-                                                                                cx,
-                                                                            )
-                                                                            .when(self.detail_open, |b| {
-                                                                                b.auto_focus_key((
+                                                                            if let Some(work) = cloud_work {
+                                                                                self.cloud_detail_capsule(work, cx)
+                                                                            } else {
+                                                                                self.play_button(
+                                                                                    "detail-play",
+                                                                                    index,
+                                                                                    crate::i18n::s().library.resume_play,
+                                                                                    cx,
+                                                                                )
+                                                                                .when(self.detail_open, |b| b.auto_focus_key((
                                                                                     "detail-play-autofocus",
                                                                                     self.detail_open_generation,
-                                                                                ))
-                                                                            })
-                                                                            .when(!self.detail_open, |b| {
-                                                                                b.tab_stop(false)
-                                                                            }),
+                                                                                )))
+                                                                                .when(!self.detail_open, |b| b.tab_stop(false))
+                                                                                .into_any_element()
+                                                                            },
                                                                         ),
                                                                     )
-                                                                    .when(!self.demo, |d| {
+                                                                    .when(!self.demo && cloud_work.is_none(), |d| {
                                                                         d.child(
                                                                             row()
                                                                                 .id("detail-translation")
@@ -3739,7 +3749,15 @@ impl WhiskyApp {
                                                                         )
                                                                     }),
                                                             )
-                                                            .when(!self.demo, |d| {
+                                                            .when_some(
+                                                                cloud_work.filter(|id| self.cloud_detail_bound(*id) == Some(true)),
+                                                                |column, work| column.child(detail_action_pill(
+                                                                    "detail-cloud-source", "cloud", crate::i18n::s().cloud_archive.title,
+                                                                ).on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.open_cloud_detail_source(work, cx);
+                                                                }))),
+                                                            )
+                                                            .when(!self.demo && cloud_work.is_none(), |d| {
                                                                 d.child(
                                                                     row()
                                                                         .flex_wrap()
@@ -3813,7 +3831,7 @@ impl WhiskyApp {
                                             ),
                                     )
                                     // Full-width Activity & Rating band bridging the Hero and Synopsis
-                                    .when(!self.demo, |d| {
+                                    .when(!self.demo && cloud_work.is_none(), |d| {
                                         d.child(
                                             row()
                                                 .flex_shrink_0()
@@ -3968,7 +3986,7 @@ impl WhiskyApp {
                                         )
                                     })
                                     .child(self.detail_character_cards(index, cx))
-                                    .when(!self.demo, |d| {
+                                    .when(!self.demo && cloud_work.is_none(), |d| {
                                         d.child(self.detail_tags_section(index, window, cx))
                                     }), cx,
                             ),
@@ -3981,7 +3999,7 @@ impl WhiskyApp {
                             .top(px(theme::SPACE_2XL))
                             .right(px(theme::SPACE_2XL))
                             .gap(px(theme::SPACE_MD))
-                            .child(self.game_options(index, cx))
+                            .when(cloud_work.is_none(), |row| row.child(self.game_options(index, cx)))
                             .child(
                                 round_button("detail-close", "x")
                                     .size(px(28.))
@@ -4001,6 +4019,42 @@ impl WhiskyApp {
                     panel.into_any_element()
                 }
             })
+            .into_any_element()
+    }
+
+    fn cloud_detail_capsule(&self, work: uuid::Uuid, cx: &mut Context<Self>) -> AnyElement {
+        use crate::cloud_archive::queue::Phase;
+        let strings = crate::i18n::s();
+        let pill = row().relative().overflow_hidden().min_w(px(140.)).h(px(30.))
+            .justify_center().items_center().rounded_full().gap(px(theme::SPACE_SM))
+            .px(px(theme::SPACE_2XL)).typ(theme::TypeRole::BodyMedium)
+            .font_weight(FontWeight::BOLD);
+        let task = self.cloud_detail_progress(work);
+        let binding = self.cloud_detail_bound(work);
+        if (task.is_none() || task.is_some_and(|(phase, _, _)| phase == Phase::Cancelled))
+            && let Some(bound) = binding
+        {
+            return pill.id("detail-cloud-action").bg(rgb(ACCENT)).text_color(rgb(0xffffff))
+                .cursor_pointer().hover(|style| style.bg(rgb(ACCENT_HOVER)))
+                .child(icon(if bound { "download" } else { "cloud" }, theme::ICON_SM))
+                .child(if bound { strings.cloud_archive.download_install } else { strings.cloud_library.bind_source })
+                .on_click(cx.listener(move |this, _, _, cx| this.open_cloud_detail_source(work, cx)))
+                .key_focus("detail-cloud-action")
+                .when(self.detail_open, |control| control.auto_focus_key(("detail-cloud-focus", self.detail_open_generation)))
+                .when(!self.detail_open, |control| control.tab_stop(false))
+                .into_any_element();
+        }
+        let progress = task.and_then(|(_, percent, _)| percent).unwrap_or_default().min(100);
+        let label: SharedString = match task {
+            Some((Phase::Downloading, Some(percent), true)) => {
+                strings.cloud_archive.download_progress(&percent.min(100).to_string()).into()
+            }
+            Some((phase, _, _)) => crate::views::cloud_archive::download_phase_label(phase).into(),
+            None => strings.common.not_installed.into(),
+        };
+        pill.bg(rgba(hover_strong())).text_color(rgb(text()))
+            .child(div().absolute().left_0().top_0().bottom_0().w(relative(f32::from(progress) / 100.)).bg(rgb(ACCENT)))
+            .child(div().relative().text_color(rgb(if progress >= 60 { 0xffffff } else { text() })).child(label))
             .into_any_element()
     }
 

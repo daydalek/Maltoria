@@ -28,11 +28,20 @@ pub(super) struct Root {
 }
 impl Root {
     pub(super) fn open(path: &Path) -> io::Result<Self> {
-        let path = fs::canonicalize(path)?;
+        Self::open_expected(path,None)
+    }
+    pub(super) fn open_expected(input:&Path,expected:Option<(u64,u64)>)->io::Result<Self>{
+        let path=fs::canonicalize(input)?;
+        if expected.is_some() && input!=path {return Err(invalid("approved library path changed"));}
+
         if path.parent().is_none() {
             return Err(invalid("cannot use filesystem root as library"));
         }
         let fd = scan::open_abs(&path, true)?;
+        if let Some(node)=expected {
+            let m=fd.metadata()?;
+            if (m.dev(),m.ino())!=node {return Err(invalid("approved library directory changed"));}
+        }
         let mount = scan::mount_id(&fd)?;
         Ok(Self { path, fd, mount })
     }
@@ -75,6 +84,11 @@ impl Stage {
             return Err(invalid("staged install directory changed"));
         }
         Ok(())
+    }
+    pub(super) fn verify_root(&self,path:&Path,node:(u64,u64))->io::Result<()>{
+        let m=self.root.fd.metadata()?;
+        if self.root.path!=path || (m.dev(),m.ino())!=node {return Err(invalid("approved install root changed"));}
+        self.verify()
     }
     pub(super) fn track(&mut self, path: &str, file: &File) -> io::Result<()> {
         self.owned.insert(inventory_key(path), stamp(file)?);

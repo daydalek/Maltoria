@@ -303,7 +303,7 @@ pub(crate) enum FolderEdit {
     Exclude { path: String, excluded: bool },
     ExcludeMany { paths: Vec<String>, excluded: bool },
     Executable { path: String, executable: Option<String> },
-    InstallArchive { request: uuid::Uuid, path: String, executable: String, profile: Option<serde_json::Value> },
+    InstallArchive { request: uuid::Uuid, path: String, executable: String, container_node:(u64,u64), library_node:(u64,u64), profile: Option<serde_json::Value> },
     AutomaticMetadata(bool),
     Visibility(bool),
 }
@@ -339,8 +339,10 @@ impl FolderEdit {
                     "executable": executable.clone().map_or(serde_json::Value::Null, Into::into),
                 }),
             ),
-            Self::InstallArchive { path, executable, profile, .. } => {
-                let mut args = json!({ "container": container, "path": path, "executable": executable });
+            Self::InstallArchive { path, executable, container_node, library_node, profile, .. } => {
+                let node=|(dev,ino):(u64,u64)|[dev.to_string(),ino.to_string()];
+                let mut args = json!({ "container": container, "path": path, "executable": executable,
+                    "containerNode":node(*container_node),"libraryNode":node(*library_node) });
                 if let Some(profile) = profile {
                     args["migrationProfile"] = profile.clone();
                 }
@@ -1461,6 +1463,9 @@ impl BridgeSupervisor {
     }
 
     pub(crate) fn launch(&self, container: &str, entry_id: &str, executable: Option<&str>) {
+        if crate::model::cloud_work_id(entry_id).is_some() {
+            return;
+        }
         let _ = self.commands.send(Command::Launch {
             container: container.to_owned(),
             entry_id: entry_id.to_owned(),
@@ -10311,7 +10316,7 @@ mod tests {
         let (events, received) = smol::channel::unbounded();
         let request = uuid::Uuid::new_v4();
         tx.send(Command::EditFolders { container: "/fixture".into(), edit:
-            FolderEdit::InstallArchive { request, profile: None, path: "/fixture/game".into(), executable: "/fixture/game/Game.exe".into() } }).unwrap();
+            FolderEdit::InstallArchive { request, profile: None, container_node:(1,2),library_node:(3,4), path: "/fixture/game".into(), executable: "/fixture/game/Game.exe".into() } }).unwrap();
         tx.send(Command::Shutdown).unwrap();
         assert!(matches!(wait(&events, &rx, Duration::from_millis(200), &mut true, "test"), Wake::Stop));
         assert!(matches!(received.try_recv(), Ok(BridgeEvent::ArchiveRegistered { request: r, success: false }) if r == request));

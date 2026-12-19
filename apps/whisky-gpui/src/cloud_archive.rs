@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 pub(crate) mod google_drive;
 pub(crate) mod onedrive;
+pub(crate) mod queue;
 
 const CHUNK: u64 = 4 * 1024 * 1024;
 const MAX_PARTS: usize = 128;
@@ -94,6 +95,7 @@ impl Binding {
         b.verify()?;
         Ok(b)
     }
+    pub(crate) fn same_id(&self, other:&Self)->bool {self.id==other.id}
     pub(crate) fn objects(&self) -> &[RemoteObject] {
         &self.objects
     }
@@ -280,24 +282,39 @@ fn intent_dir(data: &Path, key: &str) -> io::Result<PathBuf> {
     let parent = data.join("registration-intents-v1");
     Ok(parent.join(key))
 }
-fn container_identity(container: &Path) -> io::Result<(u64, u64)> {
-    if !container.is_absolute() {
-        return Err(invalid("invalid installation container"));
+pub(crate) fn container_identity(path:&Path)->io::Result<(u64,u64)>{
+    let m=fs::symlink_metadata(path)?;
+    if !m.is_dir() || !path.is_absolute() || fs::canonicalize(path)?!=path {
+        return Err(invalid("approved directory changed"));
     }
-    let m = fs::metadata(container)?;
-    if !m.is_dir() {
-        return Err(invalid("invalid installation container"));
+    Ok((m.dev(),m.ino()))
+}
+#[derive(Clone)]
+pub(crate) struct InstallApproval{
+    pub(crate) container:PathBuf, pub(crate) library:PathBuf,
+    pub(crate) container_node:(u64,u64), pub(crate) library_node:(u64,u64),
+}
+impl InstallApproval{
+    pub(crate) fn capture(container:&Path,library:&Path)->io::Result<Self>{
+        Ok(Self{container:container.into(),library:library.into(),
+            container_node:container_identity(container)?,library_node:container_identity(library)?})
     }
-    Ok((m.dev(), m.ino()))
+    pub(crate) fn check(&self)->io::Result<()>{
+        if container_identity(&self.container)?!=self.container_node || container_identity(&self.library)?!=self.library_node {
+            return Err(invalid("approved install directories changed"));
+        }
+        Ok(())
+    }
 }
 pub(crate) fn record_registration(
     data: &Path,
     key: &str,
-    container: &Path,
-    library: &Path,
+    approved:&InstallApproval,
     prepared: &maltoria_saves::archive_install::PreparedInstall,
     selected: &Path,
 ) -> io::Result<()> {
+    approved.check()?;
+    prepared.revalidate_library(&approved.library, approved.library_node)?;
     let transaction = prepared.transaction_id();
     let dir = intent_dir(data, key)?;
     let parent = dir
@@ -311,10 +328,10 @@ pub(crate) fn record_registration(
     let intent = RegistrationIntent {
         key: key.to_owned(),
         transaction,
-        library: library.to_owned(),
-        container: container.to_owned(),
-        container_node: container_identity(container)?,
-        library_node: container_identity(library)?,
+        library: approved.library.clone(),
+        container: approved.container.clone(),
+        container_node: approved.container_node,
+        library_node: approved.library_node,
         entry: selected
             .to_str()
             .ok_or_else(|| invalid("invalid installation entry"))?
@@ -384,7 +401,8 @@ pub(crate) fn pending_for_work(
             pending.needs_review = true;
             continue;
         }
-        if intent.container_node != container_identity(container)? {
+        if container_identity(container).ok() != Some(intent.container_node) {
+            pending.needs_review = true;
             continue;
         }
         use maltoria_saves::archive_install::{discard_unpublished, recover_transaction};
@@ -414,37 +432,25 @@ pub(crate) fn pending_for_work(
     pending.items.sort_by_key(|item| item.transaction_id());
     Ok(pending)
 }
-pub(crate) fn current_registration(
-    data: &Path,
-    key: &str,
-    container: &Path,
-    expected: &maltoria_saves::archive_install::CommittedInstall,
-) -> io::Result<bool> {
-    let dir = intent_dir(data, key)?;
-    dir_safe(&dir)?;
-    let id = expected.transaction_id();
-    let Some(r) = read_json::<RegistrationIntent>(&dir.join(format!("{id}.json")), 16384)? else {
-        return Ok(false);
-    };
-    if r.transaction != id
-        || r.proof != expected.registration_proof()
-        || r.key != key
-        || r.container != container
-        || r.container_node != container_identity(container)?
-        || r.library_node != container_identity(&r.library)?
-        || Some(r.library.as_path()) != expected.directory().parent()
-    {
-        return Ok(false);
+pub(crate) fn registration_approval(data:&Path,key:&str,container:&Path,
+    expected:&maltoria_saves::archive_install::CommittedInstall)->io::Result<InstallApproval>{
+    let dir=intent_dir(data,key)?;dir_safe(&dir)?;
+    let id=expected.transaction_id();
+    let r:RegistrationIntent=read_json(&dir.join(format!("{id}.json")),16384)?
+        .ok_or_else(||invalid("missing archive registration intent"))?;
+    if r.transaction!=id || r.proof!=expected.registration_proof() || r.key!=key
+        || r.container!=container || Some(r.library.as_path())!=expected.directory().parent() {
+        return Err(invalid("unrelated archive registration intent"));
     }
-    Ok(
-        maltoria_saves::archive_install::recover_transaction(&r.library, id)?.is_some_and(
-            |found| {
-                found.registration_proof() == r.proof
-                    && found.directory() == expected.directory()
-                    && found.entrypoint() == expected.entrypoint()
-            },
-        ),
-    )
+    let approved=InstallApproval{container:r.container,library:r.library,container_node:r.container_node,library_node:r.library_node};
+    approved.check()?;Ok(approved)
+}
+pub(crate) fn current_registration(data:&Path,key:&str,container:&Path,
+    expected:&maltoria_saves::archive_install::CommittedInstall)->io::Result<bool>{
+    let approved=registration_approval(data,key,container,expected)?;
+    Ok(maltoria_saves::archive_install::recover_transaction(&approved.library,expected.transaction_id())?
+        .is_some_and(|r|r.registration_proof()==expected.registration_proof()
+            && r.directory()==expected.directory() && r.entrypoint()==expected.entrypoint()))
 }
 
 pub(crate) fn forget_registration(data: &Path, key: &str, id: Uuid) -> io::Result<()> {
@@ -997,6 +1003,7 @@ fn cached(
     verified: &Path,
     work: &Path,
     item: &RemoteObject,
+    repair:bool,
 ) -> io::Result<Option<(Checkpoint, Metadata)>> {
     let file = match regular(dest) {
         Ok(f) => f,
@@ -1015,7 +1022,7 @@ fn cached(
             return Ok(Some((expected, before)));
         }
     }
-    if expected.published_node != Some((before.dev(), before.ino()))
+    if !repair || expected.published_node != Some((before.dev(), before.ino()))
         || !unchanged(&before, &fs::symlink_metadata(dest)?)
     {
         return Err(invalid("unowned cache replacement retained"));
@@ -1071,13 +1078,23 @@ fn resume_hash(
     Ok(Some(hash))
 }
 
+fn next_download_range(offset:u64,length:u64)->Range<u64>{
+    offset..offset.saturating_add(CHUNK).min(length)
+}
 pub(crate) fn download(
     cache_root: &Path,
     binding: &Binding,
     source: &dyn ArchiveSource,
     cancel: &AtomicBool,
-    mut progress: impl FnMut(u64, u64),
-) -> io::Result<DownloadBatch> {
+    progress: impl FnMut(u64,u64),
+)->io::Result<DownloadBatch>{
+    acquire_batch(cache_root,binding,Some(source),cancel,progress)
+}
+pub(crate) fn reopen_batch(cache_root:&Path,binding:&Binding,cancel:&AtomicBool)->io::Result<DownloadBatch>{
+    acquire_batch(cache_root,binding,None,cancel,|_,_|{})
+}
+fn acquire_batch(cache_root:&Path,binding:&Binding,source:Option<&dyn ArchiveSource>,cancel:&AtomicBool,
+    mut progress:impl FnMut(u64,u64))->io::Result<DownloadBatch>{
     binding.verify()?;
     // The caller supplies an app-owned local cache under its canonical app data root.
     owned_directory(cache_root)?;
@@ -1133,36 +1150,22 @@ pub(crate) fn download(
             .map_or(0, |m| m.len());
         required += item.length.saturating_sub(prefix);
     }
-    require_space(&work, required)?;
+    if source.is_some(){require_space(&work,required)?;}
     let mut done = 0;
     let mut files = Vec::new();
     let mut owned = Vec::new();
     for (i, item) in binding.objects.iter().enumerate() {
         interrupted(cancel)?;
-        if !same_version(item, &source.refresh(item)?) {
-            // A confirmed revision change invalidates the private prefix. Keep
-            // interrupted transfers on transient network errors or identity doubt.
-            if let Some(cp) = read_json::<PartialState>(&work.join(format!("{i}.json")), 1024)? {
-                let path = work.join(format!("partial-{}", cp.file));
-                if let Ok(file) = regular(&path) {
-                    let m = file.metadata()?;
-                    if cp.file.get_version_num() == 4
-                        && m.nlink() == 1
-                        && cp.owned_node == Some((m.dev(), m.ino()))
-                        && cp.length == m.len()
-                    {
-                        let _ = retire_partial(&work, &path, &m, Some(&cp.sha256));
-                    }
-                }
-            }
-            return Err(invalid("cloud archive source changed or account differs"));
+        if let Some(source)=source && !same_version(item,&source.refresh(item)?){
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,"remote binding changed"));
         }
         let dest = object_dir.join(&item.name);
         let checkpoint = work.join(format!("{i}.json"));
         let verified = work.join(format!("{i}.verified.json"));
-        let (actual, metadata) = if let Some(record) = cached(&dest, &verified, &work, item)? {
+        let (actual, metadata) = if let Some(record) = cached(&dest, &verified, &work, item, source.is_some())? {
             record
         } else {
+            let source=source.ok_or_else(||invalid("verified archived download unavailable"))?;
             let mut resume = None;
             if let Some(old) = read_json::<PartialState>(&checkpoint, 1024)?
                 && old.file.get_version_num() == 4
@@ -1206,8 +1209,9 @@ pub(crate) fn download(
             progress(done + offset, total);
             while offset < item.length {
                 interrupted(cancel)?;
-                let end = (offset + CHUNK).min(item.length);
-                let bytes = source.read_range(item, offset..end)?;
+                let range=next_download_range(offset,item.length);
+                let end=range.end;
+                let bytes=source.read_range(item,range)?;
                 if bytes.len() as u64 != end - offset {
                     return Err(invalid("cloud download range length mismatch"));
                 }
@@ -1228,7 +1232,10 @@ pub(crate) fn download(
             }
             interrupted(cancel)?;
             let final_hash = hash_text(&hash.sha);
-            if !same_version(item, &source.refresh(item)?) || !hash.matches(item) {
+            if !same_version(item, &source.refresh(item)?) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "remote binding changed"));
+            }
+            if !hash.matches(item) {
                 let _ = retire_partial(&work, &partial, &f.metadata()?, Some(&final_hash));
                 return Err(invalid("cloud download integrity check failed"));
             }
@@ -1326,6 +1333,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fifty_gb_range_offsets_are_not_truncated(){
+        let length=50_000_000_000u64;
+        let mut offset=length*40/100;
+        let mut count=0u64;
+        while offset<length{
+            let r=next_download_range(offset,length);
+            assert_eq!(r.start,offset);
+            assert!(r.end>offset && r.end<=length && r.end-offset<=CHUNK);
+            count+=r.end-r.start;offset=r.end;
+        }
+        assert_eq!(count,30_000_000_000);
+    }
+
+    #[test]
+    fn replaced_approved_destinations_leave_existing_registration_receipts(){
+        with_root(|data|{
+            let library=data.join("library");let bottle=data.join("bottle");let extracted=data.join("extracted");
+            for path in [&library,&bottle,&extracted]{fs::create_dir(path).unwrap();}
+            fs::write(extracted.join("Game.exe"),b"MZfixture").unwrap();
+            let approved=InstallApproval::capture(&bottle,&library).unwrap();
+            let stop=AtomicBool::new(false);
+            let exe=Path::new("Game.exe");
+            let key="d".repeat(64);
+            let old_library=data.join("old-library");
+            fs::rename(&library,&old_library).unwrap();
+            fs::create_dir(&library).unwrap();
+            assert!(maltoria_saves::archive_install::prepare_directory_at(&extracted,&library,approved.library_node,&stop).is_err());
+            assert!(fs::read_dir(&library).unwrap().next().is_none());
+            fs::remove_dir(&library).unwrap();fs::rename(&old_library,&library).unwrap();
+            let prepared=maltoria_saves::archive_install::prepare_directory_at(&extracted,&library,approved.library_node,&stop).unwrap();
+            record_registration(data,&key,&approved,&prepared,exe).unwrap();
+            let installed=prepared.commit("Published",exe).unwrap();
+            let old_bottle=data.join("old-bottle");
+            fs::rename(&bottle,&old_bottle).unwrap();fs::create_dir(&bottle).unwrap();
+            assert!(registration_approval(data,&key,&bottle,&installed).is_err());
+            let pending=pending_for_work(data,&key,&bottle,|_|true).unwrap();
+            assert!(pending.items.is_empty() && pending.needs_review);
+            assert_eq!(fs::read(installed.entrypoint()).unwrap(),b"MZfixture");
+            fs::remove_dir(&bottle).unwrap();fs::rename(old_bottle,&bottle).unwrap();
+            assert!(current_registration(data,&key,&bottle,&installed).unwrap());
+        });
+    }
+
+    #[test]
     fn volume_names_use_the_installers_unicode_and_selection_contracts() {
         assert!(archive_entries(["Café.zip", "Cafe\u{301}.ZIP"]).is_err());
         assert!(archive_entries(["Straße.zip", "STRASSE.ZIP"]).is_err());
@@ -1360,8 +1411,7 @@ mod tests {
             record_registration(
                 data,
                 &key,
-                &bottle,
-                &library,
+                &InstallApproval::capture(&bottle,&library).unwrap(),
                 &prepared,
                 Path::new("Game.exe"),
             )
@@ -1432,7 +1482,7 @@ mod tests {
                 )
                 .unwrap();
                 let id = p.transaction_id();
-                record_registration(data, &key, &bottle, &library, &p, exe).unwrap();
+                record_registration(data, &key, &InstallApproval::capture(&bottle,&library).unwrap(), &p, exe).unwrap();
                 let published = p.commit(name, exe).unwrap();
                 let stage = library.join(format!(".maltoria-archive-stage-{id}"));
                 match name {

@@ -55,6 +55,40 @@ impl OneDriveArchivePicker {
         Ok(Self(ArchiveRegistration::onedrive()?))
     }
 
+    pub(crate) fn client_fingerprint(&self) -> String {
+        self.0.client_fingerprint()
+    }
+    pub(crate) fn restore(self, expected: Option<&str>) -> io::Result<Option<OneDriveArchive>> {
+        self.0
+            .restore(expected)?
+            .map(OneDriveArchive::new)
+            .transpose()
+    }
+    pub(crate) fn start_with_policy(
+        self,
+        received: &'static str,
+        rejected: &'static str,
+        remember: bool,
+    ) -> io::Result<OneDriveArchiveAuthorization> {
+        Ok(OneDriveArchiveAuthorization(
+            self.0
+                .start_with_policy(received, rejected, remember, None)?,
+        ))
+    }
+    pub(crate) fn start_for_account(
+        self,
+        received: &'static str,
+        rejected: &'static str,
+        remember: bool,
+        expected: &str,
+    ) -> io::Result<OneDriveArchiveAuthorization> {
+        Ok(OneDriveArchiveAuthorization(self.0.start_with_policy(
+            received,
+            rejected,
+            remember,
+            Some(expected),
+        )?))
+    }
     pub(crate) fn start(
         self,
         received: &'static str,
@@ -99,12 +133,24 @@ pub(crate) struct OneDriveArchive {
 }
 
 trait Transport: Send + Sync {
+    fn remembered(&self) -> bool {
+        false
+    }
+    fn client_fingerprint(&self) -> String {
+        String::new()
+    }
     fn account(&self) -> &str;
     fn graph_get(&self, url: &str, cap: usize) -> io::Result<ArchiveHttpResponse>;
     fn content_get(&self, url: &str, start: u64, end: u64) -> io::Result<ArchiveHttpResponse>;
 }
 
 impl Transport for ArchiveSession {
+    fn remembered(&self) -> bool {
+        ArchiveSession::remembered(self)
+    }
+    fn client_fingerprint(&self) -> String {
+        ArchiveSession::client_fingerprint(self)
+    }
     fn account(&self) -> &str {
         ArchiveSession::account(self)
     }
@@ -203,6 +249,15 @@ fn accepted_file(item: &Item, drive: &str) -> bool {
 }
 
 impl OneDriveArchive {
+    pub(crate) fn remembered(&self) -> bool {
+        self.transport.remembered()
+    }
+    pub(crate) fn client_fingerprint(&self) -> String {
+        self.transport.client_fingerprint()
+    }
+    pub(crate) fn account(&self) -> &str {
+        &self.drive
+    }
     pub(crate) fn new(session: ArchiveSession) -> io::Result<Self> {
         Self::with_transport(Box::new(session))
     }

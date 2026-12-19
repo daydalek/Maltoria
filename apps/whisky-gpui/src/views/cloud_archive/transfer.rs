@@ -1,6 +1,10 @@
 //! The app owns the job. Sheet navigation affects only its presentation.
 use super::*;
-use crate::translation::{format_bytes_human as bytes, format_eta_human, format_speed_human};
+use crate::{
+    controls::{FocusableExt, round_button, text_tip},
+    state::SidebarMode,
+    translation::{format_bytes_human as bytes, format_eta_human, format_speed_human},
+};
 use std::time::{Duration, Instant};
 
 pub(super) struct Transfer {
@@ -85,41 +89,71 @@ impl WhiskyApp {
         }
         cx.notify();
     }
-    pub(crate) fn archive_download_widget(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    pub(crate) fn archive_download_indicator(&self, rail: bool, cx: &Context<Self>) -> Option<AnyElement> {
         let view = self.cloud_archive_view.as_ref().filter(|v| v.tracking)?;
-        if !view.busy() && self.preview.sheet == Some(PreviewSheet::CloudArchive) {
+        let status = transfer_status(view);
+        let pct = progress_percent(view.transfer.as_ref());
+        let button = if rail {
+            row().items_center().gap(px(4.)).child(
+                round_button("download-rail-chip", "cloud")
+                    .size(px(28.))
+                    .tooltip(text_tip(status))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_archive_download_details(cx)))
+                    .key_focus("sidebar-rail-cloud-download")
+                    .tab_index(1),
+            ).child(
+                col().w(px(2.5)).h(px(22.)).justify_end().rounded_full().overflow_hidden()
+                    .bg(rgb(theme::surface_container_highest()))
+                    .child(div().h(relative(pct as f32 / 100.)).w_full().bg(rgb(theme::accent_fg()))),
+            ).into_any_element()
+        } else {
+            col()
+                .id("download-sidebar-chip")
+                .cursor_pointer()
+                .w_full().gap(px(4.)).px(px(7.)).py(px(5.))
+                .rounded(px(6.)).bg(rgba(theme::card_bg_subtle()))
+                .hover(|d| d.bg(rgba(theme::accent_subtle_bg())))
+                .tooltip(text_tip(status.clone()))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_archive_download_details(cx)))
+                .child(row().items_center().gap(px(5.))
+                    .child(icon("cloud", theme::ICON_SM).text_color(rgb(theme::accent_fg())))
+                    .child(div().min_w_0().flex_1().truncate().text_xs().child(status))
+                    .child(if self.cloud_library.expanded { "⌄" } else { "⌃" }))
+                .child(div().h(px(2.)).rounded_full().overflow_hidden()
+                    .bg(rgb(theme::surface_container_highest()))
+                    .child(div().h_full().w(relative(pct as f32 / 100.)).bg(rgb(theme::accent_fg()))))
+                .key_focus("sidebar-expanded-cloud-download")
+                .tab_index(1)
+                .into_any_element()
+        };
+        Some(button)
+    }
+    pub(crate) fn collapse_archive_download_details(&mut self) {
+        self.cloud_library.expanded = false;
+    }
+    pub(crate) fn toggle_archive_download_details(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar != SidebarMode::Hidden && self.cloud_archive_view.as_ref().is_some_and(|v| v.tracking) {
+            self.cloud_library.expanded ^= true;
+            cx.notify();
+        }
+    }
+    pub(crate) fn archive_download_widget(&self, left: f32, width: f32, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.sidebar == SidebarMode::Hidden || !self.cloud_library.expanded || self.preview.sheet.is_some() || self.settings || width < 220. {
             return None;
         }
+        let view = self.cloud_archive_view.as_ref().filter(|v| v.tracking)?;
         let t = &s().cloud_library;
-        let expanded = self.cloud_library.expanded;
         let transfer = view.transfer.as_ref();
         let paused = transfer.is_some_and(|d| d.paused.load(Ordering::Relaxed));
+        let stopping=view.cancel.as_ref().is_some_and(|f|f.load(Ordering::Relaxed))
+            || view.durable.as_ref().is_some_and(|d|d.job.phase==Phase::Cancelled);
         let done = transfer.map_or(0, |d| d.downloaded.load(Ordering::Relaxed));
-        let pct = transfer
-            .map_or(0, |d| done.saturating_mul(100) / d.total.max(1))
-            .min(100);
-        let status = if transfer.is_some() {
-            if paused {
-                format!("{} · {}%", t.paused, pct)
-            } else {
-                s().cloud_archive.download_progress(&pct.to_string())
-            }
-        } else if view.busy() {
-            s().common.processing.into()
-        } else if view.installed() {
-            s().cloud_archive.installed.into()
-        } else if matches!(
-            view.result,
-            Some(Notice::Failed | Notice::SignInAgain | Notice::LowSpace)
-        ) {
-            s().cloud_archive.failed.into()
-        } else {
-            s().cloud_archive.title.into()
-        };
+        let pct = progress_percent(transfer);
+        let status = transfer_status(view);
         let mut card = col()
             .absolute()
-            .bottom(px(84.))
-            .left(px(18.))
+            .bottom(px(78.))
+            .left(px(left))
             .occlude()
             .p(px(12.))
             .gap(px(10.))
@@ -137,14 +171,13 @@ impl WhiskyApp {
                     .cursor_pointer()
                     .child(icon("cloud", theme::ICON_MD).text_color(rgb(theme::accent_fg())))
                     .child(status)
-                    .child(if expanded { "⌄" } else { "⌃" })
+                    .child("⌄")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.cloud_library.expanded ^= true;
-                        cx.notify();
+                        this.toggle_archive_download_details(cx);
                     })),
             );
-        if expanded {
-            card = card.w(px(324.)).child(
+        {
+            card = card.w(px(width.min(324.))).child(
                 div()
                     .truncate()
                     .font_weight(FontWeight::SEMIBOLD)
@@ -180,8 +213,9 @@ impl WhiskyApp {
                         .small()
                         .primary()
                         .label(if paused { t.resume } else { t.pause })
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            flag.fetch_xor(true, Ordering::Relaxed);
+                        .disabled(stopping)
+                        .on_click(cx.listener(move|this,_,_,cx|{
+                            this.pause_archive_job(&flag);
                             cx.notify();
                         })),
                 );
@@ -191,8 +225,9 @@ impl WhiskyApp {
                             .small()
                             .danger()
                             .label(s().common.cancel)
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cancel.store(true, Ordering::Relaxed);
+                            .disabled(stopping)
+                            .on_click(cx.listener(move|this,_,_,cx|{
+                                this.cancel_archive_job(&cancel,cx);
                                 cx.notify();
                             })),
                     );
@@ -211,6 +246,37 @@ impl WhiskyApp {
         Some(card.into_any_element())
     }
 }
+fn progress_percent(transfer: Option<&Transfer>) -> u64 {
+    transfer.map_or(0, |d| {
+        d.downloaded.load(Ordering::Relaxed).saturating_mul(100) / d.total.max(1)
+    }).min(100)
+}
+
+fn transfer_status(view: &ArchiveView) -> String {
+    let t = &s().cloud_archive;
+    if let Some(d) = view.transfer.as_ref() {
+        let pct = progress_percent(Some(d));
+        return if d.paused.load(Ordering::Relaxed) {
+            format!("{} · {}%", s().cloud_library.paused, pct)
+        } else {
+            t.download_progress(&pct.to_string())
+        };
+    }
+    if view.busy() { return s().common.processing.into(); }
+    match view.result {
+        Some(Notice::SignInAgain) => t.sign_in_again,
+        Some(Notice::ClientChanged) => t.client_changed,
+        Some(Notice::LowSpace) => s().global_saves.low_space,
+        Some(Notice::SourceChanged) => t.source_changed,
+        Some(Notice::BeforeInstall) => t.review,
+        Some(Notice::OpenOutside) => t.open_hint,
+        Some(Notice::RegistrationPending) => t.registration_pending,
+        Some(Notice::Failed) => t.failed,
+        _ if view.installed() => t.installed,
+        _ => view.durable.as_ref().map_or(t.title, |d| super::durable::phase_label(d.job.phase)),
+    }.into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{AtomicBool, Duration, Ordering, Transfer, pause_gate};

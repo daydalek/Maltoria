@@ -152,6 +152,12 @@ pub fn prepare_archives(
     library_root: &Path,
     cancel: &AtomicBool,
 ) -> io::Result<PreparedInstall> {
+    prepare_archives_impl(archives,library_root,None,cancel)
+}
+pub fn prepare_archives_at(archives: &[PathBuf],library_root:&Path,node:(u64,u64),cancel:&AtomicBool)->io::Result<PreparedInstall>{
+    prepare_archives_impl(archives,library_root,Some(node),cancel)
+}
+fn prepare_archives_impl(archives: &[PathBuf],library_root:&Path,node:Option<(u64,u64)>,cancel:&AtomicBool)->io::Result<PreparedInstall>{
     stopped(cancel)?;
     let mut groups = Vec::new();
     let mut manifest = Manifest::default();
@@ -218,7 +224,7 @@ pub fn prepare_archives(
         }
         groups.push(zip);
     }
-    let install = extract(manifest, Root::open(library_root)?, cancel, |node, out| {
+    let install = extract(manifest, Root::open_expected(library_root,node)?, cancel, |node, out| {
         let Some(Origin::Zip(group, index)) = node.origin else {
             return Err(invalid("invalid ZIP source"));
         };
@@ -250,8 +256,14 @@ pub fn prepare_directory(
     library_root: &Path,
     cancel: &AtomicBool,
 ) -> io::Result<PreparedInstall> {
+    prepare_directory_impl(extracted_root,library_root,None,cancel)
+}
+pub fn prepare_directory_at(extracted_root: &Path,library_root:&Path,node:(u64,u64),cancel:&AtomicBool)->io::Result<PreparedInstall>{
+    prepare_directory_impl(extracted_root,library_root,Some(node),cancel)
+}
+fn prepare_directory_impl(extracted_root: &Path,library_root:&Path,node:Option<(u64,u64)>,cancel:&AtomicBool)->io::Result<PreparedInstall>{
     stopped(cancel)?;
-    let root = Root::open(library_root)?;
+    let root = Root::open_expected(library_root,node)?;
     if fs::symlink_metadata(extracted_root)?
         .file_type()
         .is_symlink()
@@ -502,6 +514,9 @@ impl PreparedInstall {
     }
     pub fn transaction_id(&self) -> uuid::Uuid {
         self.stage.transaction_id()
+    }
+    pub fn revalidate_library(&self,path:&Path,node:(u64,u64))->io::Result<()> {
+        self.stage.verify_root(path,node)
     }
     pub fn is_unpublished(&self) -> bool {
         self.stage.verify().is_ok()

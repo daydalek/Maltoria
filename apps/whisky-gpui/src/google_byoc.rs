@@ -73,9 +73,9 @@ trait Vault {
 
 struct System;
 #[cfg(target_os = "macos")]
-fn local_keychain_item() -> security_framework::passwords::PasswordOptions {
+fn keychain_item(service: &str, account: &str) -> security_framework::passwords::PasswordOptions {
     let mut item =
-        security_framework::passwords::PasswordOptions::new_generic_password(SERVICE, ACCOUNT);
+        security_framework::passwords::PasswordOptions::new_generic_password(service, account);
     // Never match a synchronizable iCloud Keychain item, including on remove.
     item.set_access_synchronized(Some(false));
     item
@@ -84,19 +84,23 @@ fn local_keychain_item() -> security_framework::passwords::PasswordOptions {
 #[cfg(target_os = "macos")]
 impl Vault for System {
     fn read(&self) -> Result<Option<Vec<u8>>, Error> {
-        match security_framework::passwords::generic_password(local_keychain_item()) {
+        match security_framework::passwords::generic_password(keychain_item(SERVICE, ACCOUNT)) {
             Ok(v) => Ok(Some(v)),
             Err(e) if e.code() == -25300 => Ok(None), // errSecItemNotFound
             Err(_) => Err(Error::StoreUnavailable),
         }
     }
     fn write(&self, bytes: &[u8]) -> Result<(), Error> {
-        security_framework::passwords::set_generic_password_options(bytes, local_keychain_item())
-            .map_err(|_| Error::StoreUnavailable)
+        security_framework::passwords::set_generic_password_options(
+            bytes,
+            keychain_item(SERVICE, ACCOUNT),
+        )
+        .map_err(|_| Error::StoreUnavailable)
     }
     fn remove(&self) -> Result<(), Error> {
-        match security_framework::passwords::delete_generic_password_options(local_keychain_item())
-        {
+        match security_framework::passwords::delete_generic_password_options(keychain_item(
+            SERVICE, ACCOUNT,
+        )) {
             Ok(()) => Ok(()),
             Err(e) if e.code() == -25300 => Ok(()),
             Err(_) => Err(Error::StoreUnavailable),
@@ -105,7 +109,12 @@ impl Vault for System {
 }
 
 #[cfg(target_os = "linux")]
-fn secret_tool(action: &str, input: Option<&[u8]>) -> Result<Option<Vec<u8>>, Error> {
+fn os_secret_tool(
+    action: &str,
+    service: &str,
+    account: &str,
+    input: Option<&[u8]>,
+) -> Result<Option<Vec<u8>>, Error> {
     use std::io::Write;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
@@ -132,9 +141,13 @@ fn secret_tool(action: &str, input: Option<&[u8]>) -> Result<Option<Vec<u8>>, Er
     }
     cmd.arg(action);
     if action == "store" {
-        cmd.arg("--label=Maltoria Google Drive desktop client");
+        cmd.arg(if service == SERVICE {
+            "--label=Maltoria Google Drive desktop client"
+        } else {
+            "--label=Maltoria cloud sign-in"
+        });
     }
-    cmd.args(["service", SERVICE, "account", ACCOUNT]);
+    cmd.args(["service", service, "account", account]);
     cmd.stdin(if input.is_some() {
         Stdio::piped()
     } else {
@@ -143,58 +156,66 @@ fn secret_tool(action: &str, input: Option<&[u8]>) -> Result<Option<Vec<u8>>, Er
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|_| Error::StoreUnavailable)?;
-    if let Some(bytes) = input {
-        if child
-            .stdin
-            .take()
-            .is_none_or(|mut pipe| pipe.write_all(bytes).is_err())
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(Error::StoreUnavailable);
-        }
-    }
-    let until = Instant::now() + Duration::from_secs(60);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(25)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(Error::StoreUnavailable);
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take().ok_or(Error::StoreUnavailable)?;
+    let stderr = child.stderr.take().ok_or(Error::StoreUnavailable)?;
+    std::thread::scope(|scope| {
+        // Drain while secret-tool runs: a valid refresh grant can exceed a
+        // single pipe buffer. Neither provider text nor credentials are logged.
+        let write = scope.spawn(move || match (input, stdin) {
+            (Some(b), Some(mut f)) => f.write_all(b),
+            (None, None) => Ok(()),
+            _ => Err(std::io::Error::other("credential pipe unavailable")),
+        });
+        let read = scope.spawn(move || {
+            let mut b = Vec::new();
+            stdout.take(MAX_INPUT + 1).read_to_end(&mut b).map(|_| b)
+        });
+        let diagnostic =
+            scope.spawn(move || std::io::copy(&mut stderr.take(64 * 1024), &mut std::io::sink()));
+        let until = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(s)) => break s,
+                Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(25)),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(Error::StoreUnavailable);
+                }
             }
-        }
-    };
-    let mut out = Vec::new();
-    if let Some(pipe) = child.stdout.take() {
-        pipe.take(MAX_INPUT + 1)
-            .read_to_end(&mut out)
+        };
+        write
+            .join()
+            .map_err(|_| Error::StoreUnavailable)?
             .map_err(|_| Error::StoreUnavailable)?;
-    }
-    let mut diagnostic = [0u8];
-    let no_error = child
-        .stderr
-        .take()
-        .is_some_and(|mut pipe| pipe.read(&mut diagnostic).ok() == Some(0));
-    if status.success() && out.len() <= MAX_INPUT as usize {
-        Ok(Some(out))
-    } else if action != "store" && status.code() == Some(1) && out.is_empty() && no_error {
-        Ok(None)
-    } else {
-        Err(Error::StoreUnavailable)
-    }
+        let b = read
+            .join()
+            .map_err(|_| Error::StoreUnavailable)?
+            .map_err(|_| Error::StoreUnavailable)?;
+        let n = diagnostic
+            .join()
+            .map_err(|_| Error::StoreUnavailable)?
+            .map_err(|_| Error::StoreUnavailable)?;
+        if status.success() && b.len() <= MAX_INPUT as usize {
+            Ok(Some(b))
+        } else if action != "store" && status.code() == Some(1) && b.is_empty() && n == 0 {
+            Ok(None)
+        } else {
+            Err(Error::StoreUnavailable)
+        }
+    })
 }
 #[cfg(target_os = "linux")]
 impl Vault for System {
     fn read(&self) -> Result<Option<Vec<u8>>, Error> {
-        secret_tool("lookup", None)
+        os_secret_tool("lookup", SERVICE, ACCOUNT, None)
     }
     fn write(&self, bytes: &[u8]) -> Result<(), Error> {
-        secret_tool("store", Some(bytes)).map(|_| ())
+        os_secret_tool("store", SERVICE, ACCOUNT, Some(bytes)).map(|_| ())
     }
     fn remove(&self) -> Result<(), Error> {
-        secret_tool("clear", None).map(|_| ())
+        os_secret_tool("clear", SERVICE, ACCOUNT, None).map(|_| ())
     }
 }
 
@@ -213,7 +234,7 @@ fn load_from(vault: &impl Vault) -> Result<Option<DesktopClient>, Error> {
         .transpose()
 }
 
-fn import_to(path: &Path, vault: &impl Vault) -> Result<(), Error> {
+fn read_import(path: &Path) -> Result<DesktopClient, Error> {
     let mut data = Vec::new();
     let file = File::options()
         .read(true)
@@ -227,20 +248,40 @@ fn import_to(path: &Path, vault: &impl Vault) -> Result<(), Error> {
     file.take(MAX_INPUT + 1)
         .read_to_end(&mut data)
         .map_err(|_| Error::InvalidFile)?;
-    let client = decode_import(&data)?;
+    decode_import(&data)
+}
+fn store_client(client: &DesktopClient, vault: &impl Vault) -> Result<(), Error> {
     let compact = serde_json::to_vec(&client).map_err(|_| Error::InvalidClient)?;
     // Replace only after a complete, successful import. No write on parse errors.
     vault.write(&compact)
+}
+
+#[cfg(test)]
+fn import_to(path: &Path, vault: &impl Vault) -> Result<(), Error> {
+    store_client(&read_import(path)?, vault)
+}
+
+fn invalidate_google() -> Result<(), Error> {
+    let archive = persist::forget(Role::GoogleArchives);
+    let saved = persist::forget(Role::GoogleSaves);
+    archive.and(saved).map_err(|_| Error::StoreUnavailable)
 }
 
 pub(crate) fn load() -> Result<Option<DesktopClient>, Error> {
     load_from(&System)
 }
 pub(crate) fn import_file(path: &Path) -> Result<(), Error> {
-    import_to(path, &System)
+    let new = read_import(path)?;
+    if !load_from(&System)?
+        .is_some_and(|old| old.client_id == new.client_id && old.client_secret == new.client_secret)
+    {
+        invalidate_google()?;
+    }
+    store_client(&new, &System)
 }
 pub(crate) fn forget() -> Result<(), Error> {
-    System.remove()
+    invalidate_google()?;
+    Vault::remove(&System)
 }
 
 #[cfg(test)]
@@ -369,5 +410,200 @@ mod tests {
         );
         assert!(load_from(&vault).unwrap().is_none());
         fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+use maltoria_saves::remote::cloud::persist::{self, Role};
+
+#[cfg(not(test))]
+const GRANTS: &str = "com.daydalek.Maltoria.cloud-grant";
+#[cfg(not(test))]
+struct GrantVault {
+    _writer: File,
+}
+fn store_error() -> std::io::Error {
+    std::io::Error::other("local credential store unavailable")
+}
+
+#[cfg(not(test))]
+fn local_account_home() -> std::io::Result<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut pw = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut result = std::ptr::null_mut();
+    let mut scratch = vec![0u8; 64 * 1024];
+    // On success POSIX returns a struct with pointers valid in scratch.
+    let rc = unsafe {
+        libc::getpwuid_r(
+            libc::geteuid(),
+            pw.as_mut_ptr(),
+            scratch.as_mut_ptr().cast(),
+            scratch.len(),
+            &mut result,
+        )
+    };
+    if rc != 0 || result.is_null() {
+        return Err(store_error());
+    }
+    let home = unsafe { (*result).pw_dir };
+    if home.is_null() {
+        return Err(store_error());
+    }
+    let bytes = unsafe { std::ffi::CStr::from_ptr(home) }.to_bytes();
+    let home = Path::new(std::ffi::OsStr::from_bytes(bytes));
+    if !home.is_absolute() {
+        return Err(store_error());
+    }
+    home.canonicalize()
+}
+
+// Persist only empty fixed-name fences. The location follows the actual OS
+// account, not environment overrides or a portable/synchronized library.
+fn private_dir(home: &Path, name: &str, uid: u32) -> std::io::Result<std::path::PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let dir = home.join(name);
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => File::open(home)?.sync_all()?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e),
+    }
+    let m = std::fs::symlink_metadata(&dir)?;
+    if !m.is_dir() || m.uid() != uid || m.mode() & 0o077 != 0 {
+        return Err(store_error());
+    }
+    Ok(dir)
+}
+fn marker_check(p: &Path, uid: u32) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::symlink_metadata(p) {
+        Ok(m)
+            if m.is_file()
+                && m.uid() == uid
+                && m.mode() & 0o077 == 0
+                && m.nlink() == 1
+                && m.len() == 0 =>
+        {
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        _ => Err(store_error()),
+    }
+}
+fn mark(dir: &Path, p: &Path, uid: u32) -> std::io::Result<()> {
+    match File::options()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .mode(0o600)
+        .open(p)
+    {
+        Ok(f) => f.sync_all()?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && marker_check(p, uid)? => (),
+        Err(e) => return Err(e),
+    }
+    File::open(dir)?.sync_all()
+}
+fn unmark(dir: &Path, p: &Path, uid: u32) -> std::io::Result<()> {
+    if marker_check(p, uid)? {
+        std::fs::remove_file(p)?;
+    }
+    File::open(dir)?.sync_all()
+}
+fn writer_lock(at: &Path, uid: u32) -> std::io::Result<File> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = private_dir(at, &format!("maltoria-oauth-{uid}"), uid)?;
+    let writer = File::options()
+        .write(true)
+        .read(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .mode(0o600)
+        .open(dir.join("writer.lock"))?;
+    let m = writer.metadata()?;
+    if !m.is_file() || m.uid() != uid || m.mode() & 0o077 != 0 || m.nlink() != 1 || m.len() != 0 {
+        return Err(store_error());
+    }
+    writer.try_lock().map_err(|_| store_error())?;
+    Ok(writer)
+}
+#[cfg(not(test))]
+fn marker(role: Role) -> std::io::Result<(std::path::PathBuf, std::path::PathBuf, u32)> {
+    let uid = unsafe { libc::geteuid() };
+    let dir = private_dir(&local_account_home()?, ".maltoria-cloud-grants", uid)?;
+    let p = dir.join(role.name());
+    Ok((dir, p, uid))
+}
+#[cfg(not(test))]
+macro_rules! journal_methods {
+    () => {
+        fn blocked(&self, role: Role) -> std::io::Result<bool> {
+            let (_, p, uid) = marker(role)?;
+            marker_check(&p, uid)
+        }
+        fn fence(&self, role: Role) -> std::io::Result<()> {
+            let (dir, p, uid) = marker(role)?;
+            mark(&dir, &p, uid)
+        }
+        fn unfence(&self, role: Role) -> std::io::Result<()> {
+            let (dir, p, uid) = marker(role)?;
+            unmark(&dir, &p, uid)
+        }
+    };
+}
+
+#[cfg(not(test))]
+pub(crate) fn init_grant_store() {
+    // One writer across launches, even if the second copy uses another
+    // TMPDIR. Secondary copies remain session-only and cannot erase grants.
+    if let Ok(lock) = writer_lock(Path::new("/tmp"), unsafe { libc::geteuid() }) {
+        persist::install_vault(Box::new(GrantVault { _writer: lock }));
+    }
+}
+#[cfg(test)]
+pub(crate) fn init_grant_store() {} // Synthetic auth must not touch a developer's real grant.
+
+#[cfg(all(target_os = "macos", not(test)))]
+impl persist::Vault for GrantVault {
+    journal_methods!();
+    fn read(&self, r: Role) -> std::io::Result<Option<Vec<u8>>> {
+        match security_framework::passwords::generic_password(keychain_item(GRANTS, r.name())) {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if e.code() == -25300 => Ok(None),
+            Err(_) => Err(store_error()),
+        }
+    }
+    fn write(&self, r: Role, b: &[u8]) -> std::io::Result<()> {
+        security_framework::passwords::set_generic_password_options(
+            b,
+            keychain_item(GRANTS, r.name()),
+        )
+        .map_err(|_| store_error())
+    }
+    fn remove(&self, r: Role) -> std::io::Result<()> {
+        match security_framework::passwords::delete_generic_password_options(keychain_item(
+            GRANTS,
+            r.name(),
+        )) {
+            Ok(()) => Ok(()),
+            Err(e) if e.code() == -25300 => Ok(()),
+            Err(_) => Err(store_error()),
+        }
+    }
+}
+#[cfg(all(target_os = "linux", not(test)))]
+impl persist::Vault for GrantVault {
+    journal_methods!();
+    fn read(&self, r: Role) -> std::io::Result<Option<Vec<u8>>> {
+        os_secret_tool("lookup", GRANTS, r.name(), None).map_err(|_| store_error())
+    }
+    fn write(&self, r: Role, b: &[u8]) -> std::io::Result<()> {
+        os_secret_tool("store", GRANTS, r.name(), Some(b))
+            .map(|_| ())
+            .map_err(|_| store_error())
+    }
+    fn remove(&self, r: Role) -> std::io::Result<()> {
+        os_secret_tool("clear", GRANTS, r.name(), None)
+            .map(|_| ())
+            .map_err(|_| store_error())
     }
 }

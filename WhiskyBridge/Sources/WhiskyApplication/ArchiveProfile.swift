@@ -88,41 +88,28 @@ struct ArchiveProfile: Decodable {
         return result
     }
 
-    // Replaying a lost acknowledgement must preserve subsequent local edits.
-    private func seed(_ data: Data, at url: URL) throws {
-        let directory = url.deletingLastPathComponent()
-        guard directory.resolvingSymlinksInPath().standardizedFileURL.path == directory.standardizedFileURL.path
-        else { throw BridgeFailure("invalid_params", "Invalid library storage directory") }
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let draft = directory.appendingPathComponent(".migration-" + UUID().uuidString)
-        try data.write(to: draft, options: .withoutOverwriting)
-        defer { try? FileManager.default.removeItem(at: draft) }
-        do {
-            try FileManager.default.linkItem(at: draft, to: url)
-        } catch CocoaError.fileWriteFileExists {
-            guard (try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])).isRegularFile == true,
-                  url.resolvingSymlinksInPath().path == url.path else { throw CocoaError(.fileWriteUnknown) }
-        }
-    }
-
-    func restore(for entry: LibraryEntry) throws {
-        try seed(JSONEncoder().encode(record), at: LibraryStorageLayout.metadata(for: entry))
-        try seed(JSONEncoder().encode(activity), at: LibraryStorageLayout.activity(for: entry))
-        let bottle = entry.bottleURL
+    // Replay preserves later local edits. All file I/O stays inside the held bottle.
+    func restore(for entry: LibraryEntry, in bottle: ArchiveRegistrationRoot) throws {
+        let metadata = LibraryStorageLayout.metadata(for: entry)
+        try bottle.directory(metadata.deletingLastPathComponent().lastPathComponent, create: true)
+            .seed(JSONEncoder().encode(record), as: metadata.lastPathComponent)
+        let played = LibraryStorageLayout.activity(for: entry)
+        try bottle.directory(played.deletingLastPathComponent().lastPathComponent, create: true)
+            .seed(JSONEncoder().encode(activity), as: played.lastPathComponent)
         if !tags.isEmpty {
-            try HostFileLock().withExclusiveLock(at: bottle.appendingPathComponent("Library Tags.json.lock")) {
-                var storage = try LibraryTags.load(bottleURL: bottle)
+            try bottle.withLock("Library Tags.json.lock") {
+                var storage = try bottle.load("Library Tags.json", fallback: LibraryTags())
                 if storage.tags(for: entry).isEmpty {
                     _ = storage.setTags(tags, for: entry)
-                    try storage.save(bottleURL: bottle)
+                    try bottle.save(storage, as: "Library Tags.json")
                 }
             }
         }
         if hidden {
-            try HostFileLock().withExclusiveLock(at: bottle.appendingPathComponent("Library Visibility.json.lock")) {
-                var visibility = try LibraryVisibility.load(bottleURL: bottle)
+            try bottle.withLock("Library Visibility.json.lock") {
+                var visibility = try bottle.load("Library Visibility.json", fallback: LibraryVisibility())
                 visibility.setHidden(true, for: entry)
-                try visibility.save(bottleURL: bottle)
+                try bottle.save(visibility, as: "Library Visibility.json")
             }
         }
     }

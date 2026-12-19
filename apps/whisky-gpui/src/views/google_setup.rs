@@ -28,11 +28,12 @@ const PICKER: &str = "https://console.cloud.google.com/apis/library/picker.googl
 pub(crate) enum GoogleUse {
     Saves,
     Archive { view: Uuid, fetch: bool },
+    Settings { archives: bool },
 }
 impl GoogleUse {
     fn surface(self) -> Option<Uuid> {
         match self {
-            Self::Saves => None,
+            Self::Saves | Self::Settings { .. } => None,
             Self::Archive { view, .. } => Some(view),
         }
     }
@@ -49,6 +50,7 @@ impl GoogleUse {
                         .as_ref()
                         .is_some_and(|v| v.id == view)
             }
+            Self::Settings { .. } => app.cloud_accounts_open(),
         }
     }
 }
@@ -199,6 +201,11 @@ impl WhiskyApp {
             GoogleUse::Archive { fetch, .. } => {
                 self.start_google_archive(client.archive_picker(), fetch, cx)
             }
+            GoogleUse::Settings { archives } => {
+                use maltoria_saves::remote::cloud::persist::Role;
+                let role = if archives { Role::GoogleArchives } else { Role::GoogleSaves };
+                self.start_cloud_account(role, Some(client), cx);
+            }
         }
     }
 
@@ -336,8 +343,8 @@ impl WhiskyApp {
             .gap(px(theme::SPACE_SM))
             .child(muted(t.personal_hint))
             .child(muted(match target {
-                GoogleUse::Saves => t.save_hint,
-                GoogleUse::Archive { .. } => t.archive_hint,
+                GoogleUse::Saves | GoogleUse::Settings { archives: false } => t.save_hint,
+                GoogleUse::Archive { .. } | GoogleUse::Settings { archives: true } => t.archive_hint,
             }));
         let configured = card.configured == Some(true);
         if configured {
@@ -365,7 +372,7 @@ impl WhiskyApp {
                         .disabled(busy)
                         .on_click(cx.listener(|_, _, _, cx| cx.open_url(DRIVE))),
                 )
-                .when(surface.is_some(), |r| {
+                .when(surface.is_some() || matches!(target, GoogleUse::Settings { archives: true }), |r| {
                     r.child(
                         Button::new("google-enable-picker")
                             .ghost()
@@ -430,6 +437,7 @@ impl WhiskyApp {
                                     GoogleUse::Saves => t.connect_saves,
                                     GoogleUse::Archive { fetch: false, .. } => t.choose_archives,
                                     GoogleUse::Archive { fetch: true, .. } => t.find_bound_archives,
+                                    GoogleUse::Settings { .. } => s().cloud_accounts.connect,
                                 })
                                 .disabled(busy)
                                 .on_click(cx.listener(move |this, _, _, cx| {

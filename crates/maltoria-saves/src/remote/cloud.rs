@@ -16,6 +16,7 @@ use url::Url;
 use uuid::Uuid;
 
 mod onedrive_archive;
+pub mod persist;
 pub use onedrive_archive::{
     ArchiveAuthorization, ArchiveHttpResponse, ArchiveRegistration, ArchiveSession,
 };
@@ -155,6 +156,30 @@ impl Registration {
         received: &'static str,
         rejected: &'static str,
     ) -> io::Result<Authorization> {
+        self.start_with_policy(received, rejected, false)
+    }
+
+    fn role(&self) -> persist::Role {
+        match self.provider {
+            Provider::GoogleDrive => persist::Role::GoogleSaves,
+            Provider::OneDrive if self.onedrive_archive => persist::Role::OneDriveArchives,
+            Provider::OneDrive => persist::Role::OneDriveSaves,
+        }
+    }
+    fn data_scope(&self) -> &'static str {
+        match self.role() {
+            persist::Role::OneDriveArchives => "https://graph.microsoft.com/Files.Read",
+            persist::Role::OneDriveSaves => "https://graph.microsoft.com/Files.ReadWrite.AppFolder",
+            _ => Provider::GoogleDrive.endpoints().2,
+        }
+    }
+    pub fn start_with_policy(
+        self,
+        received: &'static str,
+        rejected: &'static str,
+        remember: bool,
+    ) -> io::Result<Authorization> {
+        let ticket = persist::Ticket::new(self.role(), &self.id, remember)?;
         let listeners = callback_listeners(self.provider)?;
         let port = listeners[0].local_addr()?.port();
         let callback = match self.provider {
@@ -173,10 +198,10 @@ impl Registration {
             .append_pair("redirect_uri", &callback)
             .append_pair(
                 "scope",
-                if self.onedrive_archive {
-                    "https://graph.microsoft.com/Files.Read"
+                &if self.provider == Provider::OneDrive && remember {
+                    format!("{} offline_access", self.data_scope())
                 } else {
-                    self.provider.endpoints().2
+                    self.data_scope().to_owned()
                 },
             )
             .append_pair("state", &state)
@@ -185,14 +210,23 @@ impl Registration {
                 &base64url(&Sha256::digest(verifier.as_bytes())),
             )
             .append_pair("code_challenge_method", "S256")
-            .append_pair("prompt", "select_account");
+            .append_pair(
+                "prompt",
+                if self.provider == Provider::GoogleDrive && remember {
+                    "consent select_account"
+                } else {
+                    "select_account"
+                },
+            );
         if self.provider == Provider::GoogleDrive {
             url.query_pairs_mut()
-                .append_pair("access_type", "offline")
+                .append_pair("access_type", if remember { "offline" } else { "online" })
                 .append_pair("include_granted_scopes", "false");
         }
         Ok(Authorization {
             registration: self,
+            ticket,
+            expected: None,
             listeners,
             callback,
             state,
@@ -202,6 +236,36 @@ impl Registration {
             rejected,
             cancelled: Arc::new(AtomicBool::new(false)),
         })
+    }
+    /// Cold restoration silently reattests identity with the original provider.
+    pub fn restore(&self, expected: Option<&str>) -> io::Result<Option<Session>> {
+        let Some((binding, lease)) =
+            persist::Ticket::new(self.role(), &self.id, true)?.restore(expected)?
+        else {
+            return Ok(None);
+        };
+        let token = match lease.cached_access()? {
+            Some((access, expires)) => Token {
+                bound: true,
+                access,
+                refresh: None,
+                expires,
+            },
+            None => Token {
+                bound: false,
+                access: String::new(),
+                refresh: None,
+                expires: Instant::now(),
+            },
+        };
+        let session = Session {
+            registration: self.clone(),
+            binding,
+            lease,
+            token: Arc::new(Mutex::new(token)),
+        };
+        session.access(None)?;
+        Ok(Some(session))
     }
 }
 
@@ -285,6 +349,8 @@ fn base64url(bytes: &[u8]) -> String {
 }
 
 pub struct Authorization {
+    ticket: persist::Ticket,
+    expected: Option<String>,
     registration: Registration,
     listeners: Vec<TcpListener>,
     callback: String,
@@ -352,6 +418,15 @@ impl Authorization {
                         if cancelled() {
                             break;
                         }
+                        let before_attempt = || {
+                            if cancelled() {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::Interrupted,
+                                    "cloud sign-in cancelled",
+                                ));
+                            }
+                            self.ticket.check()
+                        };
                         let mut token = exchange(
                             &self.registration,
                             &[
@@ -361,16 +436,27 @@ impl Authorization {
                                 ("code_verifier", &self.verifier),
                             ],
                             code.google_scope,
+                            &before_attempt,
                         )?;
                         if cancelled() {
                             break;
                         }
-                        let binding = account_binding(&self.registration, &token.access)?;
+                        let binding =
+                            account_binding(&self.registration, &token.access, &before_attempt)?;
                         if cancelled() {
                             break;
                         }
+                        if self.expected.as_deref().is_some_and(|a| a != binding) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "cloud sign-in used a different account",
+                            ));
+                        }
+                        let lease = self.ticket.bind(&binding, token.refresh.as_deref())?;
+                        lease.cache_access(&token.access, token.expires)?;
                         token.bound = true;
                         return Ok(Session {
+                            lease,
                             binding,
                             registration: self.registration,
                             token: Arc::new(Mutex::new(token)),
@@ -560,6 +646,7 @@ fn exchange(
     reg: &Registration,
     fields: &[(&str, &str)],
     attested_scope: bool,
+    before_attempt: &dyn Fn() -> io::Result<()>,
 ) -> io::Result<Token> {
     let mut form = url::form_urlencoded::Serializer::new(String::new());
     form.extend_pairs(fields.iter().copied());
@@ -577,6 +664,7 @@ fn exchange(
         Body::Form(&body),
         64 * 1024,
         None,
+        before_attempt,
     )?;
     if response.status != 200 {
         if reg.provider == Provider::GoogleDrive
@@ -596,8 +684,13 @@ fn exchange(
         // An unchanged scope may be omitted on refresh (RFC 6749). Never accept
         // an explicit broader grant, even after a narrow callback.
         if !valid_save_scope(v.scope.as_deref(), attested_scope) {
-            return Err(bad("Google did not grant only save-backup access"));
+            return Err(persist::reauthorize());
         }
+    }
+    if reg.provider == Provider::OneDrive
+        && !valid_microsoft_scope(v.scope.as_deref(), reg.data_scope(), attested_scope)
+    {
+        return Err(persist::reauthorize());
     }
     let valid =
         |s: &str| !s.is_empty() && s.len() <= 16 * 1024 && s.bytes().all(|b| b.is_ascii_graphic());
@@ -611,16 +704,40 @@ fn exchange(
     Ok(Token {
         bound: false,
         access: v.access_token,
-        refresh: if reg.onedrive_archive {
-            None
-        } else {
-            v.refresh_token
-        },
+        refresh: v.refresh_token,
         expires: Instant::now() + Duration::from_secs(v.expires_in.saturating_sub(30)),
     })
 }
 
-fn account_binding(registration: &Registration, access: &str) -> io::Result<String> {
+fn valid_microsoft_scope(raw: Option<&str>, wanted: &str, previous: bool) -> bool {
+    let Some(raw) = raw else { return previous };
+    // Identity OAuth scopes are not asked for. Only the selected data scope
+    // plus the non-data offline_access scope may be present.
+    let wanted = wanted
+        .strip_prefix("https://graph.microsoft.com/")
+        .unwrap_or(wanted);
+    let mut data = false;
+    let mut offline = false;
+    for scope in raw.split_ascii_whitespace() {
+        let scope = scope
+            .strip_prefix("https://graph.microsoft.com/")
+            .unwrap_or(scope);
+        if scope.eq_ignore_ascii_case(wanted) && !data {
+            data = true
+        } else if scope.eq_ignore_ascii_case("offline_access") && !offline {
+            offline = true
+        } else {
+            return false;
+        }
+    }
+    data
+}
+
+fn account_binding(
+    registration: &Registration,
+    access: &str,
+    before_attempt: &dyn Fn() -> io::Result<()>,
+) -> io::Result<String> {
     let provider = registration.provider;
     let endpoint = match provider {
         Provider::GoogleDrive => {
@@ -634,7 +751,16 @@ fn account_binding(registration: &Registration, access: &str) -> io::Result<Stri
         }
     };
     let url = Url::parse(endpoint).map_err(|_| bad("invalid cloud account URL"))?;
-    let res = call("GET", &url, &[], Some(access), Body::None, 65536, None)?;
+    let res = call(
+        "GET",
+        &url,
+        &[],
+        Some(access),
+        Body::None,
+        65536,
+        None,
+        before_attempt,
+    )?;
     if res.status != 200 {
         if provider == Provider::GoogleDrive
             && let Some(issue) = GoogleAuthIssue::from_response(res.status, &res.body)
@@ -681,6 +807,7 @@ fn account_binding(registration: &Registration, access: &str) -> io::Result<Stri
 
 #[derive(Clone)]
 pub struct Session {
+    lease: persist::Lease,
     registration: Registration,
     binding: String,
     token: Arc<Mutex<Token>>,
@@ -690,37 +817,77 @@ impl Session {
     pub fn provider(&self) -> Provider {
         self.registration.provider
     }
+    pub fn remembered(&self) -> bool {
+        self.lease.remembered()
+    }
+    pub fn account(&self) -> &str {
+        &self.binding
+    }
     fn access(&self, rejected: Option<&str>) -> io::Result<String> {
+        self.lease.check()?;
         let mut token = self
             .token
             .lock()
             .map_err(|_| bad("cloud token state unavailable"))?;
-        if Instant::now() >= token.expires || rejected == Some(&token.access) {
-            let refresh = token.refresh.as_deref().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::PermissionDenied, "cloud sign-in expired")
+        if !token.bound
+            || Instant::now() >= token.expires
+            || rejected == Some(token.access.as_str())
+        {
+            let local = token.refresh.clone();
+            self.lease.refresh(local.as_deref(), |prior| {
+                let mut next = self.lease.take_candidate(prior)?;
+                if !next.as_ref().is_some_and(|v| Instant::now() < v.expires) {
+                    let basis = next.as_ref().map_or(prior, |v| v.refresh.as_str());
+                    match exchange(
+                        &self.registration,
+                        &[
+                            ("grant_type", "refresh_token"),
+                            ("refresh_token", basis),
+                            ("scope", self.registration.data_scope()),
+                        ],
+                        true,
+                        &|| self.lease.check(),
+                    ) {
+                        Ok(rotated) => {
+                            next = Some(persist::Candidate {
+                                access: rotated.access,
+                                expires: rotated.expires,
+                                refresh: rotated.refresh.unwrap_or_else(|| basis.to_owned()),
+                            })
+                        }
+                        Err(e) => {
+                            if let Some(v) = next
+                                && !persist::needs_reauthorization(&e)
+                            {
+                                self.lease.park_candidate(prior, v)?;
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                let next = next.ok_or_else(persist::reauthorize)?;
+                match account_binding(&self.registration, &next.access, &|| self.lease.check()) {
+                    Ok(account) if account == self.binding => (),
+                    Ok(_) => return Err(persist::reauthorize()),
+                    Err(e) => {
+                        if !persist::needs_reauthorization(&e) {
+                            self.lease.park_candidate(prior, next)?;
+                        }
+                        return Err(e);
+                    }
+                }
+                self.lease.check()?;
+                let rotated = (next.refresh != prior).then(|| next.refresh.clone());
+                *token = Token {
+                    bound: true,
+                    access: next.access,
+                    refresh: Some(next.refresh),
+                    expires: next.expires,
+                };
+                Ok(((), rotated))
             })?;
-            let mut next = exchange(
-                &self.registration,
-                &[("grant_type", "refresh_token"), ("refresh_token", refresh)],
-                true, // the initial grant was verified
-            )?;
-            if next.refresh.is_none() {
-                next.refresh = token.refresh.take();
-            }
-            *token = next; // Rotation is already effective, even if the following GET fails.
         }
-        if !token.bound {
-            if account_binding(&self.registration, &token.access)? != self.binding {
-                token.refresh = None;
-                token.access.clear();
-                token.expires = Instant::now();
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "cloud account changed",
-                ));
-            }
-            token.bound = true;
-        }
+        self.lease.cache_access(&token.access, token.expires)?;
         Ok(token.access.clone())
     }
 
@@ -743,7 +910,11 @@ impl Session {
         let access = self.access(None)?;
         let body = body.map_or(Body::None, Body::Object);
         let run = |token: &str| {
-            let send = || call(method, url, headers, Some(token), body, cap, rate);
+            let send = || {
+                call(method, url, headers, Some(token), body, cap, rate, &|| {
+                    self.lease.check()
+                })
+            };
             if self.provider() == Provider::OneDrive && method == "GET" {
                 retry_graph_get(send)
             } else {
@@ -784,6 +955,7 @@ impl Session {
                 body.map_or(Body::None, Body::Object),
                 cap,
                 rate,
+                &|| self.lease.check(),
             )
         })
     }
@@ -884,8 +1056,19 @@ fn call(
     body: Body<'_>,
     cap: usize,
     rate: Option<u64>,
+    before_attempt: &dyn Fn() -> io::Result<()>,
 ) -> io::Result<Response> {
-    call_with_range(method, url, headers, bearer, body, cap, rate).map(|(response, _)| response)
+    call_with_range(
+        method,
+        url,
+        headers,
+        bearer,
+        body,
+        cap,
+        rate,
+        before_attempt,
+    )
+    .map(|(response, _)| response)
 }
 
 /// Archive reads share the bounded transport with Graph. OAuth grants never retry.
@@ -895,6 +1078,7 @@ pub fn google_archive_request(
     range: Option<&str>,
     form: Option<&str>,
     cap: usize,
+    before_attempt: &dyn Fn() -> io::Result<()>,
 ) -> io::Result<ArchiveHttpResponse> {
     if cap > 4 * 1024 * 1024 || !valid_https(url) {
         return Err(bad("invalid archive request"));
@@ -910,8 +1094,16 @@ pub fn google_archive_request(
                 headers.push(("Range", value));
             }
             retry_graph_get(|| {
-                let (reply, extent) =
-                    call_with_range("GET", url, &headers, Some(access), Body::None, cap, None)?;
+                let (reply, extent) = call_with_range(
+                    "GET",
+                    url,
+                    &headers,
+                    Some(access),
+                    Body::None,
+                    cap,
+                    None,
+                    before_attempt,
+                )?;
                 content_range = extent;
                 Ok(reply)
             })?
@@ -920,7 +1112,16 @@ pub fn google_archive_request(
             if url.as_str() == "https://oauth2.googleapis.com/token" && range.is_none() =>
         {
             headers.push(("Content-Type", "application/x-www-form-urlencoded"));
-            call("POST", url, &headers, None, Body::Form(data), cap, None)?
+            call(
+                "POST",
+                url,
+                &headers,
+                None,
+                Body::Form(data),
+                cap,
+                None,
+                before_attempt,
+            )?
         }
         _ => return Err(bad("unexpected archive destination")),
     };
@@ -940,7 +1141,9 @@ fn call_with_range(
     body: Body<'_>,
     cap: usize,
     rate: Option<u64>,
+    before_attempt: &dyn Fn() -> io::Result<()>,
 ) -> io::Result<(Response, Option<String>)> {
+    before_attempt()?;
     if !valid_https(url)
         || !matches!(method, "GET" | "POST" | "PUT" | "PATCH")
         || cap > 32 * 1024 * 1024
@@ -1050,11 +1253,18 @@ fn call_with_range(
     if let Some(r) = rate {
         cmd.args(["--limit-rate", &r.to_string()]);
     }
+    before_attempt()?;
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
+    // curl has no endpoint or credential until config reaches its stdin.
+    if let Err(e) = before_attempt() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
+    }
     let write = child.stdin.take().unwrap().write_all(&cfg);
     let result = if write.is_ok() {
         bounded(child.stdout.take().unwrap(), cap + 64 * 1024 + 4)
@@ -1068,6 +1278,9 @@ fn call_with_range(
     drop(upload);
     let data = result?;
     let (response, range) = parse_transfer_with_range(&data, cap, exit.success(), exit.code())?;
+    if matches!(body, Body::Form(_)) && token_rejected(method, url, response.status, &data) {
+        return Err(persist::reauthorize());
+    }
     if matches!(
         url.host_str(),
         Some("www.googleapis.com" | "oauth2.googleapis.com")
@@ -1078,20 +1291,40 @@ fn call_with_range(
     Ok((response, range))
 }
 
-// Error bodies remain discarded by the transport; extract only known Google
-// reason codes. No arbitrary server text or identifiers reach callers.
+// Fixed OAuth reasons only. Error bodies are still never returned.
+fn token_rejected(method: &str, url: &Url, status: u16, data: &[u8]) -> bool {
+    if method != "POST"
+        || status != 400
+        || !matches!(
+            url.as_str(),
+            "https://oauth2.googleapis.com/token"
+                | "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
+        )
+    {
+        return false;
+    }
+    error_payload(status, data)
+        .and_then(|body| serde_json::from_slice::<serde_json::Value>(body).ok())
+        .is_some_and(|v| v["error"].as_str() == Some("invalid_grant"))
+}
 fn google_http_issue(status: u16, data: &[u8]) -> Option<GoogleAuthIssue> {
-    if !(400..500).contains(&status) || data.len() > 65_536 {
+    if !(400..500).contains(&status) {
+        return None;
+    }
+    GoogleAuthIssue::from_response(status, error_payload(status, data)?)
+}
+fn error_payload(status: u16, data: &[u8]) -> Option<&[u8]> {
+    if data.len() > 65_536 {
         return None;
     }
     let mut payload = data.get(..data.len().checked_sub(4)?)?;
     loop {
         let boundary = payload.windows(4).position(|w| w == b"\r\n\r\n")?;
-        let headline = std::str::from_utf8(&payload[..boundary])
+        let head = std::str::from_utf8(&payload[..boundary])
             .ok()?
             .lines()
             .next()?;
-        let mut fields = headline.split_ascii_whitespace();
+        let mut fields = head.split_ascii_whitespace();
         if !fields.next()?.starts_with("HTTP/") {
             return None;
         }
@@ -1100,9 +1333,7 @@ fn google_http_issue(status: u16, data: &[u8]) -> Option<GoogleAuthIssue> {
         if (100..200).contains(&current) {
             continue;
         }
-        return (current == status)
-            .then(|| GoogleAuthIssue::from_response(status, payload))
-            .flatten();
+        return (current == status).then_some(payload);
     }
 }
 
@@ -1306,6 +1537,34 @@ fn parse_transfer_with_range(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_pinned_oauth_token_responses_signal_revocation_and_never_return_raw_body() {
+        let wire=b"HTTP/2 400\r\n\r\n{\"error\":\"invalid_grant\",\"error_description\":\"synthetic diagnostic\"}\n400";
+        let response = parse_transfer(wire, 65536, true, Some(0)).unwrap();
+        assert!(response.body.is_empty());
+        for p in [Provider::GoogleDrive, Provider::OneDrive] {
+            let endpoint = Url::parse(p.endpoints().1).unwrap();
+            assert!(token_rejected("POST", &endpoint, 400, wire));
+            assert!(!token_rejected("POST", &endpoint, 429, wire));
+            assert!(!token_rejected("POST", &endpoint, 503, wire));
+            assert!(!token_rejected("GET", &endpoint, 400, wire));
+        }
+        let uncanceled = Url::parse(Provider::GoogleDrive.endpoints().1).unwrap();
+        let stop = || {
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "synthetic disconnect",
+            ))
+        };
+        assert_eq!(
+            google_archive_request(&uncanceled, None, None, Some("fixture"), 4096, &stop)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+
     #[test]
     fn byoc_save_tokens_require_exact_scope_and_no_destructive_methods() {
         let scope = Provider::GoogleDrive.endpoints().2;

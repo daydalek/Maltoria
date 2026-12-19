@@ -834,13 +834,20 @@ impl WhiskyApp {
         ) else {
             return;
         };
+        let Ok(approved)=view.install_approval(&root) else{return;};
         self.archive_job(
             cx,
-            move |cancel| link.fresh()?.prepare(&link.record.key, &root, &cancel),
+            move |cancel| {
+                approved.check()?;
+                let stage=link.fresh()?.prepare(&link.record.key,&root,&cancel)?;
+                stage.revalidate_library(&approved.library,approved.library_node)?;
+                Ok((stage,approved))
+            },
             |this, result, cx| {
                 let v = this.cloud_archive_view.as_mut().unwrap();
                 match result {
-                    Ok(stage) => {
+                    Ok((stage,approved)) => {
+                        v.prepared_approval=Some(approved);
                         v.batch = None;
                         v.local_files.clear();
                         v.opening.clear();

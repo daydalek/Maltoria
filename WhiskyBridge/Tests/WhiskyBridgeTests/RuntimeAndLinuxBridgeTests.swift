@@ -345,8 +345,11 @@ struct RuntimeAndLinuxBridgeTests {
             try Data([0x4D, 0x5A]).write(to: path)
         }
         let service = ApplicationService(workspace: ApplicationWorkspace(containers: [container]))
+        let containerNode = try archiveDirectoryNode(container)
+        let libraryNode = try archiveDirectoryNode(folder.deletingLastPathComponent())
         func params(_ exe: URL) -> [String: JSONValue] {
-            ["container": .string(container.path), "path": .string(folder.path), "executable": .string(exe.path)]
+            ["container": .string(container.path), "path": .string(folder.path), "executable": .string(exe.path),
+             "containerNode":containerNode, "libraryNode":libraryNode]
         }
         var migrated = params(selected)
         migrated["migrationProfile"] = .object([
@@ -394,7 +397,9 @@ struct RuntimeAndLinuxBridgeTests {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try Data([0x4D, 0x5A]).write(to: exe)
         let service = ApplicationService(workspace: ApplicationWorkspace(containers: [bottle]))
-        let params: [String: JSONValue] = ["container": .string(bottle.path), "path": .string(folder.path), "executable": .string(exe.path)]
+        let params: [String: JSONValue] = ["container": .string(bottle.path), "path": .string(folder.path), "executable": .string(exe.path),
+            "containerNode":try archiveDirectoryNode(bottle),
+            "libraryNode":try archiveDirectoryNode(folder.deletingLastPathComponent())]
         var state = FolderGameLibrary()
         state.excludedFolders = [folder.path]
         try state.save(bottleURL: bottle)
@@ -721,4 +726,46 @@ private extension JSONValue {
             nil
         }
     }
+}
+
+
+private func archiveDirectoryNode(_ path: URL) throws -> JSONValue {
+    let attrs = try FileManager.default.attributesOfItem(atPath: path.path)
+    let device = try #require(attrs[.systemNumber] as? NSNumber)
+    let inode = try #require(attrs[.systemFileNumber] as? NSNumber)
+    return .array([.string(device.stringValue), .string(inode.stringValue)])
+}
+
+@Test @MainActor func archiveRegistrationPreservesApprovedBottleAfterRename() throws {
+    let manager = FileManager.default
+    let base = manager.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("approved-bottle-" + UUID().uuidString)
+    defer { try? manager.removeItem(at: base) }
+    let bottle = base.appendingPathComponent("Bottle")
+    let original = base.appendingPathComponent("Original")
+    let game = base.appendingPathComponent("Library/Installed")
+    try manager.createDirectory(at: bottle, withIntermediateDirectories: true)
+    let held = try ArchiveRegistrationRoot(bottle, expected: archiveDirectoryNode(bottle))
+    try manager.moveItem(at: bottle, to: original)
+    try manager.createDirectory(at: bottle, withIntermediateDirectories: true)
+    let sentinel = bottle.appendingPathComponent("Keep.txt")
+    try Data("untouched".utf8).write(to: sentinel)
+    try held.withLock("Folder Games.json.lock") {
+        var folders = try held.load("Folder Games.json", fallback: FolderGameLibrary())
+        folders.assignedFolders.append(game.path)
+        try held.save(folders, as: "Folder Games.json")
+    }
+    let entry = LibraryEntry(id: "fixture", name: "Fixture", iconURL: game.appendingPathComponent("Game.exe"),
+                             bottleURL: bottle, source: .folder, launch: .program(game))
+    let profile = try ArchiveProfile.read(.object([
+        "title": .string("Imported title"), "tags": .array([.string("VN")]),
+        "hidden": .bool(true), "dailyPlayTime": .object([:])
+    ]))
+    try profile.restore(for: entry, in: held)
+    try profile.restore(for: entry, in: held)
+    #expect(try manager.contentsOfDirectory(atPath: bottle.path) == ["Keep.txt"])
+    #expect(try Data(contentsOf: sentinel) == Data("untouched".utf8))
+    #expect(try FolderGameLibrary.load(bottleURL: original).assignedFolders == [game.path])
+    #expect(try LibraryTags.load(bottleURL: original).tags(for: entry) == ["VN"])
+    #expect(try LibraryVisibility.load(bottleURL: original).isHidden(entry))
+    #expect(throws: (any Error).self) { try held.checkVisible(at: bottle) }
 }

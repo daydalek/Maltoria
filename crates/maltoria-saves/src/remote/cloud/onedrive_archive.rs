@@ -46,6 +46,23 @@ impl ArchiveRegistration {
         }))
     }
 
+    pub fn client_fingerprint(&self) -> String {
+        super::persist::client_fingerprint(&self.0.id)
+    }
+    pub fn restore(&self, expected: Option<&str>) -> io::Result<Option<ArchiveSession>> {
+        Ok(self.0.restore(expected)?.map(ArchiveSession))
+    }
+    pub fn start_with_policy(
+        self,
+        received: &'static str,
+        rejected: &'static str,
+        remember: bool,
+        expected: Option<&str>,
+    ) -> io::Result<ArchiveAuthorization> {
+        let mut a = self.0.start_with_policy(received, rejected, remember)?;
+        a.expected = expected.map(str::to_owned);
+        Ok(ArchiveAuthorization(a))
+    }
     pub fn start(
         self,
         received: &'static str,
@@ -77,6 +94,15 @@ fn response(response: super::Response, content_range: Option<String>) -> Archive
 }
 
 impl ArchiveSession {
+    pub fn client_fingerprint(&self) -> String {
+        super::persist::client_fingerprint(&self.0.registration.id)
+    }
+    pub fn remembered(&self) -> bool {
+        self.0.remembered()
+    }
+    fn check(&self) -> io::Result<()> {
+        self.0.lease.check()
+    }
     /// Stable opaque identifier of this personal account's default drive.
     pub fn account(&self) -> &str {
         &self.0.binding
@@ -117,6 +143,7 @@ impl ArchiveSession {
             Body::None,
             size as usize,
             None,
+            &|| self.check(),
         )?;
         Ok(response(result, content_range))
     }
@@ -136,6 +163,40 @@ fn checked_url(endpoint: &str) -> io::Result<Url> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remembered_onedrive_asks_for_only_read_and_offline_access() {
+        let a = ArchiveRegistration(Registration {
+            provider: Provider::OneDrive,
+            id: uuid::Uuid::new_v4().to_string(),
+            desktop_secret: None,
+            onedrive_archive: true,
+        });
+        let flow = a
+            .start_with_policy("ok", "cancel", true, Some("mock-drive"))
+            .unwrap();
+        assert_eq!(
+            Url::parse(flow.url())
+                .unwrap()
+                .query_pairs()
+                .find(|(k, _)| k == "scope")
+                .unwrap()
+                .1,
+            "https://graph.microsoft.com/Files.Read offline_access"
+        );
+        let scope = "https://graph.microsoft.com/Files.Read";
+        assert!(super::super::valid_microsoft_scope(
+            Some("Files.Read offline_access"),
+            scope,
+            false
+        ));
+        assert!(!super::super::valid_microsoft_scope(
+            Some("Files.Read Files.ReadWrite"),
+            scope,
+            true
+        ));
+        assert!(!super::super::valid_microsoft_scope(None, scope, false));
+    }
 
     #[test]
     fn onedrive_archive_consent_does_not_request_backup_or_write_access() {

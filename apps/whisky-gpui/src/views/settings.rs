@@ -496,6 +496,7 @@ impl WhiskyApp {
                 self.native_engines_section(window, cx),
             ],
             SettingsSection::Network => vec![self.network_section(cx)],
+            SettingsSection::Cloud => self.cloud_accounts_section(cx),
         };
         self.form(section.scroll_id(), sections, cx)
     }

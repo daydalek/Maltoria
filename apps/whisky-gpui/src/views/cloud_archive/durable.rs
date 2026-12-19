@@ -1,0 +1,199 @@
+//! Restart does not extract, install, open or clean cached archives.
+use super::*;
+
+pub(super) struct Durable {
+    pub(super) job: Job,
+    pub(super) lease: Arc<queue::Lease>,
+}
+impl Durable {
+    pub(super) fn update(&mut self, f:impl FnOnce(&mut Job)->io::Result<()>)->io::Result<()> {
+        let mut next=self.job.clone();
+        f(&mut next)?;
+        self.lease.save(&next)?;
+        self.job=next;
+        Ok(())
+    }
+}
+pub(crate) fn phase_label(p:Phase)->&'static str {
+    match p {
+        Phase::Downloading=>s().cloud_archive.resume_pending,
+        Phase::Paused=>s().cloud_library.paused,
+        Phase::Cancelled=>s().common.cancel,
+        Phase::NeedsLogin=>s().cloud_archive.sign_in_again,
+        Phase::LowSpace=>s().global_saves.low_space,
+        Phase::SourceChanged=>s().cloud_archive.source_changed,
+        Phase::AwaitingReview=>s().cloud_archive.review_download,
+        Phase::Installing=>s().cloud_archive.install_interrupted,
+        Phase::Complete=>s().cloud_archive.installed,
+    }
+}
+impl ArchiveView {
+    pub(super) fn install_approval(&self,path:&Path)->io::Result<archive::InstallApproval>{
+        match &self.durable {
+            Some(d)=>d.job.approved_install(path),
+            None=>archive::InstallApproval::capture(Path::new(&self.container),path),
+        }
+    }
+    pub(super) fn published_or_unknown(&self)->bool {
+        self.durable.as_ref().is_some_and(|d|d.job.phase==Phase::Installing)
+    }
+    pub(super) fn mark_job(&mut self,phase:Phase)->bool {
+        if self.durable.as_mut().is_some_and(|d|d.update(|j|j.transition(phase)).is_err()) {
+            self.result=Some(Notice::Failed);return false;
+        }
+        true
+    }
+    pub(super) fn journal_lease(&self)->io::Result<Arc<queue::Lease>> {
+        if let Some(d)=&self.durable { Ok(d.lease.clone()) }
+        else {Ok(Arc::new(queue::Lease::acquire(&data_root()?,&self.key)?))}
+    }
+    pub(super) fn mark_destination(&mut self,path:&Path)->bool {
+        if self.published_or_unknown() || self.committed.is_some() || !self.recovered.is_empty(){return false;}
+        if self.durable.as_mut().is_some_and(|d|d.update(|j|j.destination(path.into())).is_err()){
+            self.result=Some(Notice::Failed);return false;
+        }
+        true
+    }
+    pub(super) fn restore_journal(&mut self)->io::Result<()> {
+        let Some(binding)=&self.binding else{return Ok(());};
+        let data=data_root()?;
+        if queue::load(&data,&self.key)?.is_none(){return Ok(());}
+        let lease=self.journal_lease()?;
+        let Some(job)=queue::load(&data,&self.key)? else{return Ok(());};
+        if !job.matches(&self.key,binding,Path::new(&self.container),self.cloud_work){
+            if job.binding.same_id(binding){return Err(io::ErrorKind::InvalidData.into());}
+            return Ok(());
+        }
+        self.install_root=job.destination.clone().filter(|p|local_install_path(p) && job.destination_valid());
+        self.cleanup_pref=job.cleanup;
+        self.recovered_download=!matches!(job.phase,Phase::Cancelled|Phase::Complete);
+        self.tracking=self.recovered_download;
+        if job.phase==Phase::Complete{self.result=Some(Notice::Installed);}
+        self.durable=Some(Durable{job,lease});Ok(())
+    }
+    pub(super) fn begin_download(&mut self,binding:&Binding)->io::Result<()>{
+        let lease=self.journal_lease()?;
+        let mut current=binding_store()?.load(&self.key)?;
+        if current.is_none() && let Some(work)=self.cloud_work {
+            current=load_archive_shelf()?.into_iter().find(|w|w.id==work && w.container==self.container && !w.registered)
+                .and_then(|w|w.migration.and_then(|m|m.binding()));
+        }
+        if !current.is_some_and(|b|b.same_id(binding) && b.objects()==binding.objects()){
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if self.durable.is_none(){
+            let old=queue::load(&data_root()?,&self.key)?;
+            let job=if let Some(old)=old.filter(|j|j.binding.same_id(binding)){old}else{
+                Job::new(self.key.clone(),self.title.clone(),self.cloud_work,self.container.clone().into(),
+                    self.install_root.clone(),self.cleanup_pref,binding.clone(),self.active_client.clone())?
+            };
+            self.durable=Some(Durable{job,lease});
+        }
+        let d=self.durable.as_mut().unwrap();
+        if !d.job.matches(&self.key,binding,Path::new(&self.container),self.cloud_work)
+            || matches!(d.job.phase,Phase::Installing|Phase::Complete|Phase::AwaitingReview)
+            || d.job.client.as_deref().is_some_and(|f|self.active_client.as_deref()!=Some(f))
+            || d.job.destination!=self.install_root || !d.job.destination_valid(){
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        d.update(|j|{
+            j.phase=Phase::Downloading; j.client=self.active_client.clone(); j.cleanup=self.cleanup_pref;Ok(())
+        })
+    }
+}
+impl WhiskyApp {
+    pub(crate) fn cloud_work_task(&self,work:Uuid)->Option<(Phase,Option<u8>,bool)>{
+        if let Some(v)=self.cloud_archive_view.as_ref().filter(|v|v.cloud_work==Some(work)){
+            let phase=v.durable.as_ref()?.job.phase;
+            let percent=v.transfer.as_ref().map(|t|(t.downloaded.load(Ordering::Relaxed).saturating_mul(100)/t.total.max(1)).min(100) as u8)
+                .or_else(||matches!(phase,Phase::AwaitingReview|Phase::Installing|Phase::Complete).then_some(100));
+            return Some((phase,percent,v.busy()||phase==Phase::Installing));
+        }
+        let j=self.cloud_library.saved_tasks.iter().find(|j|j.cloud_work==Some(work))?;
+        Some((j.phase,matches!(j.phase,Phase::AwaitingReview|Phase::Installing).then_some(100),false))
+    }
+    pub(crate) fn archive_download_client(&self)->Option<&str> {
+        self.cloud_archive_view.as_ref()?.durable.as_ref()?.job.client.as_deref()
+    }
+    pub(crate) fn archive_download_needs_login(&mut self) {
+        if let Some(v)=self.cloud_archive_view.as_mut().filter(|v|v.durable.as_ref().is_some_and(|d|
+            matches!(d.job.phase,Phase::Downloading|Phase::NeedsLogin))) && v.mark_job(Phase::NeedsLogin) {v.result=Some(Notice::SignInAgain);}
+    }
+    pub(super) fn pause_archive_job(&mut self,flag:&Arc<AtomicBool>){
+        let Some(v)=self.cloud_archive_view.as_mut().filter(|v|
+            v.transfer.as_ref().is_some_and(|t|Arc::ptr_eq(&t.paused,flag))
+            && v.cancel.as_ref().is_some_and(|f|!f.load(Ordering::Relaxed))
+            && v.durable.as_ref().is_some_and(|d|matches!(d.job.phase,Phase::Downloading|Phase::Paused))) else{return;};
+        let paused=!flag.load(Ordering::Relaxed);
+        if v.mark_job(if paused{Phase::Paused}else{Phase::Downloading}){flag.store(paused,Ordering::Relaxed);}
+    }
+    pub(super) fn cancel_archive_job(&mut self,flag:&Arc<AtomicBool>,cx:&mut Context<Self>){
+        let Some(v)=self.cloud_archive_view.as_mut().filter(|v|
+            v.cancel.as_ref().is_some_and(|f|Arc::ptr_eq(f,flag)) && v.committed.is_none()
+            && v.recovered.is_empty() && !v.published_or_unknown()) else{return;};
+        let cancelling_job=v.transfer.is_some() || v.durable.as_ref().is_some_and(|d|
+            matches!(d.job.phase,Phase::Downloading|Phase::Paused));
+        if cancelling_job && !v.mark_job(Phase::Cancelled){return;}
+        flag.store(true,Ordering::Relaxed);
+        self.refresh_saved_downloads(cx);
+    }
+    pub(super) fn refresh_saved_downloads(&mut self,cx:&mut Context<Self>){
+        let scan=cx.background_executor().spawn(async {data_root().and_then(|p|queue::pending(&p))});
+        cx.spawn(async move|this,cx|{if let Ok(rows)=scan.await {let _=this.update(cx,|this,cx|{
+            this.cloud_library.saved_tasks=rows;
+            cx.notify();
+        });}}).detach();
+    }
+    pub(crate) fn restore_archive_startup(&mut self,cx:&mut Context<Self>){
+        if self.demo{return;}
+        let scan=cx.background_executor().spawn(async {data_root().and_then(|p|queue::pending(&p))});
+        cx.spawn(async move|this,cx|{
+            if let Ok(rows)=scan.await {let _=this.update(cx,|this,cx|{
+                this.cloud_library.saved_tasks=rows.clone();
+                if this.cloud_archive_view.is_some(){return;}
+                let auto=crate::cloud_preferences::CloudPreferences::load().resume_downloads_on_startup;
+                for j in rows {
+                    if this.open_saved_download(&j,false,auto,cx){break;}
+                }
+            });}
+        }).detach();
+    }
+    pub(super) fn open_saved_download(&mut self,j:&Job,present:bool,auto:bool,cx:&mut Context<Self>)->bool{
+        let Some(container)=j.container.to_str() else{return false;};
+        let mut current=match binding_store().and_then(|s|s.load(&j.key)){Ok(b)=>b,Err(_)=>return false};
+        if let Some(id)=j.cloud_work{
+            let Some(w)=self.cloud_library.work(id).filter(|w| w.container==container && cloud_work_key(w.id)==j.key
+                && (!w.registered || j.phase==Phase::Installing)) else{return false;};
+            current=current.or_else(||w.migration.as_ref()?.binding());
+        }
+        if !current.is_some_and(|b|j.matches(&j.key,&b,&j.container,j.cloud_work)){return false;}
+        self.open_archive_view_mode(j.title.clone(),j.key.clone(),container.into(),j.cloud_work,present,auto,cx);
+        true
+    }
+    pub(super) fn restore_download_action(&mut self,auto:bool,cx:&mut Context<Self>){
+        let Some(v)=self.cloud_archive_view.as_ref() else{return;};
+        let Some(d)=&v.durable else{return;};
+        match d.job.phase {
+            Phase::Downloading if auto && d.job.can_auto_resume() && !self.offline()=>{
+                match d.job.binding.provider(){
+                    Provider::GoogleDrive=>self.resume_google_download(cx),
+                    Provider::OneDrive=>self.resume_onedrive_download(cx),
+                }
+            }
+            Phase::AwaitingReview=>{
+                let binding=d.job.binding.clone();
+                self.archive_job(cx,move|cancel|{
+                    let b=archive::reopen_batch(&data_root()?.join("downloads"),&binding,&cancel)?;
+                    let opening=b.opening_entries()?;
+                    Ok((b,opening))
+                },|this,r,_|{
+                    let v=this.cloud_archive_view.as_mut().unwrap();
+                    match r {Ok((b,op))=>{v.batch=Some(b);v.opening=op;},
+                        Err(_)=>{if v.mark_job(Phase::Paused){v.result=Some(Notice::Failed);}}
+                    }
+                });
+            }
+            _=>(),
+        }
+    }
+}
