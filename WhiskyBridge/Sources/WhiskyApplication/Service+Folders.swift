@@ -208,7 +208,8 @@ extension ApplicationService {
         }
         let key = FolderGameLibrary.key(for: folder, bottleURL: container)
         let executableKey = FolderGameLibrary.key(for: executable, bottleURL: container)
-        return try Self.mutateFolders(in: container) { library in
+        let profile = try params["migrationProfile"].map(ArchiveProfile.read)
+        let reply = try Self.mutateFolders(in: container) { library in
             func normalized(_ stored: String) -> String {
                 let url = FolderGameLibrary.url(for: stored, bottleURL: container)
                 return FolderGameLibrary.key(for: url.resolvingSymlinksInPath().standardizedFileURL, bottleURL: container)
@@ -226,6 +227,14 @@ extension ApplicationService {
             // Do not add a duplicate absolute/relative mapping when retrying an old install.
             if existing.isEmpty { library.executables[assigned ?? key] = executableKey }
         }
+        if let profile {
+            let entry = LibraryEntry(
+                id: "folder:\(container.path):\(key)", name: folder.lastPathComponent, iconURL: executable,
+                bottleURL: container, source: .folder, launch: .program(folder)
+            )
+            try profile.restore(for: entry)
+        }
+        return reply
     }
 
     /// Every `.exe` under a folder, for a frontend that offers its own picker

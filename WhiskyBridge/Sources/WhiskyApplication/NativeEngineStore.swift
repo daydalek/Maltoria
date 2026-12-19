@@ -230,7 +230,7 @@ public final class NativeEngineStore {
         do {
             let records = try loadRecords()
             lastLoadError = nil
-            return records.map(Self.resolveRecord)
+            return records.map { Self.resolveRecord($0) }
         } catch {
             lastLoadError = error.localizedDescription
             return []

@@ -348,13 +348,35 @@ struct RuntimeAndLinuxBridgeTests {
         func params(_ exe: URL) -> [String: JSONValue] {
             ["container": .string(container.path), "path": .string(folder.path), "executable": .string(exe.path)]
         }
+        var migrated = params(selected)
+        migrated["migrationProfile"] = .object([
+            "title": .string("Migrated title"), "rating": .integer(9), "playTime": .integer(420),
+            "playStatus": .string("on_hold"), "lastPlayed": .integer(1_741_200_000),
+            "dailyPlayTime": .object(["2025-03-05": .number(420)]),
+            "metadata": .object(["notes": .string("Chapter 2")]),
+            "tags": .array([.string("VN")]), "hidden": .bool(false)
+        ])
         let outsideReply = try? await service.call("folders.installArchive", params: params(outside))
         #expect(outsideReply == nil)
         for _ in 0..<2 {
-            let reply = try await service.call("folders.installArchive", params: params(selected))
+            let reply = try await service.call("folders.installArchive", params: migrated)
             #expect(reply.object?["assignedFolders"]?.arrayValues == [.string(folder.path)])
             #expect(reply.object?["executables"]?.object?[folder.path] == .string(selected.path))
         }
+        let entry = LibraryEntry(id: "fixture", name: "Fixture", iconURL: selected, bottleURL: container,
+                                 source: .folder, launch: .program(folder))
+        let record = try GameMetadataRecord.decode(Data(contentsOf: LibraryStorageLayout.metadata(for: entry)))
+        #expect(record.manualTitle == "Migrated title")
+        #expect(record.manualNotes == "Chapter 2")
+        let activityURL = LibraryStorageLayout.activity(for: entry)
+        var activity = try JSONDecoder().decode(GameActivity.self, from: Data(contentsOf: activityURL))
+        #expect(activity.rating == 9 && activity.playTime == 420 && activity.playStatus == .onHold)
+        #expect(activity.lastPlayed?.timeIntervalSince1970 == 1_741_200_000)
+        #expect(try LibraryTags.load(bottleURL: container).tags(for: entry) == ["VN"])
+        activity.rating = 5
+        try JSONEncoder().encode(activity).write(to: activityURL)
+        _ = try await service.call("folders.installArchive", params: migrated)
+        #expect(try JSONDecoder().decode(GameActivity.self, from: Data(contentsOf: activityURL)).rating == 5)
         let replacement = try? await service.call("folders.installArchive", params: params(alternate))
         #expect(replacement == nil)
         let read = try await service.call("folders.read", params: ["container": .string(container.path)])
