@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 pub(crate) mod google_drive;
 pub(crate) mod onedrive;
+pub(crate) mod ownership;
 pub(crate) mod space_budget;
 pub(crate) mod queue;
 

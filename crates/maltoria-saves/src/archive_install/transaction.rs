@@ -496,6 +496,30 @@ impl CommittedInstall {
     pub fn transaction_id(&self) -> Uuid {
         self.receipt.id
     }
+    /// Bind only a verified published install to its acknowledged catalogue
+    /// entry. No title, source label or inferred helper ID grants ownership.
+    pub fn completed_ownership(
+        &self,
+        work: Uuid,
+        container: &Path,
+        container_node: (u64, u64),
+        actual_entry_id: String,
+    ) -> io::Result<super::local_removal::InstallOwnership> {
+        Root::open_expected(container, Some(container_node))?.verify()?;
+        let library_node = (self.receipt.root.dev, self.receipt.root.ino);
+        let root = Root::open_expected(&self.root, Some(library_node))?;
+        let current = Self::from_receipt(&root, self.receipt.clone())?;
+        let ownership = super::local_removal::InstallOwnership {
+            version: 1, work, transaction: self.receipt.id, entry_id: actual_entry_id,
+            container: container.to_owned(), library: self.root.clone(),
+            directory: current.directory, executable: current.entrypoint,
+            container_node, library_node, game_node: current.targets.game,
+            executable_node: current.targets.executable, proof: self.receipt.proof.clone(),
+        };
+        ownership.validate()?;
+        Ok(ownership)
+    }
+
     /// Clear only this install receipt after successful persistent app registration.
     /// Calling this a second time after success is harmless.
     pub fn finish_registration(&self) -> io::Result<()> {

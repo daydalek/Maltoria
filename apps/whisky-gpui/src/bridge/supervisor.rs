@@ -303,7 +303,7 @@ pub(crate) enum FolderEdit {
     Exclude { path: String, excluded: bool },
     ExcludeMany { paths: Vec<String>, excluded: bool },
     Executable { path: String, executable: Option<String> },
-    InstallArchive { request: uuid::Uuid, path: String, executable: String, container_node:(u64,u64), library_node:(u64,u64), registration_targets:maltoria_saves::archive_install::RegistrationTargets, profile: Option<serde_json::Value> },
+    InstallArchive { request: uuid::Uuid, path: String, executable: String, container_node:(u64,u64), library_node:(u64,u64), registration_targets:maltoria_saves::archive_install::RegistrationTargets, profile: Option<serde_json::Value>, cloud_provenance: Option<serde_json::Value> },
     AutomaticMetadata(bool),
     Visibility(bool),
 }
@@ -339,7 +339,7 @@ impl FolderEdit {
                     "executable": executable.clone().map_or(serde_json::Value::Null, Into::into),
                 }),
             ),
-            Self::InstallArchive { path, executable, container_node, library_node, registration_targets, profile, .. } => {
+            Self::InstallArchive { path, executable, container_node, library_node, registration_targets, profile, cloud_provenance, .. } => {
                 let node=|(dev,ino):(u64,u64)|[dev.to_string(),ino.to_string()];
                 let (bytes,modified,modified_ns,changed,changed_ns)=registration_targets.executable_stamp;
                 let mut args = json!({ "container": container, "path": path, "executable": executable,
@@ -350,6 +350,9 @@ impl FolderEdit {
                         changed.to_string(),changed_ns.to_string()] });
                 if let Some(profile) = profile {
                     args["migrationProfile"] = profile.clone();
+                }
+                if let Some(cloud) = cloud_provenance {
+                    args["cloudProvenance"] = cloud.clone();
                 }
                 ("folders.installArchive",args)
             }
@@ -435,7 +438,7 @@ pub(crate) enum BridgeEvent {
         reason: String,
     },
     /// `system.chooseFolder`: the chosen directory, or `None` on cancel.
-    ArchiveRegistered { request: uuid::Uuid, success: bool },
+    ArchiveRegistered { request: uuid::Uuid, success: bool, entry_id: Option<String> },
     FolderChosen {
         path: Option<String>,
     },
@@ -904,6 +907,9 @@ pub(crate) enum BridgeEvent {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArchiveRemovalAck { Success, Rejected, Unknown }
+
 enum Command {
     SaveContext {
         container: String,
@@ -911,6 +917,7 @@ enum Command {
         reply: smol::channel::Sender<Option<maltoria_saves::identity::CatalogEntry>>,
     },
     RestoreProbe { container: String, reply: mpsc::Sender<Result<(), String>> },
+    RemoveOwnedArchive { params: serde_json::Value, attempt: uuid::Uuid, reply: mpsc::Sender<ArchiveRemovalAck> },
     DiscoverContainers { request: u64, root: Option<String> },
     ImportCandidates { request: u64, candidates: Vec<crate::container_import::Candidate> },
     Retry,
@@ -1391,6 +1398,36 @@ impl BridgeSupervisor {
     /// Ask the worker to discard the current session and connect again now.
     pub(crate) fn retry(&self) {
         let _ = self.commands.send(Command::Retry);
+    }
+
+    /// Background-worker only. No acknowledgement, malformed replies or RPC
+    /// write failures remain unknown: the staged move must not be rolled back.
+    pub(crate) fn archive_remover(&self) -> impl Fn(
+        &maltoria_saves::archive_install::local_removal::InstallOwnership,
+        &maltoria_saves::archive_install::local_removal::LocalRemoval,
+    ) -> ArchiveRemovalAck + Send + 'static {
+        let commands = self.commands.clone();
+        move |owner, transaction| {
+            if transaction.verify_staged().is_err() {
+                return ArchiveRemovalAck::Unknown;
+            }
+            let attempt = transaction.attempt();
+            let (container, library, game, recovery) = transaction.nodes();
+            let node = |(device, inode): (u64, u64)| [device.to_string(), inode.to_string()];
+            let Some(container_path) = owner.container().to_str() else { return ArchiveRemovalAck::Unknown; };
+            let Some(path) = owner.owned_directory().to_str() else { return ArchiveRemovalAck::Unknown; };
+            let params = json!({
+                "attempt": attempt, "entryID": owner.entry_id(), "container": container_path, "path": path,
+                "containerNode": node(container), "libraryNode": node(library),
+                "gameNode": node(game), "recoveryNode": node(recovery),
+                "cloudProvenance": {"work": owner.work(), "install": owner.transaction(), "proof": owner.proof()},
+            });
+            let (reply, result) = mpsc::channel();
+            if commands.send(Command::RemoveOwnedArchive { params, attempt, reply }).is_err() {
+                return ArchiveRemovalAck::Unknown;
+            }
+            result.recv_timeout(Duration::from_secs(45)).unwrap_or(ArchiveRemovalAck::Unknown)
+        }
     }
 
     /// Blocking callback for a background save worker only. The same live helper
@@ -2582,6 +2619,24 @@ fn run_with_spawner_and_backoff<F, B>(
                             Ok(())
                         } else { Err("helper did not verify the requested container is stopped".to_owned()) });
                     let _ = reply.send(result);
+                }
+                Some(Command::RemoveOwnedArchive { params, attempt, reply }) => {
+                    let result = client.call("folders.removeOwnedArchive", params).map_err(classify);
+                    let outcome = match result {
+                        Ok(value) if value.get("attempt").and_then(|v| v.as_str())
+                            .and_then(|id| uuid::Uuid::parse_str(id).ok()) == Some(attempt) =>
+                            match value.get("outcome").and_then(|v| v.as_str()) {
+                                Some("removed") => { cache = None; ArchiveRemovalAck::Success }
+                                Some("rejected") => ArchiveRemovalAck::Rejected,
+                                _ => ArchiveRemovalAck::Unknown,
+                            },
+                        Err(CallFailure::Session(reason)) => {
+                            reconnect = Some(reason);
+                            ArchiveRemovalAck::Unknown
+                        }
+                        _ => ArchiveRemovalAck::Unknown,
+                    };
+                    let _ = reply.send(outcome);
                 }
                 // The poll timer fired.
                 None => {
@@ -4068,12 +4123,23 @@ fn run_with_spawner_and_backoff<F, B>(
                     };
                     let (method, params) = edit.call(&container);
                     cache = None;
+                    let mut archive_entry = None;
                     let result = client.call(method, params).map_err(classify).and_then(|reply| {
+                        if archive_request.is_some() {
+                            archive_entry = reply.get("registeredEntryID")
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|id| !id.is_empty() && id.len() <= 16_384
+                                    && !id.chars().any(char::is_control))
+                                .map(str::to_owned);
+                        }
                         serde_json::from_value::<FoldersDto>(reply)
                             .map_err(|error| CallFailure::Remote(format!("invalid folders payload: {error}")))
                     });
                     if let Some(request) = archive_request {
-                        emit_event(&events, BridgeEvent::ArchiveRegistered { request, success: result.is_ok() });
+                        let success = result.is_ok();
+                        emit_event(&events, BridgeEvent::ArchiveRegistered {
+                            request, success, entry_id: archive_entry.filter(|_| success),
+                        });
                     }
                     match result {
                         Ok(folders) => emit_event(&events, BridgeEvent::Folders { container, folders }),
@@ -8163,7 +8229,8 @@ fn wait(events: &smol::channel::Sender<BridgeEvent>, commands: &CommandReceiver<
                 request, method, result: Err(format!("Bridge session is reconnecting: {disconnected_reason}")),
             }),
             Ok(Command::EditFolders { edit: FolderEdit::InstallArchive { request, .. }, .. }) =>
-                emit_event(events, BridgeEvent::ArchiveRegistered { request, success: false }),
+                emit_event(events, BridgeEvent::ArchiveRegistered { request, success: false, entry_id: None }),
+            Ok(Command::RemoveOwnedArchive { reply, .. }) => { let _ = reply.send(ArchiveRemovalAck::Unknown); }
             // Reads and runtime intents queued for the failed session are
             // dropped; the catalogue event after reconnecting makes the UI
             // issue fresh requests.
@@ -10321,13 +10388,13 @@ mod tests {
         let (events, received) = smol::channel::unbounded();
         let request = uuid::Uuid::new_v4();
         tx.send(Command::EditFolders { container: "/fixture".into(), edit:
-            FolderEdit::InstallArchive { request, profile: None, container_node:(1,2),library_node:(3,4),
+            FolderEdit::InstallArchive { request, profile: None, cloud_provenance: None, container_node:(1,2),library_node:(3,4),
                 registration_targets:maltoria_saves::archive_install::RegistrationTargets{
                     game:(3,5),executable:(3,6),executable_stamp:(2,0,0,0,0)},
                 path: "/fixture/game".into(), executable: "/fixture/game/Game.exe".into() } }).unwrap();
         tx.send(Command::Shutdown).unwrap();
         assert!(matches!(wait(&events, &rx, Duration::from_millis(200), &mut true, "test"), Wake::Stop));
-        assert!(matches!(received.try_recv(), Ok(BridgeEvent::ArchiveRegistered { request: r, success: false }) if r == request));
+        assert!(matches!(received.try_recv(), Ok(BridgeEvent::ArchiveRegistered { request: r, success: false, entry_id: None }) if r == request));
     }
 
     #[test]

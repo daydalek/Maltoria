@@ -78,6 +78,8 @@ public enum TerminalScriptWriter {
         chdir($scope) or die "Cannot verify interrupted save recovery.\n";
         my @marker = lstat(".maltoria-restore-pending");
         !@marker && $! == ENOENT or die "Recover the interrupted save restore before launching.\n";
+        my @removal = lstat(".maltoria-archive-removal-pending");
+        !@removal && $! == ENOENT or die "Review the interrupted game removal before launching.\n";
         chdir($original) or die "Cannot restore the working directory.\n";
         my $status = system { "/usr/bin/env" } "/usr/bin/env", @argv;
         exit($status == -1 ? 127 : ($status & 127 ? 128 + ($status & 127) : ($status >> 8)));

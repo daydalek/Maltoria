@@ -426,13 +426,18 @@ impl WhiskyApp {
             let Some(app) = view.upgrade() else {
                 return menu;
             };
-            let (items, library_tags, entry_tags) = {
+            let (items, library_tags, entry_tags, cloud_remove) = {
                 let this = app.read(cx);
                 let game = this.game(index);
                 if let Some(game) = game.filter(|g| this.cloud_library.editing() || cloud_archive::cloud_id(g).is_some()) {
                     let id = cloud_archive::key(game);
                     let view = view.clone();
-                    return menu.item(PopupMenuItem::new(crate::i18n::s().common.delete)
+                    let label = if this.has_cloud_remove_menu(game) {
+                        crate::i18n::s().cloud_remove.title
+                    } else {
+                        crate::i18n::s().common.delete
+                    };
+                    return menu.item(PopupMenuItem::new(label)
                         .on_click(move |_, _, cx| {
                             let _ = view.update(cx, |this, cx| this.remove_cards([id.clone()].into(), cx));
                         }));
@@ -517,7 +522,8 @@ impl WhiskyApp {
                         Command::Executable(index),
                     ));
                 }
-                (items, library_tags, entry_tags)
+                let cloud_remove = game.filter(|g| this.has_cloud_remove_menu(g)).map(cloud_archive::key);
+                (items, library_tags, entry_tags, cloud_remove)
             };
             let l = &crate::i18n::s().library;
             let tags_label = l.tab_tags;
@@ -559,6 +565,15 @@ impl WhiskyApp {
                         ))
                     });
                 }
+            }
+            if let Some(id) = cloud_remove {
+                let view = view.clone();
+                menu = menu.separator().item(
+                    PopupMenuItem::new(crate::i18n::s().cloud_remove.title)
+                        .on_click(move |_, _, cx| {
+                            let _ = view.update(cx, |this, cx| this.remove_cards([id.clone()].into(), cx));
+                        }),
+                );
             }
             menu
         }

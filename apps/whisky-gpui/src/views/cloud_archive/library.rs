@@ -7,13 +7,21 @@ use crate::{
 };
 use std::collections::{BTreeMap, VecDeque};
 
-type Key = (String, String);
+pub(super) type Key = (String, String);
 #[derive(Default)]
 pub(crate) struct CloudLibrary {
     works: Vec<CloudWork>,
     previous: Option<(usize, f32)>,
     selected: BTreeSet<Key>,
     blocked: BTreeSet<Key>,
+    pub(super) remove_pending: Option<Uuid>,
+    pub(super) remove_hints: BTreeSet<Key>,
+    pub(super) remove_hint_generation: u64,
+    pub(super) remove_prompt: Option<super::remove_sheet::RemovePrompt>,
+    pub(super) removal: super::removal::RemovalFlow,
+    pub(super) removal_recoveries: Vec<super::removal::RecoveryCard>,
+    pub(super) removal_recovery_choice: Option<super::removal::RecoveryCard>,
+    pub(super) removal_recovery_busy: Option<(Uuid, Uuid, Uuid)>,
     show_blocked: bool,
     detail_bound: Option<(Uuid, bool)>,
     detail_return: Option<(Uuid, u64)>,
@@ -435,6 +443,7 @@ impl WhiskyApp {
             {
                 (640., 398.)
             }
+            PreviewSheet::CloudRemove => (580., 388.),
             _ => (740., 700.),
         }
     }
@@ -726,6 +735,7 @@ impl WhiskyApp {
         body.into_any_element()
     }
     pub(crate) fn toggle_library_edit(&mut self, cx: &mut Context<Self>) {
+        self.cloud_library.remove_pending = None;
         if self.demo {
             return;
         }
@@ -770,7 +780,11 @@ impl WhiskyApp {
             )
             .into_any_element()
     }
-    pub(crate) fn remove_cards(&mut self, keys: BTreeSet<Key>, cx: &mut Context<Self>) {
+    pub(super) fn remove_cards_keep_only(
+        &mut self,
+        keys: BTreeSet<Key>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let mut cloud = BTreeSet::new();
         let mut paths = BTreeSet::new();
         for game in self.games().iter().filter(|g| keys.contains(&key(g))) {
@@ -780,17 +794,24 @@ impl WhiskyApp {
                 paths.insert((game.container.clone(), path.to_string_lossy().into_owned()));
             } else {
                 self.show_notice(s().cloud_archive.failed, cx);
-                return;
+                return false;
             }
         }
         if !cloud.is_empty() && !self.unlink_works(cloud, cx) {
-            return;
+            return false;
         }
         self.write_exclusions(paths, true, cx);
         self.cloud_library.selected.retain(|k| !keys.contains(k));
         cx.notify();
+        true
     }
     pub(super) fn unlink_works(&mut self, ids: BTreeSet<Uuid>, cx: &mut Context<Self>) -> bool {
+        if self.cloud_library.removal.get().is_some_and(|intent| {
+            intent.stage == super::removal::RemovalStage::Running && ids.contains(&intent.target.work)
+        }) || self.cloud_library.removal_recoveries.iter().any(|pending| ids.contains(&pending.work)) {
+            self.show_notice(s().cloud_library.busy, cx);
+            return false;
+        }
         if let Some(view) = self
             .cloud_archive_view
             .as_ref()
@@ -1189,6 +1210,10 @@ mod tests {
             app.open_detail(0, cx);
             assert!(app.cloud_library.selected(&app.entries[0]));
             app.remove_cards(app.cloud_library.selected.clone(), cx);
+            assert!(app.preview.sheet == Some(PreviewSheet::CloudRemove));
+            assert_eq!(app.entries.len(), 1); // no removal until explicit confirmation
+            let prompt = app.cloud_library.remove_prompt.as_ref().unwrap().id;
+            app.keep_cloud_removal_files(prompt, cx);
             app.toggle_library_edit(cx);
             assert_eq!((app.mode, app.cover_width), (1, 210.));
             assert!(app.entries.is_empty() && load_archive_shelf().unwrap().is_empty());

@@ -10,7 +10,7 @@ pub(crate) mod dto;
 pub(crate) mod supervisor;
 
 pub(crate) use supervisor::{
-    BottleCreateUpdate, BottleOperation, BottleOperationUpdate, BridgeEvent, BridgeSupervisor,
+    ArchiveRemovalAck, BottleCreateUpdate, BottleOperation, BottleOperationUpdate, BridgeEvent, BridgeSupervisor,
     DiagnosticKind, DiagnosticUpdate, EntryMutation, FolderEdit, MetadataUpdate, ProgramMutation,
     ScanUpdate, SetupUpdate, diagnose_launch, print_config, print_folders, print_library,
     print_processes, print_programs, print_runtime, print_status, print_winetricks, watch_runtime,

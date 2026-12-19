@@ -42,3 +42,24 @@ installation, or erase the original archive stored in the cloud. Interrupted
 registration keeps a receipt; verify the existing copy before choosing to
 install again. Successful import can clean only the local temporary downloads
 for this import, according to the choice for this task.
+
+## Removing an installed cloud game
+
+**Remove from library** keeps local installation files, saves, downloaded
+archives and cloud originals. Removing multiple works also only changes the
+library. A positively recognized cloud installation can offer to open its
+local folder or its existing single-game Saves page. Returning from that page
+does not remove anything; removal from the library is a separate choice.
+
+This build does not start a local uninstall. It cannot establish an
+authoritative, coordinated view of every catalogue that might reference the
+same installation. Older versions also did not retain an exact installation
+receipt for every game. Neither a matching title nor a path is sufficient
+authority to move local files.
+
+If a prior build left a verified interrupted operation, **Cloud archives**
+shows the specific attempt and its paths. The app never resolves it
+automatically. Review the existing attempt to keep the unmoved installation or
+finish bookkeeping for files already moved. If a retained copy is shown, it
+still occupies disk space, is not in the operating system's Trash, and can be
+opened from its recovery location.

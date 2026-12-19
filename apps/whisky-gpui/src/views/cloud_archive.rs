@@ -4,6 +4,7 @@ mod authorization;
 mod durable;
 mod parallel;
 mod parallel_core;
+pub(crate) mod removal;
 pub(crate) use parallel::DownloadRegistry;
 pub(crate) use parallel::DownloadStage;
 use archive::queue::{self,Cleanup,Job,Phase};
@@ -11,6 +12,7 @@ use durable::Durable;
 pub(crate) use durable::phase_label as download_phase_label;
 mod library;
 mod migration;
+mod remove_sheet;
 mod transfer;
 mod transfer_panel;
 use super::google_setup::{GoogleUse, google_auth_hint};
@@ -636,6 +638,7 @@ impl WhiskyApp {
         });
         self.open_preview_sheet(PreviewSheet::CloudArchiveShelf, cx);
         self.refresh_saved_downloads(cx);
+        self.refresh_archive_removal_recovery(cx);
     }
 
     fn create_archive_work(&mut self, hit: Option<usize>, cx: &mut Context<Self>) {
@@ -724,7 +727,10 @@ impl WhiskyApp {
         let t = &s().cloud_archive;
         let mut body = col().gap(px(theme::SPACE_MD));
         if shelf.failed {
-            return body.child(muted(t.failed)).into_any_element();
+            // A corrupt/unavailable work catalogue cannot hide independently
+            // verified retained installations or their exact pending attempt.
+            body = body.children(self.archive_removal_recovery_panel(cx)).child(muted(t.failed));
+            return self.form("archive-recovery-only-scroll", vec![body.into_any_element()], cx);
         }
         if shelf.migration.occupied() {
             return self.form(
@@ -733,6 +739,7 @@ impl WhiskyApp {
                 cx,
             );
         }
+        body = body.children(self.archive_removal_recovery_panel(cx));
         let task_rows = self.archive_download_rows();
         if !task_rows.is_empty() {
             let mut jobs = col().gap(px(theme::SPACE_XS));
@@ -1369,6 +1376,10 @@ impl WhiskyApp {
                 container_node:approval.container_node,
                 library_node:approval.library_node,
                 registration_targets: committed.registration_targets(),
+                cloud_provenance: v.cloud_work.map(|work| serde_json::json!({
+                    "work": work, "install": committed.transaction_id(),
+                    "proof": committed.registration_proof(),
+                })),
                 profile: v
                     .migration
                     .as_ref()
@@ -1419,6 +1430,7 @@ impl WhiskyApp {
     }
 
     pub(crate) fn reconcile_archive(&mut self, cx: &mut Context<Self>) {
+        self.refresh_cloud_remove_hints(cx);
         if self
             .cloud_archive_view
             .as_ref()
@@ -1432,6 +1444,7 @@ impl WhiskyApp {
         &mut self,
         request: Uuid,
         success: bool,
+        entry_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
         let Some(v) = self
@@ -1464,6 +1477,16 @@ impl WhiskyApp {
             cx,
             move |_| {
                 if let Some(id) = cloud_work {
+                    let data = data_root()?;
+                    if let Some(entry_id) = entry_id {
+                        let approval = archive::registration_approval(
+                            &data, &key, Path::new(&container), &committed,
+                        )?;
+                        let claim = committed.completed_ownership(
+                            id, &approval.container, approval.container_node, entry_id,
+                        )?;
+                        archive::ownership::record(&data, &claim)?;
+                    }
                     update_shelf(|works| {
                         let work = works
                             .iter_mut()
@@ -1502,6 +1525,7 @@ impl WhiskyApp {
                     }
                     let auto = cleanup == Cleanup::Auto;
                     this.refresh_cloud_cards();
+                    this.refresh_cloud_remove_hints(cx);
                     if auto {
                         this.clean_archive_download(cx);
                     }

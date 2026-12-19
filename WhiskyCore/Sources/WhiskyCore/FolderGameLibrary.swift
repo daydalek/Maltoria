@@ -29,9 +29,24 @@ public struct FolderGameLibrary: Codable, Sendable {
     public var initializedRoots: Set<String> = []
     public var pendingMetadata: Set<String> = []
 
+    /// Stored atomically with the catalogue, not reconstructed from a path.
+    public struct CloudArchiveInstall: Codable, Equatable, Sendable {
+        public let work: UUID
+        public let install: UUID
+        public let proof: String
+        public let gameNode: [String]
+        public var removal: UUID?
+
+        public init(work: UUID, install: UUID, proof: String, gameNode: [String], removal: UUID? = nil) {
+            self.work = work; self.install = install; self.proof = proof
+            self.gameNode = gameNode; self.removal = removal
+        }
+    }
+    public var cloudArchiveInstalls: [String: CloudArchiveInstall] = [:]
+
     private enum CodingKeys: String, CodingKey {
         case roots, assignedFolders, excludedFolders, executables, knownFolders
-        case automaticMetadata, initializedRoots, pendingMetadata
+        case automaticMetadata, initializedRoots, pendingMetadata, cloudArchiveInstalls
     }
 
     public init(from decoder: Decoder) throws {
@@ -44,6 +59,7 @@ public struct FolderGameLibrary: Codable, Sendable {
         automaticMetadata = try values.decodeIfPresent(Bool.self, forKey: .automaticMetadata) ?? true
         initializedRoots = try values.decodeIfPresent(Set<String>.self, forKey: .initializedRoots) ?? Set(roots)
         pendingMetadata = try values.decodeIfPresent(Set<String>.self, forKey: .pendingMetadata) ?? []
+        cloudArchiveInstalls = try values.decodeIfPresent([String: CloudArchiveInstall].self, forKey: .cloudArchiveInstalls) ?? [:]
     }
 
     public init() {}
@@ -56,6 +72,11 @@ public struct FolderGameLibrary: Codable, Sendable {
 
     public func save(bottleURL: URL) throws {
         try JSONEncoder().encode(self).write(to: Self.location(bottleURL), options: .atomic)
+    }
+
+    /// Shared by catalogue enumeration and the install acknowledgement.
+    public static func entryID(forKey key: String, bottleURL: URL) -> String {
+        "folder:\(bottleURL.path):\(key)"
     }
 
     public static func key(for url: URL, bottleURL: URL) -> String {
@@ -202,7 +223,7 @@ public struct FolderGameLibrary: Codable, Sendable {
             let folder = Self.url(for: key, bottleURL: bottleURL)
             let executable = executables[key].map { Self.url(for: $0, bottleURL: bottleURL) }
             return LibraryEntry(
-                id: "folder:\(bottleURL.path):\(key)", name: folder.lastPathComponent,
+                id: Self.entryID(forKey: key, bottleURL: bottleURL), name: folder.lastPathComponent,
                 iconURL: executable,
                 bottleURL: bottleURL, source: .folder, launch: .program(folder),
                 launcher: Self.launcherType(forFolderAt: folder, executable: executable)

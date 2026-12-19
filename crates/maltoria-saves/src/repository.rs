@@ -25,6 +25,11 @@ struct Header {
 pub struct Repository {
     root: PathBuf,
 }
+/// Ephemeral physical evidence for the exact sources of one explicit manual
+/// capture. Host paths/physical IDs never enter the portable snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemovalSourceProof(Vec<(Source, (u64, u64, u64))>);
+
 pub struct Guard<'a> {
     repo: &'a Repository,
     _lock: File,
@@ -299,6 +304,60 @@ impl Repository {
         tree.keep();
         target.dir.sync_all()
     }
+    pub fn removal_source_proof(sources: &[Source]) -> io::Result<RemovalSourceProof> {
+        if sources.is_empty() || sources.len() > MAX_LOCATIONS {
+            return Err(invalid("invalid save locations for removal review"));
+        }
+        let mut roots = BTreeSet::new();
+        let mut proofs = Vec::with_capacity(sources.len());
+        for source in sources {
+            let root = scan::open_abs(&source.physical, true)?;
+            let m = root.metadata()?;
+            let id = (m.dev(), m.ino(), scan::mount_id(&root)?);
+            if !roots.insert(id) {
+                return Err(invalid("duplicate physical save root"));
+            }
+            proofs.push((source.clone(), id));
+        }
+        proofs.sort_by(|a, b| a.0.location.id.cmp(&b.0.location.id));
+        Ok(RemovalSourceProof(proofs))
+    }
+
+    /// Under the caller's live runtime exclusion and repository/identity read
+    /// locks, compare the exact approved version to a fresh scan. Do not
+    /// select a more recent snapshot, repair metadata, or publish anything.
+    pub fn verify_removal_backup(
+        &self,
+        id: &str,
+        game: &GameIdentity,
+        sources: &[Source],
+        captured: &RemovalSourceProof,
+        mut observer: impl FnMut(Progress) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let snapshot = self.read_snapshot(id)?;
+        if snapshot.trigger != Trigger::Manual
+            || snapshot.game.install_id != game.install_id
+            || snapshot.game.set_id != game.set_id
+            || snapshot.game.backend != game.backend
+            || snapshot.game.account != game.account
+            || snapshot.game.steam_app_id != game.steam_app_id
+            || Self::removal_source_proof(sources)? != *captured
+        {
+            return Err(invalid("save paths or identity changed after backup"));
+        }
+        let mut checked = BTreeSet::new();
+        for entry in &snapshot.entries {
+            if let Some(object) = &entry.object && checked.insert((object, entry.size)) {
+                self.verify_object(object, entry.size)?;
+            }
+        }
+        let (entries, _) = scan::scan(sources, &self.root, &mut observer, &mut |_, _, _, _| Ok(()))?;
+        if !same(&snapshot, sources, &entries) || Self::removal_source_proof(sources)? != *captured {
+            return Err(invalid("save files changed after backup"));
+        }
+        Ok(())
+    }
+
     pub fn inspect(
         &self,
         game: &GameIdentity,
@@ -563,7 +622,7 @@ impl<'a> Guard<'a> {
         stamp: Option<(String, i64)>,
         observer: impl FnMut(Progress) -> io::Result<()>,
     ) -> io::Result<Outcome> {
-        self.capture_impl(game, sources, trigger, None, false, stamp, observer, |_| {
+        self.capture_impl(game, sources, trigger, None, false, false, stamp, observer, |_| {
             Ok(())
         })
     }
@@ -582,9 +641,33 @@ impl<'a> Guard<'a> {
             Trigger::Manual,
             Some(confirmation),
             false,
+            false,
             None,
             observer,
             |_| Ok(()),
+        )
+    }
+    /// Publish a fresh manual manifest for an explicit pre-removal backup.
+    /// Existing content-addressed objects are still reused. Empty locations,
+    /// physical ownership, and any caller's live binding checks are enforced.
+    pub fn capture_manual_version(
+        &self,
+        game: &GameIdentity,
+        sources: &[Source],
+        approval: Option<&EmptyConfirmation>,
+        observer: impl FnMut(Progress) -> io::Result<()>,
+        validate: impl FnOnce(&Snapshot) -> io::Result<()>,
+    ) -> io::Result<Outcome> {
+        self.capture_impl(
+            game,
+            sources,
+            Trigger::Manual,
+            approval,
+            false,
+            true,
+            None,
+            observer,
+            validate,
         )
     }
     pub(crate) fn capture_validated(
@@ -606,6 +689,7 @@ impl<'a> Guard<'a> {
             trigger,
             None,
             verified_legacy,
+            false,
             stamp,
             observer,
             validate,
@@ -618,6 +702,7 @@ impl<'a> Guard<'a> {
         trigger: Trigger,
         approval: Option<&EmptyConfirmation>,
         verified_legacy: bool,
+        force_version: bool,
         stamp: Option<(String, i64)>,
         mut observer: impl FnMut(Progress) -> io::Result<()>,
         validate: impl FnOnce(&Snapshot) -> io::Result<()>,
@@ -674,7 +759,8 @@ impl<'a> Guard<'a> {
             .filter(|s| s.game.set_id == game.set_id)
             .filter_map(|s| crate::ordering_ms(s.created_ms, now))
             .max();
-        if stamp.is_none()
+        if !force_version
+            && stamp.is_none()
             && trigger != Trigger::Safety
             && let Some(last) = last
             && same(last, sources, &entries)
@@ -777,5 +863,48 @@ impl Repository {
             .map_err(|e| e.error)?;
         File::open(&self.root)?.sync_all()?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod removal_freshness_tests {
+    use super::*;
+
+    #[test]
+    fn exact_manual_version_rechecks_bytes_new_and_missing_files_and_rebound_root() {
+        let temp = tempfile::tempdir().unwrap();
+        // Use the physical path (macOS /var may be a symbolic alias).
+        let root = temp.path().canonicalize().unwrap();
+        let saves = root.join("save");
+        fs::create_dir(&saves).unwrap();
+        fs::write(saves.join("chosen"), b"original").unwrap();
+        let repo = Repository::open(root.join("repository")).unwrap();
+        let sources = vec![Source {
+            location: Location { id: new_id(), root: "custom".into(), relative: "".into(), label: "Save".into() },
+            physical: saves.clone(),
+        }];
+        let game = GameIdentity {
+            install_id: new_id(), set_id: new_id(), title: "Synthetic".into(),
+            backend: "wine".into(), ..Default::default()
+        };
+        let roots = Repository::removal_source_proof(&sources).unwrap();
+        let fresh = repo.lock().unwrap().capture_manual_version(&game, &sources, None, |_| Ok(()), |_| Ok(())).unwrap();
+        let matches = || repo.verify_removal_backup(&fresh.snapshot.id, &game, &sources, &roots, |_| Ok(()));
+        matches().unwrap();
+        fs::write(saves.join("chosen"), b"changed").unwrap();
+        assert!(matches().is_err());
+        // A newer good manual version does not change the consented snapshot.
+        repo.lock().unwrap().capture_manual_version(&game, &sources, None, |_| Ok(()), |_| Ok(())).unwrap();
+        assert!(matches().is_err());
+        fs::write(saves.join("chosen"), b"original").unwrap();
+        fs::write(saves.join("new"), b"new file").unwrap();
+        assert!(matches().is_err());
+        fs::remove_file(saves.join("new")).unwrap();
+        fs::remove_file(saves.join("chosen")).unwrap();
+        assert!(matches().is_err());
+        fs::rename(&saves, root.join("old")).unwrap();
+        fs::create_dir(&saves).unwrap();
+        fs::write(saves.join("chosen"), b"original").unwrap();
+        assert!(matches().is_err());
     }
 }

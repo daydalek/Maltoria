@@ -820,3 +820,52 @@ private func archiveInstallParams(bottle: URL, game: URL, entry: URL) throws -> 
     #expect(try Data(contentsOf: retained.appendingPathComponent("Game.exe")) == Data("MZ-local edit".utf8))
     await service.shutdown()
 }
+
+@Test @MainActor func archiveRemovalUnregistersOnlyTheAttestedStagedEntry() async throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("remove-archive-" + UUID().uuidString)
+    defer { try? fm.removeItem(at: root) }
+    let bottle = root.appendingPathComponent("Bottle")
+    let library = root.appendingPathComponent("Library")
+    let game = library.appendingPathComponent("Installed")
+    let keep = library.appendingPathComponent("Independent")
+    let entry = game.appendingPathComponent("Game.exe")
+    for folder in [bottle, game, keep] { try fm.createDirectory(at: folder, withIntermediateDirectories: true) }
+    try Data("MZ-fixture".utf8).write(to: entry)
+    try Data("own unrelated data".utf8).write(to: keep.appendingPathComponent("keep.dat"))
+    let service = ApplicationService(workspace: ApplicationWorkspace(containers: [bottle]))
+    let work = UUID().uuidString.lowercased(), install = UUID().uuidString.lowercased()
+    let attempt = UUID().uuidString.lowercased(), proof = String(repeating: "a", count: 64)
+    let recovery = library.appendingPathComponent(".maltoria-archive-recovery-" + attempt)
+    let recoveredGame = recovery.appendingPathComponent("Recovered game")
+    let provenance = JSONValue.object(["work": .string(work), "install": .string(install), "proof": .string(proof)])
+    var params = try archiveInstallParams(bottle: bottle, game: game, entry: entry)
+    params["cloudProvenance"] = provenance
+    let registered = try await service.call("folders.installArchive", params: params)
+    let expected = FolderGameLibrary.entryID(forKey: FolderGameLibrary.key(for: game, bottleURL: bottle), bottleURL: bottle)
+    guard case let .object(ack) = registered else { throw CocoaError(.fileReadCorruptFile) }
+    #expect(ack["registeredEntryID"]?.string == expected)
+    _ = try await service.call("folders.assign", params: ["container": .string(bottle.path), "path": .string(keep.path)])
+    try fm.createDirectory(at: recovery, withIntermediateDirectories: true)
+    try fm.moveItem(at: game, to: recoveredGame)
+    let journal = try JSONSerialization.data(withJSONObject: [
+        "version": 1, "attempt": attempt, "owner": [
+            "work": work, "transaction": install, "entry_id": expected, "proof": proof,
+            "container": bottle.path, "library": library.path, "directory": game.path
+        ] as [String: Any]
+    ])
+    try journal.write(to: bottle.appendingPathComponent(".maltoria-archive-removal-pending"))
+    try journal.write(to: recovery.appendingPathComponent("pending.json"))
+    params["attempt"] = .string(attempt)
+    params["entryID"] = .string(expected)
+    params["recoveryNode"] = try archiveDirectoryNode(recovery)
+    let result = try await service.call("folders.removeOwnedArchive", params: params)
+    let expectedResult = JSONValue.object(["outcome": .string("removed"), "attempt": .string(attempt)])
+    #expect(result == expectedResult)
+    let retry = try await service.call("folders.removeOwnedArchive", params: params)
+    #expect(retry == expectedResult)
+    #expect(try FolderGameLibrary.load(bottleURL: bottle).assignedFolders == [keep.path])
+    #expect(try Data(contentsOf: recoveredGame.appendingPathComponent("Game.exe")) == Data("MZ-fixture".utf8))
+    #expect(try Data(contentsOf: keep.appendingPathComponent("keep.dat")) == Data("own unrelated data".utf8))
+    await service.shutdown()
+}

@@ -97,6 +97,8 @@ extension ApplicationService {
             return try setFolderExecutable(params, container: container)
         case "folders.installArchive":
             return try registerArchiveInstall(params, container: container)
+        case "folders.removeOwnedArchive":
+            return try removeOwnedArchive(params, container: container)
         case "folders.candidates":
             return try folderCandidates(params, container: container)
         default:
@@ -220,6 +222,7 @@ extension ApplicationService {
         let key = FolderGameLibrary.key(for: folder, bottleURL: container)
         let executableKey = FolderGameLibrary.key(for: executable, bottleURL: container)
         let profile = try params["migrationProfile"].map(ArchiveProfile.read)
+        let cloud = try params["cloudProvenance"].map { try ArchiveRemoval.provenance($0, node: params["gameNode"]) }
         return try current.withApprovedEntrypoint(
             executable.lastPathComponent, node: params["entryNode"], stamp: params["entryStamp"]
         ) { checkEntrypoint in
@@ -244,6 +247,13 @@ extension ApplicationService {
                     throw BridgeFailure("invalid_params", "The installed folder is already managed separately")
                 }
                 if assigned == nil { library.assignedFolders.append(key) }
+                let actualEntryID = FolderGameLibrary.entryID(forKey: key, bottleURL: container)
+                if let cloud {
+                    if let existing = library.cloudArchiveInstalls[actualEntryID], existing.removal == nil, existing != cloud {
+                        throw BridgeFailure("invalid_params", "An existing cloud install has a different owner")
+                    }
+                    library.cloudArchiveInstalls[actualEntryID] = cloud
+                }
                 // Do not add a duplicate absolute/relative mapping when retrying an old install.
                 if existing.isEmpty { library.executables[assigned ?? key] = executableKey }
                 try checkApprovedGame()
@@ -252,7 +262,7 @@ extension ApplicationService {
             }
             if let profile {
                 let entry = LibraryEntry(
-                    id: "folder:\(container.path):\(key)", name: folder.lastPathComponent, iconURL: executable,
+                    id: FolderGameLibrary.entryID(forKey: key, bottleURL: container), name: folder.lastPathComponent, iconURL: executable,
                     bottleURL: container, source: .folder, launch: .program(folder)
                 )
                 try checkApprovedGame()
@@ -263,7 +273,13 @@ extension ApplicationService {
             try bottle.checkVisible(at: container)
             try destination.checkVisible(at: destinationPath)
             try checkApprovedGame()
-            return try Self.encodeFolders(updated, container: container)
+            guard case .object(var result) = try Self.encodeFolders(updated, container: container) else {
+                throw BridgeFailure("invalid_params", "Missing folder registration acknowledgement")
+            }
+            if cloud != nil {
+                result["registeredEntryID"] = .string(FolderGameLibrary.entryID(forKey: key, bottleURL: container))
+            }
+            return .object(result)
         }
     }
 

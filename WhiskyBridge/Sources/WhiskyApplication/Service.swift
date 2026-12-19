@@ -139,6 +139,7 @@ public final class ApplicationService {
             "folders.exclude",
             "folders.executable",
             "folders.installArchive",
+            "folders.removeOwnedArchive",
             "folders.candidates",
             "launchers.read",
             "launchers.setAutoStart",

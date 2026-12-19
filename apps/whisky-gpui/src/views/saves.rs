@@ -3,6 +3,8 @@ use crate::i18n::s;
 use crate::runtime::RuntimeUpdate;
 use crate::saves::{self, Action, Failure, GameKey, Report, Status};
 use crate::state::{PreviewSheet, WhiskyApp};
+use crate::views::cloud_archive::removal::BackupTicket;
+use uuid::Uuid;
 use crate::theme;
 use gpui_kit::component::{
     Disableable, Sizable,
@@ -19,6 +21,7 @@ pub(crate) struct SavePage {
     picker: String,
     report: Report,
     busy: bool,
+    removal_intent: Option<Uuid>,
     setup_auto: bool,
     recent: std::collections::BTreeSet<std::path::PathBuf>,
     confirm_empty: bool,
@@ -158,12 +161,47 @@ impl WhiskyApp {
             picker: format!("save-folders-{}", uuid::Uuid::new_v4()),
             report: Report::default(),
             busy: false,
+            removal_intent: None,
             setup_auto: false,
             recent: Default::default(),
             confirm_empty: false,
             confirmed_empty_ids: Default::default(),
         });
         self.save_action(Action::Inspect, cx);
+    }
+
+    pub(crate) fn attach_removal_save_page(&mut self, intent: Uuid, key: &GameKey) -> bool {
+        let Some(picker) = self.save_page.as_ref().filter(|p| &p.key == key).map(|p| p.picker.clone())
+        else {
+            return false;
+        };
+        if !self.bind_cloud_remove_backup_page(intent, key, &picker) {
+            return false;
+        }
+        if let Some(page) = &mut self.save_page {
+            page.removal_intent = Some(intent);
+        }
+        true
+    }
+
+    pub(crate) fn abandon_removal_save_page(&mut self) -> Option<Uuid> {
+        self.save_page.as_mut().and_then(|page| page.removal_intent.take())
+    }
+
+    pub(crate) fn is_removal_save_page(&self, key: &GameKey, picker: &str) -> bool {
+        matches!(
+            self.preview.sheet,
+            Some(PreviewSheet::Saves(index))
+                if self.game(index).is_some_and(|g| g.container == key.container && g.id == key.id)
+        ) && self.save_page.as_ref().is_some_and(|p| {
+            p.removal_intent.is_some() && &p.key == key && p.picker == picker
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn removal_test_page(&self) -> Option<String> {
+        let p = self.save_page.as_ref()?;
+        p.removal_intent.map(|_| p.picker.clone())
     }
 
     pub(crate) fn pin_save_folders(
@@ -209,33 +247,77 @@ impl WhiskyApp {
     }
 
     fn save_action(&mut self, action: Action, cx: &mut Context<Self>) {
-        let Some(page) = &mut self.save_page else {
-            return;
-        };
+        let Some(page) = &self.save_page else { return };
         if page.busy {
             return;
         }
-        page.confirm_empty = false;
-        page.confirmed_empty_ids.clear();
-        page.busy = true;
         let key = page.key.clone();
-        self.save_job(key, action, cx);
+        let mut ticket = None;
+        let action = if let Some(intent) = page.removal_intent {
+            match action {
+                Action::Backup | Action::BackupConfirmedEmpty(_) => {
+                    let Some(expected) = page.report.game.clone() else {
+                        self.show_notice(s().cloud_remove.backup_unavailable, cx);
+                        return;
+                    };
+                    let picker = page.picker.clone();
+                    ticket = self.permit_cloud_remove_backup(intent, &key, &picker, &expected);
+                    if ticket.is_none() {
+                        self.show_notice(s().cloud_remove.backup_unavailable, cx);
+                        return;
+                    }
+                    Action::BackupBeforeRemoval {
+                        expected,
+                        approval: match action {
+                            Action::BackupConfirmedEmpty(ticket) => Some(ticket),
+                            _ => None,
+                        },
+                    }
+                }
+                // Use the existing folder choice but don't make an ordinary
+                // backup/automation look like the requested explicit version.
+                Action::Setup(candidate, _) => Action::PinSuggestion(candidate),
+                Action::Automatic(_) | Action::BackupBeforeRemoval { .. } => return,
+                other => other,
+            }
+        } else {
+            action
+        };
+        if let Some(page) = &mut self.save_page {
+            page.confirm_empty = false;
+            page.confirmed_empty_ids.clear();
+            page.busy = true;
+        }
+        self.save_job_with_removal(key, action, ticket, cx);
     }
 
     fn save_job(&mut self, key: GameKey, action: Action, cx: &mut Context<Self>) {
+        self.save_job_with_removal(key, action, None, cx)
+    }
+
+    fn save_job_with_removal(
+        &mut self,
+        key: GameKey,
+        action: Action,
+        ticket: Option<BackupTicket>,
+        cx: &mut Context<Self>,
+    ) {
         let automatic = matches!(action, Action::Exit);
         let discovery = matches!(action, Action::Discover);
         let manual_write = matches!(
             action,
             Action::Pin(_)
                 | Action::Setup(..)
+                | Action::PinSuggestion(_)
                 | Action::Backup
                 | Action::BackupConfirmedEmpty(_)
+                | Action::BackupBeforeRemoval { .. }
                 | Action::Unpin(_)
         );
         // The picker token identifies the actual SavePage instance. Navigating
         // to a nested sheet does not replace it; reopening the game does.
         let page_id = self.save_page.as_ref().map(|p| p.picker.clone());
+        let generation = self.preview_sheet_generation;
         let repo = key.repository();
         let context = self.bridge.save_context(&key.container, &key.id);
         let container = std::path::PathBuf::from(&key.container);
@@ -270,8 +352,9 @@ impl WhiskyApp {
             .await
         });
         cx.spawn(async move |this, cx| {
-            let report = job.await;
+            let mut report = job.await;
             let _ = this.update(cx, |this, cx| {
+                let receipt = report.removal_backup.take();
                 if automatic && matches!(report.state, Status::Unconfigured) {
                     return;
                 }
@@ -315,6 +398,11 @@ impl WhiskyApp {
                     page.busy = false;
                     cx.notify();
                 }
+                if let (Some(ticket), Some(picker)) = (ticket, page_id.as_deref()) {
+                    let receipt = (this.preview_sheet_generation == generation)
+                        .then_some(receipt).flatten();
+                    this.complete_cloud_remove_backup(ticket, &key, picker, receipt, cx);
+                }
                 if (automatic || manual_write)
                     && this.preview.sheet == Some(PreviewSheet::GlobalSaves)
                 {
@@ -339,6 +427,7 @@ impl WhiskyApp {
                 .into_any_element();
         };
         let hub = &s().save_center;
+        let removal = page.removal_intent.is_some();
         let report = &page.report;
         let settings = &report.settings;
         let busy = page.busy;
@@ -417,6 +506,7 @@ impl WhiskyApp {
         }
 
         let setup = settings.folders.is_empty();
+        let expected_backup_page = page.picker.clone();
         let actions = row()
             .gap(px(theme::SPACE_SM))
             .flex_wrap()
@@ -465,6 +555,8 @@ impl WhiskyApp {
                         .icon(icon("shield-check", theme::ICON_SM))
                         .label(if empty_history && page.confirm_empty {
                             s().save_identity.confirm_empty
+                        } else if removal {
+                            s().cloud_remove.backup_now
                         } else {
                             t.backup
                         })
@@ -475,6 +567,11 @@ impl WhiskyApp {
                                 || (empty_history && page.confirm_empty && !confirmed_all),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            if !matches!(this.preview.sheet, Some(PreviewSheet::Saves(_)))
+                                || !this.save_page.as_ref().is_some_and(|p| p.picker == expected_backup_page)
+                            {
+                                return;
+                            }
                             if empty_history && let Some(page) = &mut this.save_page {
                                 if !page.confirm_empty {
                                     page.confirm_empty = true;
@@ -525,12 +622,15 @@ impl WhiskyApp {
 
         let mut overview_body = col()
             .gap(px(theme::SPACE_LG))
+            .when(removal, |d| {
+                d.child(warning_callout("info", s().cloud_remove.backup_banner))
+            })
             .child(status_banner(&report.state, busy, status))
             .when(!settings.folders.is_empty(), |d| d.child(folders))
             .child(actions)
             .when(setup, |d| d.child(muted(hub.scan_hint)))
             .when(
-                !setup || report.suggestions.as_ref().is_some_and(|s| !s.is_empty()),
+                !removal && (!setup || report.suggestions.as_ref().is_some_and(|s| !s.is_empty())),
                 |d| d.child(divider_line()).child(auto_row),
             )
             .when(active, |d| {
@@ -592,7 +692,7 @@ impl WhiskyApp {
                                 .child(
                                     Button::new(("use-suggestion", n))
                                         .small()
-                                        .label(hub.confirm_backup)
+                                        .label(if removal { s().cloud_remove.use_folder } else { hub.confirm_backup })
                                         .disabled(busy || active || !known_backend)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if let Some(p) = &this.save_page
@@ -913,7 +1013,7 @@ impl WhiskyApp {
                 )
                 .flex_shrink_0(),
             )
-            .when(!setup || !report.history.is_empty(), |d| {
+            .when(!removal && (!setup || !report.history.is_empty()), |d| {
                 d.child(
                     section_card(t.history, Some(t.history_hint.into()), history).flex_shrink_0(),
                 )
@@ -960,6 +1060,7 @@ mod flow_tests {
                 picker: "fixture-page".into(),
                 report: Report::default(),
                 busy: false,
+            removal_intent: None,
                 setup_auto: false,
                 recent: Default::default(),
                 confirm_empty: false,

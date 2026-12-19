@@ -118,6 +118,13 @@ final class ArchiveRegistrationRoot {
         else { throw BridgeFailure("invalid_params", "The approved installation directory has moved") }
     }
 
+    func requireAbsent(_ name: String) throws {
+        try Self.checkName(name)
+        var info = stat()
+        guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == -1, errno == ENOENT
+        else { throw BridgeFailure("invalid_params", "The original game location is no longer free") }
+    }
+
     func directory(_ name: String, create: Bool = false) throws -> ArchiveRegistrationRoot {
         try Self.checkName(name)
         if create {

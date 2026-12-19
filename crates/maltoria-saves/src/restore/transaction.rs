@@ -275,6 +275,9 @@ fn locks(containers: &[PathBuf]) -> io::Result<Vec<Lease>> {
         if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(err("container has an active launch or restore lease"));
         }
+        if !absent(&p.join(crate::archive_install::local_removal::PENDING_MARKER))? {
+            return Err(err("interrupted local game removal requires recovery"));
+        }
         result.push(Lease(f));
     }
     Ok(result)

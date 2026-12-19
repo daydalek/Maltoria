@@ -264,6 +264,7 @@ pub(crate) enum PreviewSheet {
     GlobalSaves,
     CloudArchive,
     CloudArchiveShelf,
+    CloudRemove,
     Scan,
     /// The folder's `.exe` files, for picking what a folder entry starts.
     Executable,
@@ -3026,8 +3027,8 @@ impl WhiskyApp {
                     self.show_notice(reason, cx);
                 }
             }
-            BridgeEvent::ArchiveRegistered { request, success } => {
-                self.archive_registration_result(request, success, cx);
+            BridgeEvent::ArchiveRegistered { request, success, entry_id } => {
+                self.archive_registration_result(request, success, entry_id, cx);
             }
             BridgeEvent::Folders { container, folders } => {
                 if !self.demo {
@@ -11522,6 +11523,9 @@ impl WhiskyApp {
         } else {
             self.preview.history.clear();
         }
+        if !self.cancel_cloud_remove() {
+            return;
+        }
         self.preview.page = page;
         if matches!(page, PreviewPage::Statistics | PreviewPage::Launchers) {
             self.selected_bottle = None;
@@ -11752,6 +11756,9 @@ impl WhiskyApp {
     }
 
     pub(crate) fn preview_back(&mut self, cx: &mut Context<Self>) {
+        if !self.back_from_cloud_remove() {
+            return;
+        }
         if self.preview.sheet == Some(PreviewSheet::CloudArchive) {
             if !self.dismiss_archive_view() {
                 return;
@@ -11795,6 +11802,9 @@ impl WhiskyApp {
                 self.advance_archive_startup(cx);
                 return;
             }
+        }
+        if !self.cancel_cloud_remove() {
+            return;
         }
         self.cloud_archive_shelf = None;
         self.create_bottle = None;

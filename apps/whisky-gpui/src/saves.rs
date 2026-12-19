@@ -73,6 +73,16 @@ pub(crate) struct Report {
     pub state: Status,
     pub suggestions: Option<Vec<maltoria_saves::discovery::Candidate>>,
     pub empty_review: Option<maltoria_saves::EmptyConfirmation>,
+    pub removal_backup: Option<RemovalBackupReceipt>,
+}
+/// Set only by the new durable manual version path, never by inspect, history,
+/// auto-exit, or the ordinary deduplicating Manual action.
+pub(crate) struct RemovalBackupReceipt {
+    pub game: GameIdentity,
+    pub version: String,
+    pub proof: maltoria_saves::RemovalSourceProof,
+    pub manifest_digest: [u8; 32],
+    pub captured_at: std::time::Instant,
 }
 #[derive(Default, Debug, PartialEq)]
 pub(crate) enum Status {
@@ -116,11 +126,16 @@ pub(crate) enum Action {
     Inspect,
     Discover,
     Setup(maltoria_saves::discovery::Candidate, bool),
+    PinSuggestion(maltoria_saves::discovery::Candidate),
     Pin(Vec<PathBuf>),
     Unpin(PathBuf),
     Automatic(bool),
     Backup,
     BackupConfirmedEmpty(maltoria_saves::EmptyConfirmation),
+    BackupBeforeRemoval {
+        expected: GameIdentity,
+        approval: Option<maltoria_saves::EmptyConfirmation>,
+    },
     Exit,
 }
 fn checked(p: &Path, repo: &Repository) -> Result<(), Failure> {
@@ -283,6 +298,151 @@ pub(crate) fn open_snapshot(manifest: &Path) -> io::Result<PathBuf> {
     r.materialize(&r.read_snapshot(id)?, &target)?;
     Ok(target)
 }
+pub(crate) fn same_capture_identity(a: &GameIdentity, b: &GameIdentity) -> bool {
+    a.install_id == b.install_id
+        && a.set_id == b.set_id
+        && a.backend == b.backend
+        && a.account == b.account
+        && a.steam_app_id == b.steam_app_id
+}
+
+struct RemovalScope {
+    context: CatalogEntry,
+    game: GameIdentity,
+    sources: Vec<maltoria_saves::Source>,
+}
+
+fn checked_removal_scope(
+    root: &Path,
+    raw: &CatalogEntry,
+    expected: &GameIdentity,
+) -> io::Result<RemovalScope> {
+    let mismatch = || io::Error::new(io::ErrorKind::InvalidData, "save selection changed");
+    if raw.backend != expected.backend
+        || matches!(raw.backend.as_str(), "" | "unknown" | "legacy")
+        || raw.account.as_ref().is_some_and(|account| Some(account) != expected.account.as_ref())
+        || raw.work.launch_steam_app_id != expected.steam_app_id
+    {
+        return Err(mismatch());
+    }
+    let (displayed, paths) = identity::current(root, raw)?.ok_or_else(mismatch)?;
+    if !same_capture_identity(&displayed, expected) || paths.is_empty() {
+        return Err(mismatch());
+    }
+    let registry = identity::Registry::read(root)?;
+    let install = registry.installations.iter()
+        .find(|row| row.id == expected.install_id && row.key.as_ref() == Some(&raw.key))
+        .ok_or_else(mismatch)?;
+    let set = install.sets.iter()
+        .find(|set| !set.imported_only && set.id == expected.set_id && set.scope_path == raw.scope_path)
+        .ok_or_else(mismatch)?;
+    let game = install.game(set);
+    if !same_capture_identity(&game, expected)
+        || !set.locations.iter().map(|l| l.selected.as_ref()).eq(paths.iter().map(Some))
+    {
+        return Err(mismatch());
+    }
+    let mut context = raw.clone();
+    if context.account.is_none()
+        && let Some(account) = expected.account.as_ref()
+    {
+        // A selected set alone is not account evidence. Every registered
+        // path must prove the same intended account and Steam application,
+        // and sources_for_app also verifies the stored physical identities.
+        if install.selected_set.as_ref() != Some(&set.id)
+            || raw.work.launch_steam_app_id.is_none()
+            || identity::account_for_selection(raw, &paths)?.as_ref() != Some(account)
+        {
+            return Err(mismatch());
+        }
+        context.account = Some(account.clone());
+    }
+    let sources = set.sources_for_app(raw.work.launch_steam_app_id.as_deref())?;
+    Ok(RemovalScope { context, game, sources })
+}
+
+pub(crate) fn scope_for_removal(
+    root: &Path,
+    raw: &CatalogEntry,
+    expected: &GameIdentity,
+) -> io::Result<CatalogEntry> {
+    Ok(checked_removal_scope(root, raw, expected)?.context)
+}
+
+pub(crate) fn sources_for_removal(
+    root: &Path,
+    raw: &CatalogEntry,
+    expected: &GameIdentity,
+) -> io::Result<Vec<maltoria_saves::Source>> {
+    Ok(checked_removal_scope(root, raw, expected)?.sources)
+}
+
+pub(crate) fn removal_manifest_digest(manifest: &maltoria_saves::Snapshot) -> io::Result<[u8; 32]> {
+    // Snapshot serialization is deterministic (including its ordered bindings).
+    // Bind consent to every selected path and captured object hash, not just
+    // to the generated manifest ID.
+    Ok(Sha256::digest(serde_json::to_vec(manifest).map_err(io::Error::other)?).into())
+}
+
+fn capture_before_removal(
+    old: &Path,
+    repo: &Repository,
+    raw: &CatalogEntry,
+    expected: &GameIdentity,
+    approval: Option<&maltoria_saves::EmptyConfirmation>,
+    report: &mut Report,
+) -> Result<Status, Failure> {
+    if raw.key.legacy_key() != old.file_name().unwrap_or_default().to_string_lossy() {
+        return Err(Failure::Unstable);
+    }
+    let guard = repo.lock()?;
+    let scope = checked_removal_scope(repo.root(), raw, expected)?;
+    let captured_at = std::time::Instant::now();
+    let proof = Repository::removal_source_proof(&scope.sources)?;
+    let result = guard.capture_manual_version(
+        &scope.game,
+        &scope.sources,
+        approval,
+        capture_limit,
+        |_| {
+            let now = checked_removal_scope(repo.root(), raw, expected)?;
+            if scope.sources != now.sources
+                || !same_capture_identity(&now.game, expected)
+                || Repository::removal_source_proof(&now.sources)? != proof
+            {
+                return Err(io::Error::other("save selection changed before publication"));
+            }
+            Ok(())
+        },
+    );
+    drop(guard);
+    let (status, receipt) = match result {
+        Ok(outcome) if outcome.created && outcome.snapshot.trigger == Trigger::Manual => (
+            Status::Created,
+            Some(RemovalBackupReceipt {
+                manifest_digest: removal_manifest_digest(&outcome.snapshot)?,
+                game: outcome.snapshot.game,
+                version: outcome.snapshot.id,
+                proof,
+                captured_at,
+            }),
+        ),
+        Ok(_) => return Err(Failure::Unstable),
+        Err(error) => (record_empty_or_fail(report, error)?, None),
+    };
+    report.history = history(repo, old, Some(&scope.game))?;
+    report.removal_backup = receipt;
+    Ok(status)
+}
+
+fn capture_limit(p: maltoria_saves::Progress) -> io::Result<()> {
+    if p.bytes > MAX_BYTES || p.files > MAX_ITEMS {
+        Err(io::Error::other("per-title safety ceiling exceeded"))
+    } else {
+        Ok(())
+    }
+}
+
 fn run(
     old: &Path,
     ctx: Option<&CatalogEntry>,
@@ -291,7 +451,7 @@ fn run(
 ) -> Result<Status, Failure> {
     let parent = old.parent().ok_or(Failure::Unsafe)?;
     let root = parent.join("repository-v1");
-    if let Action::Discover | Action::Setup(..) = action {
+    if let Action::Discover | Action::Setup(..) | Action::PinSuggestion(_) = action {
         let Some(current) = ctx.filter(|c| {
             !matches!(c.backend.as_str(), "" | "legacy" | "unknown")
                 && c.key.legacy_key() == old.file_name().unwrap_or_default().to_string_lossy()
@@ -299,7 +459,7 @@ fn run(
             return Err(Failure::Io("library.saveContext".into()));
         };
         let candidates = maltoria_saves::discovery::suggest(current, &root);
-        if let Action::Setup(candidate, automatic) = action {
+        if let Action::Setup(candidate, _) | Action::PinSuggestion(candidate) = action {
             // Never upgrade a suggestion to an ongoing backup until both
             // identity and directory evidence have been checked again.
             if !candidates.contains(candidate) {
@@ -311,7 +471,11 @@ fn run(
             {
                 return Err(Failure::Unstable);
             }
-            return configure_and_capture(old, current, candidate.path.clone(), *automatic, report);
+            return match action {
+                Action::Setup(_, automatic) =>
+                    configure_and_capture(old, current, candidate.path.clone(), *automatic, report),
+                _ => run(old, Some(current), &Action::Pin(vec![candidate.path.clone()]), report),
+            };
         }
         report.suggestions = Some(candidates);
         return run(old, ctx, &Action::Inspect, report);
@@ -355,6 +519,9 @@ fn run(
         }
         return Err(Failure::Io("library.saveContext".into()));
     };
+    if let Action::BackupBeforeRemoval { expected, approval } = action {
+        return capture_before_removal(old, &repo, ctx, expected, approval.as_ref(), report);
+    }
     if !matches!(action, Action::Pin(_)) && info.is_none() {
         return Ok(Status::Unconfigured);
     }
@@ -395,13 +562,6 @@ fn run(
     if sources.is_empty() {
         return Ok(Status::Unconfigured);
     }
-    let limit = |p: maltoria_saves::Progress| {
-        if p.bytes > MAX_BYTES || p.files > MAX_ITEMS {
-            Err(io::Error::other("per-title safety ceiling exceeded"))
-        } else {
-            Ok(())
-        }
-    };
     if matches!(action, Action::Backup | Action::BackupConfirmedEmpty(_))
         || (matches!(action, Action::Exit)
             && report.settings.automatic
@@ -414,10 +574,10 @@ fn run(
         };
         let guard = repo.lock()?;
         let result = if let Action::BackupConfirmedEmpty(ticket) = action {
-            guard.capture_confirmed_empty(&game, &sources, ticket, limit)
+            guard.capture_confirmed_empty(&game, &sources, ticket, capture_limit)
         } else {
             // An automatic, batch or ordinary manual request has no approval.
-            guard.capture(&game, &sources, trigger, false, limit)
+            guard.capture(&game, &sources, trigger, false, capture_limit)
         };
         drop(guard);
         let update = match result {
@@ -433,7 +593,7 @@ fn run(
         report.history = history(&repo, old, Some(&game))?;
         return Ok(update);
     }
-    match repo.inspect(&game, &sources, limit) {
+    match repo.inspect(&game, &sources, capture_limit) {
         Ok(Inspection::Empty) => Ok(Status::Empty),
         Ok(Inspection::Changed) => Ok(Status::Changed),
         Ok(Inspection::Current) => Ok(Status::Current),
@@ -762,6 +922,111 @@ mod tests {
         );
         assert!(dir.is_dir() && !p.exists());
     }
+    #[test]
+    fn pre_removal_backup_produces_a_new_durable_manual_version_of_the_exact_save() {
+        let root = std::env::temp_dir().canonicalize().unwrap()
+            .join(format!("maltoria-pre-removal-backup-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let _cleanup = Sandbox(root.clone());
+        let folder = root.join("installed/save");
+        fs::create_dir_all(&folder).unwrap();
+        let slot = folder.join("slot.dat");
+        fs::write(&slot, b"same synthetic bytes").unwrap();
+        let ctx = identity::CatalogEntry {
+            key: identity::EntryKey {
+                container: root.join("installed").display().to_string(),
+                entry: "fixture".into(),
+            },
+            work: identity::Work { title: "Fixture".into(), ..Default::default() },
+            container_name: "Test".into(),
+            executable: None,
+            game_directory: Some(root.join("installed")),
+            backend: "wine".into(),
+            scope_path: None,
+            account: None,
+        };
+        let repo_path = root.join("archive").join(ctx.key.legacy_key());
+        let run = |a| execute_for_game(Ok(repo_path.clone()), a, Some(&ctx));
+        assert_eq!(run(Action::Pin(vec![folder])).state, Status::Changed);
+        let initial = run(Action::Backup);
+        assert_eq!(initial.state, Status::Created);
+        assert!(initial.removal_backup.is_none());
+        let expected = initial.game.unwrap();
+        let wrong = GameIdentity { set_id: Uuid::new_v4().to_string(), ..expected.clone() };
+        let rejection = run(Action::BackupBeforeRemoval { expected: wrong, approval: None });
+        assert!(matches!(rejection.state, Status::Failed(_)) && rejection.removal_backup.is_none());
+        let approval = || Action::BackupBeforeRemoval { expected: expected.clone(), approval: None };
+        let first = run(approval()).removal_backup.unwrap();
+        let second = run(approval()).removal_backup.unwrap();
+        assert_ne!(first.version, second.version);
+        let repo = Repository::open(root.join("archive/repository-v1")).unwrap();
+        let a = repo.read_snapshot(&first.version).unwrap();
+        let b = repo.read_snapshot(&second.version).unwrap();
+        assert!(same_capture_identity(&a.game, &expected));
+        assert_eq!(a.trigger, Trigger::Manual);
+        assert_eq!(first.proof, second.proof);
+        assert_eq!(first.manifest_digest, removal_manifest_digest(&a).unwrap());
+        assert_ne!(first.manifest_digest, second.manifest_digest);
+        assert!(second.captured_at >= first.captured_at);
+        assert_eq!(a.entries, b.entries); // content is shared, authorization isn't
+        assert_eq!(repo.list_snapshots().unwrap().len(), 3);
+        assert_eq!(run(Action::Backup).state, Status::Current);
+        fs::remove_file(slot).unwrap();
+        let empty = run(approval());
+        assert_eq!(empty.state, Status::Empty);
+        assert!(empty.removal_backup.is_none());
+        let confirmed = run(Action::BackupBeforeRemoval {
+            expected,
+            approval: empty.empty_review,
+        });
+        assert_eq!(confirmed.state, Status::Created);
+        assert!(confirmed.removal_backup.is_some());
+    }
+
+    #[test]
+    fn missing_runtime_account_uses_only_the_current_verified_steam_save_paths() {
+        let root = std::env::temp_dir().canonicalize().unwrap()
+            .join(format!("maltoria-removal-account-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let _cleanup = Sandbox(root.clone());
+        let steam_a = root.join("Steam/userdata/101/007/remote");
+        let steam_b = root.join("Steam/userdata/202/007/remote");
+        for dir in [&steam_a, &steam_b] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("slot"), b"one").unwrap();
+        }
+        let ctx = CatalogEntry {
+            key: identity::EntryKey { container: root.display().to_string(), entry: "fixture".into() },
+            work: identity::Work { launch_steam_app_id: Some("007".into()), ..Default::default() },
+            container_name: "Fixture".into(),
+            executable: None,
+            game_directory: Some(root.clone()),
+            backend: "wine".into(),
+            scope_path: None,
+            account: None,
+        };
+        let repo_root = root.join("archive/repository-v1");
+        let old = root.join("archive").join(ctx.key.legacy_key());
+        let run = |a, c: &CatalogEntry| execute_for_game(Ok(old.clone()), a, Some(c));
+        let explicit = |expected: &GameIdentity| Action::BackupBeforeRemoval {
+            expected: expected.clone(), approval: None,
+        };
+        let alice = run(Action::Pin(vec![steam_a]), &ctx).game.unwrap();
+        assert_eq!(scope_for_removal(&repo_root, &ctx, &alice).unwrap().account.as_deref(), Some("101"));
+        assert!(run(explicit(&alice), &ctx).removal_backup.is_some());
+        let contradiction = CatalogEntry { account: Some("202".into()), ..ctx.clone() };
+        assert!(scope_for_removal(&repo_root, &contradiction, &alice).is_err());
+        let unrelated = CatalogEntry {
+            work: identity::Work { launch_steam_app_id: Some("009".into()), ..ctx.work.clone() },
+            ..ctx.clone()
+        };
+        assert!(scope_for_removal(&repo_root, &unrelated, &alice).is_err());
+        let bob = run(Action::Pin(vec![steam_b]), &ctx).game.unwrap();
+        assert_eq!(scope_for_removal(&repo_root, &ctx, &bob).unwrap().account.as_deref(), Some("202"));
+        assert!(run(explicit(&alice), &ctx).removal_backup.is_none());
+        assert!(run(explicit(&bob), &ctx).removal_backup.is_some());
+    }
+
     #[test]
     fn pinning_an_unscoped_folder_keeps_the_previously_displayed_account_intact() {
         let root = std::env::temp_dir()

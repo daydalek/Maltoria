@@ -1,6 +1,7 @@
 //! Staged import for a local game ZIP or an explicitly selected extracted folder.
 //! This module never launches a game, updates the app's library, or removes inputs.
 mod input;
+pub mod local_removal;
 pub mod portable;
 mod transaction;
 

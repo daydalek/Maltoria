@@ -31,12 +31,14 @@ public final class ContainerSaveCoordination: Sendable {
         case unavailable
         case busy
         case recoveryPending
+        case archiveRemovalPending
 
         public var errorDescription: String? {
             switch self {
             case .unavailable: "Cannot open save coordination scope"
             case .busy: "A save restore is in progress"
             case .recoveryPending: "Recover the interrupted save restore before launching"
+            case .archiveRemovalPending: "Review the interrupted game removal before launching"
             }
         }
     }
@@ -58,6 +60,12 @@ public final class ContainerSaveCoordination: Sendable {
         else {
             close(descriptor)
             throw Failure.recoveryPending
+        }
+        guard fstatat(descriptor, ".maltoria-archive-removal-pending", &info, AT_SYMLINK_NOFOLLOW) == -1,
+              errno == ENOENT
+        else {
+            close(descriptor)
+            throw Failure.archiveRemovalPending
         }
         self.descriptor = descriptor
     }
