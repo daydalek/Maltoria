@@ -1418,7 +1418,7 @@ impl WhiskyApp {
             })
             .when(is_library && !self.demo, |d| {
                 d.child(round_button("toolbar-cloud-works", "cloud")
-                    .tooltip(text_tip(crate::i18n::s().cloud_archive.shelf))
+                    .tooltip(text_tip(format!("{} · {}", crate::i18n::s().cloud_archive.shelf, crate::i18n::s().migration.title)))
                     .on_click(cx.listener(|this, _, window, cx| this.open_archive_shelf(window, cx))))
             })
             .when(is_library, |d| d.child(modes))

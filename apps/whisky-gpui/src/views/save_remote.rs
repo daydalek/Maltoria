@@ -117,7 +117,7 @@ enum Job {
     Publish(Vec<String>, Option<String>),
     List,
     Preview(Version),
-    Retrieve(Version),
+    Retrieve(Version, Option<String>),
 }
 enum Answer {
     Published(Version),
@@ -130,10 +130,12 @@ impl WhiskyApp {
     // credential session. A previously confirmed background transfer may finish,
     // but its completion cannot repopulate a dismissed form or session.
     pub(crate) fn leave_remote_panel(&mut self) {
+        let migrating = self.global_saves.migration_versions.take().is_some();
         if self.cancel_cloud_sign_in() {
             return;
         }
-        if self.save_remote.form.is_some()
+        if migrating
+            || self.save_remote.form.is_some()
             || matches!(
                 self.save_remote.destination,
                 Some(Destination::Dav { .. } | Destination::Cloud(_))
@@ -263,7 +265,7 @@ impl WhiskyApp {
             .as_ref()
             .is_some_and(|review| &review.version == version && !review.games.is_empty())
         {
-            self.run_remote(Job::Retrieve(version.clone()), cx);
+            self.run_remote(Job::Retrieve(version.clone(), None), cx);
         }
     }
     fn run_remote(&mut self, job: Job, cx: &mut Context<Self>) {
@@ -281,6 +283,7 @@ impl WhiskyApp {
         self.save_remote.pending = None;
         self.save_remote.preview = None;
         let limited = self.save_remote.limited;
+        let scope = self.global_saves.migration_versions.clone();
         let root = self.global_store_root();
         let task = smol::unblock(move || {
             let remote = dst.open(limited)?;
@@ -295,11 +298,20 @@ impl WhiskyApp {
                 }
                 Job::List => Answer::History(remote.versions()?),
                 Job::Preview(v) => {
-                    let g = remote.inspect(&v)?;
+                    let mut g = remote.inspect(&v)?;
+                    if let Some((_, ids)) = scope {
+                        g.retain(|game| ids.contains(&game.snapshot_id));
+                    }
                     Answer::Preview(v, g)
                 }
-                Job::Retrieve(v) => {
-                    remote.retrieve(&maltoria_saves::Repository::open(root?)?, &v)?;
+                Job::Retrieve(v, selection) => {
+                    let repo = maltoria_saves::Repository::open(root?)?;
+                    if let Some((_, ids)) = scope {
+                        if !selection.as_ref().is_some_and(|id| ids.contains(id)) {
+                            return Err(io::ErrorKind::InvalidInput.into());
+                        }
+                    }
+                    remote.retrieve_selection(&repo, &v, selection.as_deref())?;
                     Answer::Imported
                 }
             })
@@ -543,7 +555,12 @@ impl WhiskyApp {
                         Button::new("remote-publish")
                             .icon(icon("cloud-upload", theme::ICON_SM))
                             .label(t.prepare_button)
-                            .disabled(r.busy || transfer_active || ids.is_empty())
+                            .disabled(
+                                r.busy
+                                    || transfer_active
+                                    || ids.is_empty()
+                                    || self.global_saves.migration_versions.is_some(),
+                            )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.save_remote.pending = Some((ids.clone(), batch.clone()));
                                 this.save_remote.preview = None;
@@ -695,6 +712,11 @@ impl WhiskyApp {
             root = root.child(section_card(s().saves.history, None, history_body));
         }
 
+        if let Some((title, _)) = &self.global_saves.migration_versions {
+            root = root
+                .child(muted(title.clone()))
+                .child(muted(s().migration.remote_hint));
+        }
         if r.destination.is_some()
             && let Some(review) = &r.preview
         {
@@ -724,7 +746,9 @@ impl WhiskyApp {
                         )
                     }),
             );
-            for g in &review.games[shown.clone()] {
+            for (index, g) in review.games[shown.clone()].iter().enumerate() {
+                let version = review.version.clone();
+                let snapshot = g.snapshot_id.clone();
                 let time = chrono::DateTime::from_timestamp_millis(g.created_ms).map_or_else(
                     || c.unknown.to_owned(),
                     |x| {
@@ -752,7 +776,23 @@ impl WhiskyApp {
                                 .truncate()
                                 .child(g.title.clone()),
                         )
-                        .child(muted(time).typ(theme::TypeRole::LabelMedium)),
+                        .child(muted(time).typ(theme::TypeRole::LabelMedium))
+                        .child(
+                            Button::new(("remote-import-one", index))
+                                .label(s().migration.get_saves)
+                                .disabled(r.busy || transfer_active)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.save_remote.preview.as_ref().is_some_and(|p| {
+                                        p.version == version
+                                            && p.games.iter().any(|g| g.snapshot_id == snapshot)
+                                    }) {
+                                        this.run_remote(
+                                            Job::Retrieve(version.clone(), Some(snapshot.clone())),
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        ),
                 );
             }
             let version = review.version.clone();
@@ -798,7 +838,11 @@ impl WhiskyApp {
                             .primary()
                             .icon(icon("download", theme::ICON_SM))
                             .label(t.fetch_button(total))
-                            .disabled(r.busy || total == 0)
+                            .disabled(
+                                r.busy
+                                    || total == 0
+                                    || self.global_saves.migration_versions.is_some(),
+                            )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.import_reviewed_remote(&version, cx)
                             })),

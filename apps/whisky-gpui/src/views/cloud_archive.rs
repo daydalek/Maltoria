@@ -1,5 +1,6 @@
 //! User-directed cloud archive binding/installation sheet. The default opener
 //! receives only verified, app-managed downloads; it never proves completion.
+mod migration;
 use crate::{
     bridge::supervisor::FolderEdit,
     cloud_archive::{
@@ -101,6 +102,7 @@ pub(crate) struct ArchiveView {
     title: String,
     key: String,
     cloud_work: Option<Uuid>,
+    migration: Option<migration::Link>,
     container: String,
     binding: Option<Binding>,
     google_available: bool,
@@ -203,6 +205,7 @@ enum Picker {
 
 /// Separate library records: never synthesize a Bridge Game or a launch target.
 pub(crate) struct ArchiveShelf {
+    migration: migration::Panel,
     works: Vec<CloudWork>,
     title: Entity<InputState>,
     container: Option<String>,
@@ -216,6 +219,10 @@ struct CloudWork {
     title: String,
     container: String,
     registered: bool,
+    #[serde(default)]
+    directory: Option<PathBuf>,
+    #[serde(default)]
+    migration: Option<migration::Link>,
 }
 fn cloud_work_key(id: Uuid) -> String {
     format!(
@@ -229,8 +236,15 @@ fn valid_title(title: &str) -> bool {
 fn load_archive_shelf() -> io::Result<Vec<CloudWork>> {
     use std::io::Read;
     let path = data_root()?.join("works-v1.json");
-    let mut reader = match fs::File::open(path) {
-        Ok(file) => file.take(1 << 20),
+    let mut reader = match fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) if file.metadata()?.is_file() && file.metadata()?.len() <= 64 << 20 => {
+            file.take(64 << 20)
+        }
+        Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
@@ -238,7 +252,7 @@ fn load_archive_shelf() -> io::Result<Vec<CloudWork>> {
     reader.read_to_end(&mut bytes)?;
     let rows: Vec<CloudWork> = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
     let mut ids = BTreeSet::new();
-    if rows.len() > 256
+    if rows.len() > 4096
         || rows.iter().any(|r| {
             !ids.insert(r.id)
                 || !valid_title(&r.title)
@@ -260,8 +274,13 @@ fn save_archive_shelf(rows: &[CloudWork]) -> io::Result<()> {
         .mode(0o600)
         .write(true)
         .open(&tmp)?;
+    let data = serde_json::to_vec(rows)?;
+    if data.len() > 64 << 20 || rows.len() > 4096 {
+        let _ = fs::remove_file(tmp);
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     let result = f
-        .write_all(&serde_json::to_vec(&rows).map_err(io::Error::other)?)
+        .write_all(&data)
         .and_then(|_| f.sync_all())
         .and_then(|_| fs::rename(&tmp, root.join("works-v1.json")));
     if result.is_err() {
@@ -416,7 +435,17 @@ impl WhiskyApp {
         {
             return;
         }
+        let migration = cloud_work.and_then(|id| {
+            self.cloud_archive_shelf
+                .as_ref()?
+                .works
+                .iter()
+                .find(|w| w.id == id)?
+                .migration
+                .clone()
+        });
         let mut view = ArchiveView {
+            migration,
             id: Uuid::new_v4(),
             title,
             key,
@@ -448,7 +477,10 @@ impl WhiskyApp {
             one: None,
         };
         match binding_store().and_then(|store| store.load(&view.key)) {
-            Ok(binding) => view.binding = binding,
+            Ok(binding) => {
+                view.binding =
+                    binding.or_else(|| view.migration.as_ref().and_then(migration::Link::binding))
+            }
             Err(_) => view.result = Some(Notice::Failed),
         }
         self.cloud_archive_view = Some(view);
@@ -485,6 +517,7 @@ impl WhiskyApp {
         }
         let rows = load_archive_shelf();
         self.cloud_archive_shelf = Some(ArchiveShelf {
+            migration: Default::default(),
             title: cx
                 .new(|cx| InputState::new(window, cx).placeholder(s().cloud_archive.work_title)),
             container: self.selected_container(),
@@ -518,7 +551,7 @@ impl WhiskyApp {
         }
         let id = Uuid::new_v4();
         let Ok(rows) = update_shelf(|rows| {
-            if rows.len() >= 256 {
+            if rows.len() >= 4096 {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             rows.push(CloudWork {
@@ -526,6 +559,8 @@ impl WhiskyApp {
                 title: title.clone(),
                 container: container.clone(),
                 registered: false,
+                migration: None,
+                directory: None,
             });
             Ok(())
         }) else {
@@ -545,6 +580,10 @@ impl WhiskyApp {
         let mut body = col().gap(px(theme::SPACE_MD));
         if shelf.failed {
             return body.child(muted(t.failed)).into_any_element();
+        }
+        body = body.child(self.migration_controls(shelf, cx));
+        if shelf.migration.occupied() {
+            return self.form("migration-scroll", vec![body.into_any_element()], cx);
         }
         body = body
             .child(Input::new(&shelf.title))
@@ -570,9 +609,16 @@ impl WhiskyApp {
                 .disabled(shelf.container.is_none() || !valid_title(&shelf.title.read(cx).value()))
                 .on_click(cx.listener(|this, _, _, cx| this.create_archive_work(cx))),
         );
-        for (index, work) in shelf.works.iter().enumerate() {
-            let work = work.clone();
+        for (index, work) in shelf
+            .works
+            .iter()
+            .enumerate()
+            .skip(shelf.migration.page * migration::PAGE)
+            .take(migration::PAGE)
+        {
             let title = work.title.clone();
+            let (id, container, open_title) = (work.id, work.container.clone(), work.title.clone());
+            let extra = self.migration_actions(work, index, cx);
             let available = self
                 .bottles
                 .iter()
@@ -580,28 +626,33 @@ impl WhiskyApp {
             body = body.child(section_card(
                 &title,
                 None,
-                row()
-                    .justify_between()
-                    .items_center()
-                    .child(muted(if work.registered {
-                        t.installed
-                    } else {
-                        t.cloud_only
-                    }))
+                col()
+                    .gap(px(theme::SPACE_SM))
                     .child(
-                        Button::new(("archive-shelf-open", index))
-                            .label(t.title)
-                            .disabled(!available)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_archive_work(
-                                    work.title.clone(),
-                                    cloud_work_key(work.id),
-                                    work.container.clone(),
-                                    Some(work.id),
-                                    cx,
-                                );
-                            })),
-                    ),
+                        row()
+                            .justify_between()
+                            .items_center()
+                            .child(muted(if work.registered {
+                                t.installed
+                            } else {
+                                t.cloud_only
+                            }))
+                            .child(
+                                Button::new(("archive-shelf-open", index))
+                                    .label(t.title)
+                                    .disabled(!available)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_archive_work(
+                                            open_title.clone(),
+                                            cloud_work_key(id),
+                                            container.clone(),
+                                            Some(id),
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    )
+                    .child(extra),
             ));
         }
         self.form("archive-shelf-scroll", vec![body.into_any_element()], cx)
@@ -963,6 +1014,7 @@ impl WhiskyApp {
                 request,
                 path: path.to_owned(),
                 executable: executable.to_owned(),
+                profile: v.migration.as_ref().and_then(migration::Link::profile),
             },
         );
         if queued {
@@ -1057,6 +1109,7 @@ impl WhiskyApp {
                             .iter_mut()
                             .find(|work| work.id == id && work.container == container)
                             .ok_or(io::ErrorKind::NotFound)?;
+                        work.directory = Some(committed.directory().to_owned());
                         work.registered = true;
                         Ok(())
                     })?;
@@ -1072,13 +1125,14 @@ impl WhiskyApp {
             |this, result, cx| {
                 let v = this.cloud_archive_view.as_mut().unwrap();
                 if result.is_ok() {
-                    v.committed = None;
+                    let directory = v.committed.take().map(|c| c.directory().to_owned());
                     v.result = Some(Notice::Installed);
                     v.cleanup_choice = v.batch.is_some() && v.cleanup_pref != Cleanup::Keep;
                     if let (Some(id), Some(shelf)) =
                         (v.cloud_work, this.cloud_archive_shelf.as_mut())
                     {
                         if let Some(work) = shelf.works.iter_mut().find(|w| w.id == id) {
+                            work.directory = directory;
                             work.registered = true;
                         }
                     }
@@ -1648,6 +1702,17 @@ impl WhiskyApp {
                             this.archive_picker(Picker::LibraryFolder, cx)
                         })),
                 );
+            if let Some(link) = &v.migration
+                && link.has_game()
+            {
+                body = body.child(
+                    Button::new("migration-install")
+                        .primary()
+                        .label(s().migration.install)
+                        .disabled(busy || v.install_root.is_none())
+                        .on_click(cx.listener(|this, _, _, cx| this.install_migration_game(cx))),
+                );
+            }
             if let Some(path) = &v.install_root {
                 body = body.child(muted(path.display().to_string()));
             }

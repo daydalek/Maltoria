@@ -11651,6 +11651,9 @@ impl WhiskyApp {
         if self.preview.sheet == Some(PreviewSheet::CloudArchive) && !self.dismiss_archive_view() {
             return;
         }
+        if self.preview.sheet == Some(PreviewSheet::GlobalSaves) {
+            self.leave_remote_panel();
+        }
         if self.preview.sheet == Some(PreviewSheet::CloudArchiveShelf) {
             self.cloud_archive_shelf = None;
         }

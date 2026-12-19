@@ -302,7 +302,7 @@ pub(crate) enum FolderEdit {
     Assign { path: String, assigned: bool },
     Exclude { path: String, excluded: bool },
     Executable { path: String, executable: Option<String> },
-    InstallArchive { request: uuid::Uuid, path: String, executable: String },
+    InstallArchive { request: uuid::Uuid, path: String, executable: String, profile: Option<serde_json::Value> },
     AutomaticMetadata(bool),
     Visibility(bool),
 }
@@ -334,9 +334,13 @@ impl FolderEdit {
                     "executable": executable.clone().map_or(serde_json::Value::Null, Into::into),
                 }),
             ),
-            Self::InstallArchive { path, executable, .. } => (
-                "folders.installArchive", json!({ "container": container, "path": path, "executable": executable }),
-            ),
+            Self::InstallArchive { path, executable, profile, .. } => {
+                let mut args = json!({ "container": container, "path": path, "executable": executable });
+                if let Some(profile) = profile {
+                    args["migrationProfile"] = profile.clone();
+                }
+                ("folders.installArchive",args)
+            }
             Self::AutomaticMetadata(enabled) => (
                 "folders.automaticMetadata",
                 json!({ "container": container, "enabled": enabled }),
@@ -10302,7 +10306,7 @@ mod tests {
         let (events, received) = smol::channel::unbounded();
         let request = uuid::Uuid::new_v4();
         tx.send(Command::EditFolders { container: "/fixture".into(), edit:
-            FolderEdit::InstallArchive { request, path: "/fixture/game".into(), executable: "/fixture/game/Game.exe".into() } }).unwrap();
+            FolderEdit::InstallArchive { request, profile: None, path: "/fixture/game".into(), executable: "/fixture/game/Game.exe".into() } }).unwrap();
         tx.send(Command::Shutdown).unwrap();
         assert!(matches!(wait(&events, &rx, Duration::from_millis(200), &mut true, "test"), Wake::Stop));
         assert!(matches!(received.try_recv(), Ok(BridgeEvent::ArchiveRegistered { request: r, success: false }) if r == request));

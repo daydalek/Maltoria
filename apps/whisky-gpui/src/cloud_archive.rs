@@ -100,7 +100,7 @@ impl Binding {
     pub(crate) fn provider(&self) -> Provider {
         self.objects[0].provider
     }
-    fn verify(&self) -> io::Result<()> {
+    pub(crate) fn verify(&self) -> io::Result<()> {
         let first = self
             .objects
             .first()

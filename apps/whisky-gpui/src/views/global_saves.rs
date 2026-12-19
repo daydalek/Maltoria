@@ -145,6 +145,7 @@ pub(crate) struct GlobalSaves {
     refresh_pending: bool,
     last_warnings: Option<(String, BTreeMap<String, batch::WarningReview>)>,
     tab: Tab,
+    pub(super) migration_versions: Option<(String, std::collections::BTreeSet<String>)>,
     selected_version: Option<String>,
     pub(crate) selected_batch: Option<Batch>,
     busy: bool,
@@ -194,6 +195,14 @@ impl GlobalSaves {
     #[cfg(test)]
     pub(super) fn refreshing(&self) -> bool {
         self.busy
+    }
+    pub(super) fn remote_for_migration(
+        &mut self,
+        title: String,
+        ids: std::collections::BTreeSet<String>,
+    ) {
+        self.tab = Tab::Remote;
+        self.migration_versions = Some((title, ids));
     }
     pub(crate) fn remote_tab_active(&self) -> bool {
         self.tab == Tab::Remote
