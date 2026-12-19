@@ -579,3 +579,60 @@ fn external_folder_selection_rejects_a_replaced_directory() {
     assert!(original.distinct(&repo).is_err());
     Remote::folder(&dest).unwrap().distinct(&repo).unwrap();
 }
+
+#[test]
+fn library_migration_selects_one_save_from_pack_or_remote_without_reading_another() {
+    use crate::pack::{
+        self,
+        library::{Output, Reader},
+    };
+    let temp = scratch();
+    let a = Repository::open(temp.path().join("a")).unwrap();
+    let b = Repository::open(temp.path().join("b")).unwrap();
+    let c = Repository::open(temp.path().join("c")).unwrap();
+    let first = snapshot(&a, &game(), b"chosen");
+    let second = snapshot(&a, &game(), b"other");
+    let ids = vec![first.id.clone(), second.id.clone()];
+    let selections = pack::select(&a, &ids).unwrap();
+    let path = temp.path().join("library.maltlib");
+    let game_dir = temp.path().join("local");
+    let dest = temp.path().join("installed");
+    fs::create_dir(&game_dir).unwrap();
+    fs::create_dir(&dest).unwrap();
+    fs::write(game_dir.join("game.exe"), b"MZfixture").unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let tree = crate::archive_install::portable::Tree::scan(&game_dir, &stop).unwrap();
+    let key = sha(b"local");
+    let trees = [(key.as_str(), &tree)];
+    let output = Output::review(&path, &a, &ids, &trees, &selections).unwrap();
+    output
+        .export(&a, &ids, &trees, &selections, &stop, |_| {})
+        .unwrap();
+    let mut reader = Reader::<Vec<String>>::open(&path).unwrap();
+    assert_eq!(reader.saves().len(), 2);
+    assert!(b.list_snapshots().unwrap().is_empty());
+    let prepared = reader.prepare(&key, &dest, &stop).unwrap();
+    let installed = prepared.commit("game", Path::new("game.exe")).unwrap();
+    assert_eq!(fs::read(installed.entrypoint()).unwrap(), b"MZfixture");
+    assert!(b.list_snapshots().unwrap().is_empty());
+    for _ in 0..2 {
+        assert_eq!(
+            reader.import_saves(&first.game.set_id, &b).unwrap(),
+            [first.id.clone()]
+        );
+    }
+    assert_eq!(b.list_snapshots().unwrap(), [first.clone()]);
+    let dst = temp.path().join("cloud");
+    fs::create_dir(&dst).unwrap();
+    let remote = Remote::folder(&dst).unwrap();
+    let v = remote.publish(&a, &device_id(&a).unwrap(), &ids).unwrap();
+    fs::remove_file(dst.join(NS).join("data").join(sha(b"other"))).unwrap();
+    assert!(remote.retrieve_selection(&c, &v, Some(&id())).is_err());
+    assert!(c.list_snapshots().unwrap().is_empty());
+    assert_eq!(
+        remote.retrieve_selection(&c, &v, Some(&first.id)).unwrap(),
+        [first.id.clone()]
+    );
+    assert_eq!(c.list_snapshots().unwrap(), [first]);
+    assert!(remote.retrieve(&c, &v).is_err());
+}

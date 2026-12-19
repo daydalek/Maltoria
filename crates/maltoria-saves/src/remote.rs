@@ -499,8 +499,26 @@ impl Remote {
     /// Imports complete verified snapshots to the repository only. No account, directory
     /// association, launch, overwrite, or deletion on the destination machine.
     pub fn retrieve(&self, repo: &Repository, v: &Version) -> io::Result<Vec<String>> {
+        self.retrieve_selection(repo, v, None)
+    }
+
+    /// Resolve one exact snapshot against the reviewed, checksummed history.
+    /// Do not fetch other members or claim a partially imported batch.
+    pub fn retrieve_selection(
+        &self,
+        repo: &Repository,
+        v: &Version,
+        selected: Option<&str>,
+    ) -> io::Result<Vec<String>> {
         self.distinct(repo)?;
-        let lib = self.history(v)?;
+        let mut lib = self.history(v)?;
+        if let Some(id) = selected {
+            lib.games.retain(|g| g.snapshot_id == id);
+            if lib.games.len() != 1 {
+                return Err(bad("snapshot not in reviewed backup"));
+            }
+            lib.batch = None;
+        }
         let games = lib.games;
         let guard = repo.lock()?;
         let mut owners = BTreeMap::new();

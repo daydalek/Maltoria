@@ -11,6 +11,8 @@ use std::{
     path::Path,
 };
 
+pub mod library;
+
 const SINGLE: &[u8; 8] = b"MALTSAV1";
 const LIBRARY: &[u8; 8] = b"MALTBAK1";
 const FOOT: &[u8; 8] = b"MALTIDX1";
@@ -100,18 +102,21 @@ impl PackReader {
                 .open(path)?,
         )
     }
-    fn from_file(mut file: File) -> Result<Self> {
-        require(file.metadata()?.is_file(), "not a regular archive")?;
+    fn from_file(file: File) -> Result<Self> {
         let len = file.metadata()?.len();
+        Self::from_prefix(file, len, LIBRARY)
+    }
+    fn from_prefix(mut file: File, len: u64, library_magic: &[u8; 8]) -> Result<Self> {
+        require(file.metadata()?.is_file(), "not a regular archive")?;
         require((56..=MAX_ARCHIVE).contains(&len), "invalid archive size")?;
         let mut magic = [0; 8];
         file.seek(SeekFrom::Start(0))?;
         file.read_exact(&mut magic)?;
         require(
-            &magic == SINGLE || &magic == LIBRARY,
+            &magic == SINGLE || &magic == library_magic,
             "unsupported save pack",
         )?;
-        file.seek(SeekFrom::End(-(FOOT_LEN as i64)))?;
+        file.seek(SeekFrom::Start(len - FOOT_LEN))?;
         let index_len = read_len(&mut file)?;
         let mut hash = [0; 32];
         file.read_exact(&mut hash)?;
@@ -133,7 +138,7 @@ impl PackReader {
         require(
             !index.games.is_empty()
                 && index.games.len() <= GAMES
-                && (&magic == LIBRARY || index.games.len() == 1),
+                && (&magic == library_magic || index.games.len() == 1),
             "invalid number of games",
         )?;
         let mut ids = BTreeSet::new();
@@ -187,13 +192,13 @@ impl PackReader {
         }
         require(next == index_at, "unindexed bytes")?;
         if let Some(b) = &index.batch {
-            require(&magic == LIBRARY, "batch requires library pack")?;
+            require(&magic == library_magic, "batch requires library pack")?;
             validate_batch(b, &index.games)?;
         }
         Ok(Self {
             file,
             index,
-            library: &magic == LIBRARY,
+            library: &magic == library_magic,
             fingerprint: format!("{:x}", Sha256::digest(&bytes)),
         })
     }

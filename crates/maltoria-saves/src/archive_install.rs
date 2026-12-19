@@ -1,6 +1,7 @@
 //! Staged import for a local game ZIP or an explicitly selected extracted folder.
 //! This module never launches a game, updates the app's library, or removes inputs.
 mod input;
+pub mod portable;
 mod transaction;
 
 use crate::{folded_path, invalid, portable_relative, scan};
