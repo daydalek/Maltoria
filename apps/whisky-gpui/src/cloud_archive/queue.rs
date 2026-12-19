@@ -10,6 +10,7 @@ pub(crate) enum Phase {
     NeedsLogin,
     LowSpace,
     SourceChanged,
+    IncompleteVolumes,
     AwaitingReview,
     Installing,
     Complete,
@@ -34,6 +35,9 @@ pub(crate) struct Job {
     pub binding: Binding,
     pub client: Option<String>,
     pub phase: Phase,
+    /// Original bound manifest opener. Missing on older task records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_entry: Option<usize>,
     container_node: (u64, u64),
     destination_node: Option<(u64, u64)>,
 }
@@ -73,6 +77,7 @@ impl Job {
             binding,
             client,
             phase: Phase::Downloading,
+            group_entry:None,
         };
         job.validate()?;
         Ok(job)
@@ -80,6 +85,7 @@ impl Job {
 
     fn validate(&self) -> io::Result<()> {
         self.binding.verify()?;
+        if let Some(entry)=self.group_entry { self.binding.group_entry(Some(entry))?; }
         if !digest(&self.key)
             || self.id.get_version_num() != 4
             || self.title.trim().is_empty()
@@ -118,6 +124,7 @@ impl Job {
     pub(crate) fn can_auto_resume(&self) -> bool {
         self.phase == Phase::Downloading
             && self.client.is_some()
+            && self.binding.group_entry(self.group_entry).is_ok()
             && self.destination_valid()
             && container_identity(&self.container).ok() == Some(self.container_node)
     }
@@ -282,6 +289,7 @@ mod tests {
             length: bytes.len() as u64,
             sha256: Some(format!("{:x}", Sha256::digest(&bytes))),
             quick_xor: None,
+            parent_key: Some("a".repeat(64)),
         };
         (bytes, Binding::new(vec![obj]).unwrap())
     }

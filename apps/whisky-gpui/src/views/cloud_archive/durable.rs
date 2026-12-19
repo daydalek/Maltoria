@@ -22,6 +22,7 @@ pub(crate) fn phase_label(p: Phase) -> &'static str {
         Phase::NeedsLogin => s().cloud_archive.sign_in_again,
         Phase::LowSpace => s().global_saves.low_space,
         Phase::SourceChanged => s().cloud_archive.source_changed,
+        Phase::IncompleteVolumes => s().cloud_archive.incomplete_volumes,
         Phase::AwaitingReview => s().cloud_archive.review_download,
         Phase::Installing => s().cloud_archive.install_interrupted,
         Phase::Complete => s().cloud_archive.installed,
@@ -79,6 +80,15 @@ impl ArchiveView {
         self.picked_target=Some(approval);
         true
     }
+    pub(super) fn restore_job_intent(&mut self, job: &Job) {
+        self.install_root = job
+            .destination
+            .clone()
+            .filter(|p| local_install_path(p) && job.destination_valid());
+        self.picked_target=self.install_root.as_deref().and_then(|root|job.approved_install(root).ok());
+        self.chosen_archive_group=job.group_entry;
+        self.cleanup_pref = job.cleanup;
+    }
     pub(super) fn restore_journal(&mut self) -> io::Result<()> {
         let Some(binding) = &self.binding else {
             return Ok(());
@@ -102,21 +112,19 @@ impl ArchiveView {
             }
             return Ok(());
         }
-        self.install_root = job
-            .destination
-            .clone()
-            .filter(|p| local_install_path(p) && job.destination_valid());
-        self.picked_target=self.install_root.as_deref().and_then(|root|job.approved_install(root).ok());
-        self.cleanup_pref = job.cleanup;
+        self.restore_job_intent(&job);
         self.recovered_download = !matches!(job.phase, Phase::Cancelled | Phase::Complete);
         self.tracking = self.recovered_download;
-        if job.phase == Phase::Complete {
-            self.result = Some(Notice::Installed);
-        }
+        self.result = match job.phase {
+            Phase::Complete => Some(Notice::Installed),
+            Phase::IncompleteVolumes => Some(Notice::IncompleteVolumes),
+            _ => self.result,
+        };
         self.durable = Some(Durable { job, lease });
         Ok(())
     }
     pub(super) fn begin_download(&mut self, binding: &Binding) -> io::Result<()> {
+        let entry=binding.group_entry(self.chosen_archive_group)?;
         let lease = self.journal_lease()?;
         let mut current = binding_store()?.load(&self.key)?;
         if current.is_none()
@@ -170,6 +178,7 @@ impl ArchiveView {
         }
         d.update(|j| {
             j.phase = Phase::Downloading;
+            j.group_entry=Some(entry);
             j.client = self.active_client.clone();
             j.cleanup = self.cleanup_pref;
             Ok(())
@@ -177,39 +186,30 @@ impl ArchiveView {
     }
 }
 impl WhiskyApp {
-    pub(crate) fn cloud_work_task(&self, work: Uuid) -> Option<(Phase, Option<u8>, bool)> {
-        if let Some(v) = self
-            .cloud_archive_view
-            .as_ref()
-            .filter(|v| v.cloud_work == Some(work))
-        {
-            let phase = v.durable.as_ref()?.job.phase;
-            let percent = v
-                .transfer
-                .as_ref()
-                .map(|t| {
-                    (t.downloaded.load(Ordering::Relaxed).saturating_mul(100) / t.total.max(1))
-                        .min(100) as u8
-                })
-                .or_else(|| {
-                    matches!(
-                        phase,
-                        Phase::AwaitingReview | Phase::Installing | Phase::Complete
-                    )
-                    .then_some(100)
-                });
-            return Some((phase, percent, v.busy() || phase == Phase::Installing));
+    pub(super) fn archive_install_active(&self, key: &str) -> bool {
+        self.cloud_archive_view.as_ref().is_some_and(|v| {
+            v.key == key && (v.registration.active.is_some()
+                || (v.local_busy() && v.published_or_unknown()))
+        })
+    }
+
+    pub(crate) fn cloud_work_task(&self, work: Uuid) -> Option<(Phase, Option<u8>, Option<DownloadStage>)> {
+        if let Some(task) = self.download_registry.work_state(work) {
+            return Some(task);
         }
-        let j = self
-            .cloud_library
-            .saved_tasks
-            .iter()
-            .find(|j| j.cloud_work == Some(work))?;
-        Some((
-            j.phase,
-            matches!(j.phase, Phase::AwaitingReview | Phase::Installing).then_some(100),
-            false,
-        ))
+        let view = self.cloud_archive_view.as_ref().filter(|v| v.cloud_work == Some(work));
+        let j = view.and_then(|v| v.durable.as_ref().map(|d| &d.job))
+            .or_else(|| self.cloud_library.saved_tasks.iter().find(|j| j.cloud_work == Some(work)))?;
+        let stage = match j.phase {
+            Phase::Downloading if view.is_some_and(|v| v.local_busy()) => Some(DownloadStage::Restoring),
+            Phase::Downloading if self.cloud_library.startup_queue.iter().any(|p| p.key == j.key) => Some(DownloadStage::Queued),
+            Phase::Installing if self.archive_install_active(&j.key) => Some(DownloadStage::Installing),
+            Phase::AwaitingReview => Some(DownloadStage::Review),
+            _ => None,
+        };
+        let percent = view.is_some_and(|v| v.batch.is_some() && matches!(j.phase,
+            Phase::AwaitingReview | Phase::Installing | Phase::Complete)).then_some(100);
+        Some((j.phase, percent, stage))
     }
     pub(crate) fn archive_download_client(&self) -> Option<&str> {
         self.cloud_archive_view
@@ -335,26 +335,27 @@ impl WhiskyApp {
     pub(crate) fn advance_archive_startup(&mut self, cx: &mut Context<Self>) {
         if !self.cloud_library.startup_enabled
             || self.cloud_library.startup_queue.is_empty()
+            || !self.download_registry.has_capacity()
             || self.cloud_pref_pending()
             || self.offline()
             || self.settings
             || self.preview.sheet.is_some()
             || self.cloud_library.expanded
             || self.cloud_archive_view.as_ref().is_some_and(|v| {
-                v.busy()
+                v.local_busy()
                     || v.cleanup_choice
                     || v.committed.is_some()
                     || v.prepared.is_some()
                     || !v.recovered.is_empty()
                     || v.published_or_unknown()
                     || v.recovery_warning
-                    || (v.tracking && !v.recovered_download)
+                    || (v.tracking && v.worker.is_none() && !v.recovered_download)
             })
         {
             return;
         }
         while let Some(job) = self.cloud_library.startup_queue.front().cloned() {
-            if self
+            if self.download_registry.worker(&job.key).is_some() || self
                 .cloud_archive_view
                 .as_ref()
                 .is_some_and(|v| v.key == job.key)
@@ -427,14 +428,15 @@ impl WhiskyApp {
             }
             Phase::AwaitingReview => {
                 let binding = d.job.binding.clone();
+                let group_entry=d.job.group_entry;
                 self.archive_job(
                     cx,
                     move |cancel| {
-                        let b = archive::reopen_batch(
-                            &data_root()?.join("downloads"),
-                            &binding,
-                            &cancel,
-                        )?;
+                        let root=data_root()?.join("downloads");
+                        let b=match group_entry{
+                            Some(entry)=>archive::reopen_group_batch(&root,&binding,entry,&cancel)?,
+                            None=>archive::reopen_batch(&root,&binding,&cancel)?,
+                        };
                         let opening = b.opening_entries()?;
                         Ok((b, opening))
                     },
@@ -442,6 +444,7 @@ impl WhiskyApp {
                         let v = this.cloud_archive_view.as_mut().unwrap();
                         match r {
                             Ok((b, op)) => {
+                                if b.group_count()==1 && b.external_required(){v.result=Some(Notice::OpenOutside);}
                                 v.batch = Some(b);
                                 v.opening = op;
                             }

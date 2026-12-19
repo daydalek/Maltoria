@@ -4,6 +4,7 @@ use maltoria_saves::remote::cloud::{
     ArchiveAuthorization, ArchiveHttpResponse, ArchiveRegistration, ArchiveSession,
 };
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
@@ -176,6 +177,22 @@ struct ParentReference {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ParentMetadata {
+    id: String,
+    parent_reference: Option<ParentReference>,
+}
+
+impl ParentReference {
+    fn id_in_drive(&self, drive: &str) -> Option<&str> {
+        (self.drive_id.as_deref() == Some(drive))
+            .then_some(self.id.as_deref())
+            .flatten()
+            .filter(|id| safe_id(id))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Item {
     id: String,
     name: String,
@@ -312,9 +329,7 @@ impl OneDriveArchive {
                 return Err(invalid("OneDrive archive folder has too many entries"));
             }
             for item in page.value {
-                let same_parent = item.parent_reference.as_ref().is_some_and(|p| {
-                    p.drive_id.as_deref() == Some(&self.drive) && p.id.as_deref() == Some(parent)
-                });
+                let same_parent = self.parent_id(item.parent_reference.as_ref()) == Some(parent);
                 if !same_parent
                     || !safe_id(&item.id)
                     || item.name.is_empty()
@@ -347,19 +362,38 @@ impl OneDriveArchive {
         Err(invalid("OneDrive archive listing exceeds page limit"))
     }
 
-    /// User-confirmed ids are resolved in this drive, in the given order.
-    /// Bind actual version ids, never a mutable current URL or display name.
-    pub(crate) fn bind_files(&self, ids: &[String]) -> io::Result<Vec<RemoteObject>> {
-        if ids.is_empty()
+    fn parent_id<'a>(&self, parent: Option<&'a ParentReference>) -> Option<&'a str> {
+        parent?.id_in_drive(&self.drive)
+    }
+
+    fn parent_key(&self, parent: &str) -> String {
+        let mut hash = Sha256::new();
+        hash.update(b"maltoria-onedrive-archive-parent-v1:");
+        hash.update(self.drive.as_bytes());
+        hash.update([0]);
+        hash.update(parent.as_bytes());
+        format!("{:x}", hash.finalize())
+    }
+
+    /// Resolve just the selected IDs in their given order. Only item metadata
+    /// can prove a file is still directly inside the folder the picker listed.
+    pub(crate) fn bind_files(
+        &self,
+        selected_folder: Option<&str>,
+        ids: &[String],
+    ) -> io::Result<Vec<RemoteObject>> {
+        let folder = selected_folder.unwrap_or(&self.root);
+        if !safe_id(folder)
+            || ids.is_empty()
             || ids.len() > MAX_PARTS
             || ids.iter().collect::<BTreeSet<_>>().len() != ids.len()
         {
             return Err(invalid("invalid OneDrive archive selection"));
         }
-        ids.iter().map(|id| self.bind_one(id)).collect()
+        ids.iter().map(|id| self.bind_one(id, folder)).collect()
     }
 
-    fn bind_one(&self, id: &str) -> io::Result<RemoteObject> {
+    fn bind_one(&self, id: &str, expected_folder: &str) -> io::Result<RemoteObject> {
         let base = self.url(id)?;
         let item_url = format!("{base}?$select={ITEM_FIELDS}");
         let item: Item = self.get(&item_url)?;
@@ -428,6 +462,13 @@ impl OneDriveArchive {
         {
             return Err(invalid("OneDrive archive changed during selection"));
         }
+        // A move can leave the size, content timestamp and version unchanged.
+        // Do not rebase on the new parent, even if all selected files moved.
+        // Leaving the proof absent lets the preview retire only the affected
+        // group while still offering the rest of the selected folder.
+        let parent_key = (self.parent_id(item.parent_reference.as_ref()) == Some(expected_folder)
+            && self.parent_id(again.parent_reference.as_ref()) == Some(expected_folder))
+            .then(|| self.parent_key(expected_folder));
         let hashes = item
             .file
             .and_then(|f| f.hashes)
@@ -444,6 +485,7 @@ impl OneDriveArchive {
         }
         Ok(RemoteObject {
             provider: Provider::OneDrive,
+            parent_key,
             account: self.drive.clone(),
             drive: self.drive.clone(),
             item: id.to_owned(),
@@ -523,6 +565,20 @@ impl ArchiveSource for OneDriveArchive {
                 "OneDrive archive version no longer matches its binding",
             ));
         }
+        // Version resources describe immutable bytes, not the head item's
+        // current folder. Check the selected item's parent only for a binding
+        // that actually pinned the multipart relationship. acquire_batch uses
+        // this refresh barrier before reads and again before publishing bytes.
+        if let Some(expected) = &object.parent_key {
+            let current: ParentMetadata =
+                self.get(&format!("{}?$select=id,parentReference", self.url(&object.item)?))?;
+            if current.id != object.item
+                || self.parent_id(current.parent_reference.as_ref())
+                    .is_none_or(|parent| self.parent_key(parent) != *expected)
+            {
+                return Err(super::incomplete_volumes());
+            }
+        }
         Ok(object.clone())
     }
 
@@ -567,6 +623,9 @@ mod tests {
         malformed_range: bool,
         ignored_range: bool,
         stale_version: bool,
+        part2_reads: usize,
+        part2_moves_on_read: Option<usize>,
+        standalone_moved: bool,
     }
 
     #[derive(Clone, Default)]
@@ -603,14 +662,22 @@ mod tests {
                 "root" => Ok(reply(json!({"id":"root1","name":"root","folder":{}}))),
                 "items/root1/children" => Ok(reply(json!({"value":[folder]}))),
                 "items/folder/children" if params.starts_with("$skiptoken=") => {
-                    Ok(reply(json!({"value":[archive2]})))
+                    Ok(reply(json!({"value":[archive2,item("single","extra.zip","folder")]})))
                 }
                 "items/folder/children" => Ok(reply(json!({"value":[archive1,
                     item("unrelated", "outside.zip", "outside")],
                     "@odata.nextLink":format!("{GRAPH}/drives/drive/items/folder/children?$skiptoken=next")}))),
                 "items/part1" => Ok(reply(archive1)),
-                "items/part2" => Ok(reply(archive2)),
-                "items/part1/versions" | "items/part2/versions" => {
+                "items/part2" => {
+                    state.part2_reads += 1;
+                    let moved = state.part2_moves_on_read
+                        .is_some_and(|n| state.part2_reads >= n);
+                    Ok(reply(item("part2", "game.7z.002", if moved {"elsewhere"} else {"folder"})))
+                }
+                "items/single" => Ok(reply(item(
+                    "single", "extra.zip", if state.standalone_moved {"elsewhere"} else {"folder"},
+                ))),
+                "items/part1/versions" | "items/part2/versions" | "items/single/versions" => {
                     if params.is_empty() {
                         Ok(reply(
                             json!({"value":[{"id":"1.0","size":5}],"@odata.nextLink":format!("{url}?$skiptoken=next")}),
@@ -619,7 +686,8 @@ mod tests {
                         Ok(reply(json!({"value":[version]})))
                     }
                 }
-                "items/part1/versions/2.0" | "items/part2/versions/2.0" => Ok(reply(version)),
+                "items/part1/versions/2.0" | "items/part2/versions/2.0" |
+                "items/single/versions/2.0" => Ok(reply(version)),
                 "items/part1/versions/2.0/content" | "items/part2/versions/2.0/content" => {
                     state.redirects += 1;
                     Ok(ArchiveHttpResponse {
@@ -659,28 +727,31 @@ mod tests {
         assert!(root[0].folder);
         assert_eq!(root[0].name, "Archives");
         let selected = reader.list(Some(&root[0].id)).unwrap();
-        assert_eq!(selected.len(), 2);
+        assert_eq!(selected.len(), 3);
         assert_eq!(selected[1].name, "game.7z.002");
         assert_eq!(selected[1].length, 6);
         let first = selected[0].id.clone();
         let second = selected[1].id.clone();
-        let bound = reader.bind_files(&[second.clone(), first.clone()]).unwrap();
+        let bound = reader
+            .bind_files(Some(&root[0].id), &[second.clone(), first.clone()])
+            .unwrap();
         assert_eq!((&bound[0].item, &bound[1].item), (&second, &first));
         assert_eq!(bound[0].revision, "2.0");
+        assert!(bound[0].parent_key.is_some() && bound[0].parent_key == bound[1].parent_key);
         assert_eq!(reader.refresh(&bound[0]).unwrap().revision, "2.0");
         assert_eq!(reader.read_range(&bound[0], 0..2).unwrap(), b"01");
         assert_eq!(reader.read_range(&bound[0], 2..6).unwrap(), b"2345");
         assert_eq!(fake.0.lock().unwrap().redirects, 1);
         assert_eq!(reader.read_range(&bound[1], 1..3).unwrap(), b"12");
         assert_eq!(fake.0.lock().unwrap().redirects, 2);
-        assert!(reader.bind_files(&[first.clone(), first]).is_err());
+        assert!(reader.bind_files(Some(&root[0].id), &[first.clone(), first]).is_err());
     }
 
     #[test]
     fn range_never_appends_a_full_or_inexact_response_or_bypasses_binding() {
         let fake = Fake::default();
         let reader = OneDriveArchive::with_transport(Box::new(fake.clone())).unwrap();
-        let bound = reader.bind_one("part1").unwrap();
+        let bound = reader.bind_one("part1", "folder").unwrap();
         fake.0.lock().unwrap().malformed_range = true;
         assert!(reader.read_range(&bound, 0..2).is_err());
         fake.0.lock().unwrap().malformed_range = false;
@@ -695,6 +766,54 @@ mod tests {
         };
         assert!(reader.refresh(&foreign).is_err());
         assert!(reader.read_range(&foreign, 0..2).is_err());
+    }
+
+
+    #[test]
+    fn moved_volume_is_not_confirmed_in_browsed_folder() {
+        for move_on in [1, 2] {
+            let fake = Fake::default();
+            let reader = OneDriveArchive::with_transport(Box::new(fake.clone())).unwrap();
+            let entries = reader.list(Some("folder")).unwrap();
+            let ids = entries.into_iter().map(|entry| entry.id).collect::<Vec<_>>();
+            fake.0.lock().unwrap().part2_moves_on_read = Some(move_on);
+            let objects = reader.bind_files(Some("folder"), &ids).unwrap();
+            assert!(objects[0].parent_key.is_some());
+            assert!(objects[1].parent_key.is_none());
+
+            let incomplete = super::super::BindingPreview::from_onedrive_folder(objects[..2].to_vec());
+            assert!(super::super::is_incomplete_volumes(&incomplete.err().unwrap()));
+
+            let preview = super::super::BindingPreview::from_onedrive_folder(objects).unwrap();
+            assert_eq!(preview.unavailable, ["game.7z.001"]);
+            assert_eq!(preview.binding.objects().len(), 1);
+            let standalone = &preview.binding.objects()[0];
+            assert_eq!(standalone.item, "single");
+            assert!(standalone.parent_key.is_none());
+            fake.0.lock().unwrap().standalone_moved = true;
+            assert_eq!(reader.refresh(standalone).unwrap(), *standalone);
+        }
+    }
+
+    #[test]
+    fn version_refresh_rejects_moved_volume_but_keeps_old_standalone_usable() {
+        let fake = Fake::default();
+        let reader = OneDriveArchive::with_transport(Box::new(fake.clone())).unwrap();
+        let ids = ["part1".to_owned(), "part2".to_owned(), "single".to_owned()];
+        let objects = reader.bind_files(Some("folder"), &ids).unwrap();
+        let preview = super::super::BindingPreview::from_onedrive_folder(objects).unwrap();
+        let pinned = &preview.binding.objects()[1];
+        assert_eq!(reader.refresh(pinned).unwrap(), *pinned);
+        fake.0.lock().unwrap().part2_moves_on_read = Some(4);
+        let err = reader.refresh(pinned).unwrap_err();
+        assert!(super::super::is_incomplete_volumes(&err));
+
+        let mut old_value = serde_json::to_value(&preview.binding.objects()[2]).unwrap();
+        old_value.as_object_mut().unwrap().remove("parent_key");
+        let old: RemoteObject = serde_json::from_value(old_value).unwrap();
+        fake.0.lock().unwrap().standalone_moved = true;
+        assert_eq!(reader.refresh(&old).unwrap(), old);
+        assert_eq!(fake.0.lock().unwrap().redirects, 0);
     }
 
     #[test]

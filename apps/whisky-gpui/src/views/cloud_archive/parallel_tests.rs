@@ -1,0 +1,499 @@
+use super::super::{
+    ArchiveSource, Binding, Durable, OpenOutcome, PathBuf, Provider, Transfer, Uuid, archive,
+    binding_store, data_root, queue,
+};
+use super::{DownloadStage, DownloadTask};
+use crate::state::WhiskyApp;
+use gpui_kit::{Context, TestAppContext};
+use sha2::{Digest, Sha256};
+use std::{
+    fs, io,
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+const SAMPLE: &[u8] = b"PK\x03\x04synthetic file for two separate download jobs";
+
+#[derive(Default)]
+struct Concurrency {
+    live: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+struct Source {
+    started: AtomicUsize,
+    release: AtomicBool,
+    shared: Arc<Concurrency>,
+    bytes: Vec<u8>,
+}
+impl Source {
+    fn new(shared: Arc<Concurrency>) -> Arc<Self> {
+        Self::with_bytes(shared, SAMPLE.to_vec())
+    }
+
+    fn with_bytes(shared: Arc<Concurrency>, bytes: Vec<u8>) -> Arc<Self> {
+        Arc::new(Self {
+            started: AtomicUsize::new(0),
+            release: AtomicBool::new(false),
+            shared,
+            bytes,
+        })
+    }
+}
+impl ArchiveSource for Source {
+    fn refresh(&self, item: &archive::RemoteObject) -> io::Result<archive::RemoteObject> {
+        Ok(item.clone())
+    }
+    fn read_range(&self, _: &archive::RemoteObject, range: Range<u64>) -> io::Result<Vec<u8>> {
+        let actual = self.shared.live.fetch_add(1, Ordering::SeqCst) + 1;
+        self.shared.peak.fetch_max(actual, Ordering::SeqCst);
+        self.started.fetch_add(1, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(9);
+        while !self.release.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.shared.live.fetch_sub(1, Ordering::SeqCst);
+        if !self.release.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(self.bytes[range.start as usize..range.end as usize].to_vec())
+    }
+}
+
+fn queue_test_work(
+    app: &mut WhiskyApp,
+    title: &str,
+    container: PathBuf,
+    source: Arc<Source>,
+    cx: &mut Context<WhiskyApp>,
+) -> (String, Uuid) {
+    let key = format!("{:x}", Sha256::digest(Uuid::new_v4().as_bytes()));
+    let binding = Binding::new(vec![archive::RemoteObject {
+        provider: Provider::GoogleDrive,
+        account: "test-account".into(),
+        drive: "test-drive".into(),
+        item: title.into(),
+        revision: "1".into(),
+        name: "fixture.zip".into(),
+        length: source.bytes.len() as u64,
+        sha256: Some(format!("{:x}", Sha256::digest(&source.bytes))),
+        quick_xor: None,
+        parent_key: None,
+    }])
+    .unwrap();
+    let mut job = queue::Job::new(
+        key.clone(),
+        title.into(),
+        None,
+        container.clone(),
+        archive::container_identity(&container).unwrap(),
+        None,
+        queue::Cleanup::Ask,
+        binding.clone(),
+        Some("a".repeat(64)),
+    )
+    .unwrap();
+    job.group_entry = binding.group_entry(None).ok();
+    let lease = Arc::new(queue::Lease::acquire(&data_root().unwrap(), &key).unwrap());
+    lease.save(&job).unwrap();
+    let durable = Durable { job, lease };
+    let meter = Transfer::new(
+        source.bytes.len() as u64,
+        Default::default(),
+        Default::default(),
+    )
+    .with_manifest(binding.objects());
+    let id = Uuid::new_v4();
+    assert!(
+        app.download_registry
+            .0
+            .push(
+                id,
+                key.clone(),
+                binding.cache_id(),
+                DownloadTask {
+                    durable,
+                    source,
+                    cancel: Default::default(),
+                    meter,
+                    verified: Default::default(),
+                    action: id,
+                    attempt: None,
+                    foreground_install: None,
+                    blocked_volume: None,
+                }
+            )
+            .is_ok()
+    );
+    app.pump_parallel_downloads(cx);
+    (key, id)
+}
+
+#[gpui_kit::test]
+fn two_archive_ranges_overlap_and_pause_acknowledgement_admits_the_next_job(
+    cx: &mut TestAppContext,
+) {
+    // This integration fixture deliberately runs real blocking I/O workers.
+    cx.executor().allow_parking();
+    cx.update(|app| {
+        gpui_kit::init(app);
+        crate::bind_shortcuts(app);
+    });
+    let (events, rx) = smol::channel::unbounded();
+    let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
+    let w = cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false));
+    let container = data_root()
+        .unwrap()
+        .join(format!("parallel-test-{}", Uuid::new_v4()));
+    fs::create_dir(&container).unwrap();
+    let shared = Arc::new(Concurrency::default());
+    let a = Source::new(shared.clone());
+    let b = Source::new(shared.clone());
+    let c = Source::new(shared.clone());
+    let (key_a, slot_a) = w
+        .update(cx, |app, _, cx| {
+            queue_test_work(app, "First test novel", container.clone(), a.clone(), cx)
+        })
+        .unwrap();
+    crate::saves::await_save_worker(cx, w, |_| a.started.load(Ordering::Acquire) == 0);
+    let work_c = Uuid::new_v4();
+    let (key_b, slot_b, key_c) = w
+        .update(cx, |app, _, cx| {
+            let (key_b, slot_b) =
+                queue_test_work(app, "Second test novel", container.clone(), b.clone(), cx);
+            let (key_c, slot_c) =
+                queue_test_work(app, "Third test novel", container.clone(), c.clone(), cx);
+            app.download_registry
+                .0
+                .get_mut(slot_c)
+                .unwrap()
+                .task
+                .durable
+                .update(|job| {
+                    job.cloud_work = Some(work_c);
+                    Ok(())
+                })
+                .unwrap();
+            (key_b, slot_b, key_c)
+        })
+        .unwrap();
+    crate::saves::await_save_worker(cx, w, |_| b.started.load(Ordering::Acquire) == 0);
+    assert_eq!(shared.peak.load(Ordering::SeqCst), 2);
+    assert_eq!(c.started.load(Ordering::Acquire), 0);
+    let old_attempt = w
+        .update(cx, |app, _, cx| {
+            let old_attempt = app.download_registry.0.get(slot_a).unwrap().task.attempt;
+            app.toggle_archive_task_pause(&key_a, slot_a, cx);
+            let rows = app.archive_download_rows();
+            assert_eq!(
+                rows.iter().find(|row| row.key == key_a).unwrap().stage,
+                DownloadStage::Pausing
+            );
+            assert_eq!(
+                rows.iter().find(|row| row.key == key_b).unwrap().stage,
+                DownloadStage::Running
+            );
+            let queued = rows.iter().find(|row| row.key == key_c).unwrap();
+            let (_, percent, stage) = app.cloud_work_task(work_c).unwrap();
+            assert_eq!(queued.stage, DownloadStage::Queued);
+            assert_eq!(stage, Some(queued.stage));
+            assert!(!queued.verified_progress);
+            assert_eq!(percent, None);
+            old_attempt
+        })
+        .unwrap();
+    a.release.store(true, Ordering::Release);
+    crate::saves::await_save_worker(cx, w, |_| c.started.load(Ordering::Acquire) == 0);
+    w.update(cx, |app, _, cx| {
+        // A late event from the old attempt cannot overwrite Paused or release
+        // either of the independently occupied lanes.
+        app.finish_parallel_download(
+            slot_a,
+            old_attempt,
+            Err(io::ErrorKind::PermissionDenied.into()),
+            cx,
+        );
+        let paused = app
+            .archive_download_rows()
+            .into_iter()
+            .find(|row| row.key == key_a)
+            .unwrap();
+        assert_eq!(paused.stage, DownloadStage::Paused);
+        app.toggle_archive_task_pause(&key_a, paused.id, cx);
+        assert_eq!(
+            app.archive_download_rows()
+                .iter()
+                .find(|row| row.key == key_a)
+                .unwrap()
+                .stage,
+            DownloadStage::Queued
+        );
+        app.cancel_archive_task(&key_b, slot_b, cx);
+        assert_eq!(
+            app.archive_download_rows()
+                .iter()
+                .find(|row| row.key == key_b)
+                .unwrap()
+                .stage,
+            DownloadStage::Stopping
+        );
+    })
+    .unwrap();
+    b.release.store(true, Ordering::Release);
+    crate::saves::await_save_worker(cx, w, |_| a.started.load(Ordering::Acquire) < 2);
+    c.release.store(true, Ordering::Release);
+    crate::saves::await_save_worker(cx, w, |app| app.download_registry.is_active());
+    w.update(cx, |app, _, _| {
+        let rows = app.archive_download_rows();
+        assert_eq!(
+            rows.iter().find(|row| row.key == key_a).unwrap().stage,
+            DownloadStage::Review
+        );
+        assert_eq!(
+            rows.iter().find(|row| row.key == key_c).unwrap().stage,
+            DownloadStage::Review
+        );
+        assert!(!rows.iter().any(|row| row.key == key_b));
+    })
+    .unwrap();
+    assert_eq!(
+        queue::load(&data_root().unwrap(), &key_b)
+            .unwrap()
+            .unwrap()
+            .phase,
+        queue::Phase::Cancelled
+    );
+    assert_eq!(shared.peak.load(Ordering::SeqCst), 2);
+    drop(events);
+}
+
+fn archive_stage(app: &WhiskyApp, key: &str) -> DownloadStage {
+    app.archive_download_rows()
+        .into_iter()
+        .find(|row| row.key == key)
+        .unwrap()
+        .stage
+}
+
+#[gpui_kit::test]
+fn offline_parks_existing_workers_without_starting_another_range(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(|app| {
+        gpui_kit::init(app);
+        crate::bind_shortcuts(app);
+    });
+    let (_events, rx) = smol::channel::unbounded();
+    let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
+    let w = cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false));
+    let container = data_root()
+        .unwrap()
+        .join(format!("parallel-offline-{}", Uuid::new_v4()));
+    fs::create_dir(&container).unwrap();
+    let mut bytes = SAMPLE.to_vec();
+    bytes.resize(4 * 1024 * 1024 + 11, 0xab);
+    let source = Source::with_bytes(Default::default(), bytes);
+    let (key, _) = w
+        .update(cx, |app, _, cx| {
+            queue_test_work(app, "First fixture", container, source.clone(), cx)
+        })
+        .unwrap();
+    crate::saves::await_save_worker(cx, w, |_| source.started.load(Ordering::Acquire) == 0);
+    w.update(cx, |app, _, cx| {
+        app.preview.toggles.insert("offline", true);
+        app.park_downloads_for_offline(cx);
+        assert_eq!(archive_stage(app, &key), DownloadStage::Pausing);
+    })
+    .unwrap();
+    source.release.store(true, Ordering::Release);
+    crate::saves::await_save_worker(cx, w, |app| {
+        archive_stage(app, &key) == DownloadStage::Pausing
+    });
+    w.update(cx, |app, _, cx| {
+        let row = app
+            .archive_download_rows()
+            .into_iter()
+            .find(|r| r.key == key)
+            .unwrap();
+        assert_eq!(row.stage, DownloadStage::Paused);
+        app.toggle_archive_task_pause(&row.key, row.id, cx);
+        assert_eq!(
+            app.notice.as_deref(),
+            Some(crate::i18n::s().cloud_archive.offline_resume)
+        );
+        assert_eq!(archive_stage(app, &key), DownloadStage::Paused);
+        app.preview.toggles.insert("offline", false);
+        app.pump_parallel_downloads(cx);
+        assert_eq!(archive_stage(app, &key), DownloadStage::Paused);
+    })
+    .unwrap();
+    assert_eq!(source.started.load(Ordering::Acquire), 1);
+    assert_eq!(
+        queue::load(&data_root().unwrap(), &key)
+            .unwrap()
+            .unwrap()
+            .phase,
+        queue::Phase::Paused
+    );
+}
+
+#[gpui_kit::test]
+fn reattaching_two_jobs_keeps_each_approved_group_destination_and_cleanup(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(|app| {
+        gpui_kit::init(app);
+        crate::bind_shortcuts(app);
+    });
+    let (_events, rx) = smol::channel::unbounded();
+    let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
+    let w = cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false));
+    let container = data_root()
+        .unwrap()
+        .join(format!("parallel-reattach-{}", Uuid::new_v4()));
+    fs::create_dir(&container).unwrap();
+    let shared = Arc::new(Concurrency::default());
+    let a = Source::new(shared.clone());
+    let b = Source::new(shared);
+    let mut jobs = Vec::new();
+    w.update(cx, |app, _, cx| {
+        app.preview.toggles.insert("offline", true);
+        for (title, source, group, cleanup) in [
+            ("First fixture", a.clone(), 1, queue::Cleanup::Keep),
+            ("Second fixture", b.clone(), 0, queue::Cleanup::Auto),
+        ] {
+            let target = container.join(title);
+            fs::create_dir(&target).unwrap();
+            let (key, id) = queue_test_work(app, title, container.clone(), source, cx);
+            let work = Uuid::new_v4();
+            let task = &mut app.download_registry.0.get_mut(id).unwrap().task;
+            let approved = archive::InstallApproval::capture(&container, &target).unwrap();
+            let original = &task.durable.job.binding.objects()[0];
+            let binding = Binding::new(vec![
+                original.clone(),
+                archive::RemoteObject {
+                    name: "other.zip".into(),
+                    item: format!("{title}-other"),
+                    ..original.clone()
+                },
+            ])
+            .unwrap();
+            task.durable
+                .update(|job| {
+                    job.binding = binding.clone();
+                    job.group_entry = Some(group);
+                    job.cleanup = cleanup;
+                    job.cloud_work = Some(work);
+                    job.destination(&approved)
+                })
+                .unwrap();
+            binding_store().unwrap().save(&key, &binding).unwrap();
+            jobs.push((title, key, work, group, target, cleanup));
+        }
+        app.preview.toggles.insert("offline", false);
+        app.pump_parallel_downloads(cx);
+        for index in [0, 1, 0] {
+            let (title, key, work, group, target, cleanup) = &jobs[index];
+            assert_eq!(
+                app.open_archive_view_mode(
+                    (*title).into(),
+                    key.clone(),
+                    container.to_str().unwrap().into(),
+                    Some(*work),
+                    false,
+                    false,
+                    cx
+                ),
+                OpenOutcome::Opened
+            );
+            let view = app.cloud_archive_view.as_ref().unwrap();
+            assert_eq!(view.bound_group(), Some(*group));
+            assert_eq!(view.install_root.as_deref(), Some(target.as_path()));
+            assert_eq!(view.cleanup_pref, *cleanup);
+            assert!(view.picked_target.is_some());
+            // The live worker, not this borrowed view, still controls the lease.
+            assert!(view.durable.is_none());
+        }
+    })
+    .unwrap();
+    a.release.store(true, Ordering::Release);
+    b.release.store(true, Ordering::Release);
+    crate::saves::await_save_worker(cx, w, |app| app.download_registry.is_active());
+}
+
+#[gpui_kit::test]
+fn dismissed_local_archive_staging_admits_a_waiting_same_volume_download(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(|app| {
+        gpui_kit::init(app);
+        crate::bind_shortcuts(app);
+    });
+    let (_events, rx) = smol::channel::unbounded();
+    let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
+    let w = cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false));
+    let container = data_root()
+        .unwrap()
+        .join(format!("parallel-staging-{}", Uuid::new_v4()));
+    fs::create_dir(&container).unwrap();
+    let key_a = format!("{:x}", Sha256::digest(Uuid::new_v4().as_bytes()));
+    let source = Source::new(Default::default());
+    let (permit, slot_b) = w
+        .update(cx, |app, _, cx| {
+            let device = archive::container_identity(&container).unwrap().0;
+            let permit = app
+                .download_registry
+                .prepare_install_permit(device)
+                .unwrap();
+            assert_eq!(
+                app.open_archive_view_mode(
+                    "Synthetic staging".into(),
+                    key_a,
+                    container.to_str().unwrap().into(),
+                    None,
+                    false,
+                    false,
+                    cx
+                ),
+                OpenOutcome::Opened
+            );
+            let (_, slot_b) = queue_test_work(
+                app,
+                "Waiting fixture",
+                container.clone(),
+                source.clone(),
+                cx,
+            );
+            (permit, slot_b)
+        })
+        .unwrap();
+    crate::saves::await_save_worker(cx, w, |app| {
+        app.cloud_archive_view.as_ref().unwrap().busy()
+            || app
+                .download_registry
+                .0
+                .get(slot_b)
+                .unwrap()
+                .task
+                .blocked_volume
+                .is_none()
+    });
+    assert_eq!(source.started.load(Ordering::Acquire), 0);
+    w.update(cx, |app, _, cx| {
+        app.archive_job(
+            cx,
+            move |_| {
+                drop(permit);
+                Ok(())
+            },
+            |_, _, _| panic!("A dismissed job must not mutate another view"),
+        );
+        assert!(app.dismiss_archive_view());
+        assert!(app.cloud_archive_view.is_none());
+    })
+    .unwrap();
+    crate::saves::await_save_worker(cx, w, |_| source.started.load(Ordering::Acquire) == 0);
+    source.release.store(true, Ordering::Release);
+    crate::saves::await_save_worker(cx, w, |app| app.download_registry.is_active());
+}

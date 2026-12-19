@@ -294,7 +294,7 @@ impl WhiskyApp {
                 this.google_setup.writing = false;
                 if result.is_ok() {
                     this.clear_google_save_session();
-                    this.clear_google_archive_session();
+                    this.clear_google_archive_session(cx);
                 }
                 if let Some(card) = this.current_google_card(target) {
                     card.confirm_forget = false;

@@ -266,7 +266,7 @@ impl WhiskyApp {
         self.cloud_accounts.notice = None;
         if login {
             for role in ROLES {
-                self.clear_cloud_role(role);
+                self.clear_cloud_role(role, cx);
             }
         }
         let task = smol::unblock(move || {
@@ -385,7 +385,7 @@ impl WhiskyApp {
                     return;
                 }
                 if result.is_ok() {
-                    this.clear_cloud_role(role);
+                    this.clear_cloud_role(role, cx);
                 }
                 let notice = result.err().map(|_| s().cloud_accounts.sign_in_failed);
                 this.finish_cloud_account(notice, cx);
@@ -414,7 +414,7 @@ impl WhiskyApp {
         if !self.cloud_action_available() {
             return;
         }
-        self.clear_cloud_role(role);
+        self.clear_cloud_role(role, cx);
         let id = Uuid::new_v4();
         self.cloud_accounts.operation = Some((role, id, Stop::Pending));
         let task = smol::unblock(move || persist::forget(role));

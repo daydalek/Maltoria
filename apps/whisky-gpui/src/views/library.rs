@@ -4046,9 +4046,7 @@ impl WhiskyApp {
         }
         let progress = task.and_then(|(_, percent, _)| percent).unwrap_or_default().min(100);
         let label: SharedString = match task {
-            Some((Phase::Downloading, Some(percent), true)) => {
-                strings.cloud_archive.download_progress(&percent.min(100).to_string()).into()
-            }
+            Some((_, percent, Some(stage))) => stage.label(percent),
             Some((phase, _, _)) => crate::views::cloud_archive::download_phase_label(phase).into(),
             None => strings.common.not_installed.into(),
         };

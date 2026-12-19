@@ -1288,6 +1288,7 @@ pub(crate) struct WhiskyApp {
     pub(crate) save_packs: crate::views::save_packs::SavePacks,
     pub(crate) cloud_library: crate::views::cloud_archive::CloudLibrary,
     pub(crate) cloud_archive_shelf: Option<crate::views::cloud_archive::ArchiveShelf>,
+    pub(crate) download_registry: crate::views::cloud_archive::DownloadRegistry,
     pub(crate) cloud_archive_view: Option<crate::views::cloud_archive::ArchiveView>,
     pub(crate) save_remote: crate::views::save_remote::SaveRemote,
     pub(crate) google_setup: crate::views::google_setup::GoogleSetup,
@@ -1675,6 +1676,7 @@ impl WhiskyApp {
             save_packs: Default::default(),
             cloud_library: crate::views::cloud_archive::CloudLibrary::load(demo),
             cloud_archive_shelf: None,
+            download_registry: Default::default(),
             cloud_archive_view: None,
             save_remote: Default::default(),
             google_setup: Default::default(),
@@ -6566,6 +6568,14 @@ impl WhiskyApp {
             self.bridge.save_metadata_preferences(json!({
                 crate::onboarding::ENABLED: self.metadata_preferences.enabled_sources.join(",")
             }), false);
+        }
+        if key == "offline" {
+            if value {
+                self.park_downloads_for_offline(cx);
+            } else {
+                self.pump_parallel_downloads(cx);
+                self.advance_archive_startup(cx);
+            }
         }
         cx.notify();
     }

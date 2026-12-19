@@ -44,6 +44,9 @@ pub(crate) fn binding_changed(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound
         || error.get_ref().is_some_and(|cause| cause.is::<Changed>())
 }
+pub(crate) fn wrong_account(error: &io::Error) -> bool {
+    GoogleAuthIssue::from_io(error) == Some(GoogleAuthIssue::WrongAccount)
+}
 fn changed() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, Changed)
 }
@@ -102,33 +105,37 @@ impl GoogleArchivePicker {
 
     pub(crate) fn start_sign_in(
         self,
-        binding: Option<&Binding>,
+        selection: Option<(&Binding, usize)>,
         remember: bool,
     ) -> io::Result<GoogleArchiveConsent> {
-        if let Some(binding) = binding {
-            validate_binding(binding)?;
-        }
-        self.authorize(Intent::SignIn(binding.cloned()), remember)
+        let group = selection
+            .map(|(binding, entry)| PinnedGroup::new(binding, entry))
+            .transpose()?;
+        self.authorize(Intent::SignIn(group), remember)
     }
 
-    pub(crate) fn restore(self, binding: &Binding, permit_saved_login: bool) -> io::Result<Option<GoogleArchiveSource>> {
-        validate_binding(binding)?;
-        let account = &binding.objects()[0].account;
+    pub(crate) fn restore(
+        self,
+        binding: &Binding,
+        entry: usize,
+        permit_saved_login: bool,
+    ) -> io::Result<Option<GoogleArchiveSource>> {
+        let group = PinnedGroup::new(binding, entry)?;
         let ticket = Ticket::new(Role::GoogleArchives, &self.id, permit_saved_login)?;
-        let Some((saved, lease)) = ticket.restore(Some(account))? else {
+        let Some((saved, lease)) = ticket.restore(Some(group.account()))? else {
             return Ok(None);
         };
-        self.from_saved(binding, &saved, lease, Arc::new(Curl)).map(Some)
+        self.from_saved(&group, &saved, lease, Arc::new(Curl)).map(Some)
     }
 
     fn from_saved(
         self,
-        binding: &Binding,
+        group: &PinnedGroup,
         account: &str,
         lease: Lease,
         http: Arc<dyn Http>,
     ) -> io::Result<GoogleArchiveSource> {
-        if account != binding.objects()[0].account {
+        if account != group.account() {
             return Err(GoogleAuthIssue::WrongAccount.error());
         }
         let mut token = Token::expired();
@@ -139,7 +146,7 @@ impl GoogleArchivePicker {
                     token.expires = expires;
                     token.bound = true;
                 }
-                Ok(_) => return Err(persist::reauthorize()),
+                Ok(_) => return Err(GoogleAuthIssue::WrongAccount.error()),
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
                 Err(e) => return Err(e),
             }
@@ -150,10 +157,10 @@ impl GoogleArchivePicker {
             account: account.into(),
             lease,
             token: Mutex::new(token),
-            chosen: binding.objects().iter().map(|object| object.item.clone()).collect(),
+            chosen: group.items().collect(),
             http,
         };
-        source.check_binding(binding)?;
+        source.check_group(group)?;
         Ok(source)
     }
 
@@ -204,17 +211,43 @@ impl GoogleArchivePicker {
 
 enum Intent {
     Select,
-    SignIn(Option<Binding>),
+    SignIn(Option<PinnedGroup>),
 }
 
-fn validate_binding(binding: &Binding) -> io::Result<()> {
-    binding.verify()?;
-    if binding.provider() != Provider::GoogleDrive || binding.objects().iter().any(|object| {
-        !identifier(&object.account) || !file_id(&object.item)
-    }) {
-        return Err(denied("not a valid Google archive binding"));
+// Authorization may inspect only the files needed by the selected group.
+// Keep the original full Binding, ordinal and cache id with the caller/job;
+// constructing this view never creates or rewrites a persisted Binding.
+struct PinnedGroup(Vec<RemoteObject>);
+
+impl PinnedGroup {
+    fn new(binding: &Binding, entry: usize) -> io::Result<Self> {
+        binding.verify()?;
+        if binding.provider() != Provider::GoogleDrive
+            || binding.objects().iter().any(|object| {
+                !identifier(&object.account) || !file_id(&object.item)
+            })
+        {
+            return Err(denied("not a valid Google archive binding"));
+        }
+        // selected_objects validates the original group (including any
+        // provider-attested common-parent proof) before any network request.
+        Ok(Self(binding.selected_objects(Some(entry))?))
     }
-    Ok(())
+
+    fn account(&self) -> &str {
+        &self.0[0].account
+    }
+
+    fn items(&self) -> impl Iterator<Item = String> + '_ {
+        self.0.iter().map(|object| object.item.clone())
+    }
+
+    fn matches(&self, current: &[RemoteObject]) -> bool {
+        self.0.len() == current.len()
+            && self.0.iter().zip(current).all(|(pinned, object)| {
+                pinned.name == object.name && super::same_version(pinned, object)
+            })
+    }
 }
 
 pub(crate) struct GoogleArchiveConsent {
@@ -312,8 +345,8 @@ impl GoogleArchiveConsent {
                 &before_attempt,
             )?;
             let account = account_id(http.as_ref(), &token.access, &before_attempt)?;
-            if let Intent::SignIn(Some(binding)) = &self.intent
-                && binding.objects()[0].account != account
+            if let Intent::SignIn(Some(group)) = &self.intent
+                && group.account() != account
             {
                 return Err(GoogleAuthIssue::WrongAccount.error());
             }
@@ -321,9 +354,7 @@ impl GoogleArchiveConsent {
             let ids = match &self.intent {
                 Intent::Select => selection.ids,
                 Intent::SignIn(None) => Vec::new(),
-                Intent::SignIn(Some(binding)) => {
-                    binding.objects().iter().map(|object| object.item.clone()).collect()
-                }
+                Intent::SignIn(Some(group)) => group.items().collect(),
             };
             if !self.remember {
                 token.refresh = None;
@@ -346,7 +377,7 @@ impl GoogleArchiveConsent {
                 }
                 objects.push(source.metadata(&id)?);
             }
-            if let Intent::SignIn(Some(binding)) = self.intent && binding.objects() != objects.as_slice() {
+            if let Intent::SignIn(Some(group)) = self.intent && !group.matches(&objects) {
                 return Err(changed());
             }
             return Ok((source, objects));
@@ -630,6 +661,7 @@ struct Metadata {
     name: String,
     mime_type: String,
     drive_id: Option<String>,
+    parents: Option<Vec<String>>,
     head_revision_id: Option<String>,
     size: Option<String>,
     sha256_checksum: Option<String>,
@@ -648,9 +680,10 @@ impl GoogleArchiveSource {
     pub(crate) fn account(&self) -> &str { &self.account }
     pub(crate) fn remembered(&self) -> bool { self.lease.remembered() }
 
-    fn check_binding(&self, binding: &Binding) -> io::Result<()> {
-        for pinned in binding.objects() {
-            if self.refresh(pinned)? != *pinned {
+    fn check_group(&self, group: &PinnedGroup) -> io::Result<()> {
+        for pinned in &group.0 {
+            let current = self.refresh(pinned)?;
+            if pinned.name != current.name || !super::same_version(pinned, &current) {
                 return Err(changed());
             }
         }
@@ -663,7 +696,8 @@ impl GoogleArchiveSource {
         let mut token = self.token.lock().map_err(|_| bad("Google archive token state unavailable"))?;
         if !token.bound || Instant::now() >= token.expires || rejected == Some(token.access.as_str()) {
             token.bound = false;
-            let next = self.lease.refresh(token.refresh.as_deref(), |prior| {
+            let mut wrong_account = false;
+            let refreshed = self.lease.refresh(token.refresh.as_deref(), |prior| {
                 let candidate = match self.lease.take_candidate(prior)? {
                     Some(candidate) if Instant::now() < candidate.expires => candidate,
                     expired => {
@@ -690,7 +724,10 @@ impl GoogleArchiveSource {
                 };
                 match account_id(self.http.as_ref(), &candidate.access, &check) {
                     Ok(account) if account == self.account => {}
-                    Ok(_) => return Err(persist::reauthorize()),
+                    Ok(_) => {
+                        wrong_account = true;
+                        return Err(persist::reauthorize());
+                    }
                     Err(error) => {
                         if !persist::needs_reauthorization(&error) {
                             self.lease.park_candidate(prior, candidate)?;
@@ -700,7 +737,13 @@ impl GoogleArchiveSource {
                 }
                 let rotated = (candidate.refresh != prior).then(|| candidate.refresh.clone());
                 Ok((candidate, rotated))
-            })?;
+            });
+            if wrong_account {
+                // The lease handled invalidation. Keep a confirmed mismatch
+                // distinct from missing/expired consent at the UI boundary.
+                return Err(GoogleAuthIssue::WrongAccount.error());
+            }
+            let next = refreshed?;
             self.lease.cache_access(&next.access, next.expires)?;
             *token = Token {
                 bound: true, access: next.access, refresh: Some(next.refresh), expires: next.expires,
@@ -741,7 +784,7 @@ impl GoogleArchiveSource {
     fn metadata(&self, item: &str) -> io::Result<RemoteObject> {
         let mut url = self.item_url(item)?;
         url.query_pairs_mut().append_pair("fields",
-            "id,name,mimeType,driveId,headRevisionId,size,sha256Checksum,trashed,capabilities(canDownload)");
+            "id,name,mimeType,driveId,parents,headRevisionId,size,sha256Checksum,trashed,capabilities(canDownload)");
         let response = self.get(&url, None, METADATA_LIMIT)?;
         if response.status != 200 {
             return Err(http_error(response.status));
@@ -779,6 +822,15 @@ impl GoogleArchiveSource {
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|v| *v > 0)
             .ok_or_else(|| bad("invalid Google archive length"))?;
+        // No lookup of the folder or its children. These fields describe the
+        // selected Drive file authorized by the existing drive.file grant.
+        let parent_key=match data.parents.as_deref().unwrap_or_default(){
+            [parent] if file_id(parent)=>Some(format!("{:x}",Sha256::digest([
+                b"maltoria-google-archive-parent-v1:".as_slice(),self.account.as_bytes(),
+                &[0],drive.as_bytes(),&[0],parent.as_bytes(),
+            ].concat()))),
+            _=>None,
+        };
         Ok(RemoteObject {
             provider: Provider::GoogleDrive,
             account: self.account.clone(),
@@ -789,6 +841,7 @@ impl GoogleArchiveSource {
             length,
             sha256: Some(sha256),
             quick_xor: None,
+            parent_key,
         })
     }
 }
@@ -958,6 +1011,12 @@ mod tests {
         IgnoreRange,
         WrongTotal,
         ReplaceObject,
+        ReplacePatchOnly,
+        WrongAccount,
+        SplitSameFolder,
+        SplitDifferentFolders,
+        SplitNoParent,
+        OrdinaryHasParent,
     }
     struct Fixture {
         mode: Mutex<Mode>,
@@ -1003,7 +1062,8 @@ mod tests {
                 }
                 ("GET", "/drive/v3/about") => {
                     assert_eq!(token, Some("synthetic-access"));
-                    serde_json::to_vec(&json!({"user":{"permissionId":"test-account"}}))?
+                    let account = if mode == Mode::WrongAccount { "another-account" } else { "test-account" };
+                    serde_json::to_vec(&json!({"user":{"permissionId":account}}))?
                 }
                 ("GET", p) if p.starts_with("/drive/v3/files/") => {
                     assert_eq!(token, Some("synthetic-access"));
@@ -1013,12 +1073,28 @@ mod tests {
                         self.metadata_reads.fetch_add(1, Ordering::Relaxed);
                     }
                     match range {
-                        None => serde_json::to_vec(&json!({
-                            "id":id, "name":format!("Game-{id}.zip"), "mimeType":"application/zip",
-                            "headRevisionId":if mode == Mode::ReplaceObject { "rev-new" } else { "rev-pinned" },
+                        None => {
+                            assert!(url.query_pairs().any(|(k,v)|k=="fields" && v.split(',').any(|f|f=="parents")));
+                            let split=matches!(mode,Mode::SplitSameFolder|Mode::SplitDifferentFolders|Mode::SplitNoParent);
+                            let name=if split {format!("Game.7z.0{}",id.trim_start_matches("part-"))}else{format!("Game-{id}.zip")};
+                            let parents=match mode {
+                                Mode::SplitSameFolder|Mode::OrdinaryHasParent=>vec!["folder-one"],
+                                Mode::SplitDifferentFolders if id=="part-01"=>vec!["folder-one"],
+                                Mode::SplitDifferentFolders=>vec!["folder-two"],
+                                _=>vec![],
+                            };
+                            serde_json::to_vec(&json!({
+                            "id":id, "name":name, "mimeType":"application/zip", "parents":parents,
+                            "headRevisionId":if mode == Mode::ReplaceObject
+                                || mode == Mode::ReplacePatchOnly && id == "part-02" {
+                                "rev-new"
+                            } else {
+                                "rev-pinned"
+                            },
                             "size":BODY.len().to_string(), "sha256Checksum":format!("{:x}", Sha256::digest(BODY)),
                             "trashed":false, "capabilities":{"canDownload":true},
-                        }))?,
+                        }))?
+                        }
                         Some("bytes=0-5") => {
                             assert!(url.query_pairs().any(|(k, v)| k == "alt" && v == "media"));
                             status = if mode == Mode::IgnoreRange { 200 } else { 206 };
@@ -1119,6 +1195,43 @@ mod tests {
             source.refresh(&outside).err().unwrap().kind(),
             io::ErrorKind::PermissionDenied
         );
+    }
+
+    #[test]
+    fn selected_google_split_volumes_need_one_attested_folder() {
+        let _guard = TEST_CONNECTION.lock().unwrap();
+        for mode in [Mode::SplitSameFolder,Mode::SplitDifferentFolders,Mode::SplitNoParent] {
+            let fake=Arc::new(Fixture::new());
+            *fake.mode.lock().unwrap()=mode;
+            let (source,objects)=complete_picker(fake.clone());
+            // Fixtures reject any request outside the two explicit file IDs.
+            assert_eq!(fake.metadata_reads.load(Ordering::Relaxed),2);
+            let preview=super::super::BindingPreview::new(objects.clone());
+            if mode==Mode::SplitSameFolder {
+                let binding=preview.unwrap().binding;
+                let group = PinnedGroup::new(&binding, binding.group_entry(None).unwrap()).unwrap();
+                assert!(objects[0].parent_key.is_some() && objects[0].parent_key==objects[1].parent_key);
+                *fake.mode.lock().unwrap()=Mode::SplitDifferentFolders;
+                assert!(source.check_group(&group).is_err());
+            }else{
+                assert!(super::super::is_incomplete_volumes(&preview.err().unwrap()));
+            }
+        }
+        let fake=Arc::new(Fixture::new());
+        *fake.mode.lock().unwrap()=Mode::OrdinaryHasParent;
+        let (source,mut objects)=complete_picker(fake);
+        assert!(objects.iter().all(|object|object.parent_key.is_some()));
+        let mut ordinary=super::super::BindingPreview::new(objects.clone()).unwrap().binding;
+        assert!(ordinary.objects().iter().all(|file|file.parent_key.is_none()));
+        for group in ordinary.groups().unwrap() {
+            let pinned = PinnedGroup::new(&ordinary, group.entry).unwrap();
+            assert!(source.check_group(&pinned).is_ok());
+        }
+        objects.truncate(1);
+        objects[0].parent_key=None; // old binding format
+        ordinary=Binding::new(objects).unwrap();
+        let legacy = PinnedGroup::new(&ordinary, ordinary.group_entry(None).unwrap()).unwrap();
+        source.check_group(&legacy).unwrap();
     }
 
     #[test]
@@ -1270,9 +1383,81 @@ mod tests {
         let binding = Binding::new(objects).unwrap();
         let (account, lease) = Ticket::new(Role::GoogleArchives, "synthetic-client", false)
             .unwrap().restore(Some("test-account")).unwrap().unwrap();
-        let reopened = registration().from_saved(&binding, &account, lease, provider).unwrap();
+        let group = PinnedGroup::new(&binding, 0).unwrap();
+        let reopened = registration().from_saved(&group, &account, lease, provider).unwrap();
         assert!(reopened.item_url("unbound").is_err());
         assert_eq!(reopened.read_range(&binding.objects()[0], 0..6).unwrap(), &BODY[..6]);
+    }
+
+    #[test]
+    fn restore_and_reauthorization_only_open_the_chosen_group() {
+        let _guard = TEST_CONNECTION.lock().unwrap();
+        let provider = Arc::new(Fixture::new());
+        let (_, objects) = complete_picker(provider.clone());
+        let binding = Binding::new(objects).unwrap();
+        let cache_id = binding.cache_id();
+        let index = |item: &str| binding.objects().iter().position(|object| object.item == item).unwrap();
+        let selected = index("part-01");
+        let patch = index("part-02");
+        let saved = || Ticket::new(Role::GoogleArchives, "synthetic-client", false)
+            .unwrap().restore(Some("test-account")).unwrap().unwrap();
+
+        *provider.mode.lock().unwrap() = Mode::ReplacePatchOnly;
+        let baseline = provider.metadata_reads.load(Ordering::Relaxed);
+        let (account, lease) = saved();
+        let group = PinnedGroup::new(&binding, selected).unwrap();
+        let resumed = registration().from_saved(&group, &account, lease, provider.clone()).unwrap();
+        assert_eq!(provider.metadata_reads.load(Ordering::Relaxed), baseline + 1);
+        assert_eq!(resumed.read_range(&binding.objects()[selected], 0..6).unwrap(), &BODY[..6]);
+        assert!(resumed.refresh(&binding.objects()[patch]).is_err());
+        assert_eq!(provider.metadata_reads.load(Ordering::Relaxed), baseline + 1);
+
+        // Real loopback authorization-code callback; the token and every Drive
+        // request are synthetic. Reauthorization must not reopen the Picker or
+        // require the user to select the stale patch again.
+        let consent = registration().start_sign_in(Some((&binding, selected)), false).unwrap();
+        let params: std::collections::BTreeMap<_, _> = consent.url().query_pairs().collect();
+        assert!(!params.contains_key("trigger_onepick"));
+        assert_eq!(params["scope"], SCOPE);
+        let mut callback = consent.callback.clone();
+        callback.query_pairs_mut()
+            .append_pair("state", &params["state"])
+            .append_pair("scope", SCOPE)
+            .append_pair("code", "synthetic/code");
+        let port = callback.port().unwrap();
+        let query = callback.query().unwrap().to_owned();
+        let browser = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            write!(stream, "GET /?{query} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).unwrap();
+            assert!(answer.starts_with("HTTP/1.1 204 "));
+        });
+        let (fresh, files) = consent.finish_with(&AtomicBool::new(false), provider.clone()).unwrap();
+        browser.join().unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(group.matches(&files));
+        assert!(fresh.refresh(&binding.objects()[patch]).is_err());
+        assert_eq!(provider.metadata_reads.load(Ordering::Relaxed), baseline + 2);
+        assert_eq!(binding.cache_id(), cache_id);
+        assert_eq!(binding.objects().len(), 2);
+
+        // The same unchanged binding is rejected when the changed member is
+        // the selected one, not when its unrelated neighbor is selected.
+        let (account, lease) = saved();
+        let changed_patch = PinnedGroup::new(&binding, patch).unwrap();
+        let error = registration().from_saved(&changed_patch, &account, lease, provider.clone()).err().unwrap();
+        assert!(binding_changed(&error));
+        assert_eq!(provider.metadata_reads.load(Ordering::Relaxed), baseline + 3);
+
+        // A confirmed account mismatch never probes even one pinned object or
+        // turns into the otherwise recoverable missing-grant condition.
+        *provider.mode.lock().unwrap() = Mode::WrongAccount;
+        let (account, lease) = saved();
+        let error = registration().from_saved(&group, &account, lease, provider.clone()).err().unwrap();
+        assert!(wrong_account(&error));
+        assert!(!persist::needs_reauthorization(&error));
+        assert_eq!(provider.metadata_reads.load(Ordering::Relaxed), baseline + 3);
     }
 
     #[test]

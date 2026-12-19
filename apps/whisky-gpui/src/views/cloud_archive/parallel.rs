@@ -1,0 +1,841 @@
+//! Download workers are keyed by work and cache. The foreground ArchiveView
+//! still exclusively owns source selection, install review and registration.
+use super::{parallel_core::Queue, transfer::PartProgressView, *};
+use std::time::Instant;
+
+#[cfg(test)]
+#[path = "parallel_tests.rs"]
+mod tests;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DownloadStage {
+    Queued,
+    Restoring,
+    Running,
+    Pausing,
+    Paused,
+    Stopping,
+    Review,
+    Installing,
+    NeedsLogin,
+    Attention,
+}
+
+impl DownloadStage {
+    pub(crate) fn label(self, percent: Option<u8>) -> SharedString {
+        let t = &s().cloud_library;
+        match self {
+            Self::Running => return percent.map_or_else(
+                || s().cloud_archive.download_checking.into(),
+                |n| t.download_running(&n.to_string()).into(),
+            ),
+            Self::Queued => t.download_queued,
+            Self::Restoring => t.download_restoring,
+            Self::Pausing => t.download_pausing,
+            Self::Paused => t.paused,
+            Self::Stopping => t.download_stopping,
+            Self::Review if percent.is_none() => t.download_review_unverified,
+            Self::Review => t.download_review,
+            Self::Installing => s().dialogs.installing,
+            Self::NeedsLogin => t.download_sign_in,
+            Self::Attention => t.download_attention,
+        }.into()
+    }
+}
+
+pub(super) struct DownloadJobUi {
+    pub(super) key: String,
+    pub(super) id: Uuid,
+    pub(super) title: String,
+    pub(super) stage: DownloadStage,
+    pub(super) done: u64,
+    pub(super) total: u64,
+    pub(super) verified_progress: bool,
+    pub(super) rate: u64,
+    pub(super) eta: Option<u64>,
+    pub(super) part: Option<PartProgressView>,
+    pub(super) can_pause: bool,
+    pub(super) can_cancel: bool,
+}
+
+struct DownloadTask {
+    durable: Durable,
+    source: Arc<dyn ArchiveSource>,
+    cancel: Arc<AtomicBool>,
+    meter: Transfer,
+    verified: Arc<AtomicBool>,
+    /// UI actions target this generation; replacing it makes old clicks inert.
+    action: Uuid,
+    /// Separate from stable Job.id and task slot: only this worker may report completion.
+    attempt: Option<Uuid>,
+    foreground_install: Option<Uuid>,
+    blocked_volume: Option<u64>,
+}
+
+impl DownloadTask {
+    fn stage(&self, running: bool) -> DownloadStage {
+        if self.cancel.load(Ordering::Acquire) {
+            if self.durable.job.phase == Phase::Paused {
+                DownloadStage::Pausing
+            } else {
+                DownloadStage::Stopping
+            }
+        } else if self.durable.job.phase == Phase::Paused {
+            DownloadStage::Paused
+        } else if running {
+            DownloadStage::Running
+        } else {
+            DownloadStage::Queued
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct DownloadRegistry(
+    Queue<Uuid, DownloadTask>,
+    Arc<archive::space_budget::DiskBudget>,
+);
+
+impl DownloadRegistry {
+    pub(super) fn prepare_install_permit(
+        &self,
+        device: u64,
+    ) -> io::Result<archive::space_budget::InstallPermit> {
+        self.1.try_prepare_install(device)
+    }
+    pub(super) fn has_capacity(&self) -> bool {
+        self.0.has_capacity()
+    }
+    pub(super) fn is_active(&self) -> bool {
+        self.0.ordered().next().is_some()
+    }
+
+    pub(super) fn worker(&self, key: &str) -> Option<Uuid> {
+        self.0.find(key).map(|(id, _)| id)
+    }
+
+    pub(super) fn live_job(&self, key: &str) -> Option<(Uuid, Job)> {
+        self.0.find(key).map(|(id, slot)| (id, slot.task.durable.job.clone()))
+    }
+
+    pub(super) fn work_state(&self, work: Uuid) -> Option<(Phase, Option<u8>, Option<DownloadStage>)> {
+        self.0
+            .ordered()
+            .find(|(_, s)| s.task.durable.job.cloud_work == Some(work))
+            .map(|(_, s)| {
+                let t = &s.task;
+                let percent = t.verified.load(Ordering::Acquire).then(|| {
+                    let done = t.meter.downloaded.load(Ordering::Relaxed);
+                    (done.saturating_mul(100) / t.meter.total.max(1)).min(100) as u8
+                });
+                (t.durable.job.phase, percent, Some(t.stage(s.running)))
+            })
+    }
+}
+
+impl WhiskyApp {
+    pub(super) fn enqueue_parallel_download(
+        &mut self,
+        source: Arc<dyn ArchiveSource>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self
+            .cloud_archive_view
+            .as_mut()
+            .filter(|v| !v.busy() && !v.installed())
+        else {
+            return;
+        };
+        let Some(binding) = view.binding.clone() else {
+            return;
+        };
+        if view.recovery_warning || !view.recovered.is_empty() || view.committed.is_some() {
+            return;
+        }
+        if !self
+            .download_registry
+            .0
+            .accepts(&view.key, binding.cache_id())
+        {
+            self.show_notice(s().cloud_library.busy, cx);
+            return;
+        }
+        if view.begin_download(&binding).is_err() {
+            view.result = Some(Notice::Failed);
+            cx.notify();
+            return;
+        }
+        let Some(durable) = view.durable.take() else {
+            return;
+        };
+        let id = Uuid::new_v4();
+        let selected = match binding.selected_objects(durable.job.group_entry) {
+            Ok(selected) => selected,
+            Err(_) => {
+                view.durable = Some(durable);
+                view.result = Some(Notice::SourceChanged);
+                cx.notify();
+                return;
+            }
+        };
+        let total = selected.iter().map(|item| item.length).sum();
+        let meter =
+            Transfer::new(total, Default::default(), Default::default()).with_manifest(&selected);
+        let task = DownloadTask {
+            durable,
+            source,
+            cancel: Default::default(),
+            meter,
+            verified: Default::default(),
+            action: id,
+            attempt: None,
+            foreground_install: std::mem::take(&mut view.foreground_install_intent)
+                .then_some(view.id),
+            blocked_volume: None,
+        };
+        if let Err(task) =
+            self.download_registry
+                .0
+                .push(id, view.key.clone(), binding.cache_id(), task)
+        {
+            view.durable = Some(task.durable);
+            view.result = Some(Notice::Failed);
+            cx.notify();
+            return;
+        }
+        view.worker = Some(id);
+        view.tracking = true;
+        view.result = None;
+        view.active_source = None;
+        self.pump_parallel_downloads(cx);
+        self.advance_archive_startup(cx);
+        cx.notify();
+    }
+
+    /// Keep already-dispatched reads to a safe checkpoint boundary; do not
+    /// dispatch a later range after the user has switched the app offline.
+    /// Coming back online leaves these explicitly paused jobs available for
+    /// manual Resume, rather than conflating them with an untouched waiter.
+    pub(crate) fn park_downloads_for_offline(&mut self, cx: &mut Context<Self>) {
+        let ids = self.download_registry.0.ordered()
+            .filter_map(|(id, slot)| (slot.running
+                && slot.task.durable.job.phase == Phase::Downloading
+                && !slot.task.cancel.load(Ordering::Acquire)).then_some(id))
+            .collect::<Vec<_>>();
+        let mut record_failed = false;
+        for id in ids {
+            let task = &mut self.download_registry.0.get_mut(id).unwrap().task;
+            task.foreground_install = None;
+            record_failed |= task.durable.update(|job| job.transition(Phase::Paused)).is_err();
+            // Even on a journal I/O error, honor the offline boundary.
+            task.cancel.store(true, Ordering::Release);
+        }
+        if record_failed {
+            self.show_notice(s().cloud_archive.failed, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn pump_parallel_downloads(&mut self, cx: &mut Context<Self>) {
+        if self.offline() {
+            return;
+        }
+        let budget = self.download_registry.1.clone();
+        while let Some(id) = self.download_registry.0.reserve_next(|t| {
+            t.durable.job.phase == Phase::Downloading
+                && !t.cancel.load(Ordering::Acquire)
+                && t.blocked_volume
+                    .is_none_or(|device| !budget.preparing_install(device))
+        }) {
+            let attempt = Uuid::new_v4();
+            let slot = self.download_registry.0.get_mut(id).unwrap();
+            let t = &mut slot.task;
+            t.attempt = Some(attempt);
+            t.blocked_volume = None;
+            let binding = t.durable.job.binding.clone();
+            let job = t.durable.job.clone();
+            // Hold the per-work record lease until all I/O has left this worker,
+            // even if the UI model/app is dropped meanwhile.
+            let lease = t.durable.lease.clone();
+            let source = t.source.clone();
+            let budget = self.download_registry.1.clone();
+            let cancel = t.cancel.clone();
+            let received = t.meter.received.clone();
+            let progress = t.meter.downloaded.clone();
+            let part = t.meter.active.clone();
+            let verified = t.verified.clone();
+            verified.store(false, Ordering::Release);
+            let task = smol::unblock(move || {
+                let _lease = lease;
+                if !job.matches(&job.key, &binding, &job.container, job.cloud_work)
+                    || !job.destination_valid()
+                {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                // Pause requests cancel this attempt at a safe boundary instead
+                // of parking a worker in one of the two network lanes.
+                let pause_never_blocks_worker = AtomicBool::new(false);
+                let metered = transfer::Metered {
+                    source: source.as_ref(),
+                    received: &received,
+                    paused: &pause_never_blocks_worker,
+                    cancel: &cancel,
+                };
+                let group = binding.group_entry(job.group_entry)?;
+                let batch = archive::download_group_reserved(
+                    &data_root()?.join("downloads"),
+                    &binding,
+                    group,
+                    &metered,
+                    &cancel,
+                    &budget,
+                    attempt,
+                    |event| {
+                        transfer::publish_download_progress(event, &progress, &part);
+                        verified.store(true, Ordering::Release);
+                    },
+                )?;
+                let opening = batch.opening_entries()?;
+                Ok((batch, opening))
+            });
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.finish_parallel_download(id, Some(attempt), result, cx)
+                });
+            })
+            .detach();
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(300))
+                        .await;
+                    if !this
+                        .update(cx, |this, cx| {
+                            let Some(slot) = this
+                                .download_registry
+                                .0
+                                .get_mut(id)
+                                .filter(|slot| slot.task.attempt == Some(attempt))
+                            else {
+                                return false;
+                            };
+                            slot.task.meter.sample(Instant::now());
+                            cx.notify();
+                            true
+                        })
+                        .unwrap_or(false)
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn finish_parallel_download(
+        &mut self,
+        id: Uuid,
+        attempt: Option<Uuid>,
+        result: io::Result<(DownloadBatch, Vec<PathBuf>)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cur) = self
+            .download_registry
+            .0
+            .get_mut(id)
+            .filter(|s| s.task.attempt == attempt)
+        else {
+            return;
+        };
+        if cur.task.durable.job.phase == Phase::Downloading
+            && !cur.task.cancel.load(Ordering::Acquire)
+            && let Some(device) = result
+                .as_ref()
+                .err()
+                .and_then(archive::space_budget::install_blocked_device)
+        {
+            cur.task.attempt = None;
+            cur.task.blocked_volume = Some(device);
+            self.download_registry.0.release(id);
+            self.pump_parallel_downloads(cx);
+            cx.notify();
+            return;
+        }
+        if cur.task.durable.job.phase == Phase::Paused
+            && attempt.is_some()
+            && cur.task.cancel.load(Ordering::Acquire)
+        {
+            // The off-thread file writer is gone now. Its verified prefix is
+            // durable, the same task remains visible, and a fresh Resume uses a new attempt.
+            cur.task.attempt = None;
+            cur.task.action = Uuid::new_v4();
+            cur.task.cancel = Default::default();
+            let summary = cur.task.durable.job.clone();
+            self.download_registry.0.release(id);
+            self.apply_parallel_summary(summary);
+            self.pump_parallel_downloads(cx);
+            self.advance_archive_startup(cx);
+            cx.notify();
+            return;
+        }
+        let Some(slot) = self.download_registry.0.remove(id) else {
+            return;
+        };
+        let mut durable = slot.task.durable;
+        let mut handoff = None;
+        let mut notice = None;
+        if durable.job.phase == Phase::Downloading && !slot.task.cancel.load(Ordering::Acquire) {
+            let transition = match result {
+                Ok((batch, opening)) => {
+                    if batch.external_required() {
+                        notice = Some(Notice::OpenOutside);
+                    }
+                    handoff = Some((batch, opening));
+                    Some(Phase::AwaitingReview)
+                }
+                Err(e) if e.kind() == io::ErrorKind::StorageFull => {
+                    notice = Some(Notice::LowSpace);
+                    Some(Phase::LowSpace)
+                }
+                Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                    notice = Some(Notice::SourceChanged);
+                    Some(Phase::SourceChanged)
+                }
+                Err(e) if archive::is_incomplete_volumes(&e) => {
+                    notice = Some(Notice::IncompleteVolumes);
+                    Some(Phase::IncompleteVolumes)
+                }
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    notice = Some(Notice::SignInAgain);
+                    Some(Phase::NeedsLogin)
+                }
+                Err(_) => {
+                    notice = Some(Notice::Failed);
+                    None
+                }
+            };
+            if transition.is_some_and(|phase| durable.update(|job| job.transition(phase)).is_err())
+            {
+                handoff = None;
+                notice = Some(Notice::Failed);
+            }
+        }
+        let summary = durable.job.clone();
+        let mut prepare_foreground = false;
+        if let Some(view) = self
+            .cloud_archive_view
+            .as_mut()
+            .filter(|v| v.worker == Some(id) && v.key == slot.key)
+        {
+            view.worker = None;
+            view.restore_job_intent(&summary);
+            view.recovered_download = !matches!(summary.phase, Phase::Cancelled | Phase::Complete);
+            view.tracking = view.recovered_download;
+            view.result = notice
+                .or_else(|| (summary.phase == Phase::NeedsLogin).then_some(Notice::SignInAgain));
+            if let Some((batch, opening)) = handoff {
+                prepare_foreground = slot.task.foreground_install == Some(view.id)
+                    && self.preview.sheet == Some(PreviewSheet::CloudArchive)
+                    && view.install_root.is_some()
+                    && !batch.external_required();
+                view.active_source = Some(slot.task.source);
+                view.batch = Some(batch);
+                view.opening = opening;
+                view.local_files.clear();
+            }
+            // Only the explicitly selected view can inherit a batch for manual
+            // review. Never prepare, extract, register, clean or launch here.
+            view.durable = Some(durable);
+        }
+        self.apply_parallel_summary(summary);
+        if prepare_foreground {
+            self.prepare_archive_with_intent(None, true, cx);
+        }
+        self.pump_parallel_downloads(cx);
+        self.advance_archive_startup(cx);
+        cx.notify();
+    }
+
+    pub(super) fn revoke_foreground_install_intent(&mut self) {
+        if let Some(view) = self.cloud_archive_view.as_mut() {
+            view.foreground_install_intent = false;
+            if let Some(worker) = view
+                .worker
+                .and_then(|id| self.download_registry.0.get_mut(id))
+            {
+                worker.task.foreground_install = None;
+            }
+        }
+    }
+
+    fn apply_parallel_summary(&mut self, summary: Job) {
+        self.cloud_library.task_scan_generation =
+            self.cloud_library.task_scan_generation.wrapping_add(1);
+        self.cloud_library
+            .saved_tasks
+            .retain(|j| j.key != summary.key);
+        if !matches!(summary.phase, Phase::Cancelled | Phase::Complete) {
+            self.cloud_library.saved_tasks.push(summary);
+        }
+    }
+
+    pub(super) fn stop_parallel_for_provider(
+        &mut self,
+        provider: Provider,
+        cx: &mut Context<Self>,
+    ) {
+        let jobs = self
+            .download_registry
+            .0
+            .ordered()
+            .filter_map(|(id, s)| (s.task.durable.job.binding.provider() == provider).then_some(id))
+            .collect::<Vec<_>>();
+        let mut waiting = Vec::new();
+        // Mark every matching job before freeing a slot. Otherwise removing a
+        // waiter could dispatch a different job with the just-revoked role.
+        for id in jobs {
+            let Some(slot) = self.download_registry.0.get_mut(id) else {
+                continue;
+            };
+            if matches!(
+                slot.task.durable.job.phase,
+                Phase::Downloading | Phase::Paused
+            ) {
+                let _ = slot
+                    .task
+                    .durable
+                    .update(|job| job.transition(Phase::NeedsLogin));
+                slot.task.cancel.store(true, Ordering::Release);
+                if !slot.running {
+                    waiting.push(id);
+                }
+            }
+        }
+        for id in waiting {
+            self.finish_parallel_download(id, None, Err(io::ErrorKind::Interrupted.into()), cx);
+        }
+        cx.notify();
+    }
+
+    fn stop_parallel_task(
+        &mut self,
+        key: &str,
+        action: Uuid,
+        phase: Phase,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((id, _)) = self
+            .download_registry
+            .0
+            .find(key)
+            .filter(|(_, s)| s.task.action == action)
+        else {
+            return;
+        };
+        let Some(slot) = self
+            .download_registry
+            .0
+            .get_mut(id)
+            .filter(|s| !s.task.cancel.load(Ordering::Acquire))
+        else {
+            return;
+        };
+        if !matches!(
+            slot.task.durable.job.phase,
+            Phase::Paused | Phase::Downloading
+        ) {
+            return;
+        }
+        let transition = slot.task.durable.update(|job| job.transition(phase));
+        // Disconnect must stop I/O even if writing the advisory record failed.
+        if transition.is_err() && phase != Phase::NeedsLogin {
+            self.show_notice(s().cloud_archive.failed, cx);
+            return;
+        }
+        slot.task.cancel.store(true, Ordering::Release);
+        if !slot.running {
+            self.finish_parallel_download(id, None, Err(io::ErrorKind::Interrupted.into()), cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_archive_task_pause(
+        &mut self,
+        key: &str,
+        action: Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        let offline = self.offline();
+        let Some((id, _)) = self
+            .download_registry
+            .0
+            .find(key)
+            .filter(|(_, s)| s.task.action == action)
+        else {
+            return;
+        };
+        let Some(slot) = self
+            .download_registry
+            .0
+            .get_mut(id)
+            .filter(|s| !s.task.cancel.load(Ordering::Acquire))
+        else {
+            return;
+        };
+        let pause = match slot.task.durable.job.phase {
+            Phase::Paused => false,
+            Phase::Downloading => true,
+            _ => return,
+        };
+        if !pause && offline {
+            self.show_notice(s().cloud_archive.offline_resume, cx);
+            return;
+        }
+        slot.task.foreground_install = None;
+        let phase = if pause {
+            Phase::Paused
+        } else {
+            Phase::Downloading
+        };
+        if slot
+            .task
+            .durable
+            .update(|job| job.transition(phase))
+            .is_err()
+        {
+            self.show_notice(s().cloud_archive.failed, cx);
+            return;
+        }
+        slot.task.meter.paused.store(pause, Ordering::Release);
+        slot.task.meter.reset_speed(Instant::now());
+        slot.task.action = Uuid::new_v4();
+        if pause && slot.running {
+            slot.task.cancel.store(true, Ordering::Release);
+        }
+        if !pause {
+            self.download_registry.0.await_at_back(id);
+        }
+        self.pump_parallel_downloads(cx);
+        cx.notify();
+    }
+
+    pub(super) fn cancel_archive_task(&mut self, key: &str, id: Uuid, cx: &mut Context<Self>) {
+        if self
+            .download_registry
+            .0
+            .find(key)
+            .is_some_and(|(_, s)| s.task.action == id)
+        {
+            self.stop_parallel_task(key, id, Phase::Cancelled, cx);
+            return;
+        }
+        if self.download_registry.worker(key).is_some() {
+            return;
+        }
+        let cancellable = |phase| {
+            matches!(
+                phase,
+                Phase::Downloading
+                    | Phase::Paused
+                    | Phase::NeedsLogin
+                    | Phase::LowSpace
+                    | Phase::SourceChanged
+                    | Phase::IncompleteVolumes
+            )
+        };
+        let result = if let Some(v) = self.cloud_archive_view.as_mut().filter(|v| v.key == key) {
+            if v.busy()
+                || v.recovery_warning
+                || v.prepared.is_some()
+                || v.committed.is_some()
+                || !v.recovered.is_empty()
+            {
+                return;
+            }
+            let Some(d) = v
+                .durable
+                .as_mut()
+                .filter(|d| d.job.id == id && cancellable(d.job.phase))
+            else {
+                return;
+            };
+            d.update(|j| j.transition(Phase::Cancelled)).map(|_| {
+                v.tracking = false;
+                v.recovered_download = false;
+                d.job.clone()
+            })
+        } else {
+            data_root().and_then(|data| {
+                let lease = queue::Lease::acquire(&data, key)?;
+                let mut job = queue::load(&data, key)?
+                    .filter(|j| j.id == id && cancellable(j.phase))
+                    .ok_or(io::ErrorKind::NotFound)?;
+                job.transition(Phase::Cancelled)?;
+                lease.save(&job)?;
+                Ok(job)
+            })
+        };
+        if let Ok(job) = result {
+            self.cloud_library
+                .startup_queue
+                .retain(|pending| pending.id != id || pending.key != key);
+            self.apply_parallel_summary(job);
+            self.advance_archive_startup(cx);
+            cx.notify();
+        } else {
+            self.show_notice(s().cloud_archive.failed, cx);
+        }
+    }
+
+    pub(super) fn open_archive_task(&mut self, key: &str, id: Uuid, cx: &mut Context<Self>) {
+        if let Some(job) = self
+            .download_registry
+            .0
+            .find(key)
+            .filter(|(_, s)| s.task.action == id)
+            .map(|(_, s)| s.task.durable.job.clone())
+        {
+            if let Some(container) = job.container.to_str() {
+                self.open_archive_view_mode(
+                    job.title,
+                    job.key,
+                    container.into(),
+                    job.cloud_work,
+                    true,
+                    false,
+                    cx,
+                );
+            }
+        } else if let Some(job) = self
+            .cloud_library
+            .saved_tasks
+            .iter()
+            .find(|j| j.key == key && j.id == id)
+            .cloned()
+        {
+            self.open_saved_download(&job, true, false, cx);
+        }
+    }
+
+    pub(super) fn archive_download_rows(&self) -> Vec<DownloadJobUi> {
+        let mut rows = self
+            .download_registry
+            .0
+            .ordered()
+            .map(|(_, slot)| {
+                let task = &slot.task;
+                let done = task.meter.downloaded.load(Ordering::Relaxed);
+                let stage = task.stage(slot.running);
+                DownloadJobUi {
+                    key: slot.key.clone(),
+                    id: task.action,
+                    title: task.durable.job.title.clone(),
+                    stage,
+                    done,
+                    total: task.meter.total,
+                    verified_progress: task.verified.load(Ordering::Acquire),
+                    rate: task.meter.speed(),
+                    eta: task.meter.eta(done),
+                    part: task.meter.part_snapshot(),
+                    can_pause: !matches!(stage, DownloadStage::Stopping | DownloadStage::Pausing),
+                    can_cancel: !matches!(stage, DownloadStage::Stopping | DownloadStage::Pausing),
+                }
+            })
+            .collect::<Vec<_>>();
+        rows.extend(
+            self.cloud_library
+                .saved_tasks
+                .iter()
+                .filter(|j| self.download_registry.worker(&j.key).is_none())
+                .map(|saved| {
+                    let view = self.cloud_archive_view.as_ref()
+                        .filter(|v| v.key == saved.key);
+                    // A bounded automatic disk scan cannot overwrite an
+                    // already open transfer's current local transition.
+                    let j = view.and_then(|v| v.durable.as_ref().map(|d| &d.job))
+                        .filter(|job| job.id == saved.id).unwrap_or(saved);
+                    let verified_progress = view.is_some_and(|v| v.batch.is_some())
+                        && matches!(j.phase, Phase::AwaitingReview | Phase::Installing | Phase::Complete);
+                    let total = j
+                        .binding
+                        .selected_objects(j.group_entry)
+                        .ok()
+                        .map_or(0, |files| files.iter().map(|o| o.length).sum());
+                    let stage = match j.phase {
+                        Phase::Downloading
+                            if self.cloud_archive_view.as_ref().is_some_and(|v| {
+                                v.key == j.key
+                                    && v.local_busy()
+                                    && v.committed.is_none()
+                                    && v.prepared.is_none()
+                            }) =>
+                        {
+                            DownloadStage::Restoring
+                        }
+                        Phase::Downloading
+                            if self
+                                .cloud_library
+                                .startup_queue
+                                .iter()
+                                .any(|pending| pending.key == j.key) =>
+                        {
+                            DownloadStage::Queued
+                        }
+                        Phase::Paused => DownloadStage::Paused,
+                        Phase::Installing if self.archive_install_active(&j.key) => DownloadStage::Installing,
+                        Phase::AwaitingReview | Phase::Installing => DownloadStage::Review,
+                        Phase::NeedsLogin => DownloadStage::NeedsLogin,
+                        _ => DownloadStage::Attention,
+                    };
+                    DownloadJobUi {
+                        key: j.key.clone(),
+                        id: j.id,
+                        title: j.title.clone(),
+                        stage,
+                        done: if verified_progress { total } else { 0 },
+                        total,
+                        verified_progress,
+                        rate: 0,
+                        eta: None,
+                        part: None,
+                        can_pause: false,
+                        can_cancel: !matches!(
+                            stage,
+                            DownloadStage::Review | DownloadStage::Restoring | DownloadStage::Installing
+                        ),
+                    }
+                }),
+        );
+        #[cfg(all(test, feature = "visual-test", target_os = "linux"))]
+        if let Some(v) = self.cloud_archive_view.as_ref().filter(|v| v.id.is_nil())
+            && let Some(meter) = &v.transfer
+        {
+            let done = meter.downloaded.load(Ordering::Relaxed);
+            rows.push(DownloadJobUi {
+                key: v.key.clone(),
+                id: v.id,
+                title: v.title.clone(),
+                stage: DownloadStage::Running,
+                done,
+                total: meter.total,
+                verified_progress: true,
+                rate: meter.speed(),
+                eta: meter.eta(done),
+                part: meter.part_snapshot(),
+                can_pause: true,
+                can_cancel: true,
+            });
+        }
+        rows
+    }
+
+    #[cfg(test)]
+    pub(super) fn archive_test_cancel_flag(&self, id: Uuid) -> Option<Arc<AtomicBool>> {
+        self.download_registry
+            .0
+            .get(id)
+            .map(|s| s.task.cancel.clone())
+    }
+}

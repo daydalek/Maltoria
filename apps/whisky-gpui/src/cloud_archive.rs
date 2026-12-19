@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 pub(crate) mod google_drive;
 pub(crate) mod onedrive;
+pub(crate) mod space_budget;
 pub(crate) mod queue;
 
 const CHUNK: u64 = 4 * 1024 * 1024;
@@ -45,6 +46,10 @@ pub(crate) struct RemoteObject {
     pub sha256: Option<String>,
     #[serde(default)]
     pub quick_xor: Option<String>,
+    /// Non-secret digest of the provider-attested parent of a selected file.
+    /// Never a folder access grant or a request URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_key: Option<String>,
 }
 
 pub(crate) trait ArchiveSource: Send + Sync {
@@ -70,7 +75,7 @@ fn leaf(s: &str) -> bool {
             [Component::Normal(_)]
         )
 }
-fn same_version(a: &RemoteObject, b: &RemoteObject) -> bool {
+pub(crate) fn same_version(a: &RemoteObject, b: &RemoteObject) -> bool {
     a.provider == b.provider
         && a.account == b.account
         && a.drive == b.drive
@@ -79,28 +84,66 @@ fn same_version(a: &RemoteObject, b: &RemoteObject) -> bool {
         && a.length == b.length
         && a.sha256 == b.sha256
         && a.quick_xor == b.quick_xor
+        // The previously pinned side determines whether a parent was part
+        // of its identity. Old ordinary one-file bindings remain reusable.
+        && a.parent_key.as_ref().is_none_or(|p|b.parent_key.as_ref()==Some(p))
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Binding {
     id: Uuid,
     objects: Vec<RemoteObject>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preferred_group: Option<usize>,
 }
 impl Binding {
     pub(crate) fn new(objects: Vec<RemoteObject>) -> io::Result<Self> {
         let b = Self {
             id: Uuid::new_v4(),
             objects,
+            preferred_group: None,
         };
         b.verify()?;
         Ok(b)
     }
     pub(crate) fn same_id(&self, other:&Self)->bool {self.id==other.id}
+    pub(crate) fn cache_id(&self) -> Uuid { self.id }
     pub(crate) fn objects(&self) -> &[RemoteObject] {
         &self.objects
     }
     pub(crate) fn provider(&self) -> Provider {
         self.objects[0].provider
+    }
+    pub(crate) fn groups(&self)->io::Result<Vec<ArchiveGroup>>{
+        Ok(archive_entries(self.objects.iter().map(|o|o.name.as_str()))?.groups)
+    }
+    pub(crate) fn group_entry(&self,chosen:Option<usize>)->io::Result<usize>{
+        let groups=self.groups()?;
+        let group=match (groups.as_slice(),chosen) {
+            ([only],None)=>Some(only),
+            (_,Some(entry))=>groups.iter().find(|g|g.entry==entry),
+            _=>None,
+        }.ok_or_else(||io::Error::new(io::ErrorKind::InvalidInput,"choose one archive group"))?;
+        if !has_proven_parent(&self.objects,group){return Err(incomplete_volumes());}
+        Ok(group.entry)
+    }
+    pub(crate) fn preferred_group(&self) -> Option<usize> {
+        self.preferred_group
+    }
+    pub(crate) fn with_preferred_group(mut self, entry: usize) -> io::Result<Self> {
+        self.preferred_group = Some(self.group_entry(Some(entry))?);
+        Ok(self)
+    }
+    pub(crate) fn selected_objects(&self,entry:Option<usize>)->io::Result<Vec<RemoteObject>>{
+        let slots=self.selected_slots(self.group_entry(entry)?)?;
+        Ok(slots.into_iter().map(|i|self.objects[i].clone()).collect())
+    }
+    fn selected_slots(&self,entry:usize)->io::Result<Vec<usize>>{
+        self.group_entry(Some(entry))?;
+        let mut slots=self.groups()?.into_iter().find(|g|g.entry==entry)
+            .ok_or_else(||invalid("archive group is no longer bound"))?.members;
+        slots.sort_unstable();
+        Ok(slots)
     }
     pub(crate) fn verify(&self) -> io::Result<()> {
         let first = self
@@ -126,6 +169,7 @@ impl Binding {
                 || !items.insert(&item.item)
                 || !names.insert(folded_path(&item.name))
                 || item.sha256.as_ref().is_some_and(|hash| !digest(hash))
+                || item.parent_key.as_ref().is_some_and(|key| !digest(key))
                 || item
                     .quick_xor
                     .as_deref()
@@ -140,6 +184,9 @@ impl Binding {
                 .ok_or_else(|| invalid("cloud archive exceeds download limit"))?;
         }
         archive_entries(self.objects.iter().map(|o| o.name.as_str()))?;
+        if let Some(entry) = self.preferred_group {
+            self.group_entry(Some(entry))?;
+        }
         Ok(())
     }
 }
@@ -469,130 +516,209 @@ pub(crate) fn forget_registration(data: &Path, key: &str, id: Uuid) -> io::Resul
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ArchiveFormat { Zip, SevenZip, Rar }
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ArchiveGroup {
+    /// Exact index in the original pinned manifest, not an extraction order.
+    pub(crate) entry: usize,
+    /// Volume order for review. The transfer keeps manifest index/offset identities.
+    pub(crate) members: Vec<usize>,
+    pub(crate) format: ArchiveFormat,
+    split: bool,
+}
+impl ArchiveGroup {
+    pub(crate) fn external_required(&self)->bool {
+        self.format != ArchiveFormat::Zip || self.split
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct ArchiveEntries {
     pub indices: Vec<usize>,
     pub external_required: bool,
+    pub(crate) groups: Vec<ArchiveGroup>,
 }
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Family {
-    Bytes,
-    SplitZip,
-    SplitRar,
-    OldRar,
+enum Family { Bytes, SplitZip, SplitRar, OldRar }
+
+#[derive(Default)]
+struct GroupParts {
+    parts: BTreeMap<u32, (usize,usize)>,
+    ambiguous: bool,
 }
 
 fn decimal(s: &str) -> Option<u32> {
     (!s.is_empty() && s.len() <= 5 && s.bytes().all(|c| c.is_ascii_digit()))
-        .then(|| s.parse().ok())
-        .flatten()
+        .then(|| s.parse().ok()).flatten()
+}
+fn format(ext:&str)->Option<ArchiveFormat>{
+    match ext {"zip"=>Some(ArchiveFormat::Zip),"7z"=>Some(ArchiveFormat::SevenZip),
+        "rar"=>Some(ArchiveFormat::Rar),_=>None}
 }
 
-/// Only downloads/opens recognized archive inputs. Validate known part ordering
-/// and detect gaps; some formats cannot report a missing final part until opened.
-pub(crate) fn archive_entries<'a>(
-    names: impl IntoIterator<Item = &'a str>,
-) -> io::Result<ArchiveEntries> {
-    let mut groups = BTreeMap::<(Family, String), BTreeMap<u32, usize>>::new();
-    let mut singles = BTreeMap::new();
-    let mut external = false;
-    let mut seen = BTreeSet::new();
-    for (i, spelling) in names.into_iter().enumerate() {
-        if !leaf(spelling) || i >= MAX_PARTS {
-            return Err(invalid("invalid archive file name or count"));
-        }
-        let name = folded_path(spelling);
-        if !seen.insert(name.clone()) {
-            return Err(invalid("duplicate archive file name"));
-        }
-        let (prefix, ext) = name
-            .rsplit_once('.')
-            .ok_or_else(|| invalid("unsupported archive file"))?;
-        let series = if let Some(n) = decimal(ext).filter(|_| ext.len() == 3)
-            && [".zip", ".7z", ".rar"]
-                .iter()
-                .any(|suffix| prefix.ends_with(suffix))
-        {
-            external |= !prefix.ends_with(".zip");
-            Some((Family::Bytes, prefix.to_owned(), n))
-        } else if let Some(n) = ext
-            .strip_prefix('z')
-            .and_then(decimal)
-            .filter(|_| ext.len() == 3)
-        {
-            external = true;
-            Some((Family::SplitZip, prefix.to_owned(), n))
-        } else if let Some(n) = ext
-            .strip_prefix('r')
-            .and_then(decimal)
-            .filter(|_| ext.len() == 3)
-        {
-            external = true;
-            Some((Family::OldRar, prefix.to_owned(), n))
-        } else if ext == "rar"
-            && let Some((base, n)) = prefix.rsplit_once(".part")
-            && let Some(n) = decimal(n)
-        {
-            external = true;
-            Some((Family::SplitRar, base.to_owned(), n))
-        } else {
-            None
+#[derive(Debug)]
+struct IncompleteVolumes;
+impl std::fmt::Display for IncompleteVolumes {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.write_str("archive volume sequence is missing or ambiguous")
+    }
+}
+impl std::error::Error for IncompleteVolumes {}
+fn incomplete_volumes()->io::Error { io::Error::new(io::ErrorKind::InvalidData,IncompleteVolumes) }
+pub(crate) fn is_incomplete_volumes(e:&io::Error)->bool {
+    e.get_ref().is_some_and(|inner|inner.is::<IncompleteVolumes>())
+}
+
+#[derive(Debug)]
+struct ArchivePlan { groups: Vec<ArchiveGroup>, unavailable: Vec<usize> }
+
+/// Parse names only. A visible gap invalidates its own group, not another
+/// independent package in a provider's explicitly selected direct children.
+fn plan_archive_groups<'a>(names:impl IntoIterator<Item=&'a str>)->io::Result<ArchivePlan>{
+    let mut sets=BTreeMap::<(Family,String),GroupParts>::new();
+    let mut singles=BTreeMap::<String,(usize,ArchiveFormat)>::new();
+    let mut unavailable=Vec::new();
+    let mut seen=BTreeSet::new();
+    for (i,spelling) in names.into_iter().enumerate(){
+        if !leaf(spelling) || i>=MAX_PARTS{return Err(invalid("invalid archive file name or count"));}
+        let name=folded_path(spelling);
+        if !seen.insert(name.clone()){return Err(incomplete_volumes());}
+        let Some((prefix,ext))=name.rsplit_once('.') else{unavailable.push(i);continue;};
+        let series=if let Some(n)=decimal(ext).filter(|_|ext.len()==3)
+            && prefix.rsplit_once('.').and_then(|(_,ext)|format(ext)).is_some(){
+            Some((Family::Bytes,prefix,n,ext.len()))
+        } else if let Some(s)=ext.strip_prefix('z').filter(|_|ext.len()==3)
+            && let Some(n)=decimal(s){
+            Some((Family::SplitZip,prefix,n,s.len()))
+        } else if let Some(s)=ext.strip_prefix('r').filter(|_|ext.len()==3)
+            && let Some(n)=decimal(s){
+            Some((Family::OldRar,prefix,n,s.len()))
+        } else if ext=="rar" && let Some((base,s))=prefix.rsplit_once(".part")
+            && let Some(n)=decimal(s){
+            Some((Family::SplitRar,base,n,s.len()))
+        } else {None};
+        if let Some((family,base,n,width))=series {
+            let group=sets.entry((family,base.into())).or_default();
+            if group.parts.insert(n,(i,width)).is_some(){group.ambiguous=true;}
+        }else if let Some(format)=format(ext){singles.insert(name,(i,format));}
+        else {unavailable.push(i);}
+    }
+    let mut groups=Vec::new();
+    let overlapping=sets.keys().filter_map(|(family,base)|{
+        let conflicts=match family {
+            Family::Bytes=>{
+                singles.contains_key(base)
+                    || base.strip_suffix(".zip").is_some_and(|stem|sets.contains_key(&(Family::SplitZip,stem.into())))
+                    || base.strip_suffix(".rar").is_some_and(|stem|sets.contains_key(&(Family::OldRar,stem.into())))
+            }
+            Family::SplitZip=>sets.contains_key(&(Family::Bytes,format!("{base}.zip"))),
+            Family::OldRar=>sets.contains_key(&(Family::Bytes,format!("{base}.rar")))
+                || sets.contains_key(&(Family::SplitRar,base.clone())),
+            Family::SplitRar=>sets.contains_key(&(Family::OldRar,base.clone())),
         };
-        if let Some((family, base, n)) = series {
-            if groups
-                .entry((family, base))
-                .or_default()
-                .insert(n, i)
-                .is_some()
-            {
-                return Err(invalid("archive volumes overlap"));
-            }
-        } else if matches!(ext, "zip" | "7z" | "rar") {
-            external |= ext != "zip";
-            singles.insert(name, i);
-        } else {
-            return Err(invalid("unsupported archive file"));
+        conflicts.then_some((*family,base.clone()))
+    }).collect::<BTreeSet<_>>();
+    for ((family,base), group) in sets {
+        let first=if family==Family::OldRar{0}else{1};
+        let main_name=match family {
+            Family::SplitZip=>Some(format!("{base}.zip")),
+            Family::OldRar=>Some(format!("{base}.rar")),
+            _=>None,
+        };
+        // A conventional main file is part of its split set even if a gap
+        // renders that set unusable. Never offer the terminal alone instead.
+        let main=main_name.as_ref().and_then(|s|singles.remove(s));
+        let clean=group.parts.keys().copied().eq(first..first+group.parts.len() as u32);
+        let consistent_digits=group.parts.get(&first).is_some_and(|&(_,width)|{
+            group.parts.iter().all(|(num,&(_,w))|w==width.max(num.to_string().len()))
+        });
+        if group.ambiguous || !clean || !consistent_digits || (main_name.is_some() && main.is_none())
+            || overlapping.contains(&(family,base.clone())){
+            if family==Family::Bytes && let Some((index,_))=singles.remove(&base){unavailable.push(index);}
+            unavailable.push(group.parts.values().map(|(idx,_)|*idx).min().unwrap());
+            continue;
         }
-    }
-    let mut entries = Vec::new();
-    for ((family, base), numbers) in groups {
-        let start = if family == Family::OldRar { 0 } else { 1 };
-        if !numbers
-            .keys()
-            .copied()
-            .eq(start..start + numbers.len() as u32)
-        {
-            return Err(invalid("archive volume is missing"));
-        }
-        match family {
-            Family::SplitZip | Family::OldRar => {
-                let ext = if family == Family::SplitZip {
-                    "zip"
-                } else {
-                    "rar"
-                };
-                let entry = singles
-                    .remove(&format!("{base}.{ext}"))
-                    .ok_or_else(|| invalid("archive entry volume is missing"))?;
-                entries.push(entry);
+        let mut members=group.parts.values().map(|(idx,_)|*idx).collect::<Vec<_>>();
+        let (entry,format)=match family {
+            Family::Bytes=>(members[0],format(base.rsplit_once('.').unwrap().1).unwrap()),
+            Family::SplitRar=>(members[0],ArchiveFormat::Rar),
+            Family::SplitZip=>{
+                let (entry,format)=main.unwrap();members.push(entry);(entry,format)
             }
-            _ => {
-                if family == Family::Bytes && singles.contains_key(&base) {
-                    return Err(invalid("unpartitioned archive overlaps a split archive"));
-                }
-                entries.push(numbers[&start]);
+            Family::OldRar=>{
+                let (entry,format)=main.unwrap();members.insert(0,entry);(entry,format)
             }
-        }
+        };
+        groups.push(ArchiveGroup {entry, members, format, split: true});
     }
-    entries.extend(singles.into_values());
-    entries.sort_unstable();
-    if entries.is_empty() {
-        return Err(invalid("no supported archives selected"));
+    groups.extend(singles.into_values().map(|(index,format)|ArchiveGroup {entry:index,members:vec![index],format,split:false}));
+    groups.sort_by_key(|g|g.members.iter().min().copied().unwrap());
+    unavailable.sort_unstable();
+    Ok(ArchivePlan{groups,unavailable})
+}
+
+/// Strict persisted binding check. No claimed completeness for an unknown last
+/// volume; missing main, first, or interior indices are rejected here.
+pub(crate) fn archive_entries<'a>(names:impl IntoIterator<Item=&'a str>)->io::Result<ArchiveEntries>{
+    let ArchivePlan{groups,unavailable}=plan_archive_groups(names)?;
+    if !unavailable.is_empty(){return Err(incomplete_volumes());}
+    if groups.is_empty(){return Err(invalid("no supported archives selected"));}
+    let mut indices=groups.iter().map(|g|g.entry).collect::<Vec<_>>();
+    indices.sort_unstable();
+    let external_required=groups.iter().any(ArchiveGroup::external_required);
+    Ok(ArchiveEntries{indices,external_required,groups})
+}
+
+fn has_proven_parent(objects:&[RemoteObject],group:&ArchiveGroup)->bool{
+    let first=&objects[group.entry];
+    group.members.len()==1 ||
+        first.parent_key.as_ref().is_some_and(|expected|
+            group.members.iter().all(|&i|objects[i].parent_key.as_ref()==Some(expected)))
+}
+
+/// Presentation of the provider's exact pinned selection. Broken groups are
+/// visible but excluded; confirming any valid choice is a separate user action.
+pub(crate) struct BindingPreview {
+    pub(crate) binding: Binding,
+    pub(crate) unavailable: Vec<String>,
+}
+impl BindingPreview {
+    pub(crate) fn new(objects:Vec<RemoteObject>)->io::Result<Self>{
+        Self::from_selection(objects, false)
     }
-    Ok(ArchiveEntries {
-        indices: entries,
-        external_required: external,
-    })
+
+    pub(crate) fn from_onedrive_folder(objects: Vec<RemoteObject>) -> io::Result<Self> {
+        Self::from_selection(objects, true)
+    }
+
+    fn from_selection(objects: Vec<RemoteObject>, require_browsed_parent: bool) -> io::Result<Self> {
+        let mut plan = plan_archive_groups(objects.iter().map(|o| o.name.as_str()))?;
+        plan.groups.retain(|group| {
+            let inside_selection = !require_browsed_parent
+                || group.members.iter().all(|&i| objects[i].parent_key.is_some());
+            if inside_selection && has_proven_parent(&objects, group) {
+                true
+            } else {
+                plan.unavailable.push(group.entry);
+                false
+            }
+        });
+        if plan.groups.is_empty(){return Err(incomplete_volumes());}
+        let unavailable=plan.unavailable.into_iter().map(|idx|objects[idx].name.clone()).collect();
+        let proofs=plan.groups.iter().filter(|g|g.members.len()>1)
+            .flat_map(|g|g.members.iter().copied()).collect::<BTreeSet<_>>();
+        let kept=plan.groups.into_iter().flat_map(|g|g.members).collect::<BTreeSet<_>>();
+        let objects=objects.into_iter().enumerate().filter_map(|(index,mut obj)|{
+            // Parent is proof for a multipart relationship, not identity for
+            // an independent file. Keep standalone bindings portable across moves.
+            if !proofs.contains(&index){obj.parent_key=None;}
+            kept.contains(&index).then_some(obj)
+        }).collect();
+        Ok(Self{binding:Binding::new(objects)?,unavailable})
+    }
 }
 
 /// Folder selection imports known archive-looking files only; a malformed or
@@ -734,6 +860,39 @@ struct OwnedPart {
     sha256: String,
 }
 
+// Traditional split ZIP records how many disks to expect in its terminal
+// .zip file. Unlike a filename guess, this can detect a missing tail volume.
+fn traditional_zip_disk_count(file:&mut File)->io::Result<usize>{
+    const FIXED:u64=22;
+    const MAX_TAIL:u64=65_535+FIXED+20;
+    let tail=file.metadata()?.len().min(MAX_TAIL);
+    file.seek(SeekFrom::End(-(tail as i64)))?;
+    let mut bytes=Vec::with_capacity(tail as usize);
+    file.take(tail).read_to_end(&mut bytes)?;
+    if bytes.len()<FIXED as usize{return Err(incomplete_volumes());}
+    for offset in (0..=bytes.len()-FIXED as usize).rev(){
+        let eocd=&bytes[offset..];
+        if !eocd.starts_with(b"PK\x05\x06"){continue;}
+        let comment=usize::from(u16::from_le_bytes([eocd[20],eocd[21]]));
+        if eocd.len()!=FIXED as usize+comment{continue;}
+        let disk=u16::from_le_bytes([eocd[4],eocd[5]]);
+        let central=u16::from_le_bytes([eocd[6],eocd[7]]);
+        if disk!=u16::MAX && central!=u16::MAX{
+            if central>disk{return Err(incomplete_volumes());}
+            return Ok(usize::from(disk)+1);
+        }
+        if offset>=20 {
+            let locator=&bytes[offset-20..offset];
+            if locator.starts_with(b"PK\x06\x07"){
+                let count=u32::from_le_bytes(locator[16..20].try_into().unwrap());
+                let containing=u32::from_le_bytes(locator[4..8].try_into().unwrap());
+                if containing<count && let Ok(count)=usize::try_from(count){return Ok(count);}
+            }
+        }
+    }
+    Err(incomplete_volumes())
+}
+
 fn matches_archive_signature(path: &Path, files: &[PathBuf]) -> io::Result<bool> {
     let name = folded_path(
         path.file_name()
@@ -756,31 +915,25 @@ fn matches_archive_signature(path: &Path, files: &[PathBuf]) -> io::Result<bool>
             || initial.starts_with(b"Rar!\x1A\x07\x01\x00"));
     }
     if name.ends_with(".zip") || name.ends_with(".zip.001") {
-        if zip(&initial) {
+        // For a classic split ZIP the .zip is the terminal volume, not the
+        // first physical volume, and it need not start with a file header.
+        if let Some(base)=name.strip_suffix(".zip")
+            && let Some(first)=files.iter().find(|p|p.file_name().and_then(|v|v.to_str())
+                .is_some_and(|n|folded_path(n)==format!("{base}.z01"))){
+            if initial.starts_with(b"MZ") || initial.starts_with(b"#!"){return Ok(false);}
+            let mut marker=Vec::new();
+            regular(first)?.take(8).read_to_end(&mut marker)?;
+            if !zip(&marker){return Ok(false);}
+            if traditional_zip_disk_count(&mut file)?!=files.len(){return Err(incomplete_volumes());}
             return Ok(true);
         }
-        // Traditional split ZIP's terminal disk can start in the middle of a
-        // member. Require its first sibling's signature and an EOCD on this disk.
-        if let Some(base) = name.strip_suffix(".zip")
-            && !initial.starts_with(b"MZ")
-            && !initial.starts_with(b"#!")
-            && let Some(first) = files.iter().find(|p| {
-                p.file_name()
-                    .and_then(|v| v.to_str())
-                    .is_some_and(|n| folded_path(n) == format!("{base}.z01"))
-            })
-        {
-            let start = regular(first)?;
-            let mut marker = Vec::new();
-            start.take(8).read_to_end(&mut marker)?;
-            if zip(&marker) {
-                let tail = file.metadata()?.len().min(66_000);
-                file.seek(SeekFrom::End(-(tail as i64)))?;
-                let mut trailer = Vec::new();
-                file.take(tail).read_to_end(&mut trailer)?;
-                return Ok(trailer.windows(4).any(|w| w == b"PK\x05\x06"));
-            }
+        // A user may have selected only a classic terminal .zip. Its disk
+        // record proves this isn't a standalone ZIP and prevents an opener
+        // fallback that would act on a known-incomplete set.
+        if name.ends_with(".zip") && traditional_zip_disk_count(&mut file).is_ok_and(|count|count>1){
+            return Err(incomplete_volumes());
         }
+        return Ok(zip(&initial));
     }
     Ok(false)
 }
@@ -793,6 +946,7 @@ pub(crate) struct DownloadBatch {
     files: Vec<PathBuf>,
     owned: Vec<OwnedPart>,
     entries: ArchiveEntries,
+    external_zips: BTreeSet<usize>,
     _lease: File,
 }
 impl DownloadBatch {
@@ -800,7 +954,60 @@ impl DownloadBatch {
         &self.files
     }
     pub(crate) fn external_required(&self) -> bool {
-        self.entries.external_required
+        self.entries.external_required || !self.external_zips.is_empty()
+    }
+    pub(crate) fn group_count(&self)->usize {self.entries.groups.len()}
+    pub(crate) fn group_requires_external(&self,index:usize)->Option<bool>{
+        self.entries.groups.get(index)
+            .map(|group| group.external_required() || self.external_zips.contains(&index))
+    }
+
+    /// Only the specific verified standalone ZIP which rejected in-app
+    /// extraction for an independently validated codec/encryption can switch.
+    pub(crate) fn allow_external_zip(&mut self, index: usize, error: &io::Error) -> bool {
+        if !maltoria_saves::archive_install::needs_external_zip(error)
+            || self.entries.groups.get(index).is_none_or(|group| group.external_required())
+            || self.checked_group_entry(index).is_err()
+        {
+            return false;
+        }
+        self.external_zips.insert(index);
+        true
+    }
+
+    pub(crate) fn group_files(&self,index:usize)->io::Result<Vec<PathBuf>>{
+        let group=self.entries.groups.get(index).ok_or_else(||invalid("choose a verified archive group"))?;
+        Ok(group.members.iter().map(|&i|self.files[i].clone()).collect())
+    }
+    /// Authorize one OS-open call only after revalidating the complete group.
+    pub(crate) fn dispatch_opener(&self,index:usize, open:impl FnOnce(&Path))->io::Result<()>{
+        if self.group_requires_external(index) != Some(true) {
+            return Err(invalid("this archive group requires in-app verification"));
+        }
+        let entry=self.checked_group_entry(index)?;
+        open(&entry);
+        Ok(())
+    }
+    fn checked_group_entry(&self,index:usize)->io::Result<PathBuf>{
+        self.check_directories()?;
+        let group=self.entries.groups.get(index).ok_or_else(||invalid("choose a verified archive group"))?;
+        let group_files=self.group_files(index)?;
+        for path in &group_files {
+            let owned=self.owned.iter().find(|part|&part.path==path)
+                .ok_or_else(||invalid("archive has no verified publication record"))?;
+            if !unchanged(&owned.metadata,&fs::symlink_metadata(path)?){
+                return Err(invalid("archive cache file changed"));
+            }
+        }
+        let entry=self.files[group.entry].clone();
+        if !matches_archive_signature(&entry,&group_files)?{
+            return Err(invalid("archive content did not match the selected format"));
+        }
+        Ok(entry)
+    }
+    pub(crate) fn checked_group_files(&self,index:usize)->io::Result<Vec<PathBuf>>{
+        self.checked_group_entry(index)?;
+        self.group_files(index)
     }
     fn check_directories(&self) -> io::Result<()> {
         if !same_node(&self.identity, &dir_safe(&self.root)?)
@@ -812,30 +1019,15 @@ impl DownloadBatch {
         Ok(())
     }
     pub(crate) fn opening_entries(&self) -> io::Result<Vec<PathBuf>> {
-        self.check_directories()?;
-        for part in &self.owned {
-            let now = fs::symlink_metadata(&part.path)?;
-            if !unchanged(&part.metadata, &now) {
-                return Err(invalid("archive cache file changed"));
-            }
-        }
-        let entries: Vec<_> = self
-            .entries
-            .indices
-            .iter()
-            .map(|&i| self.files[i].clone())
-            .collect();
-        for entry in &entries {
-            if !matches_archive_signature(entry, &self.files)? {
-                return Err(invalid("archive content did not match the selected format"));
-            }
-        }
-        Ok(entries)
+        (0..self.group_count()).map(|index|self.checked_group_entry(index)).collect()
     }
 
     /// Called only after successful registration and explicit choice/preference.
     /// Do not recurse or delete paths merely because they are in our cache.
     pub(crate) fn cleanup_after_success(self) -> io::Result<()> {
+        if self.group_count() != 1 {
+            return Err(invalid("archives from separate package groups are kept"));
+        }
         self.check_directories()?;
         let quarantine = self.root.join(format!(".cleanup-{}", Uuid::new_v4()));
         owned_directory(&quarantine)?;
@@ -974,17 +1166,18 @@ fn publish_cache(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn require_space(work: &Path, need: u64) -> io::Result<()> {
+fn available_space(dir: &File) -> io::Result<u64> {
     use std::os::fd::AsRawFd;
-    let dir = File::open(work)?;
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
     if unsafe { libc::fstatvfs(dir.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
     let stat = unsafe { stat.assume_init() };
-    if need > 0
-        && u128::from(stat.f_bavail) * u128::from(stat.f_frsize) < u128::from(need) + (16 << 20)
-    {
+    Ok((u128::from(stat.f_bavail) * u128::from(stat.f_frsize)).min(u128::from(u64::MAX)) as u64)
+}
+
+fn require_space(work: &Path, need: u64) -> io::Result<()> {
+    if need > 0 && available_space(&File::open(work)?)? < need.saturating_add(16 << 20) {
         return Err(io::Error::new(
             io::ErrorKind::StorageFull,
             "insufficient archive download space",
@@ -1079,6 +1272,28 @@ fn resume_hash(
     Ok(Some(hash))
 }
 
+/// Count only bytes verifiable from the app-owned, pinned manifest checkpoint.
+/// A crash tail remains uncredited until the normal resume validates it remotely.
+fn budget_credit(object_dir: &Path, work: &Path, slot: usize, item: &RemoteObject) -> u64 {
+    let dest = object_dir.join(&item.name);
+    let verified = work.join(format!("{slot}.verified.json"));
+    if cached(&dest, &verified, work, item, false).ok().flatten().is_some() { return item.length; }
+    let partial = (|| -> io::Result<Option<u64>> {
+        let Some(old) = read_json::<PartialState>(&work.join(format!("{slot}.json")), 1024)? else { return Ok(None); };
+        if old.file.get_version_num() != 4 || old.length > item.length { return Ok(None); }
+        let file = regular(&work.join(format!("partial-{}", old.file)))?;
+        let before = file.metadata()?;
+        if before.nlink() != 1 || old.owned_node != Some((before.dev(), before.ino()))
+            || !(old.length..=item.length.min(old.length.saturating_add(CHUNK))).contains(&before.len()) {
+            return Ok(None);
+        }
+        let hash = ArchiveHash::read((&file).take(old.length), item)?;
+        Ok((hash.length == old.length && hash_text(&hash.sha) == old.sha256
+            && unchanged(&before, &file.metadata()?)).then_some(old.length))
+    })();
+    partial.ok().flatten().unwrap_or_default()
+}
+
 fn next_download_range(offset:u64,length:u64)->Range<u64>{
     offset..offset.saturating_add(CHUNK).min(length)
 }
@@ -1109,14 +1324,42 @@ pub(crate) fn download_with_progress(
     cache_root: &Path, binding: &Binding, source: &dyn ArchiveSource, cancel: &AtomicBool,
     progress: impl FnMut(DownloadProgress),
 )->io::Result<DownloadBatch>{
-    acquire_batch(cache_root,binding,Some(source),cancel,progress)
+    acquire_batch(cache_root,binding,None,Some(source),cancel,None,progress)
 }
 pub(crate) fn reopen_batch(cache_root:&Path,binding:&Binding,cancel:&AtomicBool)->io::Result<DownloadBatch>{
-    acquire_batch(cache_root,binding,None,cancel,|_|{})
+    acquire_batch(cache_root,binding,None,None,cancel,None,|_|{})
 }
-fn acquire_batch(cache_root:&Path,binding:&Binding,source:Option<&dyn ArchiveSource>,cancel:&AtomicBool,
+pub(crate) fn download_group_with_progress(
+    cache_root:&Path,binding:&Binding,entry:usize,source:&dyn ArchiveSource,cancel:&AtomicBool,
+    progress:impl FnMut(DownloadProgress),
+)->io::Result<DownloadBatch>{
+    acquire_batch(cache_root,binding,Some(entry),Some(source),cancel,None,progress)
+}
+pub(crate) fn download_group_reserved(
+    cache_root: &Path, binding: &Binding, entry: usize, source: &dyn ArchiveSource,
+    cancel: &AtomicBool, budget: &std::sync::Arc<space_budget::DiskBudget>, attempt: Uuid,
+    progress: impl FnMut(DownloadProgress),
+) -> io::Result<DownloadBatch> {
+    acquire_batch(cache_root,binding,Some(entry),Some(source),cancel,Some((budget, attempt)),progress)
+}
+pub(crate) fn reopen_group_batch(cache_root:&Path,binding:&Binding,entry:usize,cancel:&AtomicBool)->io::Result<DownloadBatch>{
+    acquire_batch(cache_root,binding,Some(entry),None,cancel,None,|_|{})
+}
+fn acquire_batch(cache_root:&Path,binding:&Binding,entry:Option<usize>,source:Option<&dyn ArchiveSource>,cancel:&AtomicBool,
+    reservation: Option<(&std::sync::Arc<space_budget::DiskBudget>, Uuid)>,
     mut progress:impl FnMut(DownloadProgress))->io::Result<DownloadBatch>{
     binding.verify()?;
+    let slots=match entry {
+        Some(e)=>binding.selected_slots(e)?,
+        None => {
+            // Legacy unscoped local recovery must not reopen volume sets
+            // that an explicitly chosen group would now reject.
+            if binding.groups()?.iter().any(|group| !has_proven_parent(binding.objects(), group)) {
+                return Err(incomplete_volumes());
+            }
+            (0..binding.objects.len()).collect()
+        }
+    };
     // The caller supplies an app-owned local cache under its canonical app data root.
     owned_directory(cache_root)?;
     let root = cache_root.join(binding.id.to_string());
@@ -1153,11 +1396,12 @@ fn acquire_batch(cache_root:&Path,binding:&Binding,source:Option<&dyn ArchiveSou
     let work = root.join("transfers");
     owned_directory(&work)?;
     let transfers = dir_safe(&work)?;
-    let total = binding.objects.iter().map(|o| o.length).sum();
+    let total = slots.iter().map(|&i|binding.objects[i].length).sum();
     // Discount existing files for the initial estimate. Recheck the actual
     // remaining size after validating each checkpoint and before reading data.
     let mut required = 0;
-    for (i, item) in binding.objects.iter().enumerate() {
+    for i in slots.iter().copied() {
+        let item=&binding.objects[i];
         if regular(&object_dir.join(&item.name)).is_ok() {
             continue;
         }
@@ -1171,11 +1415,24 @@ fn acquire_batch(cache_root:&Path,binding:&Binding,source:Option<&dyn ArchiveSou
             .map_or(0, |m| m.len());
         required += item.length.saturating_sub(prefix);
     }
-    if source.is_some(){require_space(&work,required)?;}
+    if source.is_some() && reservation.is_none(){require_space(&work,required)?;}
+    let budget = if let Some((budget, attempt)) = reservation {
+        let mut credits = Vec::with_capacity(slots.len());
+        for &i in &slots {
+            interrupted(cancel)?;
+            credits.push(budget_credit(&object_dir, &work, i, &binding.objects[i]));
+        }
+        let remaining = total - credits.iter().sum::<u64>();
+        let directory = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY).open(&work)?;
+        if !same_node(&transfers, &directory.metadata()?) { return Err(invalid("archive transfer directory changed")); }
+        let permit = budget.try_reserve_with(transfers.dev(), attempt, remaining, || available_space(&directory))?;
+        Some((credits, directory, permit))
+    } else { None };
     let mut done = 0;
     let mut files = Vec::new();
     let mut owned = Vec::new();
-    for (i, item) in binding.objects.iter().enumerate() {
+    for (position,i) in slots.iter().copied().enumerate() {
+        let item=&binding.objects[i];
         interrupted(cancel)?;
         if let Some(source)=source && !same_version(item,&source.refresh(item)?){
             return Err(io::Error::new(io::ErrorKind::InvalidInput,"remote binding changed"));
@@ -1184,6 +1441,9 @@ fn acquire_batch(cache_root:&Path,binding:&Binding,source:Option<&dyn ArchiveSou
         let checkpoint = work.join(format!("{i}.json"));
         let verified = work.join(format!("{i}.verified.json"));
         let (actual, metadata) = if let Some(record) = cached(&dest, &verified, &work, item, source.is_some())? {
+            if let Some((credits, _, permit)) = &budget {
+                permit.consume_written(item.length - credits[position])?;
+            }
             record
         } else {
             let source=source.ok_or_else(||invalid("verified archived download unavailable"))?;
@@ -1222,17 +1482,29 @@ fn acquire_batch(cache_root:&Path,binding:&Binding,source:Option<&dyn ArchiveSou
                 }
             };
             let mut offset = hash.length;
-            require_space(&work, item.length - offset)?;
+            if let Some((credits, directory, permit)) = &budget {
+                let credit = credits[position];
+                if offset < credit {
+                    return Err(invalid("credited archive checkpoint changed before resume"));
+                }
+                permit.consume_written(offset - credit)?;
+                permit.recheck_with(|| available_space(directory))?;
+            } else {
+                require_space(&work, item.length - offset)?;
+            }
             atomic_json(&checkpoint, &checkpoint_state(&f, uuid, &hash)?)?;
             let mut last = f.metadata()?;
             // Announce a resumed prefix before the next range request so the
             // transfer UI can pause without fetching an extra chunk.
             progress(DownloadProgress {
                 verified: done + offset, total,
-                active: (offset < item.length).then_some(ActiveDownload { index: i, verified: offset }),
+                active: (offset < item.length).then_some(ActiveDownload { index: position, verified: offset }),
             });
             while offset < item.length {
                 interrupted(cancel)?;
+                if let Some((_, directory, permit)) = &budget {
+                    permit.recheck_with(|| available_space(directory))?;
+                }
                 let range=next_download_range(offset,item.length);
                 let end=range.end;
                 let bytes=source.read_range(item,range)?;
@@ -1252,11 +1524,12 @@ fn acquire_batch(cache_root:&Path,binding:&Binding,source:Option<&dyn ArchiveSou
                 hash.update(&bytes);
                 offset = end;
                 atomic_json(&checkpoint, &checkpoint_state(&f, uuid, &hash)?)?;
+                if let Some((_, _, permit)) = &budget { permit.consume_written(bytes.len() as u64)?; }
                 progress(DownloadProgress {
                     verified: done + offset, total,
                     // Before the full hash/publication barrier this file is being checked,
                     // not downloading. An all-done cache gets no active file at all.
-                    active: (offset < item.length).then_some(ActiveDownload { index: i, verified: offset }),
+                    active: (offset < item.length).then_some(ActiveDownload { index: position, verified: offset }),
                 });
             }
             interrupted(cancel)?;
@@ -1344,7 +1617,8 @@ fn acquire_batch(cache_root:&Path,binding:&Binding,source:Option<&dyn ArchiveSou
         files,
         owned,
         _lease: lease,
-        entries: archive_entries(binding.objects.iter().map(|o| o.name.as_str()))?,
+        entries: archive_entries(slots.iter().map(|&i|binding.objects[i].name.as_str()))?,
+        external_zips: BTreeSet::new(),
     })
 }
 #[derive(Deserialize, Serialize)]
@@ -1431,6 +1705,34 @@ mod tests {
     }
 
     #[test]
+    fn binding_confirmation_persists_the_selected_group_before_any_download() {
+        with_root(|root| {
+            let mut game = fixture().object;
+            game.name = "game.zip".into();
+            game.item = "game".into();
+            let mut patch = game.clone();
+            patch.name = "patch.zip".into();
+            patch.item = "patch".into();
+            let legacy = Binding::new(vec![game.clone(), patch]).unwrap();
+            let fingerprint = legacy.cache_id();
+            let key = "a".repeat(64);
+            let path = root.join("bindings");
+            let store = BindingStore::new(path.clone());
+            store.save(&key, &legacy).unwrap();
+            let reopened = BindingStore::new(path.clone()).load(&key).unwrap().unwrap();
+            assert_eq!(reopened.preferred_group(), None);
+            assert!(reopened.group_entry(None).is_err());
+            assert!(reopened.clone().with_preferred_group(2).is_err());
+            store.save(&key, &reopened.with_preferred_group(1).unwrap()).unwrap();
+            let reopened = BindingStore::new(path).load(&key).unwrap().unwrap();
+            assert_eq!(reopened.cache_id(), fingerprint);
+            assert_eq!(reopened.preferred_group(), Some(1));
+            assert_eq!(reopened.selected_objects(reopened.preferred_group()).unwrap()[0].item, "patch");
+            assert_eq!(Binding::new(vec![game]).unwrap().group_entry(None).unwrap(), 0);
+        });
+    }
+
+    #[test]
     fn active_file_progress_follows_each_bound_file_not_opener_entries() {
         struct Source;
         impl ArchiveSource for Source {
@@ -1483,6 +1785,190 @@ mod tests {
                 assert!(cache_hit.iter().all(|p| p.active.is_none()));
             });
         }
+    }
+
+    #[test]
+    fn legacy_unproven_groups_need_reselection_even_when_names_are_contiguous() {
+        for provider in [Provider::GoogleDrive, Provider::OneDrive] {
+            let names = ["folder.7z.001", "folder.7z.002"];
+            let objects = names.into_iter().enumerate().map(|(i, name)| {
+                let mut obj = fixture().object;
+                obj.provider = provider;
+                obj.name = name.into();
+                obj.item = i.to_string();
+                obj.parent_key = None;
+                obj
+            }).collect::<Vec<_>>();
+            let binding = Binding::new(objects.clone()).unwrap();
+            assert!(is_incomplete_volumes(&binding.selected_objects(Some(0)).unwrap_err()));
+            let older_wire = serde_json::to_string(&binding).unwrap();
+            assert!(!older_wire.contains("parent_key"));
+            let restored: Binding = serde_json::from_str(&older_wire).unwrap();
+            assert_eq!(restored.cache_id(), binding.cache_id());
+            assert!(restored.verify().is_ok());
+            with_root(|root| {
+                let cache = root.join("cache");
+                let err = reopen_batch(&cache, &restored, &AtomicBool::new(false)).err().unwrap();
+                assert!(is_incomplete_volumes(&err));
+                assert!(!cache.exists());
+            });
+            let mut revised = objects;
+            revised[0].parent_key = Some("a".repeat(64));
+            revised[1].parent_key = Some("c".repeat(64));
+            let bad = Binding::new(revised.clone()).unwrap();
+            assert!(is_incomplete_volumes(&bad.group_entry(None).unwrap_err()));
+            revised[1].parent_key = revised[0].parent_key.clone();
+            let confirmed = BindingPreview::new(revised).unwrap();
+            assert_eq!(confirmed.binding.group_entry(None).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn folder_preview_lists_broken_groups_without_binding_them_or_renumbering_valid_objects() {
+        let names=["valid.7z.002","brk.part1.rar","other.zip","valid.7z.001","brk.part3.rar"];
+        let objects=names.into_iter().enumerate().map(|(i,name)|{
+            let mut obj=fixture().object;obj.name=name.into();obj.item=i.to_string();obj
+        }).collect::<Vec<_>>();
+        assert!(Binding::new(objects.clone()).is_err());
+        let plan=BindingPreview::new(objects).unwrap();
+        assert_eq!(plan.unavailable,["brk.part1.rar"]);
+        assert_eq!(plan.binding.objects().iter().map(|o|o.item.as_str()).collect::<Vec<_>>(),["0","2","3"]);
+        let groups=plan.binding.groups().unwrap();
+        assert_eq!((groups[0].entry,&groups[0].members[..]),(2,&[2,0][..]));
+        assert_eq!(groups[1].entry,1);
+        assert!(plan.binding.selected_objects(None).is_err());
+        assert_eq!(plan.binding.selected_objects(Some(2)).unwrap().iter().map(|o|o.item.as_str()).collect::<Vec<_>>(),["0","3"]);
+        assert!(archive_entries(["missing.7z.002","other.zip"]).is_err());
+        assert!(archive_entries(["old.rar","old.r01"]).is_err());
+        assert!(archive_entries(["ambiguous.zip","ambiguous.zip.001"]).is_err());
+        assert!(archive_entries(["part.part01.rar","part.part2.rar"]).is_err());
+    }
+
+    fn zip_terminal(disk:u16)->Vec<u8>{
+        let mut bytes=b"tail".to_vec();
+        let mut record=[0u8;22];
+        record[..4].copy_from_slice(b"PK\x05\x06");
+        record[4..6].copy_from_slice(&disk.to_le_bytes());
+        bytes.extend(record);
+        bytes
+    }
+
+    #[test]
+    fn chosen_group_keeps_manifest_offsets_and_opens_only_the_single_system_entry() {
+        struct Source {
+            bytes:Vec<Vec<u8>>,
+            reads:std::sync::Mutex<Vec<usize>>,
+        }
+        impl ArchiveSource for Source {
+            fn refresh(&self,o:&RemoteObject)->io::Result<RemoteObject>{Ok(o.clone())}
+            fn read_range(&self,o:&RemoteObject,r:Range<u64>)->io::Result<Vec<u8>>{
+                let slot=o.item.parse::<usize>().unwrap();
+                self.reads.lock().unwrap().push(slot);
+                Ok(self.bytes[slot][r.start as usize..r.end as usize].to_vec())
+            }
+        }
+        for (names,bytes,entry) in [
+            (["split.7z.002","other.zip","split.7z.001"],[b"next-volume".to_vec(),b"PK\x03\x04other".to_vec(),b"7z\xBC\xAF'\x1Cfirst".to_vec()],2),
+            (["split.z01","other.zip","split.zip"],[b"PK\x07\x08data".to_vec(),b"PK\x03\x04other".to_vec(),zip_terminal(1)],2),
+            (["split.part2.rar","other.zip","split.part1.rar"],[b"part-two".to_vec(),b"PK\x03\x04other".to_vec(),b"Rar!\x1A\x07\x00one".to_vec()],2),
+            (["split.r00","other.zip","split.rar"],[b"next-volume".to_vec(),b"PK\x03\x04other".to_vec(),b"Rar!\x1A\x07\x00first".to_vec()],2),
+        ]{
+            let binding=Binding::new(names.into_iter().enumerate().map(|(i,name)|{
+                let mut obj=fixture().object;obj.name=name.into();obj.item=i.to_string();obj.length=bytes[i].len() as u64;
+                obj.sha256=Some(format!("{:x}",Sha256::digest(&bytes[i])));obj
+            }).collect()).unwrap();
+            let remote=Source{bytes:bytes.into(),reads:Default::default()};
+            with_root(|data|{
+                let cache=data.join("cache");
+                let stop=AtomicBool::new(false);
+                // Keep the independent group's already verified cache; using
+                // the multipart group must not touch that unrelated occupant.
+                let other=download_group_with_progress(&cache,&binding,1,&remote,&stop,|_|{}).unwrap();
+                let other_path=other.files()[0].clone();
+                drop(other);
+                remote.reads.lock().unwrap().clear();
+                let group=download_group_with_progress(&cache,&binding,entry,&remote,&stop,|_|{}).unwrap();
+                assert_eq!(*remote.reads.lock().unwrap(),[0,2]);
+                assert_eq!(group.group_count(),1);
+                let names=group.files().iter().map(|f|f.file_name().unwrap().to_str().unwrap()).collect::<Vec<_>>();
+                assert!(!names.contains(&"other.zip"));
+                assert!(group.files().windows(2).all(|p|p[0].parent()==p[1].parent()));
+                let mut opened=Vec::new();
+                group.dispatch_opener(0,|path|opened.push(path.to_owned())).unwrap();
+                assert_eq!(opened.len(),1);
+                assert_eq!(opened[0].file_name().unwrap(),binding.objects()[entry].name.as_str());
+                let checkpoints=cache.join(binding.cache_id().to_string()).join("transfers");
+                assert!(checkpoints.join("0.json").exists() && checkpoints.join("2.json").exists());
+                drop(group);
+                let resumed=reopen_group_batch(&cache,&binding,entry,&stop).unwrap();
+                assert_eq!(resumed.files().len(),2);
+                resumed.cleanup_after_success().unwrap();
+                assert_eq!(fs::read(&other_path).unwrap(),remote.bytes[1]);
+            });
+        }
+    }
+
+    #[test]
+    fn lone_numbered_zip_uses_one_explicit_system_entry_not_native_install() {
+        let mut source = fixture();
+        source.object.name = "game.zip.001".into();
+        source.data = b"PK\x03\x04first-volume".to_vec();
+        source.object.length = source.data.len() as u64;
+        source.object.sha256 = Some(format!("{:x}", Sha256::digest(&source.data)));
+        let binding = Binding::new(vec![source.object.clone()]).unwrap();
+        assert!(binding.groups().unwrap()[0].external_required());
+        with_root(|root| {
+            let batch = download_group_with_progress(
+                &root.join("cache"), &binding, 0, &source, &AtomicBool::new(false), |_| {},
+            ).unwrap();
+            assert!(batch.external_required());
+            let mut opened = Vec::new();
+            batch.dispatch_opener(0, |path| opened.push(path.to_owned())).unwrap();
+            assert_eq!(opened, batch.files());
+            assert_eq!(opened[0].file_name().unwrap(), "game.zip.001");
+        });
+    }
+
+    #[test]
+    fn verified_password_zip_enables_only_its_group_and_only_for_the_typed_reason() {
+        let mut source = fixture();
+        source.object.name = "password.zip".into();
+        source.data = include!("../../../crates/maltoria-saves/src/archive_install/password-zip.inc").to_vec();
+        source.object.length = source.data.len() as u64;
+        source.object.sha256 = Some(format!("{:x}", Sha256::digest(&source.data)));
+        let binding = Binding::new(vec![source.object.clone()]).unwrap();
+        with_root(|root| {
+            let stop = AtomicBool::new(false);
+            let mut batch = download_group_with_progress(
+                &root.join("cache"), &binding, 0, &source, &stop, |_| {},
+            ).unwrap();
+            let library = root.join("library");
+            fs::create_dir(&library).unwrap();
+            let unclassified = io::Error::new(io::ErrorKind::Unsupported, "not a classified ZIP");
+            assert!(!batch.allow_external_zip(0, &unclassified));
+            assert!(batch.dispatch_opener(0, |_| panic!("unclassified ZIP must not open")).is_err());
+            let exact = maltoria_saves::archive_install::prepare_archives(
+                &batch.checked_group_files(0).unwrap(), &library, &stop,
+            ).err().unwrap();
+            assert!(!batch.allow_external_zip(1, &exact));
+            assert!(batch.allow_external_zip(0, &exact));
+            let mut opened = Vec::new();
+            batch.dispatch_opener(0, |path| opened.push(path.to_owned())).unwrap();
+            assert_eq!(opened, batch.files());
+            assert!(fs::read_dir(&library).unwrap().next().is_none());
+        });
+    }
+
+    #[test]
+    fn split_zip_terminal_records_missing_disks_before_open() {
+        with_root(|root|{
+            let head=root.join("physical.z01");
+            let end=root.join("physical.zip");
+            fs::write(&head,b"PK\x07\x08payload").unwrap();
+            fs::write(&end,zip_terminal(2)).unwrap(); // Third disk claimed, only two supplied.
+            assert!(is_incomplete_volumes(&matches_archive_signature(&end,&[head,end.clone()]).unwrap_err()));
+            assert!(is_incomplete_volumes(&matches_archive_signature(&end,std::slice::from_ref(&end)).unwrap_err()));
+        });
     }
 
     #[test]
@@ -1635,6 +2121,7 @@ mod tests {
         with_root(|root| {
             let mut src = fixture();
             src.object.provider = Provider::OneDrive;
+            src.object.parent_key = None;
             src.object.sha256 = None;
             assert!(Binding::new(vec![src.object.clone()]).is_err());
             src.object.quick_xor = Some("MIiBDGZAgxoAAAAABgAAAAAAAAA=".into());
@@ -1820,6 +2307,7 @@ mod tests {
             length: data.len() as u64,
             sha256: Some(format!("{:x}", Sha256::digest(&data))),
             quick_xor: None,
+            parent_key: Some("a".repeat(64)),
         };
         Fixture { object, data }
     }

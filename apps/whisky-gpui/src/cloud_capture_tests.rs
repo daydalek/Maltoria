@@ -7,8 +7,8 @@ use crate::{
     theme::{self, AppearanceMode},
 };
 use gpui_kit::{
-    AnyWindowHandle, AppContext, HeadlessAppContext, WindowAppearance, assets::AllAssets, px, size,
-    test::TestWindowExt,
+    AnyWindowHandle, AppContext, HeadlessAppContext, WindowAppearance, assets::AllAssets, point,
+    px, size, test::TestWindowExt,
 };
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
@@ -17,7 +17,17 @@ use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
 enum Scene {
     Accounts(bool),
     Detail(u8),
-    Sidebar(SidebarMode),
+    Sidebar(SidebarMode, bool, bool),
+    UnverifiedDownloads,
+}
+
+fn settle(cx: &mut HeadlessAppContext, handle: AnyWindowHandle, frames: usize) {
+    for _ in 0..frames {
+        cx.run_until_parked();
+        cx.advance_clock(Duration::from_millis(50));
+        cx.update_window(handle, |_, window, app| window.render_frame(app))
+            .expect("settle native frame");
+    }
 }
 
 #[test]
@@ -62,10 +72,25 @@ fn cloud_panels_render_in_native_gpui() {
         ("cloud-detail-downloading", Scene::Detail(2)),
         (
             "cloud-sidebar-expanded",
-            Scene::Sidebar(SidebarMode::Expanded),
+            Scene::Sidebar(SidebarMode::Expanded, true, false),
         ),
-        ("cloud-sidebar-rail", Scene::Sidebar(SidebarMode::Icons)),
-        ("cloud-sidebar-hidden", Scene::Sidebar(SidebarMode::Hidden)),
+        (
+            "cloud-sidebar-rail",
+            Scene::Sidebar(SidebarMode::Icons, false, true),
+        ),
+        (
+            "cloud-sidebar-parallel-expanded",
+            Scene::Sidebar(SidebarMode::Expanded, true, true),
+        ),
+        (
+            "cloud-sidebar-rail-expanded",
+            Scene::Sidebar(SidebarMode::Icons, true, true),
+        ),
+        ("cloud-sidebar-unverified", Scene::UnverifiedDownloads),
+        (
+            "cloud-sidebar-hidden",
+            Scene::Sidebar(SidebarMode::Hidden, false, true),
+        ),
     ];
 
     let mut fingerprints = HashSet::new();
@@ -80,21 +105,31 @@ fn cloud_panels_render_in_native_gpui() {
                 app.preview.sheet = None;
                 app.onboarding = None;
                 app.clear_capture_cloud_detail();
+                app.clear_capture_cloud_transfer_fixture();
                 app.cloud_archive_view = None;
                 app.collapse_archive_download_details();
                 app.sidebar = SidebarMode::Expanded;
                 match scene {
                     Scene::Accounts(connected) => app.capture_cloud_accounts_fixture(connected),
                     Scene::Detail(stage) => app.capture_cloud_detail(stage, cx),
-                    Scene::Sidebar(mode) => {
-                        app.capture_cloud_transfer_fixture(demo_data()[0].title.clone());
+                    Scene::UnverifiedDownloads => {
+                        app.capture_cloud_unverified_transfers_fixture(
+                            demo_data()[0].title.clone(),
+                        );
                         app.toggle_archive_download_details(cx);
+                        assert!(app.archive_download_widget(212., 320., 1000., cx).is_some());
+                    }
+                    Scene::Sidebar(mode, expanded, multiple) => {
+                        app.capture_cloud_transfer_fixture(demo_data()[0].title.clone(), multiple);
                         if mode != SidebarMode::Expanded {
                             app.set_sidebar(mode, cx);
                         }
+                        if expanded {
+                            app.toggle_archive_download_details(cx);
+                        }
                         assert_eq!(
-                            app.archive_download_widget(212., 320., cx).is_some(),
-                            mode == SidebarMode::Expanded,
+                            app.archive_download_widget(212., 320., 1000., cx).is_some(),
+                            expanded,
                         );
                     }
                 }
@@ -103,16 +138,48 @@ fn cloud_panels_render_in_native_gpui() {
             .expect("configure in-memory capture scene");
         // Give GPUI's actual layout, focus, and asynchronous artwork decoder a
         // few frames to settle rather than painting a manually reconstructed UI.
-        for _ in 0..8 {
-            cx.run_until_parked();
-            cx.advance_clock(Duration::from_millis(50));
-            cx.update_window(window_handle, |_, window, app| window.render_frame(app))
-                .expect("settle native frame");
+        settle(&mut cx, window_handle, 8);
+        if let Scene::Accounts(connected) = scene {
+            // Linux Settings presents a single scrollable form. Its Cloud
+            // cards follow the desktop and runtime preferences, so open the
+            // actual Cloud region rather than capturing the untouched top.
+            handle
+                .update(&mut cx, |app, _, cx| {
+                    let scroll = app.preview.form_scroll_handle("app-settings-scroll");
+                    let bottom = scroll.max_offset().y;
+                    assert!(bottom > px(0.), "inline settings should overflow");
+                    scroll.set_offset(point(px(0.), -bottom));
+                    cx.notify();
+                })
+                .expect("scroll to the native cloud settings");
+            settle(&mut cx, window_handle, 4);
+            cx.update_window(window_handle, |_, window, _| {
+                assert!(
+                    window.find("reload-cloud-accounts").visible(),
+                    "the Cloud options must be in the native viewport"
+                );
+                let last = if connected {
+                    "disconnect-cloud"
+                } else {
+                    "connect-cloud"
+                };
+                assert!(
+                    window.find((last, 3usize)).visible(),
+                    "the final fictional account row must be in the native viewport"
+                );
+            })
+            .expect("inspect visible native settings controls");
         }
         let image = cx
             .capture_screenshot(window_handle)
             .expect("GPUI must render real pixels, not a fallback image");
-        assert_eq!(image.dimensions(), (1440, 1000), "{name}");
+        // The fixture opens a logical-size window. GPUI's test display may
+        // render its physical backing buffer at 1× or at 2×.
+        assert!(
+            matches!(image.dimensions(), (1440, 1000) | (2880, 2000)),
+            "unexpected physical frame for {name}: {:?}",
+            image.dimensions()
+        );
         let colors = image
             .pixels()
             .step_by(241)

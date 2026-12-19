@@ -26,11 +26,19 @@ cannot be erased from a locked vault, Maltoria blocks that remembered login
 and shows a retry to finish removal. A permission change in a provider’s portal
 can still require you to sign in again.
 
-**Continue downloads at startup** attempts unfinished downloads serially and is
-off by default. Paused, cancelled, changed-source, invalid-destination,
-low-space, sign-in-required and installation-review tasks remain visible for
-manual action. Requests are tied to the recorded version, account, client and
-destination. Downloaded bytes are verified before continuing. Restart does not
-extract or start a game, approve an installation, or erase the original archive
-stored in the cloud. Interrupted registration keeps a receipt; verify the
-existing copy before choosing to install again.
+**Continue downloads at startup** is off by default. Maltoria runs up to two
+downloads for different works at once. The download panel shows each work
+separately. Pausing waits for the current request to return and leaves the last
+verified checkpoint available for an explicit Resume. Switching offline pauses
+active downloads, and switching online does not undo that pause. Queued work
+can start when the app is online and a slot is available.
+
+Paused, cancelled, changed-source, invalid-destination, low-space,
+sign-in-required and installation-review tasks remain available for manual
+action where appropriate. Requests are tied to the recorded version, account,
+client and destination. The app verifies cached bytes before showing a
+recovered percentage. Restart does not extract or start a game, approve an
+installation, or erase the original archive stored in the cloud. Interrupted
+registration keeps a receipt; verify the existing copy before choosing to
+install again. Successful import can clean only the local temporary downloads
+for this import, according to the choice for this task.

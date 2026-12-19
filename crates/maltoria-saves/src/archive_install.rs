@@ -144,6 +144,21 @@ fn zip_error(e: ZipError) -> io::Error {
     }
 }
 
+/// Explicit fallback known from validated local and central ZIP headers.
+#[derive(Debug)]
+struct ExternalZipRequired;
+
+impl std::fmt::Display for ExternalZipRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ZIP needs the system archive opener for encryption or compression")
+    }
+}
+impl std::error::Error for ExternalZipRequired {}
+
+pub fn needs_external_zip(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|source| source.is::<ExternalZipRequired>())
+}
+
 /// Inspect and stage a conventional unencrypted ZIP, several complementary ZIPs,
 /// or complete byte-split .zip.001 sequences. Directory entries may merge but
 /// files and aliases never overwrite. The caller always retains all input files.
@@ -163,6 +178,7 @@ fn prepare_archives_impl(archives: &[PathBuf],library_root:&Path,node:Option<(u6
     let mut manifest = Manifest::default();
     let mut entry_count = 0;
     let mut central_budget = input::MAX_CENTRAL_BYTES;
+    let mut external_required = false;
     for mut input in input::open_inputs(archives)? {
         stopped(cancel)?;
         let (count, central, bytes) = input::directory(&mut input)?;
@@ -173,7 +189,7 @@ fn prepare_archives_impl(archives: &[PathBuf],library_root:&Path,node:Option<(u6
         if entry_count > MAX_ENTRIES {
             return Err(invalid("combined ZIP entry limit exceeded"));
         }
-        let zip = ZipArchive::with_config(
+        let mut zip = ZipArchive::with_config(
             Config {
                 archive_offset: ArchiveOffset::Known(0),
             },
@@ -185,21 +201,16 @@ fn prepare_archives_impl(archives: &[PathBuf],library_root:&Path,node:Option<(u6
                 "ZIP central directory is ambiguous or contains duplicates",
             ));
         }
+        let mut group_needs_external = false;
         let group = groups.len();
         for index in 0..count {
             stopped(cancel)?;
             let info = zip.by_index_data(index).map_err(zip_error)?;
-            if info.encrypted()
+            group_needs_external |= info.encrypted()
                 || !matches!(
                     info.compression(),
                     zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
-                )
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "ZIP needs the system archive opener",
-                ));
-            }
+                );
             let directory = info.is_dir();
             let kind = info.unix_mode().map(|m| m & 0o170000);
             let expected_kind = if directory { 0o040000 } else { 0o100000 };
@@ -222,7 +233,19 @@ fn prepare_archives_impl(archives: &[PathBuf],library_root:&Path,node:Option<(u6
                 None,
             )?;
         }
+        if group_needs_external {
+            stopped(cancel)?;
+            zip.validate_header_consistency().map_err(zip_error)?;
+            external_required = true;
+        }
         groups.push(zip);
+    }
+    if external_required {
+        stopped(cancel)?;
+        for input in groups {
+            input.into_inner().into_inner().verify_unchanged()?;
+        }
+        return Err(io::Error::new(io::ErrorKind::Unsupported, ExternalZipRequired));
     }
     let install = extract(manifest, Root::open_expected(library_root,node)?, cancel, |node, out| {
         let Some(Origin::Zip(group, index)) = node.origin else {

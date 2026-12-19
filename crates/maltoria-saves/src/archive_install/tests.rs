@@ -18,6 +18,24 @@ fn package(path: &Path, contents: &[(&str, &[u8])]) {
     zip.finish().unwrap();
 }
 #[test]
+fn only_a_valid_encrypted_package_offers_the_explicit_zip_fallback() {
+    let (tmp, root, cancel) = library();
+    let zip = tmp.path().join("password.zip");
+    let bytes: &[u8] = &include!("password-zip.inc");
+    fs::write(&zip, bytes).unwrap();
+    let result = prepare_archives(std::slice::from_ref(&zip), &root, &cancel).err().unwrap();
+    assert!(needs_external_zip(&result));
+    assert_eq!(fs::read(&zip).unwrap(), bytes);
+    assert!(fs::read_dir(&root).unwrap().next().is_none());
+
+    // A truncated download is not a password prompt / external opener.
+    fs::write(&zip, &bytes[..bytes.len() - 10]).unwrap();
+    let result = prepare_archives(&[zip], &root, &cancel).err().unwrap();
+    assert!(!needs_external_zip(&result));
+    assert!(fs::read_dir(&root).unwrap().next().is_none());
+}
+
+#[test]
 fn prepare_cancel_keeps_input_and_no_install() {
     let (tmp, root, cancel) = library();
     let zip = tmp.path().join("game.zip");

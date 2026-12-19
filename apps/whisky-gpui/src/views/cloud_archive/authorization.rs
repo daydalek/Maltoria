@@ -58,7 +58,7 @@ impl WhiskyApp {
             .is_some_and(|v| v.authorizing.is_some())
     }
 
-    pub(crate) fn clear_cloud_role(&mut self, role: Role) {
+    pub(crate) fn clear_cloud_role(&mut self, role: Role, cx: &mut Context<Self>) {
         // A pending BYOC lookup must not mint a new authorization ticket after logout.
         if role == Role::GoogleSaves {
             self.dismiss_google_setup(None);
@@ -71,13 +71,14 @@ impl WhiskyApp {
         match role {
             Role::GoogleSaves => self.clear_save_cloud_for(SaveProvider::GoogleDrive),
             Role::OneDriveSaves => self.clear_save_cloud_for(SaveProvider::OneDrive),
-            Role::GoogleArchives => self.clear_archive_role(Provider::GoogleDrive),
-            Role::OneDriveArchives => self.clear_archive_role(Provider::OneDrive),
+            Role::GoogleArchives => { self.clear_archive_role(Provider::GoogleDrive); self.stop_parallel_for_provider(Provider::GoogleDrive, cx); },
+            Role::OneDriveArchives => { self.clear_archive_role(Provider::OneDrive); self.stop_parallel_for_provider(Provider::OneDrive, cx); },
         }
     }
 
-    pub(crate) fn clear_google_archive_session(&mut self) {
+    pub(crate) fn clear_google_archive_session(&mut self, cx: &mut Context<Self>) {
         self.clear_archive_role(Provider::GoogleDrive);
+        self.stop_parallel_for_provider(Provider::GoogleDrive, cx);
     }
 
     fn clear_archive_role(&mut self, provider: Provider) {
@@ -158,6 +159,12 @@ impl WhiskyApp {
             }
             return;
         }
+        if fetch && provider == Provider::GoogleDrive
+            && archive::google_drive::wrong_account(e)
+        {
+            self.archive_auth_attention(Notice::GoogleAuth(google_auth_hint(e)));
+            return;
+        }
         if fetch
             && (persist::needs_reauthorization(e) || e.kind() == io::ErrorKind::PermissionDenied)
         {
@@ -227,15 +234,28 @@ impl WhiskyApp {
             return;
         }
         let provider = Provider::GoogleDrive;
-        let binding = if fetch {
-            self.checked_binding(provider)
+        let selection = if fetch {
+            let Some(binding) = self.checked_binding(provider) else {
+                return;
+            };
+            let chosen = self.cloud_archive_view.as_ref().and_then(|v| v.chosen_archive_group);
+            let entry = match binding.group_entry(chosen) {
+                Ok(entry) => entry,
+                Err(e) => {
+                    if archive::is_incomplete_volumes(&e)
+                        && let Some(v) = self.cloud_archive_view.as_mut()
+                    {
+                        v.result = Some(Notice::IncompleteVolumes);
+                        cx.notify();
+                    }
+                    return;
+                }
+            };
+            Some((binding, entry))
         } else {
             None
         };
-        if fetch && binding.is_none() {
-            return;
-        }
-        let expected = binding.clone();
+        let expected = selection.clone();
         let client_fingerprint = if fetch {
             self.archive_download_client().map(str::to_owned)
         } else {
@@ -267,7 +287,7 @@ impl WhiskyApp {
                     return Ok((None, Lookup::Skipped));
                 }
                 let restored = match expected.as_ref() {
-                    Some(b) => picker.clone().restore(b, prefs.remember_login),
+                    Some((binding, entry)) => picker.clone().restore(binding, *entry, prefs.remember_login),
                     None => Ok(None),
                 };
                 Ok((
@@ -276,9 +296,13 @@ impl WhiskyApp {
                 ))
             },
             move |this, result, cx| {
-                if binding
-                    .as_ref()
-                    .is_some_and(|b| !this.binding_still_selected(b))
+                let selection_still_active = |app: &Self, binding: &Binding, entry: usize| {
+                    app.binding_still_selected(binding)
+                        && app.cloud_archive_view.as_ref().and_then(ArchiveView::bound_group) == Some(entry)
+                };
+                if selection.as_ref().is_some_and(|(binding, entry)| {
+                    !selection_still_active(this, binding, *entry)
+                })
                 {
                     return;
                 }
@@ -291,7 +315,7 @@ impl WhiskyApp {
                     }
                     Ok((Some(picker), Lookup::Consent(remember))) if !silent => {
                         let consent = if fetch {
-                            picker.start_sign_in(binding.as_ref(), remember)
+                            picker.start_sign_in(selection.as_ref().map(|(binding, entry)| (binding, *entry)), remember)
                         } else {
                             picker.start_selection(remember)
                         };
@@ -307,16 +331,16 @@ impl WhiskyApp {
                             move |cancel| consent.finish(&cancel),
                             move |this, result, cx| match result {
                                 Ok((source, objects)) if fetch => {
+                                    let Some((binding, entry)) = selection.as_ref() else {
+                                        return;
+                                    };
+                                    if !selection_still_active(this, binding, *entry) {
+                                        return;
+                                    }
                                     let v = this.cloud_archive_view.as_mut().unwrap();
-                                    if !binding.as_ref().is_some_and(|expected| {
-                                        v.binding.as_ref().is_some_and(|current| {
-                                            current.same_id(expected)
-                                                && current.objects() == expected.objects()
-                                        }) && expected.objects().len() == objects.len()
-                                            && expected
-                                                .objects()
-                                                .iter()
-                                                .all(|e| objects.iter().any(|o| same_object(o, e)))
+                                    if !binding.selected_objects(Some(*entry)).is_ok_and(|pinned| {
+                                        pinned.len() == objects.len()
+                                            && pinned.iter().zip(&objects).all(|(expected, object)| same_object(expected, object))
                                     }) {
                                         if v.mark_job(Phase::SourceChanged) {
                                             v.result = Some(Notice::SourceChanged);
@@ -329,13 +353,13 @@ impl WhiskyApp {
                                 }
                                 Ok((source, objects)) => {
                                     let v = this.cloud_archive_view.as_mut().unwrap();
-                                    match Binding::new(objects) {
-                                        Ok(b) => {
+                                    match archive::BindingPreview::new(objects) {
+                                        Ok(preview) => {
                                             v.remembered = Some(source.remembered());
                                             let fp = source.client_fingerprint();
-                                            v.review_binding = Some((b, Arc::new(source), fp));
+                                            v.offer_archive_binding(preview, Arc::new(source), fp);
                                         }
-                                        Err(_) => v.result = Some(Notice::Failed),
+                                        Err(e) => v.result = Some(if archive::is_incomplete_volumes(&e){Notice::IncompleteVolumes}else{Notice::Failed}),
                                     }
                                 }
                                 Err(e) => this.archive_auth_error(&e, provider, fetch),
@@ -547,6 +571,7 @@ mod tests {
                     length: 10,
                     sha256: Some("a".repeat(64)),
                     quick_xor: None,
+                    parent_key: None,
                 }])
                 .unwrap(),
             );
@@ -559,7 +584,7 @@ mod tests {
                 },
                 |_, _, _| panic!("a completion for a disconnected role must be discarded"),
             );
-            app.clear_cloud_role(Role::OneDriveArchives);
+            app.clear_cloud_role(Role::OneDriveArchives, cx);
             assert!(
                 !app.cloud_archive_view
                     .as_ref()
@@ -569,7 +594,7 @@ mod tests {
                     .unwrap()
                     .load(Ordering::Acquire)
             );
-            app.clear_cloud_role(Role::GoogleArchives);
+            app.clear_cloud_role(Role::GoogleArchives, cx);
             release.send(()).unwrap();
         })
         .unwrap();
@@ -586,6 +611,15 @@ mod tests {
             assert!(matches!(v.result, Some(Notice::SignInAgain)));
         })
         .unwrap();
+    }
+
+    #[test]
+    fn confirmed_identity_mismatch_never_opens_browser_consent() {
+        use maltoria_saves::remote::cloud::GoogleAuthIssue;
+        for silent in [false, true] {
+            let error = resolve::<()>(Err(GoogleAuthIssue::WrongAccount.error()), true, silent);
+            assert!(error.is_err());
+        }
     }
 
     #[test]

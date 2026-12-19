@@ -1106,9 +1106,9 @@ mod tests {
             let id = uuid::Uuid::new_v4();
             app.save_remote.sign_in = Some(super::SaveSignIn { id, provider: Provider::GoogleDrive, browser: None });
             app.save_remote.busy = true;
-            app.clear_cloud_role(Role::OneDriveSaves);
+            app.clear_cloud_role(Role::OneDriveSaves, cx);
             assert!(app.accepts_save_login(id));
-            app.clear_cloud_role(Role::GoogleSaves);
+            app.clear_cloud_role(Role::GoogleSaves, cx);
             app.save_remote.destination = Some(Destination::Folder("/fixture/new".into()));
             app.finish_save_login(id, true, Err(std::io::ErrorKind::Interrupted.into()), cx);
             assert!(matches!(&app.save_remote.destination, Some(Destination::Folder(p)) if p == std::path::Path::new("/fixture/new")));

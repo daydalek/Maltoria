@@ -1325,6 +1325,7 @@ mod tests {
                 length: 9,
                 sha256: Some("c".repeat(64)),
                 quick_xor: None,
+                parent_key: None,
             };
             store()
                 .save(&game_key(&b), &Binding::new(vec![object.clone()]).unwrap())

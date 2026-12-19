@@ -20,6 +20,9 @@ pub(crate) struct CloudLibrary {
     #[cfg(feature = "visual-test")]
     detail_fixture: Option<(Uuid, u8)>,
     pub(super) expanded: bool,
+    pub(super) download_return_focus: Option<FocusHandle>,
+    #[cfg(all(test, feature = "visual-test", target_os = "linux"))]
+    pub(super) capture_transfers: Option<(String, bool, bool)>,
     pub(super) saved_tasks: Vec<Job>,
     pub(super) startup_queue: VecDeque<Job>,
     pub(super) startup_enabled: bool,
@@ -318,13 +321,13 @@ impl WhiskyApp {
     pub(crate) fn cloud_detail_progress(
         &self,
         work: Uuid,
-    ) -> Option<(crate::cloud_archive::queue::Phase, Option<u8>, bool)> {
+    ) -> Option<(crate::cloud_archive::queue::Phase, Option<u8>, Option<DownloadStage>)> {
         #[cfg(feature = "visual-test")]
         if self.cloud_library.detail_fixture == Some((work, 2)) {
             return Some((
                 crate::cloud_archive::queue::Phase::Downloading,
                 Some(40),
-                true,
+                Some(DownloadStage::Running),
             ));
         }
         self.cloud_work_task(work)
@@ -450,7 +453,7 @@ impl WhiskyApp {
         })
     }
     pub(crate) fn downloading_archive(&self) -> bool {
-        self.cloud_archive_view
+        self.download_registry.is_active() || self.cloud_archive_view
             .as_ref()
             .is_some_and(|v| v.tracking && v.busy())
     }
@@ -1045,6 +1048,7 @@ mod tests {
     }
     #[gpui_kit::test]
     fn cloud_search_download_navigation_and_unlink(cx: &mut gpui_kit::TestAppContext) {
+        cx.executor().allow_parking();
         let root = data_root().unwrap();
         cx.update(|app| {
             gpui_kit::init(app);
@@ -1054,7 +1058,8 @@ mod tests {
         let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
         let w =
             cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false));
-        let container = root.join("Bottle").to_string_lossy().into_owned();
+        let container = root.join(format!("library-navigation-{}", Uuid::new_v4()))
+            .to_string_lossy().into_owned();
         fs::create_dir(&container).unwrap();
         w.update(cx, |app, window, cx| {
             app.bottles = vec![BottleVm {
@@ -1111,6 +1116,7 @@ mod tests {
             length: source.0.len() as u64,
             sha256: Some(format!("{:x}", Sha256::digest(&source.0))),
             quick_xor: None,
+            parent_key: None,
         }])
         .unwrap();
         let id = load_archive_shelf().unwrap()[0].id;
@@ -1129,28 +1135,21 @@ mod tests {
             app.fetch_selected_archive(source.clone(), cx);
             let view = app.cloud_archive_view.as_ref().unwrap();
             let instance = view.id;
-            let cancel = view.cancel.clone().unwrap();
+            let cancel = app.archive_test_cancel_flag(view.worker.unwrap()).unwrap();
             app.preview_back(cx);
             assert!(app.preview.sheet == Some(PreviewSheet::CloudArchiveShelf));
-            let live = app.cloud_archive_view.as_ref().unwrap().durable.as_ref().unwrap().job.clone();
-            app.cloud_library.saved_tasks = vec![live.clone(), live.clone()];
-            let jobs = app.shelf_download_jobs();
-            assert_eq!(jobs.len(), 1);
-            assert_eq!(jobs[0].0.id, live.id);
-            assert_ne!(jobs[0].1, super::durable::phase_label(live.phase));
-
             app.preview_dismiss(cx);
             app.rebuild_entries();
             app.open_cloud_archive(0, cx);
             assert_eq!(app.cloud_archive_view.as_ref().unwrap().id, instance);
             app.preview_dismiss(cx);
             assert!(!cancel.load(Ordering::Relaxed));
-            assert!(app.archive_download_widget(212., 320., cx).is_none());
+            assert!(app.archive_download_widget(212., 320., 780., cx).is_none());
             assert!(app.archive_download_indicator(false, cx).is_some());
             app.toggle_archive_download_details(cx);
-            assert!(app.archive_download_widget(212., 320., cx).is_some());
+            assert!(app.archive_download_widget(212., 320., 780., cx).is_some());
             app.set_sidebar(crate::state::SidebarMode::Hidden, cx);
-            assert!(app.archive_download_widget(12., 320., cx).is_none());
+            assert!(app.archive_download_widget(12., 320., 780., cx).is_none());
         })
         .unwrap();
         crate::saves::await_save_worker(cx, w, |app| app.downloading_archive());
@@ -1196,6 +1195,8 @@ mod tests {
             assert_eq!(fs::read(file).unwrap(), source.0);
         })
         .unwrap();
-        fs::remove_dir_all(root).unwrap();
+        // Other GPUI fixtures still have queue records and workers under the
+        // process-private root. Only this fixture's empty bottle belongs here.
+        fs::remove_dir(&container).unwrap();
     }
 }
