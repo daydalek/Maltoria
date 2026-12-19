@@ -4,10 +4,7 @@ use crate::{
     controls::text_tip,
     translation::{format_bytes_human as bytes, format_eta_human, format_speed_human},
 };
-use std::{sync::Mutex,time::{Duration, Instant}};
-
-const ETA_STALE: Duration = Duration::from_secs(5);
-const ETA_SAMPLES: u8 = 2;
+use std::{collections::VecDeque, sync::Mutex, time::{Duration, Instant}};
 
 struct TransferFile {
     name: String,
@@ -23,45 +20,77 @@ pub(super) struct PartProgressView {
     pub(super) total: u64,
 }
 
-pub(super) fn publish_download_progress(
-    progress: archive::DownloadProgress, aggregate: &AtomicU64,
-    current: &Mutex<Option<archive::ActiveDownload>>,
-) {
-    if let Ok(mut active) = current.lock() {
-        *active = progress.active;
-        aggregate.store(progress.verified, Ordering::Relaxed);
-    }
+/// The worker first announces the verified prefix for the current file, then
+/// advances it only after an exact network range is synced and checkpointed.
+/// Time those advances, not GUI repaints or bytes discovered in the cache.
+#[derive(Default)]
+pub(super) struct AttemptProgress {
+    active: Option<archive::ActiveDownload>,
+    verified: u64,
+    since: Option<Instant>,
+    samples: VecDeque<(u64, Duration)>,
+    last_sample: Option<Instant>,
 }
 
+impl AttemptProgress {
+    fn expiry(&self) -> Duration {
+        self.samples.back().map_or(Duration::ZERO, |s| s.1)
+            .saturating_mul(3).clamp(Duration::from_secs(15), Duration::from_secs(180))
+    }
+
+    fn observe(&mut self, event: archive::DownloadProgress, now: Instant) {
+        if self.active == event.active && self.verified == event.verified {
+            return; // A duplicate notification is neither new work nor a new clock.
+        }
+        if let (Some(previous), Some(start)) = (self.active, self.since)
+            && let Some(bytes) = event.verified.checked_sub(self.verified).filter(|d| *d != 0)
+            && event.active.is_none_or(|p| p.index == previous.index
+                && p.verified.checked_sub(previous.verified) == Some(bytes))
+        {
+            let elapsed = now.saturating_duration_since(start);
+            if !elapsed.is_zero() {
+                if self.last_sample.is_some_and(|t| now.saturating_duration_since(t) >= self.expiry()) {
+                    self.samples.clear();
+                }
+                if self.samples.len() == 4 { self.samples.pop_front(); }
+                self.samples.push_back((bytes, elapsed));
+                self.last_sample = Some(now);
+            }
+        }
+        self.active = event.active;
+        self.verified = event.verified;
+        self.since = event.active.map(|_| now);
+    }
+
+    fn rate(&self, now: Instant) -> Option<f64> {
+        self.active?;
+        if now.saturating_duration_since(self.last_sample?) >= self.expiry() { return None; }
+        let bytes: f64 = self.samples.iter().map(|s| s.0 as f64).sum();
+        let seconds: f64 = self.samples.iter().map(|s| s.1.as_secs_f64()).sum();
+        (seconds > 0.).then(|| bytes / seconds)
+    }
+
+    pub(super) fn publish(&mut self, event: archive::DownloadProgress, aggregate: &AtomicU64) {
+        self.observe(event, Instant::now());
+        aggregate.store(event.verified, Ordering::Relaxed);
+    }
+}
 
 pub(super) struct Transfer {
     pub(super) total: u64,
     pub(super) downloaded: Arc<AtomicU64>,
     pub(super) paused: Arc<AtomicBool>,
-    pub(super) received: Arc<AtomicU64>,
-    sample: (Instant, u64),
-    rate: f64,
-    positive_samples: u8,
-    last_bytes: Option<Instant>,
+    attempt: Arc<Mutex<AttemptProgress>>,
     files: Vec<TransferFile>,
-    // A single lock keeps the file index and verified numerator from crossing
-    // when the worker changes files. A transfer owns its own snapshot.
-    pub(super) active: Arc<Mutex<Option<archive::ActiveDownload>>>,
 }
 impl Transfer {
     pub(super) fn new(total: u64, downloaded: Arc<AtomicU64>, paused: Arc<AtomicBool>) -> Self {
-        Self {
-            total,
-            downloaded,
-            paused,
-            received: Default::default(),
-            sample: (Instant::now(), 0),
-            rate: 0.,
-            positive_samples: 0,
-            last_bytes: None,
-            files: Vec::new(),
-            active: Default::default(),
-        }
+        Self { total, downloaded, paused, attempt: Default::default(), files: Vec::new() }
+    }
+    pub(super) fn start_attempt(&mut self) -> Arc<Mutex<AttemptProgress>> {
+        // Late notifications from an old worker cannot seed a resumed job.
+        self.attempt = Default::default();
+        self.attempt.clone()
     }
     pub(super) fn with_manifest(mut self, objects: &[archive::RemoteObject]) -> Self {
         self.files = objects.iter().map(|o|TransferFile {
@@ -70,70 +99,38 @@ impl Transfer {
         self
     }
 
-    pub(super) fn reset_speed(&mut self, now: Instant) {
-        self.rate = 0.;
-        self.positive_samples = 0;
-        self.last_bytes = None;
-        self.sample = (now, self.received.load(Ordering::Relaxed));
-    }
-
-    pub(super) fn sample(&mut self, now: Instant) {
-        if self.paused.load(Ordering::Relaxed) {
-            self.reset_speed(now);
-            return;
+    pub(super) fn reset_speed(&mut self) {
+        if let Ok(mut p) = self.attempt.lock() {
+            p.samples.clear();
+            p.last_sample = None;
+            p.since = None;
         }
-        let elapsed = now.saturating_duration_since(self.sample.0).as_secs_f64();
-        if elapsed < 1. {return;}
-        let bytes = self.received.load(Ordering::Relaxed);
-        let gained = bytes.saturating_sub(self.sample.1);
-        if self.last_bytes.is_some_and(|last| now.saturating_duration_since(last) >= ETA_STALE) {
-            self.rate = 0.;
-            self.positive_samples = 0;
-            self.last_bytes = None;
-        }
-        if gained > 0 {
-            let rate = gained as f64 / elapsed;
-            self.rate = if self.rate == 0. {rate} else {self.rate * 0.7 + rate * 0.3};
-            self.positive_samples = self.positive_samples.saturating_add(1);
-            self.last_bytes = Some(now);
-        }
-        self.sample = (now, bytes);
     }
 
-    fn live_rate(&self, now: Instant) -> Option<f64> {
-        (!self.paused.load(Ordering::Relaxed) && self.positive_samples >= ETA_SAMPLES
-            && self.rate >= 1. && self.last_bytes.is_some_and(|t|now.saturating_duration_since(t)<ETA_STALE))
-            .then_some(self.rate)
+    pub(super) fn snapshot(&self) -> (u64, u64, Option<u64>, Option<PartProgressView>) {
+        self.snapshot_at(Instant::now())
     }
 
-    pub(super) fn speed(&self) -> u64 { self.live_rate(Instant::now()).unwrap_or(0.) as u64 }
-
-    pub(super) fn eta(&self, done: u64) -> Option<u64> {
-        self.eta_at(done, Instant::now())
-    }
-
-    fn eta_at(&self, done: u64, now: Instant) -> Option<u64> {
+    fn snapshot_at(&self, now: Instant) -> (u64, u64, Option<u64>, Option<PartProgressView>) {
+        let Ok(p) = self.attempt.lock() else { return (0, 0, None, None); };
+        let done = self.downloaded.load(Ordering::Relaxed);
+        let rate = (!self.paused.load(Ordering::Acquire)).then(|| p.rate(now)).flatten();
         let remaining = self.total.saturating_sub(done);
-        if remaining == 0 {return None;}
-        Some((remaining as f64 / self.live_rate(now)?).ceil() as u64)
-    }
-
-    pub(super) fn part_snapshot(&self) -> Option<PartProgressView> {
-        let current = (*self.active.lock().ok()?)?;
-        let file = self.files.get(current.index)?;
-        Some(PartProgressView {
-            index: current.index + 1,
-            count: self.files.len(),
-            name: file.name.clone(),
-            done: current.verified,
-            total: file.length,
-        })
+        let eta = rate.filter(|_| remaining > 0).map(|r| (remaining as f64 / r).ceil() as u64);
+        let part = p.active.and_then(|current| {
+            let file = self.files.get(current.index)?;
+            Some(PartProgressView {
+                index: current.index + 1, count: self.files.len(),
+                name: file.name.clone(), done: current.verified, total: file.length,
+            })
+        });
+        (done, rate.unwrap_or(0.).round() as u64, eta, part)
     }
 
     pub(super) fn breakdown(&self, id: impl Into<ElementId>, stopping: bool) -> Div {
-        let inactive=stopping || self.paused.load(Ordering::Relaxed);
-        render_part_breakdown(id, self.part_snapshot().as_ref(), self.speed(),
-            self.eta(self.downloaded.load(Ordering::Relaxed)), inactive)
+        let (_, rate, eta, part) = self.snapshot();
+        render_part_breakdown(id, part.as_ref(), rate, eta,
+            stopping || self.paused.load(Ordering::Acquire))
     }
 }
 
@@ -168,7 +165,7 @@ pub(super) fn render_part_breakdown(
         let eta = eta.filter(|_|!inactive);
         let hint = eta.map_or_else(||t.download_set_eta_unknown.into(),
             |seconds|t.download_set_eta(&format_eta_human(Some(seconds))));
-        if rate > 0 && eta.is_some() {
+        if rate > 0 && !inactive {
             panel=panel.child(muted(format!("{} · {}",hint,format_speed_human(rate))));
         }else{
             panel=panel.child(muted(hint));
@@ -179,41 +176,22 @@ pub(super) fn render_part_breakdown(
     panel
 }
 
-// Count network reads separately from verified bytes. Including an existing
-// partial file in the throughput would give a misleading ETA after resuming.
-pub(super) struct Metered<'a> {
+pub(super) struct CancellableSource<'a> {
     pub(super) source: &'a dyn ArchiveSource,
-    pub(super) received: &'a AtomicU64,
-    pub(super) paused: &'a AtomicBool,
     pub(super) cancel: &'a AtomicBool,
 }
-impl ArchiveSource for Metered<'_> {
+impl ArchiveSource for CancellableSource<'_> {
     fn refresh(&self, object: &archive::RemoteObject) -> io::Result<archive::RemoteObject> {
         if self.cancel.load(Ordering::Acquire) {
             return Err(io::ErrorKind::Interrupted.into());
         }
         self.source.refresh(object)
     }
-    fn read_range(
-        &self,
-        object: &archive::RemoteObject,
-        range: std::ops::Range<u64>,
-    ) -> io::Result<Vec<u8>> {
-        pause_gate(self.paused, self.cancel);
+    fn read_range(&self, object: &archive::RemoteObject, range: std::ops::Range<u64>) -> io::Result<Vec<u8>> {
         if self.cancel.load(Ordering::Acquire) {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let bytes = self.source.read_range(object, range)?;
-        self.received
-            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        Ok(bytes)
-    }
-}
-// Only called by the blocking worker, never on the GPUI thread. A cancelled
-// transfer wakes even when paused, leaving the last synced checkpoint usable.
-pub(super) fn pause_gate(paused: &AtomicBool, cancel: &AtomicBool) {
-    while paused.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(80));
+        self.source.read_range(object, range)
     }
 }
 impl WhiskyApp {
@@ -228,31 +206,67 @@ impl WhiskyApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{AtomicBool, Duration, Ordering, Transfer, pause_gate};
+    use super::{archive, Duration, Instant, Ordering, Transfer};
+
+    fn event(t: &Transfer, at: Instant, verified: u64, current: Option<(usize, u64)>) {
+        let mut p = t.attempt.lock().unwrap();
+        p.observe(archive::DownloadProgress {
+            verified, total: t.total,
+            active: current.map(|(index, verified)| archive::ActiveDownload { index, verified }),
+        }, at);
+        t.downloaded.store(verified, Ordering::Relaxed);
+    }
+
     #[test]
-    fn eta_uses_remaining_set_bytes_and_recent_network_samples_only() {
-        let mut d = Transfer::new(1200, Default::default(), Default::default());
-        let start = d.sample.0;
-        // A restored prefix isn't network throughput.
-        d.downloaded.store(600, Ordering::Relaxed);
-        d.sample(start + Duration::from_secs(1));
-        assert_eq!(d.eta_at(600, start + Duration::from_secs(1)), None);
-        d.received.store(100, Ordering::Relaxed);
-        d.sample(start + Duration::from_secs(2));
-        assert_eq!(d.eta_at(700, start + Duration::from_secs(2)), None);
-        d.received.store(200, Ordering::Relaxed);
-        d.sample(start + Duration::from_secs(3));
-        // Two actual 100 bytes/s samples, 400 verified bytes remain across files.
-        assert_eq!(d.eta_at(800, start + Duration::from_secs(3)), Some(4));
-        assert_eq!(d.eta_at(800, start + Duration::from_secs(8)), None);
-        assert_eq!(d.eta_at(1200, start + Duration::from_secs(3)), None);
-        d.paused.store(true, Ordering::Relaxed);
-        assert_eq!(d.eta_at(800, start + Duration::from_secs(4)), None);
-        d.sample(start + Duration::from_secs(52));
-        pause_gate(&d.paused, &AtomicBool::new(true));
-        d.paused.store(false, Ordering::Relaxed);
-        d.received.store(250, Ordering::Relaxed);
-        d.sample(start + Duration::from_secs(53));
-        assert_eq!(d.eta_at(850, start + Duration::from_secs(53)), None);
+    fn parallel_slow_ranges_measure_each_jobs_actual_goodput_and_group_eta() {
+        const M: u64 = 1024 * 1024;
+        let a = Transfer::new(100*M, Default::default(), Default::default());
+        let b = Transfer::new(200*M, Default::default(), Default::default());
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        event(&a, at(0), 40*M, Some((0, 40*M))); // restored prefix
+        event(&b, at(0), 80*M, Some((2, 0)));    // earlier files cached
+        assert_eq!(a.snapshot_at(at(7)).1, 0);
+        assert_eq!(b.snapshot_at(at(7)).2, None);
+        event(&a, at(8), 44*M, Some((0, 44*M)));
+        assert_eq!(a.snapshot_at(at(8)).1, M/2);
+        assert_eq!(a.snapshot_at(at(8)).2, Some(112));
+        event(&b, at(16), 84*M, Some((2, 4*M)));
+        assert_eq!(b.snapshot_at(at(16)).1, M/4);
+        assert_eq!(b.snapshot_at(at(16)).2, Some(464));
+        // In-flight intervals exceed the old hard five-second expiry.
+        assert_eq!(a.snapshot_at(at(15)).1, M/2);
+        event(&a, at(16), 48*M, Some((0, 48*M)));
+        assert_eq!(a.snapshot_at(at(16)).2, Some(104));
+        event(&b, at(20), 84*M, Some((2, 4*M))); // duplicate: don't reset the clock
+        event(&b, at(32), 88*M, Some((2, 8*M)));
+        assert_eq!(b.snapshot_at(at(32)).1, M/4);
+        assert_eq!(a.snapshot_at(at(41)).2, None); // genuinely stalled
+        assert_eq!(b.snapshot_at(at(41)).2, Some(448));
+    }
+
+    #[test]
+    fn pause_resume_verification_and_cache_do_not_create_or_reuse_a_rate() {
+        let mut t = Transfer::new(2000, Default::default(), Default::default());
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        event(&t, at(0), 600, None);
+        event(&t, at(1), 650, Some((1, 50)));
+        assert_eq!(t.snapshot_at(at(1)).2, None);
+        event(&t, at(3), 850, Some((1, 250)));
+        assert_eq!(t.snapshot_at(at(3)).1, 100);
+        t.paused.store(true, Ordering::Release);
+        assert_eq!(t.snapshot_at(at(3)).1, 0);
+        t.reset_speed();
+        t.start_attempt();
+        t.paused.store(false, Ordering::Release);
+        event(&t, at(30), 850, Some((1, 250)));
+        assert_eq!(t.snapshot_at(at(32)).2, None); // no accepted new bytes
+        event(&t, at(34), 950, Some((1, 350)));
+        assert_eq!(t.snapshot_at(at(34)).1, 25);
+        event(&t, at(36), 1000, None); // checking, then fully cached remainder
+        assert_eq!(t.snapshot_at(at(36)).1, 0);
+        event(&t, at(38), 2000, None);
+        assert_eq!(t.snapshot_at(at(38)).2, None);
     }
 }

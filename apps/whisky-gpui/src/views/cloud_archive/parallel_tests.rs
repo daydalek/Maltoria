@@ -27,6 +27,7 @@ struct Concurrency {
 struct Source {
     started: AtomicUsize,
     release: AtomicBool,
+    pass_first: AtomicBool,
     shared: Arc<Concurrency>,
     bytes: Vec<u8>,
 }
@@ -39,6 +40,7 @@ impl Source {
         Arc::new(Self {
             started: AtomicUsize::new(0),
             release: AtomicBool::new(false),
+            pass_first: AtomicBool::new(false),
             shared,
             bytes,
         })
@@ -51,13 +53,14 @@ impl ArchiveSource for Source {
     fn read_range(&self, _: &archive::RemoteObject, range: Range<u64>) -> io::Result<Vec<u8>> {
         let actual = self.shared.live.fetch_add(1, Ordering::SeqCst) + 1;
         self.shared.peak.fetch_max(actual, Ordering::SeqCst);
-        self.started.fetch_add(1, Ordering::Release);
+        let first = self.started.fetch_add(1, Ordering::Release) == 0;
+        let ready = || (first && self.pass_first.load(Ordering::Acquire)) || self.release.load(Ordering::Acquire);
         let deadline = Instant::now() + Duration::from_secs(9);
-        while !self.release.load(Ordering::Acquire) && Instant::now() < deadline {
+        while !ready() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(2));
         }
         self.shared.live.fetch_sub(1, Ordering::SeqCst);
-        if !self.release.load(Ordering::Acquire) {
+        if !ready() {
             return Err(io::ErrorKind::TimedOut.into());
         }
         Ok(self.bytes[range.start as usize..range.end as usize].to_vec())
@@ -269,6 +272,48 @@ fn two_archive_ranges_overlap_and_pause_acknowledgement_admits_the_next_job(
     );
     assert_eq!(shared.peak.load(Ordering::SeqCst), 2);
     drop(events);
+}
+
+// Exercise the production queue -> checkpoint -> sidebar model path. No UI timer
+// sample, artificial rate, provider account, or wall-clock sleep is needed.
+#[gpui_kit::test]
+fn two_live_task_cards_report_speed_and_group_eta_after_one_checkpoint(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(|app| { gpui_kit::init(app); crate::bind_shortcuts(app); });
+    let (_events, rx) = smol::channel::unbounded();
+    let w = cx.add_window(|window, cx| WhiskyApp::new_with_bridge(
+        window, cx, crate::bridge::BridgeSupervisor::disconnected_for_tests(), rx, false,
+    ));
+    let container = data_root().unwrap().join(format!("goodput-{}", Uuid::new_v4()));
+    fs::create_dir(&container).unwrap();
+    let shared = Arc::new(Concurrency::default());
+    let chunk = 4 * 1024 * 1024;
+    let source = |fill| {
+        let mut bytes = SAMPLE.to_vec();
+        bytes.resize(chunk + 37, fill);
+        let s = Source::with_bytes(shared.clone(), bytes);
+        s.pass_first.store(true, Ordering::Release);
+        s
+    };
+    let a = source(0xab);
+    let b = source(0xcd);
+    let keys = w.update(cx, |app, _, cx| [
+        queue_test_work(app, "Speed A", container.clone(), a.clone(), cx).0,
+        queue_test_work(app, "Speed B", container.clone(), b.clone(), cx).0,
+    ]).unwrap();
+    crate::saves::await_save_worker(cx, w, |_| [ &a, &b ].iter().any(|s| s.started.load(Ordering::Acquire) < 2));
+    w.update(cx, |app, _, _| {
+        let rows = app.archive_download_rows();
+        for key in &keys {
+            let r = rows.iter().find(|r| &r.key == key).unwrap();
+            assert_eq!(r.stage, DownloadStage::Running);
+            assert!(r.verified_progress && r.rate > 0 && r.eta == Some(1));
+            assert_eq!(r.part.as_ref().unwrap().done, chunk as u64);
+        }
+    }).unwrap();
+    a.release.store(true, Ordering::Release);
+    b.release.store(true, Ordering::Release);
+    crate::saves::await_save_worker(cx, w, |app| app.download_registry.is_active());
 }
 
 fn archive_stage(app: &WhiskyApp, key: &str) -> DownloadStage {

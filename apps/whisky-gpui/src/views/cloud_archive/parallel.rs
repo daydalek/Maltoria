@@ -1,7 +1,6 @@
 //! Download workers are keyed by work and cache. The foreground ArchiveView
 //! still exclusively owns source selection, install review and registration.
 use super::{parallel_core::Queue, transfer::PartProgressView, *};
-use std::time::Instant;
 
 #[cfg(test)]
 #[path = "parallel_tests.rs"]
@@ -260,9 +259,8 @@ impl WhiskyApp {
             let source = t.source.clone();
             let budget = self.download_registry.1.clone();
             let cancel = t.cancel.clone();
-            let received = t.meter.received.clone();
+            let telemetry = t.meter.start_attempt();
             let progress = t.meter.downloaded.clone();
-            let part = t.meter.active.clone();
             let verified = t.verified.clone();
             verified.store(false, Ordering::Release);
             let task = smol::unblock(move || {
@@ -274,11 +272,8 @@ impl WhiskyApp {
                 }
                 // Pause requests cancel this attempt at a safe boundary instead
                 // of parking a worker in one of the two network lanes.
-                let pause_never_blocks_worker = AtomicBool::new(false);
-                let metered = transfer::Metered {
+                let source = transfer::CancellableSource {
                     source: source.as_ref(),
-                    received: &received,
-                    paused: &pause_never_blocks_worker,
                     cancel: &cancel,
                 };
                 let group = binding.group_entry(job.group_entry)?;
@@ -286,13 +281,15 @@ impl WhiskyApp {
                     &data_root()?.join("downloads"),
                     &binding,
                     group,
-                    &metered,
+                    &source,
                     &cancel,
                     &budget,
                     attempt,
                     |event| {
-                        transfer::publish_download_progress(event, &progress, &part);
-                        verified.store(true, Ordering::Release);
+                        if let Ok(mut p) = telemetry.lock() {
+                            p.publish(event, &progress);
+                            verified.store(true, Ordering::Release);
+                        }
                     },
                 )?;
                 let opening = batch.opening_entries()?;
@@ -312,15 +309,11 @@ impl WhiskyApp {
                         .await;
                     if !this
                         .update(cx, |this, cx| {
-                            let Some(slot) = this
-                                .download_registry
-                                .0
-                                .get_mut(id)
-                                .filter(|slot| slot.task.attempt == Some(attempt))
-                            else {
+                            if !this.download_registry.0.get(id)
+                                .is_some_and(|slot| slot.task.attempt == Some(attempt))
+                            {
                                 return false;
-                            };
-                            slot.task.meter.sample(Instant::now());
+                            }
                             cx.notify();
                             true
                         })
@@ -609,7 +602,7 @@ impl WhiskyApp {
             return;
         }
         slot.task.meter.paused.store(pause, Ordering::Release);
-        slot.task.meter.reset_speed(Instant::now());
+        slot.task.meter.reset_speed();
         slot.task.action = Uuid::new_v4();
         if pause && slot.running {
             slot.task.cancel.store(true, Ordering::Release);
@@ -726,7 +719,8 @@ impl WhiskyApp {
             .ordered()
             .map(|(_, slot)| {
                 let task = &slot.task;
-                let done = task.meter.downloaded.load(Ordering::Relaxed);
+                let verified_progress = task.verified.load(Ordering::Acquire);
+                let (done, rate, eta, part) = task.meter.snapshot();
                 let stage = task.stage(slot.running);
                 DownloadJobUi {
                     key: slot.key.clone(),
@@ -735,10 +729,10 @@ impl WhiskyApp {
                     stage,
                     done,
                     total: task.meter.total,
-                    verified_progress: task.verified.load(Ordering::Acquire),
-                    rate: task.meter.speed(),
-                    eta: task.meter.eta(done),
-                    part: task.meter.part_snapshot(),
+                    verified_progress,
+                    rate,
+                    eta,
+                    part,
                     can_pause: !matches!(stage, DownloadStage::Stopping | DownloadStage::Pausing),
                     can_cancel: !matches!(stage, DownloadStage::Stopping | DownloadStage::Pausing),
                 }
@@ -812,7 +806,7 @@ impl WhiskyApp {
         if let Some(v) = self.cloud_archive_view.as_ref().filter(|v| v.id.is_nil())
             && let Some(meter) = &v.transfer
         {
-            let done = meter.downloaded.load(Ordering::Relaxed);
+            let (done, rate, eta, part) = meter.snapshot();
             rows.push(DownloadJobUi {
                 key: v.key.clone(),
                 id: v.id,
@@ -821,9 +815,9 @@ impl WhiskyApp {
                 done,
                 total: meter.total,
                 verified_progress: true,
-                rate: meter.speed(),
-                eta: meter.eta(done),
-                part: meter.part_snapshot(),
+                rate,
+                eta,
+                part,
                 can_pause: true,
                 can_cancel: true,
             });

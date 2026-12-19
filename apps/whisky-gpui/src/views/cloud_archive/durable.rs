@@ -252,7 +252,7 @@ impl WhiskyApp {
         }) {
             flag.store(paused, Ordering::Relaxed);
             if let Some(transfer) = v.transfer.as_mut() {
-                transfer.reset_speed(std::time::Instant::now());
+                transfer.reset_speed();
             }
         }
     }
