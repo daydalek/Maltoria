@@ -75,6 +75,8 @@ impl SetupCard {
     }
 }
 impl GoogleSetup {
+    pub(crate) fn visible(&self) -> bool { self.card.is_some() }
+
     pub(crate) fn busy(&self) -> bool {
         self.operation.is_some()
     }

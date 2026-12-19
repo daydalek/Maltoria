@@ -167,6 +167,15 @@ impl BindingStore {
         b.verify()?;
         Ok(Some(b))
     }
+    pub(crate) fn unlink(&self, game_id: &str) -> io::Result<()> {
+        let path = self.location(game_id)?;
+        if !self.root.try_exists()? { return Ok(()); }
+        dir_safe(&self.root)?;
+        match fs::remove_file(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
     pub(crate) fn save(&self, game_id: &str, binding: &Binding) -> io::Result<()> {
         binding.verify()?;
         let path = self.location(game_id)?;
@@ -1192,6 +1201,9 @@ pub(crate) fn download(
             require_space(&work, item.length - offset)?;
             atomic_json(&checkpoint, &checkpoint_state(&f, uuid, &hash)?)?;
             let mut last = f.metadata()?;
+            // Announce a resumed prefix before the next range request so the
+            // transfer UI can pause without fetching an extra chunk.
+            progress(done + offset, total);
             while offset < item.length {
                 interrupted(cancel)?;
                 let end = (offset + CHUNK).min(item.length);
@@ -1286,6 +1298,7 @@ pub(crate) fn download(
         files.push(dest);
         done += item.length;
         progress(done, total);
+        interrupted(cancel)?;
     }
     Ok(DownloadBatch {
         root,

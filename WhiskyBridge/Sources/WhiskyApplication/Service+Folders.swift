@@ -72,13 +72,25 @@ extension ApplicationService {
         case "folders.assign":
             return try assignFolder(params, container: container)
         case "folders.exclude":
-            let key = try FolderGameLibrary.key(for: params.path("path"), bottleURL: container)
+            let urls: [URL]
+            if let batch = params["paths"] {
+                guard case let .array(paths) = batch, !paths.isEmpty else {
+                    throw BridgeFailure("invalid_params", "Expected folder paths")
+                }
+                urls = try paths.map { try ["path": $0].path("path") }
+            } else {
+                urls = [try params.path("path")]
+            }
+            let keys = Set(urls.map { FolderGameLibrary.key(for: $0, bottleURL: container) })
             let excluded = try params.flag("excluded")
             return try Self.mutateFolders(in: container) { library in
                 if excluded {
-                    library.excludedFolders.insert(key)
+                    library.excludedFolders.formUnion(keys)
                 } else {
-                    library.excludedFolders.remove(key)
+                    let paths = Set(urls.map(\.path))
+                    library.excludedFolders = library.excludedFolders.filter {
+                        !keys.contains($0) && !paths.contains(FolderGameLibrary.url(for: $0, bottleURL: container).standardizedFileURL.path)
+                    }
                 }
             }
         case "folders.executable":

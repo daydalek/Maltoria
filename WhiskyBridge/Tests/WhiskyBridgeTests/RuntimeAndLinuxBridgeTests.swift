@@ -464,6 +464,27 @@ struct RuntimeAndLinuxBridgeTests {
         ])
         #expect(excluded.object?["excludedFolders"]?.arrayValues == [.string(gameFolder.path)])
 
+        let other = gamesRoot.appendingPathComponent("Second")
+        let batch: [String: JSONValue] = [
+            "container": .string(container.path),
+            "paths": .array([.string(gameFolder.path), .string(other.path)]),
+            "excluded": .bool(true)
+        ]
+        let blocked = try await service.call("folders.exclude", params: batch)
+        #expect(blocked.object?["excludedFolders"]?.arrayValues?.count == 2)
+        for _ in 0..<2 {
+            let refreshed = try await service.call("library.entries", params: ["container": .string(container.path)])
+            #expect(refreshed.arrayValues?.contains { $0.object?["folder"] == .string(gameFolder.path) } == false)
+        }
+        #expect(FileManager.default.fileExists(atPath: exe.path))
+        var clear = batch
+        clear["excluded"] = .bool(false)
+        let unblocked = try await service.call("folders.exclude", params: clear)
+        #expect(unblocked.object?["excludedFolders"]?.arrayValues?.isEmpty == true)
+        let restored = try await service.call("library.entries", params: ["container": .string(container.path)])
+        #expect(restored.arrayValues?.contains { $0.object?["folder"] == .string(gameFolder.path) } == true)
+        _ = try await service.call("folders.exclude", params: batch)
+
         var visibility = LibraryVisibility()
         visibility.hiddenIdentities.insert("program:drive_c/Games/Touhou")
         try visibility.save(bottleURL: container)

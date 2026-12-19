@@ -970,7 +970,7 @@ pub(crate) struct WhiskyApp {
     pub(crate) folders_error: BTreeMap<String, String>,
     /// Containers whose folder settings changed and whose entries need a
     /// read after the next `Folders` reply.
-    folders_reload_after_write: BTreeSet<String>,
+    pub(crate) folders_reload_after_write: BTreeSet<String>,
     /// Containers that already had their automatic metadata pass this
     /// session. A scan may reset it: new folders can be pending again.
     auto_synced: BTreeSet<String>,
@@ -1257,6 +1257,7 @@ pub(crate) struct WhiskyApp {
     pub(crate) save_relink: crate::views::save_relink::RelinkState,
     pub(crate) global_saves: crate::views::global_saves::GlobalSaves,
     pub(crate) save_packs: crate::views::save_packs::SavePacks,
+    pub(crate) cloud_library: crate::views::cloud_archive::CloudLibrary,
     pub(crate) cloud_archive_shelf: Option<crate::views::cloud_archive::ArchiveShelf>,
     pub(crate) cloud_archive_view: Option<crate::views::cloud_archive::ArchiveView>,
     pub(crate) save_remote: crate::views::save_remote::SaveRemote,
@@ -1637,6 +1638,7 @@ impl WhiskyApp {
             global_saves: Default::default(),
             save_relink: Default::default(),
             save_packs: Default::default(),
+            cloud_library: crate::views::cloud_archive::CloudLibrary::load(demo),
             cloud_archive_shelf: None,
             cloud_archive_view: None,
             save_remote: Default::default(),
@@ -1966,6 +1968,7 @@ impl WhiskyApp {
                         .and_then(|path| self.bottles.iter().position(|bottle| bottle.path == path));
                     self.bottle_entries.clear();
                     self.entries.clear();
+                    self.append_cloud_cards();
                     self.failures.clear();
                     self.load_error = None;
                     self.pending.clear();
@@ -3869,6 +3872,11 @@ impl WhiskyApp {
                             request,
                             results,
                         } => {
+                            if entry_id == "cloud:search" {
+                                self.cloud_search_reply(&container, generation, request, Ok(results));
+                                cx.notify();
+                                return;
+                            }
                             let matches_source = self.game_info.as_ref().is_some_and(|page| {
                                 page.accepts_search(&container, &entry_id, generation, request)
                                     && results.iter().all(|group| group.source == page.editor.search_source.as_str())
@@ -3896,6 +3904,11 @@ impl WhiskyApp {
                         MetadataUpdate::SearchFailed {
                             container, entry_id, generation, request, reason,
                         } => {
+                            if entry_id == "cloud:search" {
+                                self.cloud_search_reply(&container, generation, request, Err(reason));
+                                cx.notify();
+                                return;
+                            }
                             if let Some(page) = self.game_info.as_mut().filter(|page| {
                                 page.accepts_search(&container, &entry_id, generation, request)
                             }) {
@@ -4423,8 +4436,16 @@ impl WhiskyApp {
     /// The flat grid list is rebuilt in bottle order so shelf layout is stable.
     /// Per-bottle caches keep every `(container, id)` record; only identical
     /// title+artwork cards are collapsed, and the first bottle wins.
-    fn rebuild_entries(&mut self) {
-        self.entries = library_view::merge_bottles(&self.bottles, &self.bottle_entries);
+    pub(crate) fn rebuild_entries(&mut self) {
+        // Editing must address each installation, including duplicates that
+        // normally collapse to a single cover across bottles.
+        self.entries = if self.cloud_library.editing() {
+            self.bottles.iter().filter_map(|b| self.bottle_entries.get(&b.path))
+                .flatten().cloned().collect()
+        } else {
+            library_view::merge_bottles(&self.bottles, &self.bottle_entries)
+        };
+        self.append_cloud_cards();
         self.invalidate_view();
     }
 
@@ -4541,6 +4562,11 @@ impl WhiskyApp {
     }
 
     pub(crate) fn open_detail(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.cloud_library.editing() {
+            self.select_card(index, cx);
+            return;
+        }
+        if self.open_cloud_card(index, cx) { return; }
         self.preview.sheet = None;
         if self.detail != Some(index) {
             self.detail_scroll.set_offset(point(px(0.), px(0.)));
@@ -4954,6 +4980,7 @@ impl WhiskyApp {
             Command::Toggle(key) => self.toggle_option(key, cx),
             Command::CoverSize(width) => self.set_cover_width(width, cx),
             Command::Choose(key, value) => self.choose(key, value, cx),
+            Command::EditLibrary => self.toggle_library_edit(cx),
             Command::Sort(i) => self.set_sort(i, cx),
             Command::Hide(i) => {
                 if self.demo {
@@ -10893,6 +10920,11 @@ impl WhiskyApp {
         action: Option<RuntimeAction>,
         cx: &mut Context<Self>,
     ) {
+        if self.cloud_library.editing() {
+            self.select_card(index, cx);
+            return;
+        }
+        if self.open_cloud_card(index, cx) { return; }
         let Some(action) = action else { return };
         let (Some(container), Some(entry_id)) = (
             self.bottle_path(index),

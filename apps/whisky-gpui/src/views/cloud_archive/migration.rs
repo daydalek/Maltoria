@@ -33,7 +33,7 @@ pub(super) struct Profile {
 }
 
 impl Profile {
-    fn game(g: &Game) -> Self {
+    pub(super) fn game(g: &Game) -> Self {
         let mut metadata = g.metadata.clone();
         if let Some(m) = &mut metadata {
             // Never copy provider auth state, file URLs or local artwork paths.
@@ -123,6 +123,13 @@ pub(super) struct Link {
     embedded: Vec<String>,
 }
 impl Link {
+    pub(super) fn unlink(&mut self) {
+        self.binding = None;
+        self.record.objects.clear();
+    }
+    pub(super) fn metadata(&self) -> Option<MetadataDto> {
+        self.record.profile.as_ref()?.metadata.clone()
+    }
     pub(super) fn binding(&self) -> Option<Binding> {
         self.binding
             .as_ref()
@@ -301,6 +308,7 @@ fn plan(
     }
     for w in works {
         let key = cloud_work_key(w.id);
+        let profile = w.metadata.as_ref().map(|_| Profile::game(&w.card(0)));
         let mut r = w.migration.map(|l| l.record).unwrap_or_else(|| Record {
             key: key.clone(),
             title: w.title,
@@ -308,7 +316,7 @@ fn plan(
                 .get(&w.container)
                 .cloned()
                 .unwrap_or_else(|| "—".into()),
-            profile: None,
+            profile,
             objects: vec![],
             sets: Sets::new(),
         });
@@ -433,6 +441,8 @@ impl Opened {
             };
             rows.push(CloudWork {
                 id: Uuid::new_v4(),
+                metadata: None,
+                art: None,
                 title: r.title.clone(),
                 container: targets
                     .get(&r.key)
@@ -579,6 +589,7 @@ impl WhiskyApp {
                 }
                 p.job = None;
                 p.page = 0;
+                let merged = matches!(result, Ok(Done::Merged(..)));
                 p.notice = match result {
                     Ok(Done::Page(next)) => {
                         p.state = next;
@@ -608,6 +619,9 @@ impl WhiskyApp {
                     }
                     Err(_) => Some(s().migration.failed.into()),
                 };
+                if merged {
+                    this.refresh_cloud_cards();
+                }
                 cx.notify();
             });
         })

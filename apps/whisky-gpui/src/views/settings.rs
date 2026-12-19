@@ -859,6 +859,7 @@ impl WhiskyApp {
         let s = &crate::i18n::s().settings;
         let mut rows = vec![
             self.library_mode_cards(cx),
+            self.blocked_games(cx),
             self.toggle(
                 "refresh",
                 s.refresh_after_exit,

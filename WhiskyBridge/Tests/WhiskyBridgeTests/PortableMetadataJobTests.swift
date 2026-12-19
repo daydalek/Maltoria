@@ -246,6 +246,14 @@ private final class SyncPortraitProtocol: URLProtocol, @unchecked Sendable {
     let games = try #require(groups.first?.object?["games"]).decoded([JSONValue].self)
     let thumbnail = try #require(games.first?.object?["thumbnail"]?.string)
     #expect(try Data(contentsOf: URL(fileURLWithPath: thumbnail)) == pngPixel)
+    var cloud = params
+    cloud["entryID"] = .string("cloud:search")
+    let cloudStart = try await service.call("metadata.search", params: cloud, workspace: fixture.workspace)
+    let cloudResult = try await waitForMetadataJob(cloudStart, jobs: jobs)
+    let cloudGroups = try #require(cloudResult.object?["results"]).decoded([JSONValue].self)
+    let matches = try #require(cloudGroups.first?.object?["games"]).decoded([JSONValue].self)
+    #expect(matches.first?.object?["sourceID"] == games.first?.object?["sourceID"])
+    #expect(matches.first?.object?["thumbnail"]?.string == thumbnail)
 
     let folder = fixture.bottle.appendingPathComponent("Games/Test")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

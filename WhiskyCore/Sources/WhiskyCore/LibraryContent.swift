@@ -41,10 +41,18 @@ public struct LibraryDiscovery: Sendable {
             steamDirectories: steamDirectories,
             automaticRoots: automaticRoots
         )
+        // Pins and store entries bypass folder scanning but share its exclusion list.
+        let blocked = Set(folders.excludedFolders.map {
+            FolderGameLibrary.url(for: $0, bottleURL: containerURL).standardizedFileURL.path
+        })
+        let visible = additionalEntries.filter { entry in
+            guard let directory = entry.gameDirectoryURL else { return true }
+            return !blocked.contains(directory.standardizedFileURL.path)
+        }
         return LibraryDiscovery(
             containerURL: containerURL,
             entries: dropDuplicateLaunchTargets(
-                LibraryCatalogue.merge([additionalEntries, entries]),
+                LibraryCatalogue.merge([visible, entries]),
                 folders: scanned, bottleURL: containerURL
             ),
             folders: scanned

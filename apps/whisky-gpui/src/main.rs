@@ -516,6 +516,9 @@ impl Render for WhiskyApp {
                     .child(message),
             );
         }
+        if let Some(widget) = self.archive_download_widget(cx) {
+            root = root.child(widget);
+        }
         if self.scroll_needs_measurement.get() {
             window.request_animation_frame();
         }

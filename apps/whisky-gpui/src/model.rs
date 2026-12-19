@@ -87,7 +87,7 @@ pub(crate) struct BangumiSyncInfo {
     pub(crate) last_error_message: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Game {
     pub(crate) metadata: Option<crate::bridge::dto::MetadataDto>,
     pub(crate) character_images: std::collections::BTreeMap<String, String>,

@@ -42,6 +42,7 @@ use crate::theme;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Command {
+    EditLibrary,
     Page(PreviewPage),
     Sheet(PreviewSheet),
     Details(usize),
@@ -308,6 +309,10 @@ impl WhiskyApp {
             SharedString::from(strings.common.more_actions)
         };
         if is_library {
+            if !self.demo {
+                items.push(self.menu_item(strings.cloud_library.edit, Command::EditLibrary, cx)
+                    .checked(self.cloud_library.editing()));
+            }
             // Library view actions only; appearance, motion and layout
             // preferences live in the settings page's library section.
             let sort_label = if self.reversed {
@@ -423,6 +428,14 @@ impl WhiskyApp {
             let (items, library_tags, entry_tags) = {
                 let this = app.read(cx);
                 let game = this.game(index);
+                if let Some(game) = game.filter(|g| this.cloud_library.editing() || cloud_archive::cloud_id(g).is_some()) {
+                    let id = cloud_archive::key(game);
+                    let view = view.clone();
+                    return menu.item(PopupMenuItem::new(crate::i18n::s().common.delete)
+                        .on_click(move |_, _, cx| {
+                            let _ = view.update(cx, |this, cx| this.remove_cards([id.clone()].into(), cx));
+                        }));
+                }
                 let hidden = game.is_some_and(|game| game.hidden);
                 let is_folder = game.is_some_and(|game| game.is_folder);
                 let multi_exe = game.is_some_and(|game| game.multi_executable);

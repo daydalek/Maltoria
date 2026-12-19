@@ -73,6 +73,11 @@ public final class LibraryMetadataService {
         if method == "metadata.sync" {
             return try syncMetadata(params: params, workspace: workspace)
         }
+        // A cloud-only work has no launch entry yet. Keep mutations entry-scoped.
+        if method == "metadata.search", params["entryID"]?.string == "cloud:search" {
+            let directory = try workspace.resolve(params).appendingPathComponent("Game Metadata", isDirectory: true)
+            return try search(params: params, store: GameMetadataStore(directory: directory, networkAccess: networkAccess))
+        }
         let entry = try await workspace.entry(params)
         let store = GameMetadataStore(directory: entry.metadataDirectory, networkAccess: networkAccess)
         if params["background"]?.bool == true,

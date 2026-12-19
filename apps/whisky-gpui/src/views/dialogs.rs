@@ -5447,8 +5447,9 @@ impl WhiskyApp {
                 )
             }
         };
-        let pw = (width - 64.).min(740.);
-        let ph = (height - 64.).min(700.);
+        let (max_w, max_h) = self.archive_panel_size(sheet);
+        let pw = (width - 64.).min(max_w);
+        let ph = (height - 64.).min(max_h);
         dialog_frame(
             "preview-sheet-card",
             "settings-dismiss",
@@ -5464,7 +5465,7 @@ impl WhiskyApp {
                         d.child(energy_ribbon(3., true))
                     })
                     .when(
-                        matches!(sheet, PreviewSheet::GlobalSaves | PreviewSheet::Saves(_)),
+                        matches!(sheet, PreviewSheet::GlobalSaves | PreviewSheet::Saves(_) | PreviewSheet::CloudArchive | PreviewSheet::CloudArchiveShelf),
                         |d| d.child(energy_ribbon(3., false)),
                     )
                     .child(
@@ -5659,7 +5660,11 @@ impl WhiskyApp {
                                         d.install_selected_btn.to_owned()
                                     }
                                 } else {
-                                    c.done.to_owned()
+                                    match sheet {
+                                        PreviewSheet::CloudArchive if self.downloading_archive() => crate::i18n::s().cloud_library.background.to_owned(),
+                                        PreviewSheet::CloudArchive if self.choosing_source() => crate::i18n::s().cloud_library.later.to_owned(),
+                                        _ => c.done.to_owned(),
+                                    }
                                 }
                             })
                             .primary()

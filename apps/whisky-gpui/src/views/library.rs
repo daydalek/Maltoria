@@ -1275,6 +1275,7 @@ impl WhiskyApp {
             self.preview.page == PreviewPage::Library && !inline_settings && !inline_capture;
         let can_back = self.can_navigate_back();
         let back_dest = self.back_destination_label();
+        let editing = is_library && self.cloud_library.editing();
         let modes = self.library_mode_menu(cx);
         row()
             .h(px(54.))
@@ -1395,7 +1396,7 @@ impl WhiskyApp {
                     .child(self.preview_title())
                     .into_any_element()
             })
-            .when(!inline_settings && !inline_capture, |d| {
+            .when(!editing && !inline_settings && !inline_capture, |d| {
                 d.child(
                     row()
                         .id("add")
@@ -1416,12 +1417,13 @@ impl WhiskyApp {
                         .key_focus("toolbar-add"),
                 )
             })
-            .when(is_library && !self.demo, |d| {
+            .when(is_library && !editing && !self.demo, |d| {
                 d.child(round_button("toolbar-cloud-works", "cloud")
                     .tooltip(text_tip(format!("{} · {}", crate::i18n::s().cloud_archive.shelf, crate::i18n::s().migration.title)))
                     .on_click(cx.listener(|this, _, window, cx| this.open_archive_shelf(window, cx))))
             })
-            .when(is_library, |d| d.child(modes))
+            .when(editing, |d| d.child(self.edit_actions(cx)))
+            .when(is_library && !editing, |d| d.child(modes))
             .when(
                 // The list owns both timeline layouts; the switch picks
                 // single or staggered columns.
@@ -1431,10 +1433,10 @@ impl WhiskyApp {
             .when(
                 // Only the shelf has a cover size; the timeline and the classic
                 // list draw fixed rows.
-                is_library && self.mode == 0,
+                is_library && !editing && self.mode == 0,
                 |d| d.child(self.cover_size_control(cx)),
             )
-            .when(!inline_settings && !inline_capture, |d| {
+            .when(!editing && !inline_settings && !inline_capture, |d| {
                 d.child(self.options_menu(cx))
             })
             .when(is_library, |d| {
@@ -1822,7 +1824,7 @@ impl WhiskyApp {
                         .right(px(9.))
                         .into_any_element()
                 }
-                _ if amount > 0.001 => self.cover_play_circle(index, amount, cx),
+                _ if !self.cloud_library.editing() && self.game(index).and_then(super::cloud_archive::cloud_id).is_none() && amount > 0.001 => self.cover_play_circle(index, amount, cx),
                 _ => div().into_any_element(),
             })
             .context_menu(self.game_menu(index, cx))
@@ -1858,6 +1860,14 @@ impl WhiskyApp {
         let subtitle = self
             .game(index)
             .map(|game| {
+                if self.cloud_library.editing() {
+                    let label = self.bottle_name_at(game.bottle);
+                    return if super::cloud_archive::cloud_id(game).is_some() {
+                        format!("{} · {}", crate::i18n::s().cloud_archive.cloud_only, label)
+                    } else {
+                        label.to_owned()
+                    };
+                }
                 let mut parts: Vec<String> = Vec::new();
                 if let Some(studio) = game.studio_name() {
                     parts.push(studio);
@@ -1915,6 +1925,19 @@ impl WhiskyApp {
                         )
                     }),
             )
+            .when(self.cloud_library.editing(), |d| {
+                let selected = self.game(index).is_some_and(|g| self.cloud_library.selected(g));
+                d.child(div().absolute().inset_0().rounded(px(10.))
+                    .when(selected, |d| d.border_2().border_color(rgb(ACCENT)).bg(rgba(fade_rgb(ACCENT,0.22))))
+                    .child(row().absolute().top(px(8.)).right(px(8.)).size(px(22.)).justify_center().items_center()
+                        .rounded_full().border_1().border_color(rgb(0xffffff))
+                        .bg(if selected { rgb(ACCENT) } else { rgb(0x292931) })
+                        .text_color(rgb(0xffffff)).child(if selected { "✓" } else { "" })))
+            })
+            .when(self.game(index).and_then(super::cloud_archive::cloud_id).is_some(), |d| {
+                d.child(row().absolute().top(px(8.)).left(px(8.)).p(px(5.)).rounded(px(7.))
+                    .bg(rgba(0x181820dc)).text_color(rgb(0xffffff)).child(icon("cloud",theme::ICON_SM)))
+            })
             .child(match self.runtime_state(index) {
                 Some(RuntimeState::Running) => {
                     live_badge(self.runtime_badge_label(index, crate::i18n::s().runtime.running))
@@ -1930,7 +1953,7 @@ impl WhiskyApp {
                         .right(px(7.))
                         .into_any_element()
                 }
-                _ if amount > 0.001 => self.cover_play_circle(index, amount, cx),
+                _ if !self.cloud_library.editing() && self.game(index).and_then(super::cloud_archive::cloud_id).is_none() && amount > 0.001 => self.cover_play_circle(index, amount, cx),
                 _ => div().into_any_element(),
             });
         track_key_focus(

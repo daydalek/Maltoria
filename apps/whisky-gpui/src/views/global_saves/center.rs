@@ -613,7 +613,8 @@ impl WhiskyApp {
                             .primary()
                             .label(s().migration.title)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_archive_shelf(window, cx)
+                                this.open_archive_shelf(window, cx);
+                                this.show_migration_controls();
                             })),
                     )
                     .child(

@@ -301,6 +301,7 @@ pub(crate) enum FolderEdit {
     RemoveRoot(String),
     Assign { path: String, assigned: bool },
     Exclude { path: String, excluded: bool },
+    ExcludeMany { paths: Vec<String>, excluded: bool },
     Executable { path: String, executable: Option<String> },
     InstallArchive { request: uuid::Uuid, path: String, executable: String, profile: Option<serde_json::Value> },
     AutomaticMetadata(bool),
@@ -321,6 +322,10 @@ impl FolderEdit {
             Self::Assign { path, assigned } => (
                 "folders.assign",
                 json!({"container": container, "path": path, "assigned": assigned}),
+            ),
+            Self::ExcludeMany { paths, excluded } => (
+                "folders.exclude",
+                json!({"container": container, "paths": paths, "excluded": excluded}),
             ),
             Self::Exclude { path, excluded } => (
                 "folders.exclude",
