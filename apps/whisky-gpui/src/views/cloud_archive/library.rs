@@ -1132,6 +1132,13 @@ mod tests {
             let cancel = view.cancel.clone().unwrap();
             app.preview_back(cx);
             assert!(app.preview.sheet == Some(PreviewSheet::CloudArchiveShelf));
+            let live = app.cloud_archive_view.as_ref().unwrap().durable.as_ref().unwrap().job.clone();
+            app.cloud_library.saved_tasks = vec![live.clone(), live.clone()];
+            let jobs = app.shelf_download_jobs();
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].0.id, live.id);
+            assert_ne!(jobs[0].1, super::durable::phase_label(live.phase));
+
             app.preview_dismiss(cx);
             app.rebuild_entries();
             app.open_cloud_archive(0, cx);

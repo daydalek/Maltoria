@@ -618,14 +618,12 @@ impl WhiskyApp {
     }
 
     fn create_archive_work(&mut self, hit: Option<usize>, cx: &mut Context<Self>) {
-        if self
-            .cloud_archive_view
-            .as_ref()
-            .is_some_and(|v| v.busy() || v.cleanup_choice || v.tracking)
-        {
-            self.show_notice(s().cloud_library.busy, cx);
-            return;
-        }
+        // Adding a metadata-only work must not acquire, replace, or block on
+        // another game's transfer or install approval.
+        let coordinator_busy = self.cloud_archive_view.as_ref().is_some_and(|v| {
+            v.busy() || v.tracking || v.cleanup_choice || v.committed.is_some()
+                || v.prepared.is_some() || !v.recovered.is_empty() || v.published_or_unknown()
+        });
         let Some(shelf) = self.cloud_archive_shelf.as_mut().filter(|s| !s.failed) else {
             return;
         };
@@ -657,7 +655,11 @@ impl WhiskyApp {
             })
         {
             let (id, title) = (work.id, work.title.clone());
-            self.open_archive_work(title, cloud_work_key(id), container, Some(id), cx);
+            if !coordinator_busy {
+                self.open_archive_work(title, cloud_work_key(id), container, Some(id), cx);
+            } else {
+                self.show_notice(s().cloud_library.work_added, cx);
+            }
             return;
         }
         if !valid_title(&title) {
@@ -687,7 +689,45 @@ impl WhiskyApp {
         shelf.works = rows.clone();
         self.cloud_library.replace(rows);
         self.rebuild_entries();
-        self.open_archive_work(title, cloud_work_key(id), container, Some(id), cx);
+        if coordinator_busy {
+            self.show_notice(s().cloud_library.work_added, cx);
+        } else {
+            self.open_archive_work(title, cloud_work_key(id), container, Some(id), cx);
+        }
+    }
+
+    fn shelf_download_jobs(&self) -> Vec<(Job, String)> {
+        let active = self.cloud_archive_view.as_ref().and_then(|v| {
+            let job = &v.durable.as_ref()?.job;
+            let label = if let Some(t) = v.transfer.as_ref() {
+                let pct = t.downloaded.load(Ordering::Relaxed)
+                    .saturating_mul(100).checked_div(t.total).unwrap_or(0).min(100);
+                if t.paused.load(Ordering::Relaxed) {
+                    format!("{} · {pct}%", s().cloud_library.paused)
+                } else {
+                    s().cloud_archive.download_progress(&pct.to_string())
+                }
+            } else if job.phase == Phase::Downloading && v.busy() {
+                s().cloud_library.download_restoring.into()
+            } else {
+                durable::phase_label(job.phase).into()
+            };
+            Some((job, label))
+        });
+        let mut result = Vec::new();
+        let mut seen = BTreeSet::new();
+        if let Some((job, label)) = active {
+            seen.insert(job.key.clone());
+            if !matches!(job.phase, Phase::Complete | Phase::Cancelled) {
+                result.push((job.clone(), label));
+            }
+        }
+        for job in &self.cloud_library.saved_tasks {
+            if seen.insert(job.key.clone()) && !matches!(job.phase, Phase::Complete | Phase::Cancelled) {
+                result.push((job.clone(), durable::phase_label(job.phase).into()));
+            }
+        }
+        result
     }
 
     pub(crate) fn cloud_archive_shelf(&self, cx: &Context<Self>) -> AnyElement {
@@ -706,14 +746,18 @@ impl WhiskyApp {
                 cx,
             );
         }
-        if !self.cloud_library.saved_tasks.is_empty(){
-            let mut jobs=col().gap(px(theme::SPACE_XS));
-            for (idx,j) in self.cloud_library.saved_tasks.iter().enumerate(){
-                let j=j.clone();
-                jobs=jobs.child(Button::new(("archive-resume-job",idx)).label(format!("{} · {}",j.title,durable::phase_label(j.phase)))
-                    .on_click(cx.listener(move|this,_,_,cx|{this.open_saved_download(&j,true,false,cx);})));
+        let task_rows = self.shelf_download_jobs();
+        if !task_rows.is_empty() {
+            let mut jobs = col().gap(px(theme::SPACE_XS));
+            for (job, status) in task_rows {
+                jobs = jobs.child(
+                    Button::new(job.id).label(format!("{} · {status}", job.title))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_saved_download(&job, true, false, cx);
+                        })),
+                );
             }
-            body=body.child(section_card(t.saved_downloads,None,jobs));
+            body = body.child(section_card(s().cloud_library.download_tasks, None, jobs));
         }
         body = body.child(self.cloud_search_controls(shelf, cx));
         if self.bottles.iter().filter(|b| b.available).count() != 1 {
@@ -1448,8 +1492,10 @@ impl WhiskyApp {
         let total = binding.objects().iter().map(|o| o.length).sum();
         let progress = Arc::new(AtomicU64::new(0));
         let paused = Arc::new(AtomicBool::new(false));
-        let meter = Transfer::new(total, progress.clone(), paused.clone());
+        let meter = Transfer::new(total, progress.clone(), paused.clone()).with_manifest(binding.objects());
         let received = meter.received.clone();
+        let meter_identity = progress.clone();
+        let active_file = meter.active.clone();
         v.transfer = Some(meter);
         v.tracking = true;
         v.result = None;
@@ -1466,6 +1512,7 @@ impl WhiskyApp {
                             .as_mut()
                             .filter(|v| v.id == id)
                             .and_then(|v| v.transfer.as_mut())
+                            .filter(|d| Arc::ptr_eq(&d.downloaded, &meter_identity))
                             .map(|d| d.sample(std::time::Instant::now()))
                             .is_some();
                         if active {
@@ -1491,8 +1538,8 @@ impl WhiskyApp {
                     cancel: &cancel,
                 };
                 let batch =
-                    archive::download(&root, &binding, &metered, &cancel, |finished, _| {
-                        progress.store(finished, Ordering::Relaxed);
+                    archive::download_with_progress(&root, &binding, &metered, &cancel, |event| {
+                        transfer::publish_download_progress(event, &progress, &active_file);
                     })?;
                 let opening = batch.opening_entries()?;
                 Ok((batch, opening))
@@ -2127,17 +2174,12 @@ impl WhiskyApp {
                     .on_click(cx.listener(|this, _, _, cx| this.register_archive(cx))),
             );
         }
-        if let Some(Transfer {
-            total, downloaded, ..
-        }) = &v.transfer
-        {
-            let current = downloaded.load(Ordering::Relaxed);
-            let percent = current
-                .saturating_mul(100)
-                .checked_div(*total)
-                .unwrap_or(0)
-                .min(100);
-            body = body.child(muted(t.download_progress(&percent.to_string())));
+        if let Some(transfer) = &v.transfer {
+            let current = transfer.downloaded.load(Ordering::Relaxed);
+            let percent = (current.saturating_mul(100) / transfer.total.max(1)).min(100);
+            let stopping = v.cancel.as_ref().is_some_and(|cancel|cancel.load(Ordering::Relaxed));
+            body = body.child(muted(t.download_progress(&percent.to_string())))
+                .child(transfer.breakdown("sheet-current-download-file", stopping));
         }
         if busy {
             body = body.child(

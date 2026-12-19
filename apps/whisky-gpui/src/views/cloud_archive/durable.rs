@@ -251,6 +251,9 @@ impl WhiskyApp {
             Phase::Downloading
         }) {
             flag.store(paused, Ordering::Relaxed);
+            if let Some(transfer) = v.transfer.as_mut() {
+                transfer.reset_speed(std::time::Instant::now());
+            }
         }
     }
     pub(super) fn cancel_archive_job(&mut self, flag: &Arc<AtomicBool>, cx: &mut Context<Self>) {

@@ -302,19 +302,46 @@ mod tests {
         )
         .unwrap()
     }
+    fn restart_fixture() -> (Vec<Vec<u8>>, Binding) {
+        let (middle, base) = fixture();
+        let smaller = b"PKsynthetic fixture".to_vec();
+        let bytes = vec![smaller.clone(), middle, smaller];
+        let binding = Binding::new(
+            bytes
+                .iter()
+                .enumerate()
+                .map(|(i, data)| {
+                    let mut object = base.objects()[0].clone();
+                    object.name = format!("fixture.zip.{:03}", i + 1);
+                    object.item = format!("{i}");
+                    object.length = data.len() as u64;
+                    object.sha256 = Some(format!("{:x}", Sha256::digest(data)));
+                    object
+                })
+                .collect(),
+        )
+        .unwrap();
+        (bytes, binding)
+    }
     struct Source {
-        bytes: Vec<u8>,
-        offset: u64,
-        requests: std::sync::Mutex<Vec<Range<u64>>>,
+        bytes: Vec<Vec<u8>>,
+        resumed: bool,
+        requests: std::sync::Mutex<Vec<(usize, Range<u64>)>>,
     }
     impl ArchiveSource for Source {
         fn refresh(&self, o: &RemoteObject) -> io::Result<RemoteObject> {
             Ok(o.clone())
         }
-        fn read_range(&self, _: &RemoteObject, r: Range<u64>) -> io::Result<Vec<u8>> {
-            assert!(r.start >= self.offset, "retransferred a verified chunk");
-            self.requests.lock().unwrap().push(r.clone());
-            Ok(self.bytes[r.start as usize..r.end as usize].to_vec())
+        fn read_range(&self, o: &RemoteObject, r: Range<u64>) -> io::Result<Vec<u8>> {
+            let file = o.item.parse::<usize>().unwrap();
+            if self.resumed {
+                assert!(file > 0, "cached first archive was requested again");
+                if file == 1 {
+                    assert!(r.start >= CHUNK, "retransferred a verified chunk");
+                }
+            }
+            self.requests.lock().unwrap().push((file, r.clone()));
+            Ok(self.bytes[file][r.start as usize..r.end as usize].to_vec())
         }
     }
     #[test]
@@ -324,31 +351,54 @@ mod tests {
         };
         let root = PathBuf::from(root);
         let lease = Lease::acquire(&root, &key()).unwrap();
-        let (bytes, binding) = fixture();
+        let (bytes, binding) = restart_fixture();
         let mut j = load(&root, &key())
             .unwrap()
             .unwrap_or_else(|| job(&root, binding));
         let first = std::env::var_os("MALTORIA_DOWNLOAD_STATE_TEST_RESUME").is_none();
         assert_eq!(j.phase, Phase::Downloading);
         lease.save(&j).unwrap();
+        let first_len = bytes[0].len() as u64;
+        let third_len = bytes[2].len() as u64;
         let source = Source {
             bytes,
-            offset: if first { 0 } else { CHUNK },
+            resumed: !first,
             requests: Default::default(),
         };
-        let batch = download(
+        let mut events = Vec::new();
+        let batch = download_with_progress(
             &root.join("downloads"),
             &j.binding,
             &source,
             &AtomicBool::new(false),
-            |done, _| {
-                if first && done == CHUNK {
+            |progress| {
+                if first
+                    && progress.active
+                        == Some(ActiveDownload {
+                            index: 1,
+                            verified: CHUNK,
+                        })
+                {
                     std::process::exit(0);
                 }
+                events.push(progress);
             },
         )
         .unwrap();
-        assert_eq!(source.requests.into_inner().unwrap(), [CHUNK..CHUNK + 37]);
+        let active = events.iter().find(|p| p.active.is_some()).unwrap();
+        assert_eq!(
+            active.active,
+            Some(ActiveDownload {
+                index: 1,
+                verified: CHUNK
+            })
+        );
+        assert_eq!(active.verified, first_len + CHUNK);
+        assert_eq!(
+            *source.requests.lock().unwrap(),
+            [(1, CHUNK..CHUNK + 37), (2, 0..third_len)]
+        );
+        assert_eq!(events.last().unwrap().active, None);
         assert_eq!(batch.opening_entries().unwrap().len(), 1);
         j.transition(Phase::AwaitingReview).unwrap();
         lease.save(&j).unwrap();

@@ -1082,20 +1082,40 @@ fn resume_hash(
 fn next_download_range(offset:u64,length:u64)->Range<u64>{
     offset..offset.saturating_add(CHUNK).min(length)
 }
-pub(crate) fn download(
-    cache_root: &Path,
-    binding: &Binding,
-    source: &dyn ArchiveSource,
-    cancel: &AtomicBool,
-    progress: impl FnMut(u64,u64),
+/// A manifest index and durable bytes for the file receiving network ranges.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub(crate) struct ActiveDownload {
+    pub index: usize,
+    pub verified: u64,
+}
+
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub(crate) struct DownloadProgress {
+    pub verified: u64,
+    pub total: u64,
+    /// None while validating cached bytes, refreshing metadata, and publishing.
+    pub active: Option<ActiveDownload>,
+}
+
+#[cfg(test)]
+fn download(
+    cache_root: &Path, binding: &Binding, source: &dyn ArchiveSource, cancel: &AtomicBool,
+    mut progress: impl FnMut(u64,u64),
+)->io::Result<DownloadBatch>{
+    download_with_progress(cache_root,binding,source,cancel,|p|progress(p.verified,p.total))
+}
+
+pub(crate) fn download_with_progress(
+    cache_root: &Path, binding: &Binding, source: &dyn ArchiveSource, cancel: &AtomicBool,
+    progress: impl FnMut(DownloadProgress),
 )->io::Result<DownloadBatch>{
     acquire_batch(cache_root,binding,Some(source),cancel,progress)
 }
 pub(crate) fn reopen_batch(cache_root:&Path,binding:&Binding,cancel:&AtomicBool)->io::Result<DownloadBatch>{
-    acquire_batch(cache_root,binding,None,cancel,|_,_|{})
+    acquire_batch(cache_root,binding,None,cancel,|_|{})
 }
 fn acquire_batch(cache_root:&Path,binding:&Binding,source:Option<&dyn ArchiveSource>,cancel:&AtomicBool,
-    mut progress:impl FnMut(u64,u64))->io::Result<DownloadBatch>{
+    mut progress:impl FnMut(DownloadProgress))->io::Result<DownloadBatch>{
     binding.verify()?;
     // The caller supplies an app-owned local cache under its canonical app data root.
     owned_directory(cache_root)?;
@@ -1207,7 +1227,10 @@ fn acquire_batch(cache_root:&Path,binding:&Binding,source:Option<&dyn ArchiveSou
             let mut last = f.metadata()?;
             // Announce a resumed prefix before the next range request so the
             // transfer UI can pause without fetching an extra chunk.
-            progress(done + offset, total);
+            progress(DownloadProgress {
+                verified: done + offset, total,
+                active: (offset < item.length).then_some(ActiveDownload { index: i, verified: offset }),
+            });
             while offset < item.length {
                 interrupted(cancel)?;
                 let range=next_download_range(offset,item.length);
@@ -1229,7 +1252,12 @@ fn acquire_batch(cache_root:&Path,binding:&Binding,source:Option<&dyn ArchiveSou
                 hash.update(&bytes);
                 offset = end;
                 atomic_json(&checkpoint, &checkpoint_state(&f, uuid, &hash)?)?;
-                progress(done + offset, total);
+                progress(DownloadProgress {
+                    verified: done + offset, total,
+                    // Before the full hash/publication barrier this file is being checked,
+                    // not downloading. An all-done cache gets no active file at all.
+                    active: (offset < item.length).then_some(ActiveDownload { index: i, verified: offset }),
+                });
             }
             interrupted(cancel)?;
             let final_hash = hash_text(&hash.sha);
@@ -1305,7 +1333,7 @@ fn acquire_batch(cache_root:&Path,binding:&Binding,source:Option<&dyn ArchiveSou
         });
         files.push(dest);
         done += item.length;
-        progress(done, total);
+        progress(DownloadProgress { verified: done, total, active: None });
         interrupted(cancel)?;
     }
     Ok(DownloadBatch {
@@ -1400,6 +1428,61 @@ mod tests {
             fs::remove_dir(&bottle).unwrap();fs::rename(old_bottle,&bottle).unwrap();
             assert!(current_registration(data,&key,&bottle,&installed).unwrap());
         });
+    }
+
+    #[test]
+    fn active_file_progress_follows_each_bound_file_not_opener_entries() {
+        struct Source;
+        impl ArchiveSource for Source {
+            fn refresh(&self, o: &RemoteObject) -> io::Result<RemoteObject> { Ok(o.clone()) }
+            fn read_range(&self, _: &RemoteObject, r: Range<u64>) -> io::Result<Vec<u8>> {
+                Ok(vec![55; (r.end - r.start) as usize])
+            }
+        }
+        let scenarios = [
+            vec!["game.zip"],
+            vec!["game.zip.001", "game.zip.002", "game.zip.003"],
+            vec!["game.7z.001", "game.7z.002", "game.7z.003"],
+            vec!["game.part01.rar", "game.part02.rar", "game.part03.rar"],
+            // As in the real folder pickers, only archive candidates are admitted.
+            vec!["README.txt", "setup.zip", "Manual.pdf", "extras.7z", "patch.rar"],
+        ];
+        for names in scenarios {
+            let files = names.into_iter().filter(|name| archive_candidate(name)).collect::<Vec<_>>();
+            let binding = Binding::new(files.iter().enumerate().map(|(idx, name)| {
+                let mut file = fixture().object;
+                file.name = (*name).into();
+                file.item = idx.to_string();
+                file.length = 16 * (idx as u64 + 1);
+                file.sha256 = Some(format!("{:x}", Sha256::digest(vec![55; file.length as usize])));
+                file
+            }).collect()).unwrap();
+            let total = binding.objects().iter().map(|file| file.length).sum::<u64>();
+            with_root(|data| {
+                let mut progress = Vec::new();
+                let cache = data.join("cache");
+                let cancel = AtomicBool::new(false);
+                let batch = download_with_progress(&cache, &binding, &Source, &cancel, |p| progress.push(p)).unwrap();
+                let starts = progress.iter()
+                    .filter_map(|event| event.active.map(|a| (a.index, a.verified, event.verified)))
+                    .collect::<Vec<_>>();
+                let mut preceding = 0;
+                let expected = binding.objects().iter().enumerate().map(|(idx, object)| {
+                    let result = (idx, 0, preceding);
+                    preceding += object.length;
+                    result
+                }).collect::<Vec<_>>();
+                assert_eq!(starts, expected);
+                assert_eq!(batch.files().len(), files.len());
+                assert!(progress.iter().all(|p| p.total == total));
+                assert_eq!(progress.last(), Some(&DownloadProgress {verified: total, total, active: None}));
+                drop(batch);
+                let mut cache_hit = Vec::new();
+                let _ = download_with_progress(&cache, &binding, &Source, &cancel, |p| cache_hit.push(p)).unwrap();
+                assert_eq!(cache_hit.len(), files.len());
+                assert!(cache_hit.iter().all(|p| p.active.is_none()));
+            });
+        }
     }
 
     #[test]
