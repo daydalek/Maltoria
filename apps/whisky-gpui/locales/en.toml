@@ -2569,7 +2569,6 @@ search_candidates = "Show installed games"
 [cloud_archive]
 resume_pending = "Download interrupted. Verified progress is kept."
 review_download = "Download complete. Review the files before installing."
-saved_downloads = "Downloads to continue"
 install_interrupted = "Installation was interrupted. Check the installation folder before starting again."
 client_changed = "This download was started with a different cloud client. Restore its configuration or select the source again. Your files are unchanged."
 sign_in_again = "Check access, then retry the download and sign in again. Verified progress is kept."

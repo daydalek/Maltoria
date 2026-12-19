@@ -2569,7 +2569,6 @@ search_candidates = "Mostra giochi installati"
 [cloud_archive]
 resume_pending = "Download interrotto. I dati verificati sono conservati."
 review_download = "Download completato. Controlla i file prima di installare."
-saved_downloads = "Download da riprendere"
 install_interrupted = "Installazione interrotta. Controlla la cartella di installazione prima di riprovare."
 client_changed = "Il download è iniziato con un altro client cloud. Ripristina la configurazione o scegli nuovamente l’origine. I file non sono stati modificati."
 sign_in_again = "Verifica i permessi, riprova il download e accedi nuovamente. I dati verificati vengono conservati."

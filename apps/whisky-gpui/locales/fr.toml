@@ -2569,7 +2569,6 @@ search_candidates = "Afficher les jeux installés"
 [cloud_archive]
 resume_pending = "Téléchargement interrompu. La progression vérifiée est conservée."
 review_download = "Téléchargement terminé. Vérifiez les fichiers avant l’installation."
-saved_downloads = "Téléchargements à reprendre"
 install_interrupted = "Installation interrompue. Vérifiez le dossier d’installation avant de réessayer."
 client_changed = "Le téléchargement a été lancé avec un autre client cloud. Rétablissez sa configuration ou choisissez à nouveau la source. Vos fichiers sont inchangés."
 sign_in_again = "Vérifiez les autorisations et reconnectez-vous en relançant le téléchargement. La progression vérifiée est conservée."

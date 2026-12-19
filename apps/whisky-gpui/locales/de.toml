@@ -2569,7 +2569,6 @@ search_candidates = "Installierte Spiele anzeigen"
 [cloud_archive]
 resume_pending = "Download unterbrochen. Geprüfter Fortschritt bleibt erhalten."
 review_download = "Download abgeschlossen. Prüfe vor der Installation die Dateien."
-saved_downloads = "Fortsetzbare Downloads"
 install_interrupted = "Installation unterbrochen. Prüfe den Installationsordner, bevor du es erneut versuchst."
 client_changed = "Dieser Download wurde mit einem anderen Cloud-Client gestartet. Stelle die Konfiguration wieder her oder wähle die Quelle erneut. Deine Dateien bleiben unverändert."
 sign_in_again = "Prüfe die Berechtigungen und melde dich beim erneuten Download wieder an. Verifizierte Daten bleiben erhalten."
@@ -2702,7 +2701,7 @@ remove_pin = "Schutz aufheben"
 clear = "Auswahl aufheben"
 
 [cloud_library]
-download_tasks = "Downloads"
+download_tasks = "Download-Aufgaben"
 download_restoring = "Download wird fortgesetzt"
 work_added = "Werk zur Bibliothek hinzugefügt."
 bind_source = "Quelle verknüpfen"

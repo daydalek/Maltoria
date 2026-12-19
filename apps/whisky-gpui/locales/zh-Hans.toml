@@ -2569,7 +2569,6 @@ search_candidates = "显示已安装的游戏"
 [cloud_archive]
 resume_pending = "下载已中断，已验证的进度会保留。"
 review_download = "下载完成。请先核对文件，再安装。"
-saved_downloads = "可继续的下载"
 install_interrupted = "安装已中断。请检查安装文件夹后再继续。"
 client_changed = "此下载由另一套云盘客户端配置创建。请恢复原配置，或重新选择来源；你的文件未被改动。"
 sign_in_again = "请检查访问权限，重试下载并重新登录。已验证的下载进度会保留。"
