@@ -19,6 +19,8 @@ pub(crate) struct SavePage {
     picker: String,
     report: Report,
     busy: bool,
+    setup_auto: bool,
+    recent: std::collections::BTreeSet<std::path::PathBuf>,
     confirm_empty: bool,
     confirmed_empty_ids: std::collections::BTreeSet<String>,
 }
@@ -69,13 +71,13 @@ fn status_banner(status: &Status, busy: bool, text: String) -> Div {
                 theme::installed_fg(),
                 Some("circle-check"),
             ),
-            Status::Changed => (
+            Status::Unconfigured | Status::Changed => (
                 theme::accent_subtle_bg(),
                 theme::accent_subtle_border(),
                 theme::accent_fg(),
                 Some("info"),
             ),
-            Status::Empty | Status::Unconfigured => (
+            Status::Empty => (
                 theme::warning_bg(),
                 theme::warning_border(),
                 theme::warning_fg(),
@@ -156,6 +158,8 @@ impl WhiskyApp {
             picker: format!("save-folders-{}", uuid::Uuid::new_v4()),
             report: Report::default(),
             busy: false,
+            setup_auto: false,
+            recent: Default::default(),
             confirm_empty: false,
             confirmed_empty_ids: Default::default(),
         });
@@ -192,6 +196,18 @@ impl WhiskyApp {
         }
     }
 
+    pub(crate) fn refresh_visible_save(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.preview.sheet, Some(PreviewSheet::Saves(_)))
+            || self
+                .preview
+                .sheet_history
+                .iter()
+                .any(|v| matches!(v, PreviewSheet::Saves(_)))
+        {
+            self.save_action(Action::Inspect, cx);
+        }
+    }
+
     fn save_action(&mut self, action: Action, cx: &mut Context<Self>) {
         let Some(page) = &mut self.save_page else {
             return;
@@ -208,6 +224,15 @@ impl WhiskyApp {
 
     fn save_job(&mut self, key: GameKey, action: Action, cx: &mut Context<Self>) {
         let automatic = matches!(action, Action::Exit);
+        let discovery = matches!(action, Action::Discover);
+        let manual_write = matches!(
+            action,
+            Action::Pin(_)
+                | Action::Setup(..)
+                | Action::Backup
+                | Action::BackupConfirmedEmpty(_)
+                | Action::Unpin(_)
+        );
         // The picker token identifies the actual SavePage instance. Navigating
         // to a nested sheet does not replace it; reopening the game does.
         let page_id = self.save_page.as_ref().map(|p| p.picker.clone());
@@ -253,7 +278,7 @@ impl WhiskyApp {
                 if automatic
                     && matches!(
                         report.state,
-                        Status::Failed(_) | Status::Created | Status::Empty | Status::Changed
+                        Status::Failed(_) | Status::Empty | Status::Changed
                     )
                 {
                     let title = this
@@ -273,9 +298,27 @@ impl WhiskyApp {
                     // the previous report (including an automatic exit backup).
                     page.confirm_empty = false;
                     page.confirmed_empty_ids.clear();
+                    if discovery {
+                        page.recent.clear();
+                        if let (Some(before), Some(after)) =
+                            (&page.report.suggestions, &report.suggestions)
+                        {
+                            page.recent.extend(
+                                after
+                                    .iter()
+                                    .filter(|item| !before.contains(item))
+                                    .map(|item| item.path.clone()),
+                            );
+                        }
+                    }
                     page.report = report;
                     page.busy = false;
                     cx.notify();
+                }
+                if (automatic || manual_write)
+                    && this.preview.sheet == Some(PreviewSheet::GlobalSaves)
+                {
+                    this.refresh_global_saves(cx);
                 }
             });
         })
@@ -295,6 +338,7 @@ impl WhiskyApp {
                 .child(muted(c.unavailable))
                 .into_any_element();
         };
+        let hub = &s().save_center;
         let report = &page.report;
         let settings = &report.settings;
         let busy = page.busy;
@@ -372,10 +416,23 @@ impl WhiskyApp {
             );
         }
 
+        let setup = settings.folders.is_empty();
         let actions = row()
             .gap(px(theme::SPACE_SM))
             .flex_wrap()
             .items_center()
+            .when(setup, |r| {
+                r.child(
+                    Button::new("save-discover")
+                        .primary()
+                        .icon(icon("search", theme::ICON_SM))
+                        .label(hub.discover)
+                        .disabled(busy || !known_backend)
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.save_action(Action::Discover, cx)),
+                        ),
+                )
+            })
             .child(
                 Button::new("save-pin")
                     .icon(icon("folder", theme::ICON_SM))
@@ -389,44 +446,50 @@ impl WhiskyApp {
                         }
                     })),
             )
-            .child(
-                Button::new("save-check")
-                    .icon(icon("refresh-cw", theme::ICON_SM))
-                    .label(c.refresh)
-                    .disabled(busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.save_action(Action::Inspect, cx))),
-            )
+            .when(!setup, |r| {
+                r.child(
+                    Button::new("save-check")
+                        .icon(icon("refresh-cw", theme::ICON_SM))
+                        .label(c.refresh)
+                        .disabled(busy)
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.save_action(Action::Inspect, cx)),
+                        ),
+                )
+            })
             .child(div().flex_1())
-            .child(
-                Button::new("save-backup")
-                    .primary()
-                    .icon(icon("shield-check", theme::ICON_SM))
-                    .label(if empty_history && page.confirm_empty {
-                        s().save_identity.confirm_empty
-                    } else {
-                        t.backup
-                    })
-                    .disabled(
-                        busy || !known_backend
-                            || active
-                            || settings.folders.is_empty()
-                            || (empty_history && page.confirm_empty && !confirmed_all),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if empty_history && let Some(page) = &mut this.save_page {
-                            if !page.confirm_empty {
-                                page.confirm_empty = true;
-                                cx.notify();
-                                return;
-                            }
-                            if let Some(ticket) = page.reviewed_empty() {
-                                this.save_action(Action::BackupConfirmedEmpty(ticket), cx);
-                            }
+            .when(!setup, |r| {
+                r.child(
+                    Button::new("save-backup")
+                        .primary()
+                        .icon(icon("shield-check", theme::ICON_SM))
+                        .label(if empty_history && page.confirm_empty {
+                            s().save_identity.confirm_empty
                         } else {
-                            this.save_action(Action::Backup, cx);
-                        }
-                    })),
-            );
+                            t.backup
+                        })
+                        .disabled(
+                            busy || !known_backend
+                                || active
+                                || settings.folders.is_empty()
+                                || (empty_history && page.confirm_empty && !confirmed_all),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if empty_history && let Some(page) = &mut this.save_page {
+                                if !page.confirm_empty {
+                                    page.confirm_empty = true;
+                                    cx.notify();
+                                    return;
+                                }
+                                if let Some(ticket) = page.reviewed_empty() {
+                                    this.save_action(Action::BackupConfirmedEmpty(ticket), cx);
+                                }
+                            } else {
+                                this.save_action(Action::Backup, cx);
+                            }
+                        })),
+                )
+            });
 
         let auto_row = row()
             .gap(px(theme::SPACE_MD))
@@ -442,10 +505,21 @@ impl WhiskyApp {
             )
             .child(
                 Switch::new("save-automatic")
-                    .checked(settings.automatic)
-                    .disabled(busy || !known_backend || settings.folders.is_empty())
-                    .on_change(cx.listener(|this, value, _, cx| {
-                        this.save_action(Action::Automatic(*value), cx)
+                    .checked(if setup {
+                        page.setup_auto
+                    } else {
+                        settings.automatic
+                    })
+                    .disabled(busy || !known_backend)
+                    .on_change(cx.listener(move |this, value, _, cx| {
+                        if setup {
+                            if let Some(p) = &mut this.save_page {
+                                p.setup_auto = *value;
+                            }
+                            cx.notify();
+                        } else {
+                            this.save_action(Action::Automatic(*value), cx)
+                        }
                     })),
             );
 
@@ -454,8 +528,11 @@ impl WhiskyApp {
             .child(status_banner(&report.state, busy, status))
             .when(!settings.folders.is_empty(), |d| d.child(folders))
             .child(actions)
-            .child(divider_line())
-            .child(auto_row)
+            .when(setup, |d| d.child(muted(hub.scan_hint)))
+            .when(
+                !setup || report.suggestions.as_ref().is_some_and(|s| !s.is_empty()),
+                |d| d.child(divider_line()).child(auto_row),
+            )
             .when(active, |d| {
                 d.child(warning_callout("triangle-alert", t.running))
             })
@@ -466,6 +543,75 @@ impl WhiskyApp {
                 ))
             });
 
+        if setup && let Some(candidates) = &report.suggestions {
+            if candidates.is_empty() {
+                overview_body = overview_body.child(muted(hub.no_match));
+            }
+            for (n, item) in candidates.iter().enumerate() {
+                let changed = page.recent.contains(&item.path);
+                let example = format!(
+                    "{} · {} · {} · {}",
+                    item.example,
+                    item.files,
+                    crate::translation::format_bytes_human(item.bytes),
+                    chrono::DateTime::from_timestamp_millis(item.newest_ms)
+                        .map(|d| d
+                            .with_timezone(&chrono::Local)
+                            .format("%Y-%m-%d %H:%M")
+                            .to_string())
+                        .unwrap_or_default()
+                );
+                let candidate = item.clone();
+                overview_body = overview_body.child(
+                    col()
+                        .gap(px(theme::SPACE_SM))
+                        .rounded(px(theme::RADIUS_SM))
+                        .p(px(theme::SPACE_LG))
+                        .bg(rgba(theme::card_bg_subtle()))
+                        .child(
+                            div()
+                                .typ(theme::TypeRole::BodyMedium)
+                                .text_color(rgb(theme::text()))
+                                .child(item.path.display().to_string()),
+                        )
+                        .child(muted(example))
+                        .child(
+                            row()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(theme::SPACE_SM))
+                                .when(changed, |r| {
+                                    r.child(pill_badge(
+                                        hub.changed,
+                                        theme::installed_bg(),
+                                        theme::installed_fg(),
+                                        None,
+                                    ))
+                                })
+                                .child(div().flex_1())
+                                .child(
+                                    Button::new(("use-suggestion", n))
+                                        .small()
+                                        .label(hub.confirm_backup)
+                                        .disabled(busy || active || !known_backend)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(p) = &this.save_page
+                                                && !this
+                                                    .runtime
+                                                    .entry(&p.key.id)
+                                                    .is_some_and(|e| e.state.is_active())
+                                            {
+                                                this.save_action(
+                                                    Action::Setup(candidate.clone(), p.setup_auto),
+                                                    cx,
+                                                )
+                                            }
+                                        })),
+                                ),
+                        ),
+                );
+            }
+        }
         if page.confirm_empty && empty_history {
             let mut review = col()
                 .gap(px(theme::SPACE_SM))
@@ -619,6 +765,13 @@ impl WhiskyApp {
                     theme::danger_fg(),
                     Some(theme::danger_border()),
                 )
+            } else if snapshot.safety {
+                (
+                    s().save_packs.safety_copy,
+                    theme::installed_bg(),
+                    theme::installed_fg(),
+                    None,
+                )
             } else if snapshot.automatic {
                 (c.auto, theme::badge_bg(), theme::badge_text(), None)
             } else {
@@ -631,6 +784,7 @@ impl WhiskyApp {
             };
             history = history.child(
                 row()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(theme::SPACE_MD))
                     .px(px(theme::SPACE_LG))
@@ -688,8 +842,35 @@ impl WhiskyApp {
                                 .typ(theme::TypeRole::LabelLarge),
                         )
                     })
+                    .when_some(snapshot.id.clone(), |r, id| {
+                        let copy = id.clone();
+                        r.child(
+                            Button::new(("snapshot-copy", i))
+                                .small()
+                                .ghost()
+                                .label(hub.copy)
+                                .disabled(busy || self.global_saves.is_busy())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.save_version_action(copy.clone(), false, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new(("snapshot-restore", i))
+                                .small()
+                                .label(hub.restore)
+                                .disabled(
+                                    busy || active
+                                        || self.global_saves.is_busy()
+                                        || self.save_restore.busy(),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.save_version_action(id.clone(), true, cx)
+                                })),
+                        )
+                    })
                     .child(
                         Button::new(("snapshot-open", i))
+                            .ghost()
                             .small()
                             .label(t.open)
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -732,7 +913,11 @@ impl WhiskyApp {
                 )
                 .flex_shrink_0(),
             )
-            .child(section_card(t.history, Some(t.history_hint.into()), history).flex_shrink_0());
+            .when(!setup || !report.history.is_empty(), |d| {
+                d.child(
+                    section_card(t.history, Some(t.history_hint.into()), history).flex_shrink_0(),
+                )
+            });
 
         col()
             .size_full()
@@ -775,6 +960,8 @@ mod flow_tests {
                 picker: "fixture-page".into(),
                 report: Report::default(),
                 busy: false,
+                setup_auto: false,
+                recent: Default::default(),
                 confirm_empty: false,
                 confirmed_empty_ids: Default::default(),
             });

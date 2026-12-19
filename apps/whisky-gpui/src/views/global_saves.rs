@@ -1,9 +1,9 @@
 //! The save catalog outlives the visible library, and imported snapshots may
 //! have no installation at all. Never derive the inventory from visible cards.
+mod center;
 use crate::{
     controls::{
-        SegmentedStyle, TypeExt, col, divider_line, filter_chip, icon, muted, pill_badge, row,
-        section_card, segmented_item, segmented_track,
+        TypeExt, col, divider_line, filter_chip, icon, muted, pill_badge, row, section_card,
     },
     i18n::s,
     state::WhiskyApp,
@@ -40,6 +40,7 @@ struct SetRow {
     entry: Option<String>,
     paths: Vec<String>,
     latest: Option<String>,
+    latest_ms: Option<i64>,
 }
 #[derive(Clone)]
 struct Version {
@@ -47,6 +48,7 @@ struct Version {
     set: String,
     title: String,
     date: i64,
+    safety: bool,
 }
 #[derive(Default)]
 struct Inventory {
@@ -56,11 +58,13 @@ struct Inventory {
     marks: BTreeMap<String, Mark>,
     free: u64,
     damaged: usize,
+    pending: bool,
 }
 fn inventory(repo: &Repository) -> io::Result<Inventory> {
     let registry = Registry::read(repo.root())?;
     let mut out = Inventory {
         batches: batch::list(repo)?,
+        pending: !maltoria_saves::restore::pending_transactions(repo.root())?.is_empty(),
         marks: retention::annotations(repo)?,
         free: batch::available_bytes(repo.root())?,
         ..Default::default()
@@ -95,6 +99,7 @@ fn inventory(repo: &Repository) -> io::Result<Inventory> {
                     entry: install.key.as_ref().map(|k| k.entry.clone()),
                     container,
                     latest: None,
+                    latest_ms: None,
                 },
             );
         }
@@ -112,15 +117,18 @@ fn inventory(repo: &Repository) -> io::Result<Inventory> {
                 entry: None,
                 paths: vec![],
                 latest: None,
+                latest_ms: None,
             });
         if row.latest.is_none() && snap.trigger != Trigger::Safety {
             row.latest = Some(snap.id.clone());
+            row.latest_ms = Some(snap.created_ms);
         }
         out.versions.push(Version {
             id: snap.id,
             set: snap.game.set_id,
             title: snap.game.title,
             date: snap.created_ms,
+            safety: snap.trigger == Trigger::Safety,
         });
     }
     Ok(out)
@@ -129,6 +137,10 @@ fn inventory(repo: &Repository) -> io::Result<Inventory> {
 enum Tab {
     #[default]
     Library,
+    Find,
+    Copy,
+    Transfer,
+    Tools,
     History,
     Clean,
     Packs,
@@ -145,6 +157,11 @@ pub(crate) struct GlobalSaves {
     refresh_pending: bool,
     last_warnings: Option<(String, BTreeMap<String, batch::WarningReview>)>,
     tab: Tab,
+    outgoing: bool,
+    incoming: Vec<String>,
+    just_imported: bool,
+    show_paths: bool,
+    unset_only: bool,
     pub(super) migration_versions: Option<(String, std::collections::BTreeSet<String>)>,
     selected_version: Option<String>,
     pub(crate) selected_batch: Option<Batch>,
@@ -201,6 +218,8 @@ impl GlobalSaves {
         title: String,
         ids: std::collections::BTreeSet<String>,
     ) {
+        self.clear_selection();
+        self.outgoing = false;
         self.tab = Tab::Remote;
         self.migration_versions = Some((title, ids));
     }
@@ -352,11 +371,21 @@ impl WhiskyApp {
                     Ok(ResultPage::Reviewed(r)) => g.review = Some(r),
                     Ok(ResultPage::Data(data)) => {
                         g.data = data;
+                        g.checked.retain(|k| g.data.sets.contains_key(k));
+                        if !g.refresh_pending && !g.incoming.is_empty() {
+                            let known: HashSet<_> = g.data.versions.iter().map(|v| &v.id).collect();
+                            g.incoming.retain(|id| known.contains(id));
+                        }
                         g.review = None;
                         if g.selected_version
                             .as_ref()
                             .is_some_and(|id| !g.data.versions.iter().any(|v| v.id == *id))
                         {
+                            if g.outgoing {
+                                g.tab = Tab::Library;
+                                g.outgoing = false;
+                                g.error = Some(s().common.unavailable.to_owned());
+                            }
                             g.selected_version = None;
                             g.note_input = None;
                         }
@@ -366,7 +395,9 @@ impl WhiskyApp {
                         g.data = data;
                         g.selected_batch = Some(b);
                         g.selected_version = None;
-                        g.tab = Tab::History;
+                        if g.tab == Tab::Library || g.tab == Tab::History {
+                            g.tab = Tab::History;
+                        }
                         g.batch_page = 0;
                         g.item_page = 0;
                         g.version_page = 0;
@@ -591,125 +622,36 @@ impl WhiskyApp {
                 .into_any_element();
         }
 
-        // Fixed summary header band (matching GameInfo sheet).
-        let set_count = self.global_saves.data.sets.len();
-        let version_count = self.global_saves.data.versions.len();
-        let damaged = self.global_saves.data.damaged;
-        let free_label = t.free_space(&bytes(self.global_saves.data.free));
-        let header_band = row()
-            .flex_shrink_0()
-            .gap(px(theme::SPACE_XL))
-            .px(px(theme::SPACE_3XL))
-            .py(px(theme::SPACE_XL))
-            .items_center()
-            .bg(rgb(theme::surface_container()))
-            .border_b_1()
-            .border_color(rgba(theme::divider()))
-            .child(
-                div()
-                    .size(px(38.))
-                    .flex_shrink_0()
-                    .rounded(px(theme::RADIUS_MD))
-                    .bg(rgba(theme::accent_subtle_bg()))
-                    .border_1()
-                    .border_color(rgba(theme::accent_subtle_border()))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon("archive", theme::ICON_LG).text_color(rgb(theme::accent_fg()))),
-            )
-            .child(
-                col()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(theme::SPACE_XS))
-                    .child(
-                        row()
-                            .gap(px(theme::SPACE_SM))
-                            .items_center()
-                            .flex_wrap()
-                            .child(
-                                div()
-                                    .typ(theme::TypeRole::TitleLarge)
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(theme::text()))
-                                    .child(t.title),
-                            )
-                            .child(pill_badge(
-                                format!("{set_count} / {version_count}"),
-                                theme::badge_bg(),
-                                theme::badge_text(),
-                                None,
-                            )),
-                    )
-                    .child(
-                        row()
-                            .gap(px(theme::SPACE_SM))
-                            .items_center()
-                            .flex_wrap()
-                            .child(pill_badge(
-                                free_label,
-                                theme::card_bg_subtle(),
-                                theme::subtext(),
-                                Some(theme::card_border()),
-                            ))
-                            .when(damaged > 0, |r| {
-                                r.child(pill_badge(
-                                    t.legacy_damaged(damaged),
-                                    theme::warning_bg(),
-                                    theme::warning_fg(),
-                                    Some(theme::warning_border()),
-                                ))
-                            }),
-                    ),
-            );
+        let hub = &s().save_center;
+        let g = &self.global_saves;
+        let busy = g.busy;
+        let selected_version = g.selected_version.clone();
 
-        // Fixed centered M3 segmented tab bar.
-        let mut segmented = segmented_track()
-            .border_1()
-            .border_color(rgba(theme::card_border()));
-        for (i, (tab, title, icon_name)) in [
-            (Tab::Library, t.title, "archive"),
-            (Tab::History, s().saves.history, "clock-3"),
-            (Tab::Clean, t.clean, "sliders-horizontal"),
-            (Tab::Packs, t.pack_tab, "package"),
-            (Tab::Restore, t.restore_tab, "refresh-cw"),
-            (Tab::Remote, t.remote_tab, "cloud-upload"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let active = self.global_saves.tab == tab;
-            segmented = segmented.child(
-                segmented_item(
-                    ("global-save-tab", i),
-                    title,
-                    active,
-                    SegmentedStyle::Accent,
-                    Some(icon_name),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if tab != Tab::Remote {
-                        this.leave_remote_panel();
-                    }
-                    this.global_saves.tab = tab;
-                    this.global_saves.page = 0;
-                    cx.notify()
-                })),
-            );
-        }
-        let tab_bar = row()
-            .flex_shrink_0()
-            .justify_center()
-            .px(px(theme::SPACE_2XL))
-            .py(px(theme::SPACE_MD))
-            .border_b_1()
-            .border_color(rgba(theme::divider()))
-            .child(segmented);
-
-        let busy = self.global_saves.busy;
-        let selected_version = self.global_saves.selected_version.clone();
-
+        let configured = g
+            .data
+            .sets
+            .values()
+            .filter(|v| v.container.is_some())
+            .count();
+        let bound: HashSet<_> = g
+            .data
+            .sets
+            .values()
+            .filter_map(|v| Some((v.container.as_ref()?.as_path(), v.entry.as_deref()?)))
+            .collect();
+        let mut unconfigured: Vec<_> = self
+            .games()
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| {
+                !g.is_launcher
+                    && !g.hidden
+                    && !bound.contains(&(std::path::Path::new(&g.container), g.id.as_str()))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        unconfigured.sort_by_key(|i| &self.games()[*i].title);
+        let header_band = self.save_center_header(configured, unconfigured.len(), cx);
         // Shared progress & error banners.
         let mut banners: Vec<AnyElement> = Vec::new();
         if busy {
@@ -804,11 +746,40 @@ impl WhiskyApp {
             .p(px(theme::SPACE_3XL))
             .gap(px(theme::SPACE_XL));
 
+        if self.global_saves.outgoing && matches!(self.global_saves.tab, Tab::Packs | Tab::Remote) {
+            body = body.child(self.copy_summary(cx));
+        }
+        if self.global_saves.just_imported
+            && !self.global_saves.incoming.is_empty()
+            && matches!(self.global_saves.tab, Tab::Packs | Tab::Remote)
+        {
+            body = body.child(self.imported_actions(cx));
+        }
         match self.global_saves.tab {
+            Tab::Find | Tab::Transfer | Tab::Copy | Tab::Tools => {
+                body = body.child(self.save_routes(cx))
+            }
             Tab::Packs => body = body.child(self.save_pack_controls(cx)),
             Tab::Restore => body = body.child(self.save_restore_controls(cx)),
             Tab::Remote => body = body.child(self.save_remote_controls(cx)),
             Tab::Library => {
+                if self.global_saves.data.pending || self.save_restore.has_queue() {
+                    body = body.child(
+                        Button::new("global-recover")
+                            .icon(icon("triangle-alert", theme::ICON_SM))
+                            .label(if self.global_saves.data.pending {
+                                s().save_restore.recover
+                            } else {
+                                s().save_restore.apply
+                            })
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.navigate_saves(Tab::Restore, cx)),
+                            ),
+                    );
+                }
+                if !self.global_saves.incoming.is_empty() {
+                    body = body.child(self.imported_actions(cx));
+                }
                 let field = self
                     .global_saves
                     .filter_input
@@ -847,13 +818,9 @@ impl WhiskyApp {
                     }
                 };
 
+                let g = &self.global_saves;
                 let toolbar = col()
-                    .gap(px(theme::SPACE_MD))
-                    .p(px(theme::SPACE_XL))
-                    .rounded(px(theme::RADIUS_MD))
-                    .bg(rgb(theme::surface_container_low()))
-                    .border_1()
-                    .border_color(rgba(theme::section_border()))
+                    .gap(px(theme::SPACE_SM))
                     .child(
                         row()
                             .id("global-search-row")
@@ -883,7 +850,17 @@ impl WhiskyApp {
                                     this.global_saves.page = 0;
                                     cx.notify()
                                 }),
-                            )),
+                            ))
+                            .child(
+                                Button::new("global-reload")
+                                    .ghost()
+                                    .icon(icon("refresh-cw", theme::ICON_SM))
+                                    .tooltip(c.refresh)
+                                    .disabled(busy)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.refresh_global_saves(cx)),
+                                    ),
+                            ),
                     )
                     .child(
                         row()
@@ -891,56 +868,98 @@ impl WhiskyApp {
                             .flex_wrap()
                             .items_center()
                             .child(
-                                Button::new("global-reload")
-                                    .icon(icon("refresh-cw", theme::ICON_SM))
-                                    .label(c.refresh)
-                                    .disabled(busy)
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.refresh_global_saves(cx)),
-                                    ),
+                                Button::new("global-unset")
+                                    .small()
+                                    .label(format!("{} · {}", hub.unset, unconfigured.len()))
+                                    .when(g.unset_only, |b| b.primary())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let g = &mut this.global_saves;
+                                        g.unset_only = !g.unset_only;
+                                        g.page = 0;
+                                        cx.notify()
+                                    })),
                             )
                             .child(
-                                Button::new("global-selected")
-                                    .label(t.backup_selected)
-                                    .disabled(busy || self.global_saves.checked.is_empty())
+                                Button::new("global-paths")
+                                    .small()
+                                    .ghost()
+                                    .label(c.location)
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.run_global_batch(
-                                            this.global_saves.checked.clone(),
-                                            None,
-                                            cx,
-                                        )
+                                        let g = &mut this.global_saves;
+                                        g.show_paths = !g.show_paths;
+                                        cx.notify()
                                     })),
                             )
                             .child(div().flex_1())
-                            .when_some(eta_label, |r, eta| {
-                                r.child(pill_badge(
-                                    eta,
-                                    theme::accent_subtle_bg(),
-                                    theme::accent_fg(),
-                                    Some(theme::accent_subtle_border()),
+                            .child(self.route_button(
+                                "global-history",
+                                s().saves.history,
+                                "clock-3",
+                                Tab::History,
+                                cx,
+                            ))
+                            .child(self.route_button(
+                                "global-tools",
+                                hub.tools,
+                                "sliders-horizontal",
+                                Tab::Tools,
+                                cx,
+                            )),
+                    )
+                    .when(!g.checked.is_empty(), |d| {
+                        d.child(
+                            row()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(theme::SPACE_SM))
+                                .child(
+                                    Button::new("global-clear")
+                                        .ghost()
+                                        .small()
+                                        .label(format!("{} · {}", hub.clear, g.checked.len()))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.global_saves.clear_selection();
+                                            cx.notify()
+                                        })),
+                                )
+                                .when_some(eta_label, |r, label| r.child(muted(label)))
+                                .child(div().flex_1())
+                                .child(self.route_button(
+                                    "global-copy",
+                                    hub.copy,
+                                    "package",
+                                    Tab::Copy,
+                                    cx,
                                 ))
-                            })
-                            .child(
-                                Button::new("global-all")
-                                    .icon(icon("shield-check", theme::ICON_SM))
-                                    .label(t.backup_all)
-                                    .primary()
-                                    .disabled(busy || self.global_saves.data.sets.is_empty())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.run_global_batch(
-                                            this.global_saves.data.sets.keys().cloned().collect(),
-                                            None,
-                                            cx,
-                                        )
-                                    })),
-                            ),
-                    );
+                                .child(
+                                    Button::new("global-selected")
+                                        .primary()
+                                        .label(t.backup_selected)
+                                        .disabled(busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.run_global_batch(
+                                                this.global_saves.checked.clone(),
+                                                None,
+                                                cx,
+                                            )
+                                        })),
+                                ),
+                        )
+                    });
                 body = body.child(toolbar);
 
                 let f = &self.global_saves.filter;
                 let mut total = 0;
                 let mut list = col().gap(px(theme::SPACE_SM));
-                for (key, v) in &self.global_saves.data.sets {
+                let game_indices: BTreeMap<_, _> = self
+                    .games()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, g)| ((std::path::Path::new(&g.container), g.id.as_str()), i))
+                    .collect();
+                let mut profiles: Vec<_> = g.data.sets.iter().filter(|_| !g.unset_only).collect();
+                profiles.sort_by_key(|(_, v)| &v.target.game.title);
+                for (key, v) in profiles {
                     let g = &v.target.game;
                     let container_label = g.container_label.as_deref().unwrap_or(t.unbound);
                     let search_blob = format!(
@@ -960,51 +979,57 @@ impl WhiskyApp {
                     }
                     let id = key.clone();
                     let checked = self.global_saves.checked.contains(key);
+                    let installed = v
+                        .container
+                        .as_deref()
+                        .zip(v.entry.as_deref())
+                        .and_then(|pair| game_indices.get(&pair).copied());
+                    let mut label = format!("{} · {}", container_label, g.backend);
+                    if let Some(account) = &g.account {
+                        label.push_str(&format!(" · {account}"));
+                    }
+                    if self.global_saves.show_paths {
+                        label.push_str(&format!(" · {}", short_id(key)));
+                    }
                     let mut card_col = col()
                         .flex_1()
                         .min_w_0()
                         .gap(px(theme::SPACE_XS))
                         .child(
                             div()
-                                .typ(theme::TypeRole::BodyLarge)
-                                .font_weight(FontWeight::MEDIUM)
+                                .typ(theme::TypeRole::TitleMedium)
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(theme::text()))
                                 .truncate()
                                 .child(g.title.clone()),
                         )
+                        .child(muted(label).truncate().typ(theme::TypeRole::LabelMedium));
+                    let stamp = v
+                        .latest_ms
+                        .map(|ms| {
+                            let date = date(ms);
+                            date.get(..16).unwrap_or(&date).to_owned()
+                        })
+                        .unwrap_or_else(|| s().saves.no_history.into());
+                    let problem = v.target.sources.as_ref().err();
+                    let status = col()
+                        .gap(px(theme::SPACE_XS))
+                        .w(px(136.))
                         .child(
-                            row()
-                                .gap(px(theme::SPACE_XS))
-                                .flex_wrap()
-                                .items_center()
-                                .child(pill_badge(
-                                    container_label,
-                                    theme::badge_bg(),
-                                    theme::badge_text(),
-                                    None,
-                                ))
-                                .child(pill_badge(
-                                    g.backend.clone(),
-                                    theme::card_bg(),
-                                    theme::subtext(),
-                                    Some(theme::card_border()),
-                                ))
-                                .child(pill_badge(
-                                    short_id(key).to_owned(),
-                                    theme::card_bg(),
-                                    theme::muted_color(),
-                                    Some(theme::card_border()),
-                                ))
-                                .when_some(v.target.sources.as_ref().err(), |r, err| {
-                                    r.child(pill_badge(
-                                        reason(err),
-                                        theme::warning_bg(),
-                                        theme::warning_fg(),
-                                        Some(theme::warning_border()),
-                                    ))
-                                }),
-                        );
-                    for path in &v.paths {
+                            div()
+                                .typ(theme::TypeRole::LabelLarge)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(if problem.is_some() {
+                                    theme::warning_fg()
+                                } else if v.latest_ms.is_some() {
+                                    theme::installed_fg()
+                                } else {
+                                    theme::subtext()
+                                }))
+                                .child(problem.map_or(hub.local, reason)),
+                        )
+                        .child(muted(stamp).typ(theme::TypeRole::LabelMedium));
+                    for path in v.paths.iter().filter(|_| self.global_saves.show_paths) {
                         card_col = card_col.child(
                             row()
                                 .gap(px(theme::SPACE_XS))
@@ -1042,7 +1067,8 @@ impl WhiskyApp {
                             } else {
                                 theme::card_border()
                             }))
-                            .items_start()
+                            .items_center()
+                            .flex_wrap()
                             .cursor_pointer()
                             .hover(|d| {
                                 d.bg(rgba(if checked {
@@ -1092,14 +1118,67 @@ impl WhiskyApp {
                                         )
                                     }),
                             )
-                            .child(card_col),
+                            .child(self.save_cover(installed, cx))
+                            .child(card_col.min_w(px(120.)))
+                            .child(status)
+                            .child(self.profile_actions(n, key, v, installed, cx)),
                     );
                 }
 
+                for index in unconfigured {
+                    let game = &self.games()[index];
+                    if !game.title.to_lowercase().contains(f.as_str()) {
+                        continue;
+                    }
+                    let n = total;
+                    total += 1;
+                    if n / 50 != g.page {
+                        continue;
+                    }
+                    let label = self
+                        .bottles
+                        .iter()
+                        .find(|b| b.path == game.container)
+                        .map(|b| b.name.clone())
+                        .unwrap_or_default();
+                    list = list.child(
+                        row()
+                            .items_center()
+                            .gap(px(theme::SPACE_MD))
+                            .p(px(theme::SPACE_LG))
+                            .rounded(px(theme::RADIUS_SM))
+                            .bg(rgba(theme::card_bg_subtle()))
+                            .child(div().w(px(18.)))
+                            .child(self.save_cover(Some(index), cx))
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .typ(theme::TypeRole::BodyLarge)
+                                            .text_color(rgb(theme::text()))
+                                            .truncate()
+                                            .child(game.title.clone()),
+                                    )
+                                    .child(muted(format!("{} · {}", hub.unset, label))),
+                            )
+                            .child(self.setup_button(index, cx)),
+                    );
+                }
+                if total == 0 && !busy {
+                    list = list.child(muted(if f.is_empty() {
+                        s().saves.no_history
+                    } else {
+                        c.unavailable
+                    }));
+                }
                 body = body
+                    .when(g.checked.len() == 1, |d| {
+                        d.child(self.save_relink_controls(cx))
+                    })
                     .child(list)
-                    .child(self.save_pager(Pager::Main, total, cx))
-                    .child(self.save_relink_controls(cx));
+                    .child(self.save_pager(Pager::Main, total, cx));
             }
             Tab::History => {
                 // 1. Batches section
@@ -1338,17 +1417,17 @@ impl WhiskyApp {
                         }
                         detail_col = detail_col.child(item_box);
                     }
-                    batches_body = batches_body.child(detail_col.child(self.save_pager(
-                        Pager::Items,
-                        b.items.len(),
-                        cx,
-                    )));
+                    body = body
+                        .child(self.version_actions(cx))
+                        .child(detail_col.child(self.save_pager(Pager::Items, b.items.len(), cx)));
                 }
 
-                if !self.global_saves.data.batches.is_empty()
+                if (self.global_saves.checked.is_empty()
+                    && selected_version.is_none()
+                    && !self.global_saves.data.batches.is_empty())
                     || self.global_saves.selected_batch.is_some()
                 {
-                    body = body.child(section_card(s().saves.backup, None, batches_body));
+                    body = body.child(section_card(hub.batch, None, batches_body));
                 }
 
                 // 2. Versions section
@@ -1365,7 +1444,7 @@ impl WhiskyApp {
                 let count = versions.len();
                 let mut versions_body = col().gap(px(theme::SPACE_SM));
                 if versions.is_empty() {
-                    versions_body = versions_body.child(
+                    versions_body = col().gap(px(theme::SPACE_SM)).child(
                         col()
                             .w_full()
                             .py(px(theme::SPACE_2XL))
@@ -1389,6 +1468,8 @@ impl WhiskyApp {
                     .take(50)
                 {
                     let id = v.id.clone();
+                    let copy_id = id.clone();
+                    let restore_id = id.clone();
                     let active = selected_version.as_ref() == Some(&id);
                     let mark = self.global_saves.data.marks.get(&id);
                     let pinned = mark.is_some_and(|m| m.pinned);
@@ -1399,6 +1480,7 @@ impl WhiskyApp {
                     versions_body = versions_body.child(
                         row()
                             .id(("global-version", i))
+                            .when(v.safety, |r| r.child(muted(s().save_packs.safety_copy)))
                             .w_full()
                             .gap(px(theme::SPACE_MD))
                             .px(px(theme::SPACE_LG))
@@ -1462,12 +1544,27 @@ impl WhiskyApp {
                                             }),
                                     ),
                             )
-                            .child(pill_badge(
-                                short_id(&v.id).to_owned(),
-                                theme::badge_bg(),
-                                theme::badge_text(),
-                                None,
-                            )),
+                            .child(
+                                Button::new(("history-copy", i))
+                                    .ghost()
+                                    .small()
+                                    .label(hub.copy)
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.save_version_action(copy_id.clone(), false, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(("history-restore", i))
+                                    .small()
+                                    .label(hub.restore)
+                                    .disabled(busy || self.save_restore.busy())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.save_version_action(restore_id.clone(), true, cx);
+                                    })),
+                            ),
                     );
                 }
 
@@ -1494,61 +1591,70 @@ impl WhiskyApp {
                         })
                         .clone();
                     let pin_note = field.clone();
-                    versions_body = versions_body.child(
-                        col()
-                            .gap(px(theme::SPACE_MD))
-                            .mt(px(theme::SPACE_XS))
-                            .p(px(theme::SPACE_LG))
-                            .rounded(px(theme::RADIUS_SM))
-                            .bg(rgba(theme::card_bg()))
-                            .border_1()
-                            .border_color(rgba(theme::accent_subtle_border()))
-                            .child(
-                                row()
-                                    .gap(px(theme::SPACE_SM))
-                                    .items_center()
-                                    .child(
-                                        Button::new("global-mark")
-                                            .small()
-                                            .icon(icon("star", theme::ICON_SM))
-                                            .label(if mark.pinned {
-                                                s().saves.unpin
-                                            } else {
-                                                t.pin_version
-                                            })
-                                            .when(mark.pinned, |b| b.primary())
-                                            .disabled(busy)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.mark_global_version(
-                                                    key.clone(),
-                                                    Mark {
-                                                        pinned: pin.pinned,
-                                                        note: pin_note.read(cx).value().to_string(),
-                                                    },
-                                                    cx,
-                                                )
-                                            })),
-                                    )
-                                    .child(div().flex_1().min_w_0().child(Input::new(&field)))
-                                    .child(
-                                        Button::new("global-note")
-                                            .small()
-                                            .primary()
-                                            .label(c.save)
-                                            .disabled(busy)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.mark_global_version(
-                                                    id.clone(),
-                                                    Mark {
-                                                        pinned: mark.pinned,
-                                                        note: field.read(cx).value().to_string(),
-                                                    },
-                                                    cx,
-                                                )
-                                            })),
-                                    ),
-                            ),
-                    );
+                    versions_body = col()
+                        .gap(px(theme::SPACE_SM))
+                        .child(
+                            col()
+                                .gap(px(theme::SPACE_MD))
+                                .mt(px(theme::SPACE_XS))
+                                .p(px(theme::SPACE_LG))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(rgba(theme::card_bg()))
+                                .border_1()
+                                .border_color(rgba(theme::accent_subtle_border()))
+                                .child(
+                                    row()
+                                        .gap(px(theme::SPACE_SM))
+                                        .items_center()
+                                        .child(
+                                            Button::new("global-mark")
+                                                .small()
+                                                .icon(icon("star", theme::ICON_SM))
+                                                .label(if mark.pinned {
+                                                    hub.remove_pin
+                                                } else {
+                                                    t.pin_version
+                                                })
+                                                .when(mark.pinned, |b| b.primary())
+                                                .disabled(busy)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.mark_global_version(
+                                                        key.clone(),
+                                                        Mark {
+                                                            pinned: pin.pinned,
+                                                            note: pin_note
+                                                                .read(cx)
+                                                                .value()
+                                                                .to_string(),
+                                                        },
+                                                        cx,
+                                                    )
+                                                })),
+                                        )
+                                        .child(div().flex_1().min_w_0().child(Input::new(&field)))
+                                        .child(
+                                            Button::new("global-note")
+                                                .small()
+                                                .primary()
+                                                .label(c.save)
+                                                .disabled(busy)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.mark_global_version(
+                                                        id.clone(),
+                                                        Mark {
+                                                            pinned: mark.pinned,
+                                                            note: field
+                                                                .read(cx)
+                                                                .value()
+                                                                .to_string(),
+                                                        },
+                                                        cx,
+                                                    )
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(versions_body);
                 }
 
                 body = body
@@ -1751,9 +1857,8 @@ impl WhiskyApp {
             .size_full()
             .min_h_0()
             .child(header_band)
-            .child(tab_bar)
             .children(banners)
-            .child(self.flex_scroll("global-saves-scroll", body, cx))
+            .child(self.flex_scroll(self.global_saves.tab.scroll_id(), body, cx))
             .into_any_element()
     }
     fn save_pager(&self, section: Pager, count: usize, cx: &Context<Self>) -> AnyElement {
@@ -1800,6 +1905,24 @@ mod tests {
     use maltoria_saves::{Location, Source, new_id};
     use std::path::PathBuf;
 
+    #[test]
+    fn transfer_and_restore_keep_exact_selections_separate() {
+        let mut state = super::GlobalSaves::default();
+        state.checked.insert("other".into());
+        state.selected_version = Some("old".into());
+        state.imported_versions(vec!["first".into(), "second".into()]);
+        state.remote_for_migration("fixture".into(), ["first".into()].into());
+        assert!(state.remote_tab_active());
+        assert!(!state.exporting());
+        assert!(state.selected_snapshots().is_empty());
+        assert!(state.checked.is_empty());
+        state.finish_imports(&["other".into()].into());
+        assert_eq!(state.incoming.len(), 2);
+        state.finish_imports(&["first".into()].into());
+        state.home();
+        assert_eq!(state.incoming, ["second"]);
+        assert!(!state.remote_tab_active());
+    }
     #[test]
     fn history_sections_have_independent_clamped_pages() {
         use super::{GlobalSaves, Pager};
@@ -1895,5 +2018,38 @@ mod tests {
         .unwrap();
         crate::saves::await_save_worker(cx, w, |app| app.global_saves.busy);
         assert_eq!(batch::list(&repo).unwrap().len(), 2);
+        // Traverse both transfer directions with a real (unbound) snapshot.
+        // Rendering a destination must never start an upload or a restore.
+        w.update(cx, |this, _, cx| {
+            this.save_version_action(snap.id.clone(), false, cx);
+            assert_eq!(this.global_saves.selected_snapshots(), [snap.id.clone()]);
+            assert!(this.global_saves.selected_batch.is_none());
+            assert!(this.global_saves.exporting());
+        })
+        .unwrap();
+        for tab in [
+            super::Tab::Packs,
+            super::Tab::Copy,
+            super::Tab::Remote,
+            super::Tab::Library,
+            super::Tab::Find,
+            super::Tab::Remote,
+            super::Tab::Transfer,
+            super::Tab::Tools,
+            super::Tab::Clean,
+        ] {
+            w.update(cx, |this, _, cx| {
+                this.navigate_saves(tab, cx);
+                if tab == super::Tab::Find {
+                    assert!(!this.global_saves.exporting());
+                    assert!(this.global_saves.selected_snapshots().is_empty());
+                }
+            })
+            .unwrap();
+            cx.update_window(w.into(), |_, win, cx| win.draw(cx).clear(cx))
+                .unwrap();
+        }
+        assert_eq!(repo.list_snapshots().unwrap().len(), 1);
+        assert!(!repo.root().join("restores").exists());
     }
 }

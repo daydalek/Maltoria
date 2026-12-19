@@ -49,7 +49,7 @@ enum ResultPage {
     Opened(Opened),
     Prepared(Prepared),
     File(PathBuf),
-    Imported(Vec<String>, Vec<String>),
+    Imported(Vec<String>, Vec<String>, Vec<String>),
 }
 #[derive(Default)]
 pub(crate) struct SavePacks {
@@ -62,6 +62,13 @@ pub(crate) struct SavePacks {
     input: Option<Entity<InputState>>,
     page: usize,
     include_history: bool,
+}
+impl SavePacks {
+    pub(super) fn reset_export(&mut self) {
+        self.review = None;
+        self.include_history = false;
+        self.status.clear();
+    }
 }
 fn trigger_label(reason: &str) -> String {
     let t = &s().save_packs;
@@ -144,13 +151,15 @@ impl WhiskyApp {
                         p.review = None;
                         p.include_history = false;
                     }
-                    Ok(ResultPage::Imported(ok, failed)) => {
+                    Ok(ResultPage::Imported(ok, failed, versions)) => {
                         p.status = ok
                             .iter()
                             .map(|g| format!("{} · {g}", s().save_packs.imported))
                             .chain(failed)
                             .collect();
                         if !ok.is_empty() {
+                            this.global_saves.imported_versions(versions);
+                            this.refresh_visible_save(cx);
                             this.refresh_global_saves(cx);
                         }
                     }
@@ -367,18 +376,22 @@ impl WhiskyApp {
         self.pack_job(cx, move || {
             let mut r = fresh(&o)?;
             let repo = crate::saves::store()?;
+            let mut versions = vec![];
             let mut ok = vec![];
             let mut failed = vec![];
             for g in o.games.iter().filter(|g| ids.contains(&g.game_id)) {
                 let name = format!("{} · {}", g.title, short_id(&g.game_id));
                 match r.import(&g.game_id, &repo) {
-                    Ok(_) => ok.push(name),
+                    Ok(ids) => {
+                        versions.extend(ids);
+                        ok.push(name)
+                    }
                     Err(e) => {
                         failed.push(format!("{name}: {}", s().saves.io_error(&e.to_string())))
                     }
                 }
             }
-            Ok(ResultPage::Imported(ok, failed))
+            Ok(ResultPage::Imported(ok, failed, versions))
         })
     }
     pub(crate) fn save_pack_controls(&self, cx: &Context<Self>) -> AnyElement {
@@ -821,8 +834,12 @@ impl WhiskyApp {
 
         let mut view = col()
             .gap(px(theme::SPACE_XL))
-            .child(section_card(t.export, Some(t.hint.into()), export_body))
-            .child(section_card(t.import, None, import_body));
+            .when(self.global_saves.exporting(), |d| {
+                d.child(section_card(t.export, None, export_body))
+            })
+            .when(!self.global_saves.exporting(), |d| {
+                d.child(section_card(t.import, Some(t.hint.into()), import_body))
+            });
 
         if busy {
             view = view.child(

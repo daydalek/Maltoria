@@ -56,6 +56,8 @@ pub(crate) struct Settings {
     pub automatic: bool,
 }
 pub(crate) struct Snapshot {
+    pub id: Option<String>,
+    pub safety: bool,
     pub directory: PathBuf,
     pub materializable: bool,
     pub bytes: u64,
@@ -69,6 +71,7 @@ pub(crate) struct Report {
     pub settings: Settings,
     pub history: Vec<Snapshot>,
     pub state: Status,
+    pub suggestions: Option<Vec<maltoria_saves::discovery::Candidate>>,
     pub empty_review: Option<maltoria_saves::EmptyConfirmation>,
 }
 #[derive(Default, Debug, PartialEq)]
@@ -111,6 +114,8 @@ impl From<io::Error> for Failure {
 }
 pub(crate) enum Action {
     Inspect,
+    Discover,
+    Setup(maltoria_saves::discovery::Candidate, bool),
     Pin(Vec<PathBuf>),
     Unpin(PathBuf),
     Automatic(bool),
@@ -233,6 +238,8 @@ fn history(
                 old_ids.insert(id.to_owned());
             }
             out.push(Snapshot {
+                id: snap.as_ref().map(|v| v.id.clone()),
+                safety: false,
                 directory: e.path(),
                 materializable: false,
                 bytes: snap
@@ -247,6 +254,8 @@ fn history(
     for s in repo.list_snapshots()? {
         if !old_ids.contains(&s.id) && owner.is_some_and(|g| g.set_id == s.game.set_id) {
             out.push(Snapshot {
+                id: Some(s.id.clone()),
+                safety: s.trigger == Trigger::Safety,
                 directory: repo.root().join("snapshots").join(format!("{}.json", s.id)),
                 materializable: true,
                 bytes: s.entries.iter().map(|e| e.size).sum(),
@@ -282,6 +291,32 @@ fn run(
 ) -> Result<Status, Failure> {
     let parent = old.parent().ok_or(Failure::Unsafe)?;
     let root = parent.join("repository-v1");
+    if let Action::Discover | Action::Setup(..) = action {
+        let Some(current) = ctx.filter(|c| {
+            !matches!(c.backend.as_str(), "" | "legacy" | "unknown")
+                && c.key.legacy_key() == old.file_name().unwrap_or_default().to_string_lossy()
+        }) else {
+            return Err(Failure::Io("library.saveContext".into()));
+        };
+        let candidates = maltoria_saves::discovery::suggest(current, &root);
+        if let Action::Setup(candidate, automatic) = action {
+            // Never upgrade a suggestion to an ongoing backup until both
+            // identity and directory evidence have been checked again.
+            if !candidates.contains(candidate) {
+                return Err(Failure::Unstable);
+            }
+            if root.try_exists()?
+                && identity::current_for_pin(&root, current)?
+                    .is_some_and(|(_, dirs)| !dirs.is_empty())
+            {
+                return Err(Failure::Unstable);
+            }
+            return configure_and_capture(old, current, candidate.path.clone(), *automatic, report);
+        }
+        report.suggestions = Some(candidates);
+        return run(old, ctx, &Action::Inspect, report);
+    }
+
     if !root.try_exists()? && !old.try_exists()? && !matches!(action, Action::Pin(_)) {
         return Ok(Status::Unconfigured);
     }
@@ -404,6 +439,36 @@ fn run(
         Ok(Inspection::Current) => Ok(Status::Current),
         Err(error) => record_empty_or_fail(report, error),
     }
+}
+
+fn configure_and_capture(
+    old: &Path,
+    ctx: &CatalogEntry,
+    dir: PathBuf,
+    automatic: bool,
+    report: &mut Report,
+) -> Result<Status, Failure> {
+    // Pin through the same account detection, path and ownership validators as
+    // manual setup. Never approve empty snapshots on behalf of the user.
+    let mut scoped = ctx.clone();
+    if let Some(account) = identity::account_for_selection(ctx, std::slice::from_ref(&dir))? {
+        scoped.account = Some(account);
+    }
+    let status = run(old, Some(&scoped), &Action::Pin(vec![dir.clone()]), report)?;
+    if status == Status::Empty {
+        return Ok(status);
+    }
+    if report.settings.folders != [dir] {
+        return Err(Failure::Unstable);
+    }
+    let status = run(old, Some(&scoped), &Action::Backup, report)?;
+    if matches!(status, Status::Created | Status::Current) && automatic {
+        let repo = Repository::open(old.parent().ok_or(Failure::Unsafe)?.join("repository-v1"))?;
+        if let Some(game) = &report.game {
+            report.settings.automatic = preference(&repo, &game.set_id, Some(true))?;
+        }
+    }
+    Ok(status)
 }
 
 fn record_empty_or_fail(report: &mut Report, e: io::Error) -> Result<Status, Failure> {
@@ -591,6 +656,59 @@ mod tests {
         assert_eq!((normal.state, normal.history.len()), (Status::Current, 2));
         assert_eq!(fs::read(folders[2].join("save.dat")).unwrap(), b"known-good");
     }
+    #[test]
+    fn suggested_setup_checks_changes_and_captures_only_on_confirmation() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("maltoria-suggestions-{}", Uuid::new_v4()));
+        let _cleanup = Sandbox(root.clone());
+        let dir = root.join("game/save");
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("save.dat");
+        fs::write(&p, b"one").unwrap();
+        let ctx = identity::CatalogEntry {
+            key: identity::EntryKey {
+                container: root.join("bottle").display().to_string(),
+                entry: "one".into(),
+            },
+            work: identity::Work {
+                title: "Game".into(),
+                source: "manual".into(),
+                ..Default::default()
+            },
+            container_name: "Test".into(),
+            executable: None,
+            game_directory: Some(root.join("game")),
+            backend: "wine".into(),
+            scope_path: None,
+            account: None,
+        };
+        let old = root.join("backups").join(ctx.key.legacy_key());
+        let run = |a| execute_for_game(Ok(old.clone()), a, Some(&ctx));
+        let candidate = run(Action::Discover).suggestions.unwrap().remove(0);
+        assert_eq!(candidate.path, dir);
+        assert!(!root.join("backups").exists());
+        fs::write(&p, b"new progress").unwrap();
+        assert_eq!(
+            run(Action::Setup(candidate, true)).state,
+            Status::Failed(Failure::Unstable)
+        );
+        assert_eq!(run(Action::Inspect).state, Status::Unconfigured);
+        let candidate = run(Action::Discover).suggestions.unwrap().remove(0);
+        let report = run(Action::Setup(candidate.clone(), true));
+        assert_eq!(report.state, Status::Created);
+        assert!(report.settings.automatic);
+        assert_eq!(report.history.len(), 1);
+        assert_eq!(report.settings.folders, vec![dir]);
+        assert!(report.history[0].id.is_some());
+        assert_eq!(
+            run(Action::Setup(candidate, false)).state,
+            Status::Failed(Failure::Unstable)
+        );
+        assert!(run(Action::Inspect).settings.automatic);
+    }
+
     #[test]
     fn title_workflow_pin_backup_exit_inspect_and_unpin_preserves_history() {
         let root = std::env::temp_dir()

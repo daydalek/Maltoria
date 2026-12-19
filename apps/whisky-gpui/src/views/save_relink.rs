@@ -58,7 +58,7 @@ fn work_hint(work: &Work) -> String {
 }
 
 impl WhiskyApp {
-    fn load_relink(&mut self, set: String, cx: &mut Context<Self>) {
+    pub(super) fn load_relink(&mut self, set: String, cx: &mut Context<Self>) {
         let generation = self.save_relink.generation.wrapping_add(1);
         self.save_relink = RelinkState {
             set: set.clone(),

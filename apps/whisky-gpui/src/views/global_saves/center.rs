@@ -1,0 +1,644 @@
+//! Task navigation for the existing backup, import and restore workers.
+use super::*;
+use crate::state::PreviewSheet;
+
+impl Tab {
+    pub(super) fn scroll_id(self) -> &'static str {
+        match self {
+            Self::Library => "global-saves-scroll",
+            Self::History => "save-version-list",
+            Self::Clean => "save-maintenance",
+            Self::Packs => "save-files",
+            Self::Restore => "save-restore",
+            Self::Remote => "save-external",
+            _ => "save-choices",
+        }
+    }
+    fn label(self) -> &'static str {
+        let h = &s().save_center;
+        let t = &s().global_saves;
+        match self {
+            Self::Library => h.home,
+            Self::History => s().saves.history,
+            Self::Tools => h.tools,
+            Self::Find => h.find,
+            Self::Copy => h.copy,
+            Self::Transfer => h.transfer,
+            Self::Clean => t.clean,
+            Self::Packs => t.pack_tab,
+            Self::Restore => t.restore_tab,
+            Self::Remote => s().save_remote.title,
+        }
+    }
+}
+impl GlobalSaves {
+    pub(super) fn clear_selection(&mut self) {
+        self.checked.clear();
+        self.selected_batch = None;
+        self.selected_version = None;
+        self.note_input = None;
+        self.version_page = 0;
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        self.busy
+    }
+    pub(crate) fn exporting(&self) -> bool {
+        self.outgoing
+    }
+
+    pub(crate) fn imported_versions(&mut self, ids: Vec<String>) {
+        self.incoming = ids;
+        self.just_imported = true;
+    }
+
+    pub(crate) fn finish_imports(&mut self, applied: &std::collections::BTreeSet<String>) {
+        self.incoming.retain(|id| !applied.contains(id));
+    }
+
+    pub(crate) fn home(&mut self) {
+        self.tab = Tab::Library;
+        self.outgoing = false;
+        self.just_imported = false;
+        self.clear_selection();
+    }
+}
+
+impl WhiskyApp {
+    pub(super) fn navigate_saves(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        if tab != Tab::Remote {
+            self.leave_remote_panel();
+        }
+        self.preview
+            .form_scroll_handle(tab.scroll_id())
+            .set_offset(point(px(0.), px(0.)));
+        let g = &mut self.global_saves;
+        let previous = g.tab;
+        g.page = 0;
+        if tab == Tab::Library {
+            g.home();
+        } else {
+            g.tab = tab;
+            g.just_imported = false;
+            if matches!(tab, Tab::Find | Tab::Transfer) {
+                g.clear_selection();
+            }
+            if tab == Tab::Copy {
+                g.outgoing = true;
+                self.save_packs.reset_export();
+            } else if !matches!(tab, Tab::Packs | Tab::Remote) {
+                g.outgoing = false;
+            }
+            if tab == Tab::History && previous == Tab::Library {
+                g.version_page = 0;
+                g.selected_version = None;
+                g.selected_batch = None;
+            }
+        }
+        if tab == Tab::Restore && !self.save_restore.has_queue() {
+            self.restore_load(cx);
+        }
+        cx.notify()
+    }
+
+    /// Carry an explicit snapshot ID across the two sheets. Never recover
+    /// the selection from the order of a subsequently refreshed history.
+    pub(crate) fn save_version_action(
+        &mut self,
+        id: String,
+        restore: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.demo || self.global_saves.busy || (restore && self.save_restore.busy()) {
+            return;
+        }
+        self.global_saves.clear_selection();
+        self.global_saves.selected_version = Some(id);
+        if self.preview.sheet != Some(PreviewSheet::GlobalSaves) {
+            self.open_preview_sheet(PreviewSheet::GlobalSaves, cx);
+        }
+        self.navigate_saves(if restore { Tab::Restore } else { Tab::Copy }, cx);
+        if restore && self.save_restore.has_queue() {
+            self.restore_load(cx);
+        }
+    }
+
+    pub(super) fn route_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        glyph: &'static str,
+        tab: Tab,
+        cx: &Context<Self>,
+    ) -> Button {
+        Button::new(id)
+            .small()
+            .ghost()
+            .icon(icon(glyph, theme::ICON_SM))
+            .label(label)
+            .disabled(self.global_saves.busy || (tab == Tab::Restore && self.save_restore.busy()))
+            .on_click(cx.listener(move |this, _, _, cx| this.navigate_saves(tab, cx)))
+    }
+
+    pub(super) fn save_center_header(&self, count: usize, unset: usize, cx: &Context<Self>) -> Div {
+        let h = &s().save_center;
+        let t = &s().global_saves;
+        let g = &self.global_saves;
+        let home = g.tab == Tab::Library;
+        let mut header = row()
+            .items_center()
+            .flex_wrap()
+            .gap(px(theme::SPACE_MD))
+            .px(px(theme::SPACE_3XL))
+            .py(px(theme::SPACE_LG))
+            .flex_shrink_0()
+            .bg(rgb(theme::surface_container()))
+            .border_b_1()
+            .border_color(rgba(theme::divider()))
+            .when(!home, |r| {
+                r.child(self.route_button("save-home", h.home, "chevron-left", Tab::Library, cx))
+            })
+            .child(
+                col()
+                    .flex_1()
+                    .min_w(px(145.))
+                    .gap(px(theme::SPACE_XS))
+                    .child(
+                        div()
+                            .typ(theme::TypeRole::TitleLarge)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::text()))
+                            .child(g.tab.label()),
+                    )
+                    .when(home, |d| {
+                        d.child(
+                            muted(h.coverage(&unset.to_string(), &count.to_string()))
+                                .typ(theme::TypeRole::LabelMedium),
+                        )
+                    }),
+            )
+            .when(g.data.damaged > 0, |r| {
+                r.child(pill_badge(
+                    t.legacy_damaged(g.data.damaged),
+                    theme::warning_bg(),
+                    theme::warning_fg(),
+                    Some(theme::warning_border()),
+                ))
+            });
+        if home {
+            header = header.child(
+                row()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(theme::SPACE_SM))
+                    .when(g.checked.is_empty(), |r| {
+                        r.child(
+                            Button::new("global-all")
+                                .primary()
+                                .icon(icon("shield-check", theme::ICON_SM))
+                                .label(t.backup_all)
+                                .disabled(g.busy || count == 0)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let ids = this
+                                        .global_saves
+                                        .data
+                                        .sets
+                                        .iter()
+                                        .filter(|(_, v)| v.container.is_some())
+                                        .map(|(id, _)| id.clone())
+                                        .collect();
+                                    this.run_global_batch(ids, None, cx)
+                                })),
+                        )
+                    })
+                    .child(self.route_button("save-find", h.find, "refresh-cw", Tab::Find, cx))
+                    .child(self.route_button(
+                        "save-move",
+                        h.transfer,
+                        "package",
+                        Tab::Transfer,
+                        cx,
+                    )),
+            );
+        } else {
+            header = header.child(muted(t.free_space(&bytes(g.data.free))));
+        }
+        header
+    }
+
+    pub(super) fn setup_button(&self, index: usize, cx: &Context<Self>) -> Button {
+        let game = &self.games()[index];
+        let key = (game.container.clone(), game.id.clone());
+        Button::new(("save-setup", index))
+            .small()
+            .label(s().save_center.setup)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                if let Some(i) = this
+                    .games()
+                    .iter()
+                    .position(|g| g.container == key.0 && g.id == key.1)
+                {
+                    this.open_preview_sheet(PreviewSheet::Saves(i), cx);
+                }
+            }))
+    }
+
+    pub(super) fn save_cover(&self, index: Option<usize>, cx: &Context<Self>) -> Div {
+        let cover = div()
+            .w(px(36.))
+            .h(px(46.))
+            .rounded(px(theme::RADIUS_SM))
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .bg(rgba(theme::accent_subtle_bg()));
+        if let Some(path) = index.and_then(|i| self.artwork(i)) {
+            cover.child(
+                self.cover_image(path, cx)
+                    .w(px(36.))
+                    .h(px(46.))
+                    .object_fit(ObjectFit::Cover)
+                    .with_fallback(crate::views::cover_placeholder(theme::ICON_MD)),
+            )
+        } else {
+            cover.child(
+                icon(
+                    if index.is_some() {
+                        "gamepad-2"
+                    } else {
+                        "archive"
+                    },
+                    theme::ICON_LG,
+                )
+                .text_color(rgb(theme::accent_fg())),
+            )
+        }
+    }
+
+    pub(super) fn profile_actions(
+        &self,
+        n: usize,
+        key: &str,
+        v: &SetRow,
+        installed: Option<usize>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let id = key.to_owned();
+        let backup = id.clone();
+        let active = self.global_saves.busy;
+        let copy = v.latest.clone();
+        row()
+            .items_center()
+            .gap(px(theme::SPACE_XS))
+            .flex_wrap()
+            .when_some(installed, |r, index| {
+                r.child(
+                    self.setup_button(index, cx)
+                        .ghost()
+                        .label("")
+                        .icon(icon("settings", theme::ICON_SM))
+                        .tooltip(s().save_center.setup),
+                )
+            })
+            .child(
+                Button::new(("profile-history", n))
+                    .ghost()
+                    .small()
+                    .label(s().saves.history)
+                    .disabled(active)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.global_saves.clear_selection();
+                        this.global_saves.checked.insert(id.clone());
+                        this.navigate_saves(Tab::History, cx);
+                    })),
+            )
+            .when(v.target.sources.is_err(), |r| {
+                r.child(
+                    Button::new(("profile-copy", n))
+                        .small()
+                        .icon(icon("package", theme::ICON_SM))
+                        .label(s().save_center.copy)
+                        .disabled(active || copy.is_none())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(id) = &copy {
+                                this.save_version_action(id.clone(), false, cx);
+                            }
+                        })),
+                )
+            })
+            .when(v.target.sources.is_ok(), |r| {
+                r.child(
+                    Button::new(("profile-backup", n))
+                        .small()
+                        .icon(icon("shield-check", theme::ICON_SM))
+                        .label(s().saves.backup)
+                        .disabled(active)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.run_global_batch([backup.clone()].into(), None, cx);
+                        })),
+                )
+            })
+    }
+
+    pub(super) fn version_actions(&self, cx: &Context<Self>) -> Div {
+        let h = &s().save_center;
+        let g = &self.global_saves;
+        row()
+            .items_center()
+            .flex_wrap()
+            .gap(px(theme::SPACE_SM))
+            .when_some(g.selected_batch.as_ref(), |r, b| {
+                r.child(muted(format!("{} · {}", h.batch, date(b.created_ms))))
+            })
+            .child(div().flex_1())
+            .child(self.route_button("version-copy", h.copy, "package", Tab::Copy, cx))
+            .child(
+                Button::new("version-restore")
+                    .small()
+                    .primary()
+                    .label(h.restore)
+                    .disabled(
+                        g.busy || g.selected_snapshots().is_empty() || self.save_restore.busy(),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.navigate_saves(Tab::Restore, cx);
+                        if this.save_restore.has_queue() {
+                            this.restore_load(cx)
+                        }
+                    })),
+            )
+    }
+
+    pub(crate) fn link_imported_save(&mut self, set: String, cx: &mut Context<Self>) {
+        self.navigate_saves(Tab::Library, cx);
+        self.global_saves.checked.insert(set.clone());
+        self.load_relink(set, cx);
+    }
+
+    pub(crate) fn show_imported_saves(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        if self.demo || self.save_restore.busy() || ids.is_empty() {
+            return;
+        }
+        self.leave_remote_panel();
+        self.global_saves.home();
+        self.global_saves.tab = Tab::Restore;
+        if self.preview.sheet != Some(PreviewSheet::GlobalSaves) {
+            self.open_preview_sheet(PreviewSheet::GlobalSaves, cx);
+        }
+        self.restore_ids(ids, cx);
+    }
+
+    pub(super) fn imported_actions(&self, cx: &Context<Self>) -> Div {
+        let ids = self.global_saves.incoming.clone();
+        row()
+            .gap(px(theme::SPACE_MD))
+            .items_center()
+            .flex_wrap()
+            .p(px(theme::SPACE_MD))
+            .rounded(px(theme::RADIUS_SM))
+            .bg(rgba(theme::installed_bg()))
+            .child(icon("circle-check", theme::ICON_MD).text_color(rgb(theme::installed_fg())))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(rgb(theme::installed_fg()))
+                    .child(s().save_center.imported),
+            )
+            .child(
+                Button::new("import-restore")
+                    .small()
+                    .label(s().save_center.restore)
+                    .disabled(self.global_saves.busy || self.save_restore.busy() || ids.is_empty())
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.show_imported_saves(ids.clone(), cx)
+                        }),
+                    ),
+            )
+            .child(
+                Button::new("import-dismiss")
+                    .ghost()
+                    .small()
+                    .icon(icon("x", theme::ICON_SM))
+                    .tooltip(s().common.close)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.global_saves.incoming.clear();
+                        this.global_saves.just_imported = false;
+                        cx.notify()
+                    })),
+            )
+    }
+
+    pub(super) fn copy_summary(&self, cx: &Context<Self>) -> Div {
+        let g = &self.global_saves;
+        let ids: HashSet<_> = g.selected_snapshots().into_iter().collect();
+        let mut panel = col()
+            .gap(px(theme::SPACE_XS))
+            .child(muted(s().save_center.versions));
+        let previous: HashSet<_> = g
+            .selected_batch
+            .iter()
+            .flat_map(|b| &b.items)
+            .filter(|i| i.status == Status::Previous)
+            .filter_map(|item| item.snapshot_id.as_ref())
+            .collect();
+        let mut summaries = vec![];
+        for v in g.data.versions.iter().filter(|v| ids.contains(&v.id)) {
+            let label = if previous.contains(&v.id) {
+                s().global_saves.previous
+            } else if v.safety {
+                s().save_packs.safety_copy
+            } else {
+                s().save_center.local
+            };
+            let owner = &g.data.sets[&v.set].target.game;
+            summaries.push(format!(
+                "{} · {} · {} · {} · {}",
+                v.title,
+                owner.account.as_deref().unwrap_or(&owner.backend),
+                date(v.date),
+                short_id(&v.id),
+                label
+            ));
+        }
+        for title in g.missing_selected() {
+            summaries.push(format!("{} · {title}", s().common.skipped));
+        }
+        let count = summaries.len();
+        if count == 0 {
+            panel = panel.child(muted(s().saves.no_history));
+        }
+        for text in summaries
+            .into_iter()
+            .skip(g.pager(Pager::Main, count) * 50)
+            .take(50)
+        {
+            panel = panel.child(
+                div()
+                    .typ(theme::TypeRole::BodyMedium)
+                    .text_color(rgb(theme::text()))
+                    .child(text),
+            );
+        }
+        panel.child(self.save_pager(Pager::Main, count, cx))
+    }
+
+    pub(super) fn save_routes(&self, cx: &Context<Self>) -> Div {
+        let g = &self.global_saves;
+        let t = &s().global_saves;
+        let mut panel = col().gap(px(theme::SPACE_MD));
+        let choices: &[(Tab, &str, &str, &str)] = match g.tab {
+            Tab::Find => &[
+                (
+                    Tab::Restore,
+                    "clock-3",
+                    s().save_center.local,
+                    s().saves.history,
+                ),
+                (
+                    Tab::Packs,
+                    "package",
+                    t.pack_tab,
+                    ".maltsave  ·  .maltbackup",
+                ),
+                (
+                    Tab::Remote,
+                    "cloud-upload",
+                    s().save_remote.title,
+                    s().save_remote.list_button,
+                ),
+            ],
+            Tab::Copy => {
+                panel = panel.child(self.copy_summary(cx));
+                if g.selected_snapshots().is_empty() {
+                    return panel;
+                }
+                &[
+                    (
+                        Tab::Packs,
+                        "package",
+                        t.pack_tab,
+                        ".maltsave  ·  .maltbackup",
+                    ),
+                    (
+                        Tab::Remote,
+                        "cloud-upload",
+                        s().save_remote.title,
+                        "Google Drive  ·  OneDrive  ·  WebDAV",
+                    ),
+                ]
+            }
+            Tab::Tools => &[
+                (
+                    Tab::History,
+                    "clock-3",
+                    s().saves.history,
+                    s().save_center.batch,
+                ),
+                (
+                    Tab::Restore,
+                    "refresh-cw",
+                    t.restore_tab,
+                    s().save_restore.recover,
+                ),
+                (Tab::Clean, "sliders-horizontal", t.clean, t.audit_action),
+            ],
+            Tab::Transfer => &[
+                (
+                    Tab::History,
+                    "clock-3",
+                    s().save_center.copy,
+                    s().save_center.versions,
+                ),
+                (
+                    Tab::Find,
+                    "refresh-cw",
+                    s().save_center.find,
+                    s().save_remote.list_button,
+                ),
+            ],
+            _ => &[],
+        };
+        for (i, &(tab, glyph, label, detail)) in choices.iter().enumerate() {
+            panel = panel.child(
+                row()
+                    .id(("save-route", i))
+                    .items_center()
+                    .cursor_pointer()
+                    .gap(px(theme::SPACE_LG))
+                    .p(px(theme::SPACE_XL))
+                    .rounded(px(theme::RADIUS_MD))
+                    .bg(rgb(theme::surface_container_low()))
+                    .border_1()
+                    .border_color(rgba(theme::section_border()))
+                    .hover(|d| {
+                        d.bg(rgba(theme::hover()))
+                            .border_color(rgba(theme::accent_subtle_border()))
+                    })
+                    .child(icon(glyph, theme::ICON_LG).text_color(rgb(theme::accent_fg())))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(theme::SPACE_XS))
+                            .child(
+                                div()
+                                    .typ(theme::TypeRole::TitleMedium)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::text()))
+                                    .child(label.to_owned()),
+                            )
+                            .child(muted(detail.to_owned())),
+                    )
+                    .child(icon("chevron-right", theme::ICON_MD).text_color(rgb(theme::subtext())))
+                    .on_click(cx.listener(move |this, _, _, cx| this.navigate_saves(tab, cx))),
+            );
+        }
+        if g.tab == Tab::Transfer {
+            panel = panel.child(section_card(
+                s().migration.title,
+                Some(format!("{} {}", s().migration.hint, s().google_setup.migrate_hint).into()),
+                row()
+                    .flex_wrap()
+                    .gap(px(theme::SPACE_SM))
+                    .child(
+                        Button::new("save-migrate")
+                            .primary()
+                            .label(s().migration.title)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_archive_shelf(window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("save-receive")
+                            .label(s().migration.open)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.receive_library(window, cx)),
+                            ),
+                    ),
+            ));
+        }
+        if g.tab == Tab::Find {
+            panel = panel.child(
+                row().child(
+                    Button::new("find-library")
+                        .small()
+                        .ghost()
+                        .icon(icon("folder", theme::ICON_SM))
+                        .label(s().migration.open)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.receive_library(window, cx)),
+                        ),
+                ),
+            );
+        }
+        panel
+    }
+}

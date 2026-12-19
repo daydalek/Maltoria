@@ -1,3 +1,4 @@
+pub mod discovery;
 use crate::{
     Entry, MAX_ENTRIES, MAX_FILE_BYTES, MAX_LOCATIONS, Progress, Source, Stage, invalid,
     portable_relative, safe_component,
@@ -37,6 +38,10 @@ pub(crate) fn openat(parent: &File, name: &str, flags: i32) -> io::Result<File> 
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 fn entry_identity(parent: &File, name: &str) -> io::Result<(u64, u64)> {
+    let stat = entry_stat(parent, name)?;
+    Ok((stat.st_dev as u64, stat.st_ino as u64))
+}
+fn entry_stat(parent: &File, name: &str) -> io::Result<libc::stat> {
     let name = cstr(name)?;
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
     let status = unsafe {
@@ -50,8 +55,7 @@ fn entry_identity(parent: &File, name: &str) -> io::Result<(u64, u64)> {
     if status != 0 {
         return Err(io::Error::last_os_error());
     }
-    let stat = unsafe { stat.assume_init() };
-    Ok((stat.st_dev as u64, stat.st_ino as u64))
+    Ok(unsafe { stat.assume_init() })
 }
 pub(crate) fn open_abs(path: &Path, directory: bool) -> io::Result<File> {
     if !path.is_absolute() {

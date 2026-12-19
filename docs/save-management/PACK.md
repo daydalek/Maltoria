@@ -1,7 +1,7 @@
 # Portable save packs v1 (M4)
 
-From the desktop save manager, choose games in **Library**, or choose a specific
-game version or library batch in **History**. Under **Offline packs**, preview
+Select games in **Saves**, or pick a version or batch in **Version history**.
+Use **Save a copy → Offline packs** to preview
 the export and check the included versions, unavailable items and size estimate.
 The current selection does not imply its older history: explicitly enable
 **Include all history** to add it. A historical batch always uses its pinned

@@ -6,7 +6,7 @@ and each pinned folder has its own location UUID. Copying a game into another
 bottle creates a separate installation on the first pin. Changing its title,
 scraping provider or binding does not move its history.
 
-In **Library Saves**, select one profile and choose **Link to an installation**
+In **Saves**, select one profile and choose **Link to an installation**
 to inspect its association. Choose from installed entries, check the source,
 target bottle, executable/entry and backend, then confirm. Relinking to a new
 installation clears the physical folder assignments of the moved installation
@@ -15,7 +15,7 @@ folder separately under **Assign folders**. Assignments never create a target
 directory or copy/delete game files. A target already associated with a
 different installation is rejected rather than merged. An archive from another
 device initially has no local targets. Read-only M0 histories have no backend
-evidence: use the Restore tab to map them to an explicitly selected local
+evidence: use **Find a save** to map them to an explicitly selected local
 profile instead of turning hints in an old manifest into write permissions.
 
 The matching metadata contains the literal bindings for all known and unknown

@@ -4,6 +4,7 @@ mod model;
 mod publication;
 mod repository;
 mod scan;
+pub use scan::discovery;
 pub use model::*;
 pub use repository::*;
 pub mod archive_install;

@@ -37,6 +37,8 @@ pub(crate) struct SaveRestore {
     owned: BTreeSet<(Uuid, PathBuf)>,
     preview: Option<(Request, Preview)>,
     approval: Approval,
+    expanded: bool,
+    has_pending: bool,
     queued: Vec<(Request, Preview, Approval, Installation)>,
     page: usize,
     busy: bool,
@@ -59,6 +61,7 @@ fn short_id(id: &str) -> &str {
 }
 impl SaveRestore {
     fn invalidate(&mut self) {
+        self.expanded = false;
         self.owned.clear();
         self.preview = None;
         self.approval = Approval::default();
@@ -72,6 +75,88 @@ impl SaveRestore {
         self.target = None;
         self.version = Some(i);
     }
+    /// Titles and platform bindings only rank manual choices. Even an exact
+    /// match only authorizes a preview, never a write.
+    fn select_exact(&mut self) -> bool {
+        let Some(snap) = self.version.and_then(|i| self.versions.get(i)) else {
+            return false;
+        };
+        let mut found = None;
+        for (i, install) in self.registry.installations.iter().enumerate() {
+            if install.key.is_none() || install.id != snap.game.install_id {
+                continue;
+            }
+            for (j, set) in install.sets.iter().enumerate() {
+                if set.id != snap.game.set_id
+                    || set.imported_only
+                    || set.backend != snap.game.backend
+                    || set.account != snap.game.account
+                    || matches!(set.backend.as_str(), "" | "legacy" | "unknown")
+                    || snap.locations.is_empty()
+                    || snap.locations.len() != set.locations.len()
+                    || !snap.locations.iter().all(|l| {
+                        set.locations.iter().any(|m| {
+                            m.portable() == *l && m.physical.is_some() && m.selected.is_some()
+                        })
+                    })
+                {
+                    continue;
+                }
+                if found.replace((i, j)).is_some() {
+                    return false;
+                }
+            }
+        }
+        if let Some((i, j)) = found {
+            self.select_target(i, j);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn approved(&self) -> bool {
+        self.preview.as_ref().is_some_and(|(r, p)| {
+            !r.locations.is_empty()
+                && r.locations.iter().all(|l| {
+                    self.approval.confirmed.contains(&l.id)
+                        && self.approval.sensitive.contains(&l.id)
+                })
+                && p.changes().iter().all(|c| {
+                    c.kind != Kind::Remove
+                        || self.approval.remove.contains(&(c.location, c.path.clone()))
+                })
+        })
+    }
+    fn enqueue(&mut self) -> bool {
+        if self.busy || !self.approved() {
+            return false;
+        }
+        let Some((i, _)) = self.target else {
+            return false;
+        };
+        let Some((r, p)) = self.preview.take() else {
+            return false;
+        };
+        self.queued.push((
+            r,
+            p,
+            std::mem::take(&mut self.approval),
+            self.registry.installations[i].clone(),
+        ));
+        self.target = None;
+        self.version = None;
+        self.paths.clear();
+        self.invalidate();
+        true
+    }
+    pub(crate) fn busy(&self) -> bool {
+        self.busy
+    }
+    pub(super) fn has_queue(&self) -> bool {
+        !self.queued.is_empty()
+    }
+
     fn select_target(&mut self, i: usize, j: usize) {
         self.invalidate();
         self.paths.clear();
@@ -212,22 +297,32 @@ impl RestoreInput {
     }
 }
 impl WhiskyApp {
-    fn restore_load(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn restore_load(&mut self, cx: &mut Context<Self>) {
         if self.demo || self.save_restore.busy {
             return;
         }
-        let mut ids = self.global_saves.selected_snapshots();
-        if let Some(b) = &self.global_saves.selected_batch {
-            ids.extend(b.items.iter().filter_map(|i| i.snapshot_id.clone()))
+        let ids = self.global_saves.selected_snapshots();
+        self.restore_ids(ids, cx)
+    }
+    pub(super) fn restore_ids(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        if self.demo || self.save_restore.busy {
+            return;
         }
+        let requested = ids.len() == 1;
+        let root = self.global_store_root();
         self.save_restore.busy = true;
         let job = cx.background_executor().spawn(async move {
-            let repo = crate::saves::store()?;
+            let repo = maltoria_saves::Repository::open(root?)?;
             let registry = Registry::read(repo.root())?;
-            let mut list = repo.list_snapshots()?;
+            let mut list = if let [id] = ids.as_slice() {
+                vec![repo.read_snapshot(id)?]
+            } else {
+                repo.list_snapshots()?
+            };
             list.reverse();
             if !ids.is_empty() {
-                list.retain(|s| ids.contains(&s.id))
+                let selected: BTreeSet<_> = ids.into_iter().collect();
+                list.retain(|s| selected.contains(&s.id))
             }
             let pending = restore::pending_transactions(repo.root())?;
             Ok::<_, io::Error>((repo.root().to_owned(), registry, list, pending))
@@ -241,22 +336,35 @@ impl WhiskyApp {
                 w.paths.clear();
                 w.version = None;
                 w.target = None;
+                w.versions.clear();
                 match result {
                     Ok((root, registry, versions, pending)) => {
                         w.root = root;
                         w.registry = registry;
                         w.versions = versions;
-                        w.message = (!pending.is_empty()).then(|| {
-                            format!(
-                                "{}: {}",
-                                s().save_restore.recover,
-                                pending
-                                    .iter()
-                                    .map(Uuid::to_string)
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            )
-                        })
+                        w.has_pending = !pending.is_empty();
+                        if requested && w.versions.len() == 1 {
+                            w.select_version(0);
+                            if pending.is_empty() && w.select_exact() {
+                                this.restore_preview_job(false, cx);
+                                return;
+                            }
+                        }
+                        w.message = if pending.is_empty() && w.versions.is_empty() {
+                            Some(s().saves.no_history.into())
+                        } else {
+                            (!pending.is_empty()).then(|| {
+                                format!(
+                                    "{}: {}",
+                                    s().save_restore.recover,
+                                    pending
+                                        .iter()
+                                        .map(Uuid::to_string)
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                )
+                            })
+                        }
                     }
                     Err(e) => w.message = Some(crate::saves::describe_error(&e)),
                 }
@@ -341,7 +449,10 @@ impl WhiskyApp {
                 match result {
                     Ok((p, message)) => {
                         w.preview = p;
-                        w.message = message
+                        w.message = message;
+                        if recover {
+                            this.refresh_global_saves(cx);
+                        }
                     }
                     Err(e) => w.message = Some(crate::saves::describe_error(&e)),
                 }
@@ -388,10 +499,11 @@ impl WhiskyApp {
                 Ok(())
             })();
             if let Err(e) = preflight {
-                return (queue, crate::saves::describe_error(&e));
+                return (queue, crate::saves::describe_error(&e), BTreeSet::new());
             }
             let mut results = vec![];
             let mut retry = vec![];
+            let mut applied = BTreeSet::new();
             for entry in queue {
                 let (r, v, a, _) = &entry;
                 let msg = match restore::apply(r, v, a, &mut probe) {
@@ -413,18 +525,33 @@ impl WhiskyApp {
                         continue;
                     }
                 };
-                results.push(format!("{}: {msg}", r.game))
+                if let Some(id) = r
+                    .locations
+                    .first()
+                    .and_then(|l| l.source.file_stem())
+                    .and_then(|id| id.to_str())
+                {
+                    applied.insert(id.to_owned());
+                }
+                results.push(format!(
+                    "{} · {}",
+                    entry.3.work.title,
+                    s().save_center.restored(&msg)
+                ))
             }
-            (retry, results.join("\n"))
+            (retry, results.join("\n"), applied)
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
                 let w = &mut this.save_restore;
                 w.busy = false;
-                let (retry, message) = result;
+                let (retry, message, applied) = result;
+                this.global_saves.finish_imports(&applied);
                 w.queued = retry;
                 w.message = Some(message);
+                this.refresh_global_saves(cx);
+                this.refresh_visible_save(cx);
                 cx.notify()
             });
         })
@@ -514,7 +641,7 @@ impl WhiskyApp {
         }
 
         // Step 1: Version list
-        if !w.versions.is_empty() {
+        if !w.versions.is_empty() && w.version.is_none() {
             let mut ver_list = col().gap(px(theme::SPACE_SM));
             for (i, snap) in w.versions.iter().enumerate() {
                 let selected = w.version == Some(i);
@@ -541,16 +668,18 @@ impl WhiskyApp {
                         .cursor_pointer()
                         .hover(|d| d.bg(rgba(theme::hover())))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.save_restore.select_version(i);
+                            let w = &mut this.save_restore;
+                            w.select_version(i);
+                            if !w.has_pending && w.select_exact() {
+                                this.restore_preview_job(false, cx)
+                            }
                             cx.notify()
                         }))
-                        .child(
-                            icon("clock-3", theme::ICON_SM).text_color(rgb(if selected {
-                                theme::accent_fg()
-                            } else {
-                                theme::muted_color()
-                            })),
-                        )
+                        .child(icon("clock-3", theme::ICON_SM).text_color(rgb(if selected {
+                            theme::accent_fg()
+                        } else {
+                            theme::muted_color()
+                        })))
                         .child(
                             col()
                                 .flex_1()
@@ -565,8 +694,7 @@ impl WhiskyApp {
                                         .child(snap.game.title.clone()),
                                 )
                                 .child(
-                                    muted(date(snap.created_ms))
-                                        .typ(theme::TypeRole::LabelMedium),
+                                    muted(date(snap.created_ms)).typ(theme::TypeRole::LabelMedium),
                                 ),
                         )
                         .child(pill_badge(
@@ -588,381 +716,477 @@ impl WhiskyApp {
 
         // Step 2: Target installation & account
         if let Some(snap) = w.version.and_then(|i| w.versions.get(i)) {
-            let snap_summary = row()
-                .gap(px(theme::SPACE_XS))
-                .flex_wrap()
-                .items_center()
-                .px(px(theme::SPACE_MD))
-                .py(px(theme::SPACE_SM))
-                .rounded(px(theme::RADIUS_SM))
-                .bg(rgba(theme::accent_subtle_bg()))
-                .border_1()
-                .border_color(rgba(theme::accent_subtle_border()))
-                .child(
-                    div()
-                        .typ(theme::TypeRole::BodyMedium)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::accent_fg()))
-                        .child(snap.game.title.clone()),
-                )
-                .child(pill_badge(
-                    snap.game.container_label.as_deref().unwrap_or(c.unknown),
-                    theme::card_bg(),
-                    theme::subtext(),
-                    Some(theme::card_border()),
-                ))
-                .child(pill_badge(
-                    snap.game.backend.clone(),
-                    theme::card_bg(),
-                    theme::subtext(),
-                    Some(theme::card_border()),
-                ))
-                .child(pill_badge(
-                    snap.game.account.as_deref().unwrap_or(c.unknown),
-                    theme::card_bg(),
-                    theme::subtext(),
-                    Some(theme::card_border()),
-                ));
-
-            let mut choices = vec![];
-            for (i, install) in w.registry.installations.iter().enumerate() {
-                if install.key.is_none() {
-                    continue;
-                }
-                for (j, set) in install.sets.iter().enumerate() {
-                    let rank = if install.id == snap.game.install_id && set.id == snap.game.set_id {
-                        0
-                    } else if install.id == snap.game.install_id {
-                        1
-                    } else if snap
-                        .game
-                        .bindings
-                        .iter()
-                        .any(|(k, v)| install.work.bindings.get(k) == Some(v))
-                    {
-                        2
-                    } else if install.work.title == snap.game.title {
-                        3
-                    } else {
-                        4
-                    };
-                    choices.push((rank, i, j));
-                }
-            }
-            choices.sort();
-
-            let mut target_col = col().gap(px(theme::SPACE_SM)).child(snap_summary);
-            for (idx, (_, i, j)) in choices.into_iter().enumerate() {
-                let install = &w.registry.installations[i];
-                let set = &install.sets[j];
-                let selected = w.target == Some((i, j));
-                target_col = target_col.child(
-                    row()
-                        .id(("restore-bind", idx))
-                        .w_full()
-                        .gap(px(theme::SPACE_MD))
-                        .px(px(theme::SPACE_LG))
-                        .py(px(theme::SPACE_MD))
-                        .rounded(px(theme::RADIUS_SM))
-                        .bg(rgba(if selected {
-                            theme::accent_subtle_bg()
-                        } else {
-                            theme::card_bg_subtle()
-                        }))
-                        .border_1()
-                        .border_color(rgba(if selected {
-                            theme::accent_subtle_border()
-                        } else {
-                            theme::card_border()
-                        }))
-                        .items_center()
-                        .cursor_pointer()
-                        .hover(|d| d.bg(rgba(theme::hover())))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.save_restore.select_target(i, j);
-                            cx.notify()
-                        }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .typ(theme::TypeRole::BodyMedium)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(theme::text()))
-                                .truncate()
-                                .child(install.work.title.clone()),
-                        )
-                        .child(pill_badge(
-                            install.container_name.clone(),
-                            theme::badge_bg(),
-                            theme::badge_text(),
-                            None,
-                        ))
-                        .child(pill_badge(
-                            set.backend.clone(),
-                            theme::card_bg(),
-                            theme::subtext(),
-                            Some(theme::card_border()),
-                        ))
-                        .child(pill_badge(
-                            set.account.as_deref().unwrap_or(c.unknown),
-                            theme::card_bg(),
-                            theme::muted_color(),
-                            Some(theme::card_border()),
-                        )),
-                );
-            }
-            body = body.child(section_card(t.choose_install, None, target_col));
-
-            // Step 3: Folder mapping
-            if w.target.is_some() {
-                let mut map_col = col().gap(px(theme::SPACE_SM));
-                for (i, l) in snap.locations.iter().enumerate() {
-                    let id = l.id.clone();
-                    let skip = id.clone();
-                    let mapped = w.paths.get(&id).map(|p| p.display().to_string());
-                    let mut buttons = row().gap(px(theme::SPACE_SM)).flex_wrap();
-                    for (create, label) in [(false, t.choose_folder), (true, t.create_folder)] {
-                        let id = id.clone();
-                        buttons = buttons.child(
-                            Button::new((
-                                if create {
-                                    "restore-create"
-                                } else {
-                                    "restore-pick"
-                                },
-                                i,
-                            ))
-                            .small()
-                            .label(label)
-                            .disabled(!self.service_available("system.chooseFolders"))
-                            .on_click(cx.listener(
-                                move |this, _, _, _| {
-                                    let token = format!("save-restore-{}", Uuid::new_v4());
-                                    let w = &mut this.save_restore;
-                                    let start = w
-                                        .paths
-                                        .get(&id)
-                                        .map(|p| p.display().to_string())
-                                        .unwrap_or_default();
-                                    w.picker = Some((token.clone(), id.clone(), create));
-                                    this.bridge.choose_folders(&token, &start);
-                                },
-                            )),
-                        );
-                    }
-                    buttons = buttons.child(
-                        Button::new(("restore-skip", i))
-                            .small()
-                            .ghost()
-                            .label(t.keep_in_repo)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.save_restore.paths.remove(&skip);
-                                this.save_restore.invalidate();
-                                cx.notify()
-                            })),
-                    );
-                    map_col = map_col.child(
-                        col()
-                            .gap(px(theme::SPACE_SM))
-                            .p(px(theme::SPACE_LG))
-                            .rounded(px(theme::RADIUS_SM))
-                            .bg(rgba(theme::card_bg_subtle()))
-                            .border_1()
-                            .border_color(rgba(theme::card_border()))
-                            .child(
-                                row()
-                                    .gap(px(theme::SPACE_SM))
-                                    .items_center()
-                                    .flex_wrap()
-                                    .child(
-                                        div()
-                                            .typ(theme::TypeRole::BodyMedium)
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(theme::text()))
-                                            .child(l.label.clone()),
-                                    )
-                                    .child(pill_badge(
-                                        format!("{}/{}", l.root, l.relative),
-                                        theme::badge_bg(),
-                                        theme::badge_text(),
-                                        None,
-                                    )),
-                            )
-                            .child(
-                                row()
-                                    .gap(px(theme::SPACE_SM))
-                                    .items_center()
-                                    .child(
-                                        icon("arrow-right", theme::ICON_XS)
-                                            .text_color(rgb(theme::muted_color())),
-                                    )
-                                    .child(match mapped {
-                                        Some(path) => div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .font_family("monospace")
-                                            .typ(theme::TypeRole::LabelLarge)
-                                            .text_color(rgb(theme::text()))
-                                            .truncate()
-                                            .child(path)
-                                            .into_any_element(),
-                                        None => pill_badge(
-                                            c.skipped,
-                                            theme::warning_bg(),
-                                            theme::warning_fg(),
-                                            Some(theme::warning_border()),
-                                        )
-                                        .into_any_element(),
-                                    }),
-                            )
-                            .child(buttons),
-                    );
-                }
-                map_col = map_col.child(divider_line()).child(
-                    row()
-                        .gap(px(theme::SPACE_SM))
-                        .child(
-                            Button::new("restore-diff")
-                                .primary()
-                                .label(t.preview)
-                                .disabled(w.paths.is_empty())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.restore_preview_job(false, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("restore-recover")
-                                .label(t.recover)
-                                .disabled(w.paths.is_empty())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.restore_preview_job(true, cx)
-                                })),
-                        ),
-                );
-                body = body.child(section_card(t.choose_folder, None, map_col));
-            }
-        }
-
-        // Step 4: Diff Preview & Approval
-        if let Some((r, p)) = &w.preview {
-            let mut diff_col = col().gap(px(theme::SPACE_SM));
-            for (idx, change) in p.changes().iter().enumerate().skip(w.page * 40).take(40) {
-                let (kind, k_bg, k_fg, k_border) = match change.kind {
-                    Kind::Add => (c.add, theme::installed_bg(), theme::installed_fg(), None),
-                    Kind::Replace => (
-                        t.replace,
-                        theme::accent_subtle_bg(),
-                        theme::accent_fg(),
-                        Some(theme::accent_subtle_border()),
-                    ),
-                    Kind::Keep => (t.keep, theme::badge_bg(), theme::badge_text(), None),
-                    Kind::Remove => (
-                        c.remove,
-                        theme::danger_bg(),
-                        theme::danger_fg(),
-                        Some(theme::danger_border()),
-                    ),
-                };
-                let mut change_box = col()
+            if w.preview.is_none() {
+                let snap_summary = row()
                     .gap(px(theme::SPACE_XS))
+                    .flex_wrap()
+                    .items_center()
                     .px(px(theme::SPACE_MD))
                     .py(px(theme::SPACE_SM))
                     .rounded(px(theme::RADIUS_SM))
-                    .bg(rgba(theme::card_bg_subtle()))
+                    .bg(rgba(theme::accent_subtle_bg()))
                     .border_1()
-                    .border_color(rgba(theme::card_border()));
-                if let Some(l) = r.locations.iter().find(|l| l.id == change.location) {
-                    change_box = change_box.child(
+                    .border_color(rgba(theme::accent_subtle_border()))
+                    .child(
+                        div()
+                            .typ(theme::TypeRole::BodyMedium)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::accent_fg()))
+                            .child(format!("{} · {}", snap.game.title, date(snap.created_ms))),
+                    )
+                    .child(pill_badge(
+                        snap.game.container_label.as_deref().unwrap_or(c.unknown),
+                        theme::card_bg(),
+                        theme::subtext(),
+                        Some(theme::card_border()),
+                    ))
+                    .child(pill_badge(
+                        snap.game.backend.clone(),
+                        theme::card_bg(),
+                        theme::subtext(),
+                        Some(theme::card_border()),
+                    ))
+                    .child(pill_badge(
+                        snap.game.account.as_deref().unwrap_or(c.unknown),
+                        theme::card_bg(),
+                        theme::subtext(),
+                        Some(theme::card_border()),
+                    ));
+
+                let mut choices = vec![];
+                for (i, install) in w.registry.installations.iter().enumerate() {
+                    if install.key.is_none() {
+                        continue;
+                    }
+                    for (j, set) in install.sets.iter().enumerate() {
+                        let rank =
+                            if install.id == snap.game.install_id && set.id == snap.game.set_id {
+                                0
+                            } else if install.id == snap.game.install_id {
+                                1
+                            } else if snap
+                                .game
+                                .bindings
+                                .iter()
+                                .any(|(k, v)| install.work.bindings.get(k) == Some(v))
+                            {
+                                2
+                            } else if install.work.title == snap.game.title {
+                                3
+                            } else {
+                                4
+                            };
+                        choices.push((rank, i, j));
+                    }
+                }
+                choices.sort();
+                let mut target_col = col().gap(px(theme::SPACE_SM)).child(snap_summary);
+                if !choices.iter().any(|(rank, _, _)| *rank == 0) {
+                    let set = snap.game.set_id.clone();
+                    target_col = target_col.child(
                         row()
-                            .gap(px(theme::SPACE_SM))
                             .items_center()
-                            .child(pill_badge(kind, k_bg, k_fg, k_border))
+                            .flex_wrap()
+                            .gap(px(theme::SPACE_MD))
+                            .child(muted(s().save_identity.relink_hint).flex_1().min_w_0())
+                            .child(
+                                Button::new("restore-link")
+                                    .label(s().save_identity.relink)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.link_imported_save(set.clone(), cx)
+                                    })),
+                            ),
+                    );
+                }
+                for (idx, (_, i, j)) in choices.into_iter().enumerate() {
+                    let install = &w.registry.installations[i];
+                    let set = &install.sets[j];
+                    let selected = w.target == Some((i, j));
+                    target_col = target_col.child(
+                        row()
+                            .id(("restore-bind", idx))
+                            .w_full()
+                            .gap(px(theme::SPACE_MD))
+                            .px(px(theme::SPACE_LG))
+                            .py(px(theme::SPACE_MD))
+                            .rounded(px(theme::RADIUS_SM))
+                            .bg(rgba(if selected {
+                                theme::accent_subtle_bg()
+                            } else {
+                                theme::card_bg_subtle()
+                            }))
+                            .border_1()
+                            .border_color(rgba(if selected {
+                                theme::accent_subtle_border()
+                            } else {
+                                theme::card_border()
+                            }))
+                            .items_center()
+                            .cursor_pointer()
+                            .hover(|d| d.bg(rgba(theme::hover())))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.save_restore.select_target(i, j);
+                                cx.notify()
+                            }))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .font_family("monospace")
-                                    .typ(theme::TypeRole::LabelMedium)
+                                    .typ(theme::TypeRole::BodyMedium)
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(theme::text()))
                                     .truncate()
-                                    .child(l.target.join(&change.path).display().to_string()),
-                            ),
+                                    .child(install.work.title.clone()),
+                            )
+                            .child(pill_badge(
+                                install.container_name.clone(),
+                                theme::badge_bg(),
+                                theme::badge_text(),
+                                None,
+                            ))
+                            .child(pill_badge(
+                                set.backend.clone(),
+                                theme::card_bg(),
+                                theme::subtext(),
+                                Some(theme::card_border()),
+                            ))
+                            .child(pill_badge(
+                                set.account.as_deref().unwrap_or(c.unknown),
+                                theme::card_bg(),
+                                theme::muted_color(),
+                                Some(theme::card_border()),
+                            )),
                     );
                 }
-                if p.live_extra_file(change) {
-                    let own = (change.location, change.path.clone());
-                    if change.kind == Kind::Keep {
-                        change_box = change_box.child(
-                            row().child(
-                                Button::new(("restore-owned", idx))
-                                    .small()
-                                    .label(t.own_file)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.save_restore.owned.insert(own.clone());
-                                        this.restore_preview_job(false, cx);
-                                    })),
-                            ),
-                        );
-                    } else if change.kind == Kind::Remove {
-                        let undo = own.clone();
-                        change_box = change_box.child(
-                            row()
-                                .gap(px(theme::SPACE_SM))
-                                .child(
-                                    Button::new(("restore-preserve", idx))
-                                        .small()
-                                        .label(t.keep)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.save_restore.owned.remove(&undo);
-                                            this.restore_preview_job(false, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new(("restore-delete", idx))
-                                        .small()
-                                        .label(t.confirm_delete)
-                                        .disabled(w.approval.remove.contains(&own))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.save_restore.approval.remove.insert(own.clone());
-                                            cx.notify()
-                                        })),
-                                ),
-                        );
-                    }
-                }
-                diff_col = diff_col.child(change_box);
-            }
+                body = body.child(section_card(t.choose_install, None, target_col));
 
-            if p.changes().len() > 40 {
-                diff_col = diff_col.child(
-                    row()
-                        .gap(px(theme::SPACE_SM))
-                        .justify_end()
-                        .child(
-                            Button::new("restore-prev")
+                // Step 3: Folder mapping
+                if w.target.is_some() {
+                    let mut map_col = col().gap(px(theme::SPACE_SM));
+                    for (i, l) in snap.locations.iter().enumerate() {
+                        let id = l.id.clone();
+                        let skip = id.clone();
+                        let mapped = w.paths.get(&id).map(|p| p.display().to_string());
+                        let mut buttons = row().gap(px(theme::SPACE_SM)).flex_wrap();
+                        for (create, label) in [(false, t.choose_folder), (true, t.create_folder)] {
+                            let id = id.clone();
+                            buttons = buttons.child(
+                                Button::new((
+                                    if create {
+                                        "restore-create"
+                                    } else {
+                                        "restore-pick"
+                                    },
+                                    i,
+                                ))
                                 .small()
-                                .label(c.previous_page)
-                                .disabled(w.page == 0)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.save_restore.page =
-                                        this.save_restore.page.saturating_sub(1);
+                                .label(label)
+                                .disabled(!self.service_available("system.chooseFolders"))
+                                .on_click(cx.listener(
+                                    move |this, _, _, _| {
+                                        let token = format!("save-restore-{}", Uuid::new_v4());
+                                        let w = &mut this.save_restore;
+                                        let start = w
+                                            .paths
+                                            .get(&id)
+                                            .map(|p| p.display().to_string())
+                                            .unwrap_or_default();
+                                        w.picker = Some((token.clone(), id.clone(), create));
+                                        this.bridge.choose_folders(&token, &start);
+                                    },
+                                )),
+                            );
+                        }
+                        buttons = buttons.child(
+                            Button::new(("restore-skip", i))
+                                .small()
+                                .ghost()
+                                .label(t.keep_in_repo)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.save_restore.paths.remove(&skip);
+                                    this.save_restore.invalidate();
                                     cx.notify()
                                 })),
+                        );
+                        map_col = map_col.child(
+                            col()
+                                .gap(px(theme::SPACE_SM))
+                                .p(px(theme::SPACE_LG))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(rgba(theme::card_bg_subtle()))
+                                .border_1()
+                                .border_color(rgba(theme::card_border()))
+                                .child(
+                                    row()
+                                        .gap(px(theme::SPACE_SM))
+                                        .items_center()
+                                        .flex_wrap()
+                                        .child(
+                                            div()
+                                                .typ(theme::TypeRole::BodyMedium)
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(theme::text()))
+                                                .child(l.label.clone()),
+                                        )
+                                        .child(pill_badge(
+                                            format!("{}/{}", l.root, l.relative),
+                                            theme::badge_bg(),
+                                            theme::badge_text(),
+                                            None,
+                                        )),
+                                )
+                                .child(
+                                    row()
+                                        .gap(px(theme::SPACE_SM))
+                                        .items_center()
+                                        .child(
+                                            icon("arrow-right", theme::ICON_XS)
+                                                .text_color(rgb(theme::muted_color())),
+                                        )
+                                        .child(match mapped {
+                                            Some(path) => div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .font_family("monospace")
+                                                .typ(theme::TypeRole::LabelLarge)
+                                                .text_color(rgb(theme::text()))
+                                                .truncate()
+                                                .child(path)
+                                                .into_any_element(),
+                                            None => pill_badge(
+                                                c.skipped,
+                                                theme::warning_bg(),
+                                                theme::warning_fg(),
+                                                Some(theme::warning_border()),
+                                            )
+                                            .into_any_element(),
+                                        }),
+                                )
+                                .child(buttons),
+                        );
+                    }
+                    map_col = map_col.child(divider_line()).child(
+                        row()
+                            .gap(px(theme::SPACE_SM))
+                            .child(
+                                Button::new("restore-diff")
+                                    .primary()
+                                    .label(t.preview)
+                                    .disabled(w.paths.is_empty())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.restore_preview_job(false, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("restore-recover")
+                                    .label(t.recover)
+                                    .disabled(w.paths.is_empty())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.restore_preview_job(true, cx)
+                                    })),
+                            ),
+                    );
+                    body = body.child(section_card(t.choose_folder, None, map_col));
+                }
+            }
+        }
+        // Step 4: Diff Preview & Approval
+        if let Some((r, p)) = &w.preview {
+            let mut diff_col = col().gap(px(theme::SPACE_MD));
+            if let (Some(snap), Some((i, j))) =
+                (w.version.and_then(|n| w.versions.get(n)), w.target)
+            {
+                let install = &w.registry.installations[i];
+                let set = &install.sets[j];
+                diff_col = diff_col.child(
+                    row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(theme::SPACE_SM))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .typ(theme::TypeRole::TitleMedium)
+                                        .text_color(rgb(theme::text()))
+                                        .child(format!(
+                                            "{} · {}",
+                                            snap.game.title,
+                                            date(snap.created_ms)
+                                        )),
+                                )
+                                .child(muted(format!(
+                                    "→ {} · {} · {} · {}",
+                                    install.work.title,
+                                    install.container_name,
+                                    set.backend,
+                                    set.account.as_deref().unwrap_or(c.default_label)
+                                ))),
                         )
                         .child(
-                            Button::new("restore-next")
+                            Button::new("restore-edit")
                                 .small()
-                                .label(c.next_page)
-                                .disabled((w.page + 1) * 40 >= p.changes().len())
+                                .ghost()
+                                .label(c.edit)
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.save_restore.page += 1;
+                                    let w = &mut this.save_restore;
+                                    w.invalidate();
                                     cx.notify()
                                 })),
                         ),
                 );
             }
+            let mut counts = row().gap(px(theme::SPACE_SM)).items_center().flex_wrap();
+            for (kind, label, color) in [
+                (Kind::Add, c.add, theme::installed_fg()),
+                (Kind::Replace, t.replace, theme::accent_fg()),
+                (Kind::Keep, t.keep, theme::subtext()),
+                (Kind::Remove, c.remove, theme::danger_fg()),
+            ] {
+                let n = p.changes().iter().filter(|x| x.kind == kind).count();
+                if n > 0 {
+                    counts = counts.child(pill_badge(
+                        format!("{label} · {n}"),
+                        theme::badge_bg(),
+                        color,
+                        None,
+                    ));
+                }
+            }
+            diff_col = diff_col.child(
+                counts.child(
+                    Button::new("restore-details")
+                        .small()
+                        .ghost()
+                        .label(if w.expanded { c.collapse } else { c.details })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.save_restore.expanded = !this.save_restore.expanded;
+                            cx.notify()
+                        })),
+                ),
+            );
+            if w.expanded || p.changes().iter().any(|c| c.kind == Kind::Remove) {
+                for (idx, change) in p.changes().iter().enumerate().skip(w.page * 40).take(40) {
+                    let (kind, k_bg, k_fg, k_border) = match change.kind {
+                        Kind::Add => (c.add, theme::installed_bg(), theme::installed_fg(), None),
+                        Kind::Replace => (
+                            t.replace,
+                            theme::accent_subtle_bg(),
+                            theme::accent_fg(),
+                            Some(theme::accent_subtle_border()),
+                        ),
+                        Kind::Keep => (t.keep, theme::badge_bg(), theme::badge_text(), None),
+                        Kind::Remove => (
+                            c.remove,
+                            theme::danger_bg(),
+                            theme::danger_fg(),
+                            Some(theme::danger_border()),
+                        ),
+                    };
+                    let mut change_box = col()
+                        .gap(px(theme::SPACE_XS))
+                        .px(px(theme::SPACE_MD))
+                        .py(px(theme::SPACE_SM))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(rgba(theme::card_bg_subtle()))
+                        .border_1()
+                        .border_color(rgba(theme::card_border()));
+                    if let Some(l) = r.locations.iter().find(|l| l.id == change.location) {
+                        change_box = change_box.child(
+                            row()
+                                .gap(px(theme::SPACE_SM))
+                                .items_center()
+                                .child(pill_badge(kind, k_bg, k_fg, k_border))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .font_family("monospace")
+                                        .typ(theme::TypeRole::LabelMedium)
+                                        .text_color(rgb(theme::text()))
+                                        .truncate()
+                                        .child(l.target.join(&change.path).display().to_string()),
+                                ),
+                        );
+                    }
+                    if p.live_extra_file(change) {
+                        let own = (change.location, change.path.clone());
+                        if change.kind == Kind::Keep {
+                            change_box = change_box.child(
+                                row().child(
+                                    Button::new(("restore-owned", idx))
+                                        .small()
+                                        .label(t.own_file)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.save_restore.owned.insert(own.clone());
+                                            this.restore_preview_job(false, cx);
+                                        })),
+                                ),
+                            );
+                        } else if change.kind == Kind::Remove {
+                            let undo = own.clone();
+                            change_box = change_box.child(
+                                row()
+                                    .gap(px(theme::SPACE_SM))
+                                    .child(
+                                        Button::new(("restore-preserve", idx))
+                                            .small()
+                                            .label(t.keep)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.save_restore.owned.remove(&undo);
+                                                this.restore_preview_job(false, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("restore-delete", idx))
+                                            .small()
+                                            .label(t.confirm_delete)
+                                            .disabled(w.approval.remove.contains(&own))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.save_restore
+                                                    .approval
+                                                    .remove
+                                                    .insert(own.clone());
+                                                cx.notify()
+                                            })),
+                                    ),
+                            );
+                        }
+                    }
+                    diff_col = diff_col.child(change_box);
+                }
 
+                if p.changes().len() > 40 {
+                    diff_col = diff_col.child(
+                        row()
+                            .gap(px(theme::SPACE_SM))
+                            .justify_end()
+                            .child(
+                                Button::new("restore-prev")
+                                    .small()
+                                    .label(c.previous_page)
+                                    .disabled(w.page == 0)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_restore.page =
+                                            this.save_restore.page.saturating_sub(1);
+                                        cx.notify()
+                                    })),
+                            )
+                            .child(
+                                Button::new("restore-next")
+                                    .small()
+                                    .label(c.next_page)
+                                    .disabled((w.page + 1) * 40 >= p.changes().len())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_restore.page += 1;
+                                        cx.notify()
+                                    })),
+                            ),
+                    );
+                }
+            }
             diff_col = diff_col.child(divider_line());
 
             for (i, l) in r.locations.iter().enumerate() {
@@ -991,7 +1215,6 @@ impl WhiskyApp {
                                 .font_family("monospace")
                                 .typ(theme::TypeRole::LabelMedium)
                                 .text_color(rgb(theme::text()))
-                                .truncate()
                                 .child(l.target.display().to_string()),
                         )
                         .child(
@@ -1018,40 +1241,35 @@ impl WhiskyApp {
             }
 
             diff_col = diff_col.child(
-                row().pt(px(theme::SPACE_XS)).justify_end().child(
-                    Button::new("restore-queue")
-                        .primary()
-                        .label(t.queue)
-                        .disabled(
-                            !r.locations
-                                .iter()
-                                .all(|l| w.approval.sensitive.contains(&l.id))
-                                || p.changes().iter().any(|c| {
-                                    c.kind == Kind::Remove
-                                        && !w
-                                            .approval
-                                            .remove
-                                            .contains(&(c.location, c.path.clone()))
-                                }),
+                row()
+                    .flex_wrap()
+                    .gap(px(theme::SPACE_SM))
+                    .justify_end()
+                    .child(
+                        Button::new("restore-queue")
+                            .label(t.queue)
+                            .disabled(!w.approved())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_restore.enqueue();
+                                cx.notify()
+                            })),
+                    )
+                    .when(w.queued.is_empty(), |r| {
+                        r.child(
+                            Button::new("restore-now")
+                                .primary()
+                                .label(s().save_center.apply)
+                                .disabled(!w.approved())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if !this.demo
+                                        && this.save_restore.queued.is_empty()
+                                        && this.save_restore.enqueue()
+                                    {
+                                        this.apply_restore_queue(cx);
+                                    }
+                                })),
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let w = &mut this.save_restore;
-                            if let Some((r, p)) = w.preview.take() {
-                                if let Some((i, _)) = w.target {
-                                    w.queued.push((
-                                        r,
-                                        p,
-                                        std::mem::take(&mut w.approval),
-                                        w.registry.installations[i].clone(),
-                                    ));
-                                }
-                                w.target = None;
-                                w.version = None;
-                                w.paths.clear();
-                            }
-                            cx.notify()
-                        })),
-                ),
+                    }),
             );
             body = body.child(section_card(t.preview, None, diff_col));
         }
@@ -1119,7 +1337,7 @@ impl WhiskyApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{Approval, PathBuf, Registry, Uuid, WhiskyApp, restore};
+    use super::{PathBuf, Registry, Uuid, WhiskyApp, restore};
     use gpui_kit::TestAppContext;
     use maltoria_saves::{GameIdentity, Repository, Source, Trigger, identity::EntryKey};
     use std::fs;
@@ -1174,9 +1392,16 @@ mod tests {
             r.bind_catalog(
                 &game.set_id,
                 &maltoria_saves::identity::CatalogEntry {
-                    key: EntryKey { container: bottle.display().to_string(), entry: "synthetic".into() },
-                    work: Default::default(), container_name: "fixture".into(), executable: None,
-                    game_directory: None, backend: game.backend.clone(), scope_path: None,
+                    key: EntryKey {
+                        container: bottle.display().to_string(),
+                        entry: "synthetic".into(),
+                    },
+                    work: Default::default(),
+                    container_name: "fixture".into(),
+                    executable: None,
+                    game_directory: None,
+                    backend: game.backend.clone(),
+                    scope_path: None,
                     account: game.account.clone(),
                 },
                 None,
@@ -1269,20 +1494,28 @@ mod tests {
                 w.versions = vec![snap];
                 w.select_version(0);
                 assert!(w.request_input().is_err());
-                w.select_target(0, 0);
+                // Matching titles, stale paths and different Steam identities
+                // cannot enter the direct preview.
+                w.versions[0].game.account = Some("another".into());
+                assert!(!w.select_exact());
+                w.versions[0].game.account = None;
+                let physical = w.registry.installations[0].sets[0].locations[0]
+                    .physical
+                    .take();
+                assert!(!w.select_exact());
+                w.registry.installations[0].sets[0].locations[0].physical = physical;
+                assert!(w.select_exact());
                 let req = w.request_input().unwrap().build(&[]).unwrap();
                 let preview = restore::preview(&req).unwrap();
                 let id = req.locations[0].id;
-                w.queued.push((
-                    req,
-                    preview,
-                    Approval {
-                        confirmed: [id].into(),
-                        sensitive: [id].into(),
-                        ..Default::default()
-                    },
-                    w.registry.installations[0].clone(),
-                ));
+                w.preview = Some((req, preview));
+                assert!(!w.enqueue());
+                w.approval.confirmed.insert(id);
+                assert!(!w.enqueue());
+                w.approval.sensitive.insert(id);
+                assert!(w.enqueue());
+                assert!(!w.enqueue());
+                assert_eq!(w.queued.len(), 1);
                 app.apply_restore_queue(cx);
             })
             .unwrap();

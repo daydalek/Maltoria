@@ -464,6 +464,7 @@ pub(super) struct Panel {
     picking: Option<Uuid>,
     state: Page,
     notice: Option<String>,
+    imported: Vec<String>,
     pub(super) page: usize,
 }
 #[derive(Default)]
@@ -510,7 +511,7 @@ enum Done {
     Page(Page),
     Written(PathBuf),
     Merged(Vec<CloudWork>, usize, usize),
-    Saves,
+    Saves(Vec<String>),
 }
 pub(super) const PAGE: usize = 15;
 impl WhiskyApp {
@@ -534,6 +535,7 @@ impl WhiskyApp {
             total,
             ..Default::default()
         });
+        p.imported.clear();
         p.job = Some(progress.clone());
         p.notice = None;
         let marker = progress.clone();
@@ -591,7 +593,10 @@ impl WhiskyApp {
                         *p = Panel::default();
                         Some(s().migration.merged(n, skipped))
                     }
-                    Ok(Done::Saves) => Some(s().save_packs.imported.into()),
+                    Ok(Done::Saves(ids)) => {
+                        p.imported = ids;
+                        Some(s().save_center.imported.into())
+                    }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {
                         Some(s().migration.cancelled.into())
                     }
@@ -633,6 +638,13 @@ impl WhiskyApp {
             Ok(Done::Page(Page::Select(Arc::new(plan), BTreeSet::new())))
         });
     }
+    pub(crate) fn receive_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_archive_shelf(window, cx);
+        if self.preview.sheet == Some(PreviewSheet::CloudArchiveShelf) {
+            self.migration_pick(false, cx)
+        }
+    }
+
     fn migration_pick(&mut self, export: bool, cx: &mut Context<Self>) {
         let Some(p) = self
             .migration_panel()
@@ -784,13 +796,14 @@ impl WhiskyApp {
                 return Err(invalid());
             }
             let repo = crate::saves::store()?;
+            let mut imported = vec![];
             for id in sets {
                 if job.cancel.load(Ordering::Relaxed) {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
-                source.import_saves(&id, &repo)?;
+                imported.extend(source.import_saves(&id, &repo)?);
             }
-            Ok(Done::Saves)
+            Ok(Done::Saves(imported))
         })
     }
     pub(super) fn install_migration_game(&mut self, cx: &mut Context<Self>) {
@@ -889,6 +902,18 @@ impl WhiskyApp {
         let mut body = col().gap(px(theme::SPACE_SM));
         if let Some(message) = &p.notice {
             body = body.child(muted(message.clone()));
+        }
+        if !p.imported.is_empty() {
+            let ids = p.imported.clone();
+            body =
+                body.child(
+                    Button::new("restore-imported-saves")
+                        .label(s().save_center.restore)
+                        .disabled(self.save_restore.busy())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.show_imported_saves(ids.clone(), cx)
+                        })),
+                );
         }
         if p.picking.is_some() {
             return body.child(muted(c.loading)).into_any_element();

@@ -11655,11 +11655,15 @@ impl WhiskyApp {
         }
         if self.preview.sheet == Some(PreviewSheet::GlobalSaves) {
             self.leave_remote_panel();
+            self.global_saves.home();
         }
         if self.preview.sheet == Some(PreviewSheet::CloudArchiveShelf) {
             self.cloud_archive_shelf = None;
         }
         self.preview.sheet = self.preview.sheet_history.pop();
+        if self.preview.sheet == Some(PreviewSheet::GlobalSaves) {
+            self.refresh_global_saves(cx);
+        }
         cx.notify();
     }
 
@@ -11680,6 +11684,7 @@ impl WhiskyApp {
         self.cloud_archive_shelf = None;
         self.create_bottle = None;
         self.leave_remote_panel();
+        self.global_saves.home();
         self.preview.sheet = None;
         self.preview.sheet_history.clear();
         self.preview_sheet_return_captured_gen = 0;
