@@ -481,7 +481,7 @@ pub(crate) struct GameInfoPage {
     pub(crate) title: String,
     pub(crate) input: Option<Entity<InputState>>,
     pub(crate) searching: bool,
-    pub(crate) searching_sources: Vec<String>,
+    pub(crate) search_submitted: Option<(String, String)>,
     pub(crate) sources_expanded: bool,
     pub(crate) applying: bool,
     pub(crate) error: Option<String>,
@@ -499,6 +499,17 @@ impl GameInfoPage {
             && self.entry_id == entry_id
             && self.editor.generation == generation
             && self.editor.search_request == request
+    }
+
+    fn finish_search(&mut self, current_query: &str) -> bool {
+        self.searching = false;
+        self.search_submitted.take().is_some_and(|(query, source)| {
+            current_query.trim() == query && self.editor.search_source == source
+        })
+    }
+
+    fn search_query(&self, cx: &Context<WhiskyApp>) -> String {
+        self.input.as_ref().map(|input| input.read(cx).value().to_string()).unwrap_or_else(|| self.title.clone())
     }
 }
 
@@ -566,7 +577,7 @@ mod metadata_search_tests {
             title: "Game".into(),
             input: None,
             searching: true,
-            searching_sources: Vec::new(),
+            search_submitted: None,
             sources_expanded: false,
             applying: false,
             error: None,
@@ -590,6 +601,17 @@ mod metadata_search_tests {
         assert!(page.accepts_search("bottle", "entry", generation, 2));
         page.searching = false;
         assert!(!page.accepts_search("bottle", "entry", generation, 2));
+    }
+
+    #[test]
+    fn changed_local_query_releases_only_its_completed_request() {
+        let mut page = searching_page();
+        page.search_submitted = Some(("original".into(), page.editor.search_source.clone()));
+        assert!(!page.finish_search("different"));
+        assert!(!page.searching && page.search_submitted.is_none());
+        page.searching = true;
+        page.search_submitted = Some(("same".into(), page.editor.search_source.clone()));
+        assert!(page.finish_search(" same "));
     }
 
     #[test]
@@ -3890,13 +3912,10 @@ impl WhiskyApp {
                                 cx.notify();
                                 return;
                             }
-                            let matches_source = self.game_info.as_ref().is_some_and(|page| {
-                                page.accepts_search(&container, &entry_id, generation, request)
-                                    && results.iter().all(|group| group.source == page.editor.search_source.as_str())
-                            });
-                            if matches_source {
-                                if let Some(page) = self.game_info.as_mut() {
-                                page.searching = false;
+                            if let Some(page) = self.game_info.as_mut().filter(|page| page.accepts_search(&container, &entry_id, generation, request)) {
+                                if page.finish_search(&page.search_query(cx))
+                                    && results.iter().all(|group| group.source == page.editor.search_source)
+                                {
                                 page.error = None;
                                 page.groups = results
                                     .into_iter()
@@ -3925,8 +3944,9 @@ impl WhiskyApp {
                             if let Some(page) = self.game_info.as_mut().filter(|page| {
                                 page.accepts_search(&container, &entry_id, generation, request)
                             }) {
-                                page.searching = false;
-                                page.error = Some(reason);
+                                if page.finish_search(&page.search_query(cx)) {
+                                    page.error = Some(reason);
+                                }
                             }
                         }
                         MetadataUpdate::Applied {
@@ -5496,6 +5516,7 @@ impl WhiskyApp {
             }
         }
         self.sync_capture_provider_selection();
+        self.advance_archive_startup(cx);
         cx.notify();
     }
 
@@ -5510,6 +5531,7 @@ impl WhiskyApp {
         self.settings = false;
         self.settings_window = DetachedWindow::Closed;
         self.sync_capture_provider_selection();
+        self.advance_archive_startup(cx);
         cx.notify();
     }
 
@@ -6916,7 +6938,7 @@ impl WhiskyApp {
     /// Sidebar presentation changes go through here so the user's choice
     /// reaches `librarySidebarMode`, not just the frame's layout.
     pub(crate) fn set_sidebar(&mut self, mode: SidebarMode, cx: &mut Context<Self>) {
-        if mode == SidebarMode::Hidden {
+        if mode == SidebarMode::Hidden || (self.sidebar == SidebarMode::Expanded && mode != SidebarMode::Expanded) {
             self.collapse_archive_download_details();
         }
         self.sidebar = mode;
@@ -6926,6 +6948,7 @@ impl WhiskyApp {
             self.sidebar_collapsed_style = mode;
             self.persist(preferences::SIDEBAR_COLLAPSED_STYLE, json!(mode.raw()), cx);
         }
+        self.advance_archive_startup(cx);
         cx.notify();
     }
 
@@ -8376,7 +8399,7 @@ impl WhiskyApp {
             title,
             input: None,
             searching: false,
-            searching_sources: Vec::new(),
+            search_submitted: None,
             sources_expanded: false,
             applying: false,
             error: None,
@@ -8469,6 +8492,7 @@ impl WhiskyApp {
         }
         page.editor.search_request += 1;
         page.searching = true;
+        page.search_submitted = Some((query.clone(), page.editor.search_source.clone()));
         page.error = None;
         page.groups.clear();
         let (container, entry_id) = (page.container.clone(), page.entry_id.clone());
@@ -11723,6 +11747,7 @@ impl WhiskyApp {
                 return;
             }
             if self.return_to_cloud_detail(cx) {
+                self.advance_archive_startup(cx);
                 return;
             }
         }
@@ -11737,6 +11762,7 @@ impl WhiskyApp {
         if self.preview.sheet == Some(PreviewSheet::GlobalSaves) {
             self.refresh_global_saves(cx);
         }
+        self.advance_archive_startup(cx);
         cx.notify();
     }
 
@@ -11756,6 +11782,7 @@ impl WhiskyApp {
                 return;
             }
             if self.return_to_cloud_detail(cx) {
+                self.advance_archive_startup(cx);
                 return;
             }
         }
@@ -11773,6 +11800,7 @@ impl WhiskyApp {
         self.tag_input_refocus = false;
         self.open_file = None;
         self.game_info = None;
+        self.advance_archive_startup(cx);
         cx.notify();
     }
     /// Whether the `Hidden` filter currently includes hidden entries.

@@ -5,7 +5,7 @@ use crate::{
     bridge::dto::{MetadataCandidate, MetadataDto, MetadataSearchGroupDto},
     model::Game,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 type Key = (String, String);
 #[derive(Default)]
@@ -21,6 +21,9 @@ pub(crate) struct CloudLibrary {
     detail_fixture: Option<(Uuid, u8)>,
     pub(super) expanded: bool,
     pub(super) saved_tasks: Vec<Job>,
+    pub(super) startup_queue: VecDeque<Job>,
+    pub(super) startup_enabled: bool,
+    pub(super) task_scan_generation: u64,
 }
 
 impl CloudLibrary {
@@ -238,26 +241,38 @@ impl WhiskyApp {
         true
     }
     pub(crate) fn cloud_detail_target(&self, id: Uuid) -> Option<usize> {
-        if let Some(index) = self.games().iter().position(|game| cloud_id(game) == Some(id)) {
+        if let Some(index) = self
+            .games()
+            .iter()
+            .position(|game| cloud_id(game) == Some(id))
+        {
             return Some(index);
         }
         let work = self.cloud_library.work(id).filter(|work| work.registered)?;
         let directory = work.directory.as_deref()?;
         self.games().iter().position(|game| {
-            cloud_id(game).is_none() && !game.is_launcher && game.container == work.container
+            cloud_id(game).is_none()
+                && !game.is_launcher
+                && game.container == work.container
                 && game.game_directory().as_deref() == Some(directory)
         })
     }
 
     pub(crate) fn prepare_cloud_detail(&mut self, work: Option<Uuid>, cx: &mut Context<Self>) {
         #[cfg(feature = "visual-test")]
-        if self.cloud_library.detail_fixture.is_some_and(|(id, _)| Some(id) == work) {
+        if self
+            .cloud_library
+            .detail_fixture
+            .is_some_and(|(id, _)| Some(id) == work)
+        {
             return;
         }
         self.cloud_library.detail_bound = None;
         let Some(work) = work else { return };
         let generation = self.detail_open_generation;
-        let migrated = self.cloud_library.work(work)
+        let migrated = self
+            .cloud_library
+            .work(work)
             .and_then(|work| work.migration.as_ref())
             .is_some_and(|link| link.binding().is_some());
         if migrated {
@@ -265,62 +280,101 @@ impl WhiskyApp {
             return;
         }
         let task = cx.background_spawn(async move {
-            binding_store().and_then(|store| store.load(&cloud_work_key(work)))
+            binding_store()
+                .and_then(|store| store.load(&cloud_work_key(work)))
                 .map(|value| value.is_some())
         });
         cx.spawn(async move |this, cx| {
             let Ok(bound) = task.await else { return };
             let _ = this.update(cx, |this, cx| {
                 if this.detail_open_generation == generation
-                    && this.detail.and_then(|index| this.game(index)).and_then(cloud_id) == Some(work)
+                    && this
+                        .detail
+                        .and_then(|index| this.game(index))
+                        .and_then(cloud_id)
+                        == Some(work)
                 {
                     this.cloud_library.detail_bound = Some((work, bound));
                     cx.notify();
                 }
             });
-        }).detach();
+        })
+        .detach();
     }
 
     pub(crate) fn cloud_detail_bound(&self, work: Uuid) -> Option<bool> {
-        self.cloud_archive_view.as_ref().filter(|view| view.cloud_work == Some(work))
+        self.cloud_archive_view
+            .as_ref()
+            .filter(|view| view.cloud_work == Some(work))
             .map(|view| view.binding.is_some())
-            .or_else(|| self.cloud_library.detail_bound
-                .filter(|(id, _)| *id == work).map(|(_, bound)| bound))
+            .or_else(|| {
+                self.cloud_library
+                    .detail_bound
+                    .filter(|(id, _)| *id == work)
+                    .map(|(_, bound)| bound)
+            })
     }
 
     pub(crate) fn cloud_detail_progress(
-        &self, work: Uuid,
+        &self,
+        work: Uuid,
     ) -> Option<(crate::cloud_archive::queue::Phase, Option<u8>, bool)> {
         #[cfg(feature = "visual-test")]
         if self.cloud_library.detail_fixture == Some((work, 2)) {
-            return Some((crate::cloud_archive::queue::Phase::Downloading, Some(40), true));
+            return Some((
+                crate::cloud_archive::queue::Phase::Downloading,
+                Some(40),
+                true,
+            ));
         }
         self.cloud_work_task(work)
     }
 
     pub(crate) fn open_cloud_detail_source(&mut self, work: Uuid, cx: &mut Context<Self>) {
-        if !self.detail_open || self.detail.and_then(|index| self.game(index)).and_then(cloud_id) != Some(work) {
+        if !self.detail_open
+            || self
+                .detail
+                .and_then(|index| self.game(index))
+                .and_then(cloud_id)
+                != Some(work)
+        {
             return;
         }
         #[cfg(feature = "visual-test")]
         if self.cloud_library.detail_fixture.is_some() {
             return;
         }
-        let Some(row) = self.cloud_library.work(work) else { return };
-        self.open_archive_work(row.title.clone(), cloud_work_key(work), row.container.clone(), Some(work), cx);
+        let Some(row) = self.cloud_library.work(work) else {
+            return;
+        };
+        self.open_archive_work(
+            row.title.clone(),
+            cloud_work_key(work),
+            row.container.clone(),
+            Some(work),
+            cx,
+        );
         if self.preview.sheet == Some(PreviewSheet::CloudArchive)
-            && self.cloud_archive_view.as_ref().and_then(|view| view.cloud_work) == Some(work)
+            && self
+                .cloud_archive_view
+                .as_ref()
+                .and_then(|view| view.cloud_work)
+                == Some(work)
         {
             self.cloud_library.detail_return = Some((work, self.preview_sheet_generation));
         }
     }
 
     pub(crate) fn return_to_cloud_detail(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some((work, generation)) = self.cloud_library.detail_return.take() else { return false };
+        let Some((work, generation)) = self.cloud_library.detail_return.take() else {
+            return false;
+        };
         if generation != self.preview_sheet_generation {
             return false;
         }
-        let Some(index) = self.cloud_detail_target(work) else { return false };
+        let Some(index) = self.cloud_detail_target(work) else {
+            return false;
+        };
         self.preview.sheet = None;
         self.preview.sheet_history.clear();
         self.detail_return_focus = self.preview_sheet_return_focus.take();
@@ -401,15 +455,25 @@ impl WhiskyApp {
             .is_some_and(|v| v.tracking && v.busy())
     }
     pub(super) fn unlink_source(&mut self, cx: &mut Context<Self>) {
-        let Some(v) = self
-            .cloud_archive_view
-            .as_mut()
-            .filter(|v| !v.busy() && v.prepared.is_none() && v.committed.is_none() && v.recovered.is_empty() && !v.published_or_unknown())
-        else {
+        let Some(v) = self.cloud_archive_view.as_mut().filter(|v| {
+            !v.busy()
+                && v.prepared.is_none()
+                && v.committed.is_none()
+                && v.recovered.is_empty()
+                && !v.published_or_unknown()
+        }) else {
             return;
         };
-        let Ok(lease)=v.journal_lease() else {v.result=Some(Notice::Failed);cx.notify();return;};
-        if data_root().and_then(|p|lease.cancel_pending(&p)).is_err(){v.result=Some(Notice::Failed);cx.notify();return;}
+        let Ok(lease) = v.journal_lease() else {
+            v.result = Some(Notice::Failed);
+            cx.notify();
+            return;
+        };
+        if data_root().and_then(|p| lease.cancel_pending(&p)).is_err() {
+            v.result = Some(Notice::Failed);
+            cx.notify();
+            return;
+        }
         if binding_store()
             .and_then(|store| store.unlink(&v.key))
             .is_err()
@@ -438,7 +502,9 @@ impl WhiskyApp {
             self.cloud_library.works = rows;
             v.migration.as_mut().unwrap().unlink();
         }
-        v.durable=None;v.recovered_download=false;v.active_client=None;
+        v.durable = None;
+        v.recovered_download = false;
+        v.active_client = None;
         v.active_source = None;
         v.binding = None;
         v.tracking = false;
@@ -529,6 +595,9 @@ impl WhiskyApp {
                 search.hits = groups
                     .into_iter()
                     .flat_map(|g| g.games)
+                    .filter(|raw| {
+                        raw.get("source").and_then(|value| value.as_str()) == Some(source.as_str())
+                    })
                     .filter_map(MetadataCandidate::from_value)
                     .filter(|c| valid_title(&c.title))
                     .collect();
@@ -724,16 +793,32 @@ impl WhiskyApp {
             .as_ref()
             .filter(|v| v.cloud_work.is_some_and(|id| ids.contains(&id)))
         {
-            if view.busy() || view.cleanup_choice || view.committed.is_some() || !view.recovered.is_empty() || view.published_or_unknown() {
+            if view.busy()
+                || view.cleanup_choice
+                || view.committed.is_some()
+                || !view.recovered.is_empty()
+                || view.published_or_unknown()
+            {
                 self.show_notice(s().cloud_library.busy, cx);
                 return false;
             }
             self.cloud_archive_view = None;
         }
-        let leases=data_root().and_then(|r|ids.iter().map(|id|queue::Lease::acquire(&r,&cloud_work_key(*id))).collect::<io::Result<Vec<_>>>());
-        let Ok(leases)=leases else{self.show_notice(s().cloud_library.busy,cx);return false;};
-        if data_root().and_then(|r|leases.iter().try_for_each(|l|l.cancel_pending(&r))).is_err(){
-            self.show_notice(s().cloud_archive.registration_pending,cx);return false;
+        let leases = data_root().and_then(|r| {
+            ids.iter()
+                .map(|id| queue::Lease::acquire(&r, &cloud_work_key(*id)))
+                .collect::<io::Result<Vec<_>>>()
+        });
+        let Ok(leases) = leases else {
+            self.show_notice(s().cloud_library.busy, cx);
+            return false;
+        };
+        if data_root()
+            .and_then(|r| leases.iter().try_for_each(|l| l.cancel_pending(&r)))
+            .is_err()
+        {
+            self.show_notice(s().cloud_archive.registration_pending, cx);
+            return false;
         }
         let result = update_shelf(|rows| {
             rows.retain(|w| !ids.contains(&w.id));
@@ -905,17 +990,24 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn cloud_cover_opens_native_details_and_only_explicit_cta_opens_source(cx: &mut gpui_kit::TestAppContext) {
-        cx.update(|app| { gpui_kit::init(app); crate::bind_shortcuts(app) });
+    fn cloud_cover_opens_native_details_and_only_explicit_cta_opens_source(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|app| {
+            gpui_kit::init(app);
+            crate::bind_shortcuts(app)
+        });
         let (_tx, rx) = smol::channel::unbounded();
         let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
-        let w = cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false));
+        let w =
+            cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false));
         w.update(cx, |app, _, cx| {
             let id = Uuid::new_v4();
             let work: CloudWork = serde_json::from_value(serde_json::json!({
                 "id": id, "title": "Cloud-only fixture", "container": "/tmp/fixture-bottle",
                 "registered": false
-            })).unwrap();
+            }))
+            .unwrap();
             app.cloud_library.replace(vec![work]);
             app.rebuild_entries();
             app.open_detail(0, cx);
@@ -931,8 +1023,14 @@ mod tests {
             assert!(app.choosing_source());
             app.preview_dismiss(cx);
             assert!(app.detail_open && app.preview.sheet.is_none());
-            assert_eq!(app.detail.and_then(|index| app.game(index)).and_then(cloud_id), Some(id));
-        }).unwrap();
+            assert_eq!(
+                app.detail
+                    .and_then(|index| app.game(index))
+                    .and_then(cloud_id),
+                Some(id)
+            );
+        })
+        .unwrap();
     }
 
     struct Source(Vec<u8>, AtomicU64);
@@ -968,9 +1066,8 @@ mod tests {
             let form = app.cloud_archive_shelf.as_mut().unwrap();
             let generation = form.search.generation;
             form.search.selected_source = Some("steam".into());
-            form.title.update(cx, |state, cx| {
-                state.set_value("Cloud sample", window, cx)
-            });
+            form.title
+                .update(cx, |state, cx| state.set_value("Cloud sample", window, cx));
             let request = form
                 .search
                 .submit(&container, "Cloud sample", "steam")
@@ -1083,7 +1180,7 @@ mod tests {
             app.cover_width = 210.;
             app.toggle_library_edit(cx);
             assert_eq!(app.mode, 0);
-            app.open_cloud_archive(0, cx);
+            app.open_detail(0, cx);
             assert!(app.cloud_library.selected(&app.entries[0]));
             app.remove_cards(app.cloud_library.selected.clone(), cx);
             app.toggle_library_edit(cx);

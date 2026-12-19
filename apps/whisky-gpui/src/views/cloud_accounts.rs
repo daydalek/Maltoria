@@ -6,7 +6,7 @@ use crate::{
     },
     cloud_preferences::CloudPreferences,
     controls::{col, divider_line, muted, row, section_card},
-    google_byoc::{self, DesktopClient},
+    google_byoc::DesktopClient,
     i18n::s,
     state::{SettingsSection, WhiskyApp},
     theme,
@@ -280,6 +280,9 @@ impl WhiskyApp {
                 match result {
                     Ok(cleanup) => {
                         this.cloud_accounts.prefs = Some(value);
+                        if !value.resume_downloads_on_startup {
+                            this.disable_archive_startup();
+                        }
                         if cleanup {
                             this.cloud_accounts.notice = Some(s().cloud_accounts.cleanup_pending);
                         }

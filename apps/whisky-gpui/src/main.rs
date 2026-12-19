@@ -662,7 +662,7 @@ fn capture_preview(handle: AnyWindowHandle, view: Entity<WhiskyApp>, cx: &mut Ap
                                     editor, active_tab: crate::metadata_editor::GameInfoTab::Details,
                                     container: "visual-fixture".into(), entry_id: "demo:0".into(),
                                     title: "作品的中文名称".into(), input: None, searching: false,
-                                    searching_sources: Vec::new(), sources_expanded: false,
+                                    search_submitted: None, sources_expanded: false,
                                     selected_character: None,
                                     applying: false, error: None, groups: Vec::new(), matches: None,
                                     config_message: None, config_error: None,

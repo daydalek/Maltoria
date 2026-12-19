@@ -429,6 +429,14 @@ impl ArchiveView {
         )
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenOutcome {
+    Opened,
+    Deferred,
+    Invalid,
+}
+
 impl WhiskyApp {
     pub(crate) fn open_cloud_archive(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.demo || self.open_cloud_card(index, cx) {
@@ -454,17 +462,22 @@ impl WhiskyApp {
     ) {
         self.open_archive_view_mode(title,key,container,cloud_work,true,false,cx);
     }
-    fn open_archive_view_mode(&mut self,title:String,key:String,container:String,cloud_work:Option<Uuid>,present:bool,auto:bool,cx:&mut Context<Self>){
+    fn open_archive_view_mode(&mut self,title:String,key:String,container:String,cloud_work:Option<Uuid>,present:bool,auto:bool,cx:&mut Context<Self>)->OpenOutcome{
         if let Some(v) = self.cloud_archive_view.as_ref() {
             if v.key == key {
-                self.resume_transfer_sheet(cx);
-                return;
+                if present {
+                    self.resume_transfer_sheet(cx);
+                    return OpenOutcome::Opened;
+                }
+                return OpenOutcome::Deferred;
             }
             if v.busy() || v.cleanup_choice || v.committed.is_some() || !v.recovered.is_empty() ||
                 v.published_or_unknown() || (v.tracking && !v.recovered_download) {
-                self.show_notice(s().cloud_library.busy, cx);
-                self.cloud_library.expanded = true;
-                return;
+                if present {
+                    self.show_notice(s().cloud_library.busy, cx);
+                    self.cloud_library.expanded = true;
+                }
+                return OpenOutcome::Deferred;
             }
         }
         let work = cloud_work.and_then(|id| self.cloud_library.work(id));
@@ -516,7 +529,14 @@ impl WhiskyApp {
             }
             Err(_) => view.result = Some(Notice::Failed),
         }
-        if view.restore_journal().is_err(){view.result=Some(Notice::Failed);view.recovery_warning=true;}
+        if let Err(err) = view.restore_journal() {
+            if auto && err.kind() == io::ErrorKind::WouldBlock { return OpenOutcome::Invalid; }
+            view.result = Some(Notice::Failed);
+            view.recovery_warning = true;
+        }
+        if auto && view.durable.as_ref().is_none_or(|d| !d.job.can_auto_resume()) {
+            return OpenOutcome::Invalid;
+        }
         self.cloud_archive_view = Some(view);
         if present{self.open_preview_sheet(PreviewSheet::CloudArchive,cx);}
 
@@ -539,6 +559,7 @@ impl WhiskyApp {
                 }
             },
         );
+        OpenOutcome::Opened
     }
 
     pub(crate) fn show_migration_controls(&mut self) {
@@ -879,6 +900,10 @@ impl WhiskyApp {
                     if !canceled {
                         done(this, result, cx);
                     }
+                    if downloading || canceled {
+                        this.refresh_saved_downloads(cx);
+                    }
+                    this.advance_archive_startup(cx);
                     cx.notify();
                 }
             });

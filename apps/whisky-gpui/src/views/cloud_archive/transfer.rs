@@ -134,6 +134,7 @@ impl WhiskyApp {
     pub(crate) fn toggle_archive_download_details(&mut self, cx: &mut Context<Self>) {
         if self.sidebar != SidebarMode::Hidden && self.cloud_archive_view.as_ref().is_some_and(|v| v.tracking) {
             self.cloud_library.expanded ^= true;
+            if !self.cloud_library.expanded { self.advance_archive_startup(cx); }
             cx.notify();
         }
     }
