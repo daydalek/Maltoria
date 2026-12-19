@@ -1,13 +1,10 @@
 # Google Drive 游戏归档：桌面 Picker 与实现边界
 
-正式版由[发布者配置 OAuth](PUBLISHER.md)；普通用户不需要创建项目或设置环境变量。
-
-此入口不使用存档备份的 Google 登记、授权或 `appDataFolder`。发布构建需要独立的
-桌面 OAuth 客户端，配置 `MALTORIA_GOOGLE_ARCHIVE_CLIENT_ID`
-和 `MALTORIA_GOOGLE_ARCHIVE_DESKTOP_SECRET`，并启用 Google Drive API。
-它们是桌面应用登记参数，不是用户访问或刷新令牌。不要把用户令牌存进项目或设置。
-缺少归档登记，或归档客户端 ID 与已配置的备份客户端 ID 相同，入口会拒绝启动。
-实际 Google 项目及桌面回跳必须另用测试账户试验，合成夹具不能证明发布登记可用。
+正式版默认使用[自己的 Google 桌面 OAuth 客户端（BYOC）](GOOGLE-BYOC.md)。
+配置可与存档备份共用，但 Picker **只申请** `drive.file`，
+不使用备份令牌或 `appDataFolder`。发布者不提供 Google 凭据。用户在本机选择桌面
+客户端 JSON 后通过系统浏览器授权；不要使用 Web 客户端密钥或手动粘贴令牌。
+需在真实 Personal 项目验证授权、回跳和文件读取；合成夹具不能代替这一步。
 
 1. 用系统浏览器打开 [官方桌面 Picker 授权流程](https://developers.google.com/workspace/drive/picker/guides/desktop-mobile-picker)。
    请求仅包含 `drive.file`，开启 `trigger_onepick`、同意提示和多选，

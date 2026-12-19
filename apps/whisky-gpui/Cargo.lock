@@ -8008,6 +8008,7 @@ dependencies = [
  "maltoria-saves",
  "metal",
  "raw-window-handle",
+ "security-framework",
  "serde",
  "serde_json",
  "sha2 0.10.9",

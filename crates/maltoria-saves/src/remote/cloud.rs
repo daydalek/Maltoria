@@ -26,6 +26,62 @@ pub enum Provider {
     OneDrive,
 }
 
+/// Non-sensitive provider outcomes suitable for a localized sign-in message.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GoogleAuthIssue {
+    WrongAccount,
+    ApiDisabled,
+    Declined,
+}
+
+impl std::fmt::Display for GoogleAuthIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::WrongAccount => "personal client requires its creator's account",
+            Self::ApiDisabled => "Google Drive API not enabled",
+            Self::Declined => "Google access not granted",
+        })
+    }
+}
+impl std::error::Error for GoogleAuthIssue {}
+impl GoogleAuthIssue {
+    pub fn from_io(err: &io::Error) -> Option<Self> {
+        err.get_ref()?.downcast_ref::<Self>().copied()
+    }
+    pub fn error(self) -> io::Error {
+        io::Error::new(io::ErrorKind::PermissionDenied, self)
+    }
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "client_user_mismatch" => Some(Self::WrongAccount),
+            "access_denied" => Some(Self::Declined),
+            _ => None,
+        }
+    }
+    pub fn from_response(status: u16, body: &[u8]) -> Option<Self> {
+        if body.len() > 65_536 || !(400..500).contains(&status) {
+            return None;
+        }
+        let val: serde_json::Value = serde_json::from_slice(body).ok()?;
+        if let Some(code) = val["error"].as_str() {
+            return Self::from_code(code);
+        }
+        if status == 403
+            && (val
+                .pointer("/error/errors")
+                .and_then(|a| a.as_array())
+                .is_some_and(|a| a.iter().any(|e| e["reason"] == "accessNotConfigured"))
+                || val
+                    .pointer("/error/details")
+                    .and_then(|a| a.as_array())
+                    .is_some_and(|a| a.iter().any(|e| e["reason"] == "SERVICE_DISABLED")))
+        {
+            return Some(Self::ApiDisabled);
+        }
+        None
+    }
+}
+
 impl Provider {
     fn endpoints(self) -> (&'static str, &'static str, &'static str) {
         match self {
@@ -60,53 +116,36 @@ pub struct Registration {
 }
 
 impl Registration {
-    /// Runtime overrides support development; release builds can supply the same
-    /// variables at compile time. Google requires the installed-app client secret.
+    /// The desktop UI supplies the user's imported registration. There is no
+    /// fallback to publisher or environment credentials for Google.
+    pub fn google_desktop(id: String, desktop_secret: String) -> Self {
+        Self {
+            provider: Provider::GoogleDrive,
+            id,
+            desktop_secret: Some(desktop_secret),
+            onedrive_archive: false,
+        }
+    }
+
     pub fn configured(provider: Provider) -> io::Result<Self> {
-        let (id, secret) = match provider {
-            Provider::GoogleDrive => (
-                std::env::var("MALTORIA_GOOGLE_DRIVE_CLIENT_ID")
-                    .ok()
-                    .filter(|value| !value.trim().is_empty())
-                    .or_else(|| option_env!("MALTORIA_GOOGLE_DRIVE_CLIENT_ID").map(str::to_owned)),
-                std::env::var("MALTORIA_GOOGLE_DRIVE_DESKTOP_SECRET")
-                    .ok()
-                    .filter(|value| !value.trim().is_empty())
-                    .or_else(|| {
-                        option_env!("MALTORIA_GOOGLE_DRIVE_DESKTOP_SECRET").map(str::to_owned)
-                    }),
-            ),
-            Provider::OneDrive => (
-                std::env::var("MALTORIA_ONEDRIVE_CLIENT_ID")
-                    .ok()
-                    .filter(|value| !value.trim().is_empty())
-                    .or_else(|| option_env!("MALTORIA_ONEDRIVE_CLIENT_ID").map(str::to_owned)),
-                None,
-            ),
-        };
-        let id = id
-            .filter(|id| {
-                !id.is_empty()
-                    && id.len() <= 512
-                    && id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
-            })
-            .ok_or_else(|| bad("cloud OAuth app registration unavailable"))?;
-        if provider == Provider::GoogleDrive
-            && !secret.as_ref().is_some_and(|s| {
+        if provider != Provider::OneDrive {
+            return Err(bad("Google requires a user-provided desktop client"));
+        }
+        let id = std::env::var("MALTORIA_ONEDRIVE_CLIENT_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| option_env!("MALTORIA_ONEDRIVE_CLIENT_ID").map(str::to_owned))
+            .filter(|s| {
                 !s.is_empty()
                     && s.len() <= 512
                     && s.bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
             })
-        {
-            return Err(bad("Google desktop OAuth registration incomplete"));
-        }
+            .ok_or_else(|| bad("cloud OAuth app registration unavailable"))?;
         Ok(Self {
             provider,
             id,
-            desktop_secret: secret,
+            desktop_secret: None,
             onedrive_archive: false,
         })
     }
@@ -148,7 +187,9 @@ impl Registration {
             .append_pair("code_challenge_method", "S256")
             .append_pair("prompt", "select_account");
         if self.provider == Provider::GoogleDrive {
-            url.query_pairs_mut().append_pair("access_type", "offline");
+            url.query_pairs_mut()
+                .append_pair("access_type", "offline")
+                .append_pair("include_granted_scopes", "false");
         }
         Ok(Authorization {
             registration: self,
@@ -315,10 +356,11 @@ impl Authorization {
                             &self.registration,
                             &[
                                 ("grant_type", "authorization_code"),
-                                ("code", &code),
+                                ("code", &code.value),
                                 ("redirect_uri", &self.callback),
                                 ("code_verifier", &self.verifier),
                             ],
+                            code.google_scope,
                         )?;
                         if cancelled() {
                             break;
@@ -361,11 +403,17 @@ impl Authorization {
     }
 }
 
+struct CallbackCode {
+    value: String,
+    // Only a state-checked Google callback can attest to the requested scope.
+    google_scope: bool,
+}
+
 fn callback_code(
     stream: &mut TcpStream,
     callback: &str,
     state: &str,
-) -> io::Result<Option<io::Result<String>>> {
+) -> io::Result<Option<io::Result<CallbackCode>>> {
     // Bound the entire read, not only each socket receive.
     let mut request = Vec::new();
     let mut buf = [0u8; 1024];
@@ -393,7 +441,7 @@ fn callback_code(
     Ok(parse_callback(request, callback, state))
 }
 
-fn parse_callback(request: &str, callback: &str, state: &str) -> Option<io::Result<String>> {
+fn parse_callback(request: &str, callback: &str, state: &str) -> Option<io::Result<CallbackCode>> {
     let mut lines = request.split("\r\n");
     let path = lines
         .next()?
@@ -414,11 +462,14 @@ fn parse_callback(request: &str, callback: &str, state: &str) -> Option<io::Resu
     let mut got_state = None;
     let mut code = None;
     let mut error = None;
+    let mut scope = None;
+    let google = callback.starts_with("http://127.0.0.1:");
     for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
         let slot = match k.as_ref() {
             "state" => &mut got_state,
             "code" => &mut code,
             "error" => &mut error,
+            "scope" if google => &mut scope,
             _ => continue,
         };
         if slot.replace(v.into_owned()).is_some() {
@@ -428,14 +479,29 @@ fn parse_callback(request: &str, callback: &str, state: &str) -> Option<io::Resu
     if got_state.as_deref() != Some(state) {
         return None;
     }
-    if error.is_some() {
-        return Some(Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "cloud authorization declined",
+    if let Some(code) = error {
+        let issue = google.then(|| GoogleAuthIssue::from_code(&code)).flatten();
+        return Some(Err(issue.map(GoogleAuthIssue::error).unwrap_or_else(
+            || {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "cloud authorization declined",
+                )
+            },
         )));
+    }
+    if scope
+        .as_deref()
+        .is_some_and(|s| !valid_save_scope(Some(s), false))
+    {
+        return Some(Err(bad("unexpected Google save authorization scope")));
     }
     Some(
         code.filter(|s| !s.is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control))
+            .map(|value| CallbackCode {
+                value,
+                google_scope: scope.is_some(),
+            })
             .ok_or_else(|| bad("invalid cloud authorization code")),
     )
 }
@@ -463,9 +529,38 @@ struct WireToken {
     refresh_token: Option<String>,
     expires_in: u64,
     token_type: String,
+    scope: Option<String>,
 }
 
-fn exchange(reg: &Registration, fields: &[(&str, &str)]) -> io::Result<Token> {
+fn valid_save_scope(scope: Option<&str>, previously_attested: bool) -> bool {
+    scope.map_or(previously_attested, |s| {
+        s.split_ascii_whitespace()
+            .eq([Provider::GoogleDrive.endpoints().2])
+    })
+}
+
+// Only existing append-only appDataFolder operations; never delete, patch,
+// trash, or update an existing file's contents. PUT is resumable-upload only.
+fn allowed_google_save_request(method: &str, url: &Url) -> bool {
+    let upload = url.path() == "/upload/drive/v3/files";
+    match method {
+        "GET" => url.path() == "/drive/v3/files" || url.path().starts_with("/drive/v3/files/"),
+        "POST" => upload,
+        "PUT" => {
+            upload
+                && url
+                    .query_pairs()
+                    .any(|(k, v)| k == "upload_id" && !v.is_empty())
+        }
+        _ => false,
+    }
+}
+
+fn exchange(
+    reg: &Registration,
+    fields: &[(&str, &str)],
+    attested_scope: bool,
+) -> io::Result<Token> {
     let mut form = url::form_urlencoded::Serializer::new(String::new());
     form.extend_pairs(fields.iter().copied());
     form.append_pair("client_id", &reg.id);
@@ -484,6 +579,11 @@ fn exchange(reg: &Registration, fields: &[(&str, &str)]) -> io::Result<Token> {
         None,
     )?;
     if response.status != 200 {
+        if reg.provider == Provider::GoogleDrive
+            && let Some(issue) = GoogleAuthIssue::from_response(response.status, &response.body)
+        {
+            return Err(issue.error());
+        }
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "cloud authorization rejected",
@@ -491,6 +591,14 @@ fn exchange(reg: &Registration, fields: &[(&str, &str)]) -> io::Result<Token> {
     }
     let v: WireToken =
         serde_json::from_slice(&response.body).map_err(|_| bad("invalid cloud token response"))?;
+    if reg.provider == Provider::GoogleDrive {
+        // An initial callback or token response must attest to exactly appdata.
+        // An unchanged scope may be omitted on refresh (RFC 6749). Never accept
+        // an explicit broader grant, even after a narrow callback.
+        if !valid_save_scope(v.scope.as_deref(), attested_scope) {
+            return Err(bad("Google did not grant only save-backup access"));
+        }
+    }
     let valid =
         |s: &str| !s.is_empty() && s.len() <= 16 * 1024 && s.bytes().all(|b| b.is_ascii_graphic());
     if !v.token_type.eq_ignore_ascii_case("bearer")
@@ -528,6 +636,11 @@ fn account_binding(registration: &Registration, access: &str) -> io::Result<Stri
     let url = Url::parse(endpoint).map_err(|_| bad("invalid cloud account URL"))?;
     let res = call("GET", &url, &[], Some(access), Body::None, 65536, None)?;
     if res.status != 200 {
+        if provider == Provider::GoogleDrive
+            && let Some(issue) = GoogleAuthIssue::from_response(res.status, &res.body)
+        {
+            return Err(issue.error());
+        }
         return Err(io::Error::new(
             if matches!(res.status, 429 | 500..=599) {
                 io::ErrorKind::WouldBlock
@@ -589,6 +702,7 @@ impl Session {
             let mut next = exchange(
                 &self.registration,
                 &[("grant_type", "refresh_token"), ("refresh_token", refresh)],
+                true, // the initial grant was verified
             )?;
             if next.refresh.is_none() {
                 next.refresh = token.refresh.take();
@@ -619,7 +733,11 @@ impl Session {
         cap: usize,
         rate: Option<u64>,
     ) -> io::Result<Response> {
-        if !valid_https(url) || url.host_str() != Some(self.provider().api_host()) {
+        if !valid_https(url)
+            || url.host_str() != Some(self.provider().api_host())
+            || (self.provider() == Provider::GoogleDrive
+                && !allowed_google_save_request(method, url))
+        {
             return Err(bad("unexpected cloud API origin"));
         }
         let access = self.access(None)?;
@@ -949,7 +1067,43 @@ fn call_with_range(
     let exit = child.wait()?;
     drop(upload);
     let data = result?;
-    parse_transfer_with_range(&data, cap, exit.success(), exit.code())
+    let (response, range) = parse_transfer_with_range(&data, cap, exit.success(), exit.code())?;
+    if matches!(
+        url.host_str(),
+        Some("www.googleapis.com" | "oauth2.googleapis.com")
+    ) && let Some(issue) = google_http_issue(response.status, &data)
+    {
+        return Err(issue.error());
+    }
+    Ok((response, range))
+}
+
+// Error bodies remain discarded by the transport; extract only known Google
+// reason codes. No arbitrary server text or identifiers reach callers.
+fn google_http_issue(status: u16, data: &[u8]) -> Option<GoogleAuthIssue> {
+    if !(400..500).contains(&status) || data.len() > 65_536 {
+        return None;
+    }
+    let mut payload = data.get(..data.len().checked_sub(4)?)?;
+    loop {
+        let boundary = payload.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let headline = std::str::from_utf8(&payload[..boundary])
+            .ok()?
+            .lines()
+            .next()?;
+        let mut fields = headline.split_ascii_whitespace();
+        if !fields.next()?.starts_with("HTTP/") {
+            return None;
+        }
+        let current = fields.next()?.parse::<u16>().ok()?;
+        payload = &payload[boundary + 4..];
+        if (100..200).contains(&current) {
+            continue;
+        }
+        return (current == status)
+            .then(|| GoogleAuthIssue::from_response(status, payload))
+            .flatten();
+    }
 }
 
 #[cfg(test)]
@@ -1153,6 +1307,96 @@ fn parse_transfer_with_range(
 mod tests {
     use super::*;
     #[test]
+    fn byoc_save_tokens_require_exact_scope_and_no_destructive_methods() {
+        let scope = Provider::GoogleDrive.endpoints().2;
+        assert!(valid_save_scope(Some(scope), false));
+        assert!(!valid_save_scope(None, false));
+        assert!(valid_save_scope(None, true));
+        for initial_or_refresh in [false, true] {
+            assert!(!valid_save_scope(
+                Some(&format!(
+                    "{scope} https://www.googleapis.com/auth/drive.file"
+                )),
+                initial_or_refresh
+            ));
+        }
+        let origin = Url::parse("https://www.googleapis.com/drive/v3/files/example").unwrap();
+        for method in ["PUT", "POST", "PATCH", "DELETE"] {
+            assert!(!allowed_google_save_request(method, &origin));
+        }
+        let upload = Url::parse("https://www.googleapis.com/upload/drive/v3/files").unwrap();
+        assert!(!allowed_google_save_request("PUT", &upload));
+        assert!(allowed_google_save_request(
+            "PUT",
+            &upload.join("?upload_id=session").unwrap()
+        ));
+        assert!(Registration::configured(Provider::GoogleDrive).is_err());
+    }
+    #[test]
+    fn google_callback_scope_is_optional_but_must_never_be_broader() {
+        let cb = "http://127.0.0.1:9000/";
+        let request = |scope: &str| {
+            format!("GET /?code=x&state=n{scope} HTTP/1.1\r\nHost: 127.0.0.1:9000\r\n\r\n")
+        };
+        assert!(
+            !parse_callback(&request(""), cb, "n")
+                .unwrap()
+                .unwrap()
+                .google_scope
+        );
+        assert!(
+            parse_callback(
+                &request("&scope=https://www.googleapis.com/auth/drive.appdata"),
+                cb,
+                "n"
+            )
+            .unwrap()
+            .unwrap()
+            .google_scope
+        );
+        assert!(
+            parse_callback(
+                &request("&scope=https://www.googleapis.com/auth/drive.file"),
+                cb,
+                "n"
+            )
+            .unwrap()
+            .is_err()
+        );
+        assert!(parse_callback(&request("&scope=s&scope=t"), cb, "n").is_none());
+    }
+    #[test]
+    fn google_sign_in_reasons_are_structural_and_sanitized() {
+        let e = GoogleAuthIssue::from_response(
+            400,
+            br#"{"error":"client_user_mismatch","error_description":"private data"}"#,
+        )
+        .unwrap()
+        .error();
+        assert_eq!(
+            GoogleAuthIssue::from_io(&e),
+            Some(GoogleAuthIssue::WrongAccount)
+        );
+        assert!(!e.to_string().contains("private data"));
+        assert_eq!(google_http_issue(403, b"HTTP/2 403\r\n\r\n{\"error\":{\"details\":[{\"reason\":\"SERVICE_DISABLED\"}]}}\n403"), Some(GoogleAuthIssue::ApiDisabled));
+        assert_eq!(
+            google_http_issue(403, b"HTTP/2 403\r\n\r\nsome private value\n403"),
+            None
+        );
+        assert_eq!(
+            GoogleAuthIssue::from_response(
+                403,
+                br#"{"error":{"details":[{"reason":"SERVICE_DISABLED"}]}}"#
+            ),
+            Some(GoogleAuthIssue::ApiDisabled)
+        );
+        assert_eq!(
+            GoogleAuthIssue::from_response(403, br#"{"error":{"message":"SERVICE_DISABLED"}}"#),
+            None
+        );
+    }
+
+    #[test]
     fn pkce_s256_matches_rfc_7636() {
         assert_eq!(
             base64url(&Sha256::digest(
@@ -1179,7 +1423,7 @@ mod tests {
             );
         }
         assert_eq!(parse_callback("GET /oauth/maltoria?code=one%2Btwo&state=nonce HTTP/1.1\r\nHost: 127.0.0.1:32156\r\n\r\n",
-                                  cb, "nonce").unwrap().unwrap(), "one+two");
+                                  cb, "nonce").unwrap().unwrap().value, "one+two");
         assert!(
             parse_callback(
                 "GET /oauth/maltoria?code=one&state=nonce HTTP/1.1\r\nHost: other.example\r\n\r\n",
@@ -1272,7 +1516,8 @@ mod tests {
             callback_code(&mut stream, &cb, "nonce")
                 .unwrap()
                 .unwrap()
-                .unwrap(),
+                .unwrap()
+                .value,
             "abc"
         );
         browser.join().unwrap();

@@ -1,21 +1,40 @@
-# Cloud setup for Maltoria release maintainers
+# Cloud setup for release maintainers
 
-Players install the official package, select a provider, and sign in in their system browser. They do not register an OAuth app, set shell variables, enter a client secret, or reuse an account token. A developer build or fork without publisher credentials can still use local ZIP and non-cloud destinations.
+## Google Drive: user-provided desktop client (BYOC)
 
-## Register once for the publisher
+Official and fork builds use the same model. No Google OAuth client or secret
+is injected by a packaging workflow. Do not add a personal client to Actions,
+commit its JSON, or ask a player to send credentials in an issue. Google
+Personal mode authorizes only the account that created the client; one
+maintainer's personal registration cannot be used as a shared login.
 
-- **Google:** set up Maltoria OAuth branding, verify the website in Search Console, and enable the Drive API. Enable the Google Picker API in the game-archive project as well. Create separate **Desktop app** registrations for save backups (only `drive.appdata`) and selecting game archives (only `drive.file`). Publish the External audience and consent-screen branding. The publisher website must describe the app and link its privacy policy and terms of service. A client still restricted to a test-user list is not a public release configuration. See [desktop OAuth](https://developers.google.com/identity/protocols/oauth2/native-app), [Drive scopes](https://developers.google.com/workspace/drive/api/guides/api-specific-auth) and [desktop Picker](https://developers.google.com/workspace/drive/picker/guides/desktop-mobile-picker).
-- **Microsoft:** create distinct public desktop apps that accept personal Microsoft accounts. Register `http://localhost/oauth/maltoria` as the mobile/desktop redirect. Request delegated `Files.ReadWrite.AppFolder` for saves, and delegated `Files.Read` for game archives, with separate consent. Do not create a Microsoft client secret for this flow. See [public-client redirects](https://learn.microsoft.com/en-us/entra/identity-platform/reply-url) and [App Folder](https://learn.microsoft.com/en-us/graph/onedrive-sharepoint-appfolder).
+Players who opt in can [set up their own client](GOOGLE-BYOC.md). Save backup
+uses `drive.appdata`; the archive picker requests only `drive.file`. These are
+separate consent requests and sessions, not one combined permission. Other
+players can still use local and offline features without any cloud project.
+A future publisher-managed Google login would be a separate product decision,
+a different project's registration and a migration plan, not an automatic
+upgrade of someone's Personal project.
 
-Configure these **repository Actions variables**, not settings in each user's app:
+## OneDrive Personal: publisher-provided public clients (unchanged)
 
-- `MALTORIA_GOOGLE_DRIVE_CLIENT_ID`
-- `MALTORIA_GOOGLE_ARCHIVE_CLIENT_ID`
+Create distinct desktop public-client registrations that accept personal
+Microsoft accounts. Register `http://localhost/oauth/maltoria` as the mobile/
+desktop redirect. Request delegated `Files.ReadWrite.AppFolder` for backups;
+for archives request `Files.Read` and offline access. No Microsoft client
+secret is needed. See [public-client redirects](https://learn.microsoft.com/en-us/entra/identity-platform/reply-url)
+and [app-folder permissions](https://learn.microsoft.com/en-us/graph/onedrive-sharepoint-appfolder).
+
+Configure these **repository Actions variables**, not settings in each player's
+app:
+
 - `MALTORIA_ONEDRIVE_CLIENT_ID`
 - `MALTORIA_ONEDRIVE_ARCHIVE_CLIENT_ID`
 
-Set `MALTORIA_GOOGLE_DRIVE_DESKTOP_SECRET` and `MALTORIA_GOOGLE_ARCHIVE_DESKTOP_SECRET` as **repository Actions secrets**. These are parameters of Google installed-app clients and become discoverable in the shipped desktop binary; they are not server-side credentials. Store them as secrets so the build does not log them. Never supply an OAuth web application secret, test-account password, user access token or refresh token.
-
-Official release packaging checks the configuration before building and embeds the registrations in macOS and Linux binaries. Feature-branch, pull-request and fork builds need no OAuth credentials or provider login. Publish after using a non-author test account to exercise all four independent authorizations in the **built packages**, including Google Picker opening, selection, confirmed download and restore/import boundaries. A passing configuration check confirms presence and basic shape, not working OAuth consent, real provider behavior, or public availability.
-
-For staging, set only your test registrations in a trusted local build environment. Do not submit values in a PR, issue, or chat. Reuse the same public registration across Mac and Linux and across releases; changing the save client changes which app-owned backup namespace is available.
+Official promotable builds require both distinct Microsoft IDs. Feature-branch,
+PR and fork builds require neither publisher registrations nor provider login.
+The packaging check is not proof of working OAuth or verified cloud access.
+Validate in the **built packages** using a creator-owned disposable Personal
+project for Google and a test personal Microsoft account for OneDrive. Exercise
+backup, retrieval, picking, confirmed download, failed/declined authorization
+and explicit restore/import boundaries; use synthetic data, never player saves.

@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
-"""Require publisher-owned desktop OAuth clients in official promotable builds.
+"""Require publisher-owned OneDrive registrations in promotable official builds.
+
+Google Drive clients are provided by each user at runtime, never by release CI.
 
 Only print configuration names and reasons, never environment values.
 """
 import argparse
 import os
-import re
 import sys
 import uuid
 
 OFFICIAL = "daydalek/maltoria"
-GOOGLE_IDS = ("MALTORIA_GOOGLE_DRIVE_CLIENT_ID", "MALTORIA_GOOGLE_ARCHIVE_CLIENT_ID")
-GOOGLE_SECRETS = ("MALTORIA_GOOGLE_DRIVE_DESKTOP_SECRET", "MALTORIA_GOOGLE_ARCHIVE_DESKTOP_SECRET")
 MS_IDS = ("MALTORIA_ONEDRIVE_CLIENT_ID", "MALTORIA_ONEDRIVE_ARCHIVE_CLIENT_ID")
 
 
@@ -24,18 +23,12 @@ def canonical_uuid(value: str) -> bool:
 
 def errors(env: dict[str, str]) -> list[str]:
     result = []
-    for key in GOOGLE_IDS:
-        if not re.fullmatch(r"[a-zA-Z0-9_-]+\.apps\.googleusercontent\.com", env.get(key, "")):
-            result.append(f"{key}: configure a Google desktop OAuth client ID")
-    for key in GOOGLE_SECRETS:
-        if not re.fullmatch(r"[a-zA-Z0-9._-]{1,512}", env.get(key, "")):
-            result.append(f"{key}: configure its matching desktop app parameter (not a web client secret)")
     for key in MS_IDS:
         if not canonical_uuid(env.get(key, "")):
             result.append(f"{key}: configure a Microsoft Personal public-client application ID")
-    for backup, archive in (GOOGLE_IDS, MS_IDS):
-        if env.get(backup) and env[backup].lower() == env.get(archive, "").lower():
-            result.append(f"{backup} and {archive} must use distinct app registrations")
+    backup, archive = MS_IDS
+    if env.get(backup) and env[backup].lower() == env.get(archive, "").lower():
+        result.append(f"{backup} and {archive} must use distinct app registrations")
     return result
 
 
@@ -58,9 +51,9 @@ def main() -> int:
     if issues:
         for issue in issues:
             print(f"Cloud OAuth: {issue}", file=sys.stderr)
-        print("No official package will be built until publisher registrations are configured.", file=sys.stderr)
+        print("No official package will be built until OneDrive publisher registrations are configured.", file=sys.stderr)
         return 1
-    print("Cloud OAuth: publisher configuration is present. Live provider acceptance remains separate.")
+    print("Cloud OAuth: OneDrive publisher configuration is present; Google uses personal clients at runtime. Live provider acceptance remains separate.")
     return 0
 
 

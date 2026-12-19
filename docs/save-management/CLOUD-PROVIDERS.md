@@ -1,13 +1,13 @@
 # Google Drive 与 OneDrive 存档备份
 
-正式发布由[维护者统一配置 OAuth](../cloud-archives/PUBLISHER.md)。环境变量不是玩家安装步骤。
+Google 使用[个人桌面 OAuth 客户端](../cloud-archives/GOOGLE-BYOC.md)，OneDrive 使用[发布者登记](../cloud-archives/PUBLISHER.md)。玩家无需设置环境变量。
 
 ## 范围和验收
 
 1. 沿用“存档管理 → 外部备份”的预览、确认上传、设备历史和导入流程；保留本地目录、WebDAV 和现有存档格式。
-2. 两个提供方均使用系统浏览器、授权码 + PKCE、随机 state、临时回环回调。仅请求应用专属存档空间。登录凭据只在内存中；离开面板或点击忘记时结束会话。已明确确认的传输可完成，不能恢复已关闭的登录界面。
+2. 两个提供方均使用系统浏览器、授权码 + PKCE、随机 state、临时回环回调。仅请求应用专属存档空间。访问及刷新令牌只在内存中；离开面板或点击忘记时结束会话。已明确确认的传输可完成，不能恢复已关闭的登录界面。
 3. 浏览、预览、发布、核对、导入均经过同一套不可变远端协议。验证大小、SHA-256 和发布顺序。不会把云盘当成实时同步文件夹，也不会直接写回游戏目录。
-4. 先过 Linux、macOS 自动验证，再用两个服务各自的**测试账户和合成存档**进行人工验收。没有生产 OAuth 注册配置、没有真实服务验收时，本功能不能算作公开发行完成。
+4. 先过 Linux、macOS 自动验证，再用两个服务各自的**测试账户和合成存档**进行人工验收。没有个人 Google 项目、OneDrive 登记和真实服务验收时，不能将两项集成标记为发布验收通过。
 
 ## 提供方和权限
 
@@ -29,9 +29,9 @@ Google 的 [应用数据目录](https://developers.google.com/workspace/drive/ap
 
 **不要把个人令牌、测试账户口令或服务端 OAuth secret 放进源代码、构建日志或聊天。** 缺少相应 OAuth 客户端配置时，界面会明确提示，不伪装已启用。
 
-- **Google**：为 Maltoria 创建 Google Cloud OAuth 项目，启用 Google Drive API，配置同意页、测试账户和范围，创建 **Desktop app** 客户端。设置 `MALTORIA_GOOGLE_DRIVE_CLIENT_ID` 与该桌面客户端的 `MALTORIA_GOOGLE_DRIVE_DESKTOP_SECRET`。桌面客户端字段不是能保密的服务端密钥；不要使用 Web application 密钥。Google 回调使用 `http://127.0.0.1:<ephemeral-port>/`。
+- **Google**：打开[自用设置引导](../cloud-archives/GOOGLE-BYOC.md)。本机导入的桌面 OAuth JSON 决定项目；登录回跳使用 `http://127.0.0.1:<ephemeral-port>/`。备份登录只请求 `drive.appdata`，不会同时要求用户选取游戏包。
 - **Microsoft**：创建支持个人账号的公共客户端，添加移动与桌面重定向 URI `http://localhost/oauth/maltoria`，设置代理权限 `Files.ReadWrite.AppFolder`，使用 `/consumers`；无需客户端密钥。设置 `MALTORIA_ONEDRIVE_CLIENT_ID`。
-- 本地开发可在启动 app 进程时设置这些变量；发布构建可在编译时注入同名构建环境变量（运行时值优先）。保持稳定的官方客户端 ID；相同账户使用不同客户端时会看到不同的应用空间。
+- 对 OneDrive，本地开发可在启动 app 进程时设置 Microsoft 客户端变量；发布构建可在编译时注入同名构建环境变量（运行时值优先）。保持稳定的官方客户端 ID；相同账户使用不同客户端时会看到不同的应用空间。
 - 所有云盘访问由用户在 GPUI 面板显式触发。没有后台备份、自动恢复、首次启动请求或永久登录。
 
 ## 发布前真实验收
@@ -39,13 +39,13 @@ Google 的 [应用数据目录](https://developers.google.com/workspace/drive/ap
 对每个提供方执行，建议 macOS 与 Linux 分别做发布和导入端，并再交换方向：
 
 - 初次授权、用户拒绝、取消和关闭面板，再次连接不会复用上次待处理的回调。
-- 用 A 账号发布两款合成作品，确认数据和收据顺序，重新发布后复用已验证的块。用 B 账号确认不能看到 A 的历史。
+- 用 A 账号发布两款合成作品，确认数据和收据顺序，重新发布后复用已验证的块。对 OneDrive 用 B 账号确认不能看到 A 的历史。对 Google Personal，另用非创建者账号确认被拒绝；需要正向测试 B 时使用 B 自己的项目。
 - 独立设备导入，检查版本明细、Unicode 路径与字节；确认不会修改任何已安装游戏。测试刷新、撤销授权后重新登录、网络中途断开后重试；保留只读本地库检查。
 - 检查 OneDrive Personal 实际 Graph 路径、冲突策略及 CDN 域名；检查 Google 的 appData 文件、上传与刷新行为。若最小授权不满足，记录准确失败点，不默认启用完整网盘授权。
 
-## 后续：云端游戏包
+## 与云端游戏包的边界
 
 不要复用备份授权或把目录访问塞入存档协议。游戏库用独立的只读
 `ArchiveSource` 取得服务、账号、网盘、对象 ID、版本和长度绑定的文件。
 先验证服务端返回的对象版本及 Range、下载校验，再在库所在文件系统内隔离解压并原子提交。
-这条路径不在本次发布实现范围内。
+参见[云端游戏包安装与清理边界](../cloud-archives/PLAN.md)。

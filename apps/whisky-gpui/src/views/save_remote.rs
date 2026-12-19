@@ -1,4 +1,5 @@
 //! Explicit remote copies only; no background traffic or startup credentials.
+use super::google_setup::{GoogleUse, google_auth_hint};
 use crate::{
     controls::{TypeExt, col, divider_line, icon, muted, pill_badge, row, section_card},
     i18n::s,
@@ -91,6 +92,7 @@ enum Notice {
     Failure,
     NotConfigured,
     SignInFailed,
+    GoogleAuth(&'static str),
     Imported,
     Published(Version),
     Empty,
@@ -130,6 +132,7 @@ impl WhiskyApp {
     // credential session. A previously confirmed background transfer may finish,
     // but its completion cannot repopulate a dismissed form or session.
     pub(crate) fn leave_remote_panel(&mut self) {
+        self.dismiss_google_setup(None);
         let migrating = self.global_saves.migration_versions.take().is_some();
         if self.cancel_cloud_sign_in() {
             return;
@@ -154,8 +157,18 @@ impl WhiskyApp {
         }
     }
 
+    pub(crate) fn clear_google_save_session(&mut self) {
+        if matches!(&self.save_remote.destination, Some(Destination::Cloud(s)) if s.provider() == Provider::GoogleDrive) {
+            self.save_remote = SaveRemote::default();
+        }
+    }
+
     fn connect_save_cloud(&mut self, provider: Provider, cx: &mut Context<Self>) {
-        if self.save_remote.busy {
+        if self.save_remote.busy || self.google_setup.busy() {
+            return;
+        }
+        if provider == Provider::GoogleDrive {
+            self.connect_google_from(GoogleUse::Saves, cx);
             return;
         }
         let Ok(registration) = Registration::configured(provider) else {
@@ -163,9 +176,20 @@ impl WhiskyApp {
             cx.notify();
             return;
         };
+        self.start_save_cloud(registration, false, cx);
+    }
+
+    pub(crate) fn start_save_cloud(&mut self, registration: Registration, google: bool, cx: &mut Context<Self>) {
+        if self.save_remote.busy || self.save_remote_in_flight.is_some() {
+            return;
+        }
         let t = &s().save_remote;
         let Ok(auth) = registration.start(t.cloud_callback_received, t.cloud_sign_in_failed) else {
-            self.save_remote.notice = Some(Notice::SignInFailed);
+            self.save_remote.notice = Some(if google {
+                Notice::GoogleAuth(s().google_setup.callback_failed)
+            } else {
+                Notice::SignInFailed
+            });
             cx.notify();
             return;
         };
@@ -188,7 +212,11 @@ impl WhiskyApp {
                 r.busy = false;
                 match result {
                     Ok(session) => r.destination = Some(Destination::Cloud(session)),
-                    Err(_) => r.notice = Some(Notice::SignInFailed),
+                    Err(error) => r.notice = Some(if google {
+                        Notice::GoogleAuth(google_auth_hint(&error))
+                    } else {
+                        Notice::SignInFailed
+                    }),
                 }
                 cx.notify();
             });
@@ -269,7 +297,7 @@ impl WhiskyApp {
         }
     }
     fn run_remote(&mut self, job: Job, cx: &mut Context<Self>) {
-        if self.save_remote.busy || self.save_remote_in_flight.is_some() {
+        if self.save_remote.busy || self.save_remote_in_flight.is_some() || self.google_setup.busy() {
             return;
         }
         let Some(dst) = self.save_remote.destination.clone() else {
@@ -346,7 +374,13 @@ impl WhiskyApp {
         r.transfer = None;
         r.busy = false;
         match answer {
-            Err(_) => r.notice = Some(Notice::Failure),
+            Err(error) => r.notice = Some(
+                if maltoria_saves::remote::cloud::GoogleAuthIssue::from_io(&error).is_some() {
+                    Notice::GoogleAuth(google_auth_hint(&error))
+                } else {
+                    Notice::Failure
+                },
+            ),
             Ok(Answer::Published(v)) => {
                 r.notice = Some(Notice::Published(v));
                 r.history.clear();
@@ -379,6 +413,7 @@ impl WhiskyApp {
         let c = &s().common;
         let r = &self.save_remote;
         let transfer_active = self.save_remote_in_flight.is_some();
+        let destination_busy = r.busy || self.google_setup.busy() || transfer_active;
 
         let privacy_banner = row()
             .gap(px(theme::SPACE_MD))
@@ -406,7 +441,7 @@ impl WhiskyApp {
                     Button::new("remote-folder")
                         .icon(icon("folder", theme::ICON_SM))
                         .label(t.folder_button)
-                        .disabled(r.busy || !self.service_available("system.chooseFolders"))
+                        .disabled(destination_busy || !self.service_available("system.chooseFolders"))
                         .on_click(cx.listener(|this, _, _, _| {
                             this.bridge.choose_folders("maltoria-save-remote-v1", "")
                         })),
@@ -415,23 +450,24 @@ impl WhiskyApp {
                     Button::new("remote-dav")
                         .icon(icon("globe", theme::ICON_SM))
                         .label(t.dav_button)
-                        .disabled(r.busy)
+                        .disabled(destination_busy)
                         .on_click(cx.listener(|this, _, w, cx| this.edit_remote_dav(w, cx))),
                 )
                 .child(
                     Button::new("remote-google-drive")
                         .icon(icon("cloud-upload", theme::ICON_SM))
                         .label(t.google_drive_button)
-                        .disabled(r.busy)
+                        .disabled(destination_busy)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.connect_save_cloud(Provider::GoogleDrive, cx)
                         })),
                 )
+                .child(self.google_setup_button(GoogleUse::Saves, destination_busy, cx))
                 .child(
                     Button::new("remote-onedrive")
                         .icon(icon("cloud-upload", theme::ICON_SM))
                         .label(t.onedrive_button)
-                        .disabled(r.busy)
+                        .disabled(destination_busy)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.connect_save_cloud(Provider::OneDrive, cx)
                         })),
@@ -441,7 +477,7 @@ impl WhiskyApp {
                         Button::new("remote-disconnect")
                             .ghost()
                             .label(t.forget_button)
-                            .disabled(r.busy)
+                            .disabled(destination_busy)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.save_remote = SaveRemote::default();
                                 cx.notify()
@@ -450,6 +486,9 @@ impl WhiskyApp {
                 }),
         );
 
+        if let Some(card) = self.google_setup_card(None, cx) {
+            dest_body = dest_body.child(card);
+        }
         if matches!(r.destination, Some(Destination::Cloud(_))) || r.sign_in.is_some() {
             dest_body = dest_body
                 .child(muted(t.cloud_session_hint).typ_leading(theme::TypeRole::LabelLarge));
@@ -910,6 +949,13 @@ impl WhiskyApp {
                     theme::danger_fg(),
                     "triangle-alert",
                     t.cloud_sign_in_failed.to_owned(),
+                ),
+                Notice::GoogleAuth(message) => (
+                    theme::card_bg_subtle(),
+                    theme::card_border(),
+                    theme::subtext(),
+                    "info",
+                    (*message).to_owned(),
                 ),
                 Notice::Imported => (
                     theme::installed_bg(),

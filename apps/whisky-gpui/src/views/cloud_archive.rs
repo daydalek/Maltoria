@@ -1,6 +1,7 @@
 //! User-directed cloud archive binding/installation sheet. The default opener
 //! receives only verified, app-managed downloads; it never proves completion.
 mod migration;
+use super::google_setup::{GoogleUse, google_auth_hint};
 use crate::{
     bridge::supervisor::FolderEdit,
     cloud_archive::{
@@ -98,14 +99,13 @@ mod tests {
 }
 
 pub(crate) struct ArchiveView {
-    id: Uuid,
+    pub(crate) id: Uuid,
     title: String,
     key: String,
     cloud_work: Option<Uuid>,
     migration: Option<migration::Link>,
     container: String,
     binding: Option<Binding>,
-    google_available: bool,
     one_available: bool,
     review_binding: Option<(Binding, Arc<dyn ArchiveSource>)>,
     active_source: Option<Arc<dyn ArchiveSource>>,
@@ -142,6 +142,7 @@ enum Notice {
     CleanupFailed,
     Unavailable,
     SignInFailed,
+    GoogleAuth(&'static str),
     DestinationExists,
     SourceChanged,
 }
@@ -452,7 +453,6 @@ impl WhiskyApp {
             container,
             cloud_work,
             binding: None,
-            google_available: GoogleArchivePicker::configured().is_ok(),
             one_available: OneDriveArchivePicker::configured().is_ok(),
             review_binding: None,
             active_source: None,
@@ -667,6 +667,7 @@ impl WhiskyApp {
             return false;
         }
         if let Some(view) = self.cloud_archive_view.take() {
+            self.dismiss_google_setup(Some(view.id));
             if let Some(cancel) = view.cancel {
                 cancel.store(true, Ordering::Relaxed);
             }
@@ -1280,21 +1281,29 @@ impl WhiskyApp {
         }
     }
 
+    pub(crate) fn clear_google_archive_session(&mut self) {
+        if let Some(v) = self.cloud_archive_view.as_mut() {
+            if v.binding.as_ref().is_some_and(|b| b.provider() == Provider::GoogleDrive) {
+                v.active_source = None;
+            }
+            if v.review_binding.as_ref().is_some_and(|(b, _)| b.provider() == Provider::GoogleDrive) {
+                v.review_binding = None;
+            }
+        }
+    }
+
     fn google_archive(&mut self, fetch: bool, cx: &mut Context<Self>) {
-        let Some(v) = self
-            .cloud_archive_view
-            .as_mut()
-            .filter(|v| !v.busy() && !v.installed())
-        else {
-            return;
-        };
-        let Ok(picker) = GoogleArchivePicker::configured() else {
-            v.result = Some(Notice::Unavailable);
-            cx.notify();
+        if let Some(v) = self.cloud_archive_view.as_ref().filter(|v| !v.busy() && !v.installed()) {
+            self.connect_google_from(GoogleUse::Archive { view: v.id, fetch }, cx);
+        }
+    }
+
+    pub(crate) fn start_google_archive(&mut self, picker: GoogleArchivePicker, fetch: bool, cx: &mut Context<Self>) {
+        let Some(v) = self.cloud_archive_view.as_mut().filter(|v| !v.busy() && !v.installed()) else {
             return;
         };
         let Ok(consent) = picker.start() else {
-            v.result = Some(Notice::SignInFailed);
+            v.result = Some(Notice::GoogleAuth(s().google_setup.callback_failed));
             cx.notify();
             return;
         };
@@ -1323,7 +1332,8 @@ impl WhiskyApp {
                         this.cloud_archive_view.as_mut().unwrap().result = Some(Notice::Failed);
                     }
                 }
-                Err(_) => this.cloud_archive_view.as_mut().unwrap().result = Some(Notice::Failed),
+                Err(error) => this.cloud_archive_view.as_mut().unwrap().result =
+                    Some(Notice::GoogleAuth(google_auth_hint(&error))),
             },
         );
     }
@@ -1461,7 +1471,7 @@ impl WhiskyApp {
             return col().into_any_element();
         };
         let t = &s().cloud_archive;
-        let busy = v.busy();
+        let busy = v.busy() || self.google_setup.busy();
         let installed = v.installed();
         let mut body = col()
             .gap(px(theme::SPACE_MD))
@@ -1583,9 +1593,10 @@ impl WhiskyApp {
                         Button::new("archive-bind-google")
                             .icon(icon("cloud", theme::ICON_SM))
                             .label(s().save_remote.google_drive_button)
-                            .disabled(busy || !v.google_available)
+                            .disabled(busy)
                             .on_click(cx.listener(|this, _, _, cx| this.google_archive(false, cx))),
                     )
+                    .child(self.google_setup_button(GoogleUse::Archive { view: v.id, fetch: false }, busy, cx))
                     .child(
                         Button::new("archive-bind-one")
                             .icon(icon("cloud", theme::ICON_SM))
@@ -1604,13 +1615,11 @@ impl WhiskyApp {
                             })),
                     ),
             );
-            for (provider, available) in [
-                (Provider::GoogleDrive, v.google_available),
-                (Provider::OneDrive, v.one_available),
-            ] {
-                if !available {
-                    body = body.child(muted(t.provider_not_in_build(platform_name(provider))));
-                }
+            if let Some(card) = self.google_setup_card(Some(v.id), cx) {
+                body = body.child(card);
+            }
+            if !v.one_available {
+                body = body.child(muted(t.provider_not_in_build(platform_name(Provider::OneDrive))));
             }
             if v.one_available {
                 body = body.child(muted(t.onedrive_scope));
@@ -1882,6 +1891,7 @@ impl WhiskyApp {
                 Notice::CleanupFailed => t.cleanup_failed,
                 Notice::Unavailable => t.unavailable,
                 Notice::SignInFailed => t.sign_in_start_failed,
+                Notice::GoogleAuth(message) => message,
                 Notice::DestinationExists => t.destination_in_use,
                 Notice::SourceChanged => t.source_changed,
             };

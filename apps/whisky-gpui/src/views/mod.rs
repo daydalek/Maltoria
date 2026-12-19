@@ -4,6 +4,7 @@ pub(crate) mod bottle;
 pub(crate) mod capture;
 pub(crate) mod cloud_archive;
 pub(crate) mod dialogs;
+pub(crate) mod google_setup;
 pub(crate) mod guided_install;
 pub(crate) mod immersive;
 pub(crate) mod import_bottles;

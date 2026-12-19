@@ -1,6 +1,7 @@
-//! Google desktop Picker for game archives. This does not use the appDataFolder
-//! backup client or its credentials. Drive grants drive.file; we only read.
+//! Google desktop Picker for game archives. The registration is user-provided;
+//! no appDataFolder token or session is shared. Drive grants drive.file; we only read.
 use super::{ArchiveSource, Provider, RemoteObject};
+use maltoria_saves::remote::cloud::GoogleAuthIssue;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -66,30 +67,8 @@ pub(crate) struct GoogleArchivePicker {
 }
 
 impl GoogleArchivePicker {
-    pub(crate) fn configured() -> io::Result<Self> {
-        let id = std::env::var("MALTORIA_GOOGLE_ARCHIVE_CLIENT_ID")
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .or_else(|| option_env!("MALTORIA_GOOGLE_ARCHIVE_CLIENT_ID").map(str::to_owned))
-            .filter(|s| identifier(s))
-            .ok_or_else(|| bad("Google archive Picker registration unavailable"))?;
-        let desktop_secret = std::env::var("MALTORIA_GOOGLE_ARCHIVE_DESKTOP_SECRET")
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .or_else(|| option_env!("MALTORIA_GOOGLE_ARCHIVE_DESKTOP_SECRET").map(str::to_owned))
-            .filter(|s| identifier(s))
-            .ok_or_else(|| bad("Google archive Picker registration incomplete"))?;
-        // Only compare public client IDs; never read a save client secret or any saved account data.
-        let backup_client = std::env::var("MALTORIA_GOOGLE_DRIVE_CLIENT_ID")
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .or_else(|| option_env!("MALTORIA_GOOGLE_DRIVE_CLIENT_ID").map(str::to_owned));
-        if backup_client.as_deref() == Some(&id) {
-            return Err(bad(
-                "Google archive Picker needs a separate client registration",
-            ));
-        }
-        Ok(Self { id, desktop_secret })
+    pub(crate) fn desktop(id: String, desktop_secret: String) -> Self {
+        Self { id, desktop_secret }
     }
 
     pub(crate) fn start(self) -> io::Result<GoogleArchiveConsent> {
@@ -334,6 +313,9 @@ fn parse_callback(target: &str, callback: &Url, state: &str) -> io::Result<Optio
         return Ok(None); // wrong or unrelated loopback traffic is not our callback
     }
     if url.query_pairs().any(|(k, _)| k == "error") {
+        if let Some(issue) = single("error").and_then(|code| GoogleAuthIssue::from_code(&code)) {
+            return Err(issue.error());
+        }
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
             "Google Picker access was not granted",
@@ -416,7 +398,11 @@ fn exchange(
         METADATA_LIMIT,
     )?;
     if response.status != 200 {
-        return Err(denied("Google Picker token request rejected"));
+        return Err(
+            GoogleAuthIssue::from_response(response.status, &response.body)
+                .map(GoogleAuthIssue::error)
+                .unwrap_or_else(|| denied("Google Picker token request rejected")),
+        );
     }
     let reply: Reply = serde_json::from_slice(&response.body)
         .map_err(|_| bad("invalid Google Picker authorization response"))?;
@@ -453,7 +439,11 @@ fn account_id(http: &dyn Http, token: &str) -> io::Result<String> {
         .append_pair("fields", "user(permissionId)");
     let response = http.request("GET", &url, Some(token), None, None, METADATA_LIMIT)?;
     if response.status != 200 {
-        return Err(http_error(response.status));
+        return Err(
+            GoogleAuthIssue::from_response(response.status, &response.body)
+                .map(GoogleAuthIssue::error)
+                .unwrap_or_else(|| http_error(response.status)),
+        );
     }
     let value: serde_json::Value = serde_json::from_slice(&response.body)
         .map_err(|_| bad("invalid Google archive account response"))?;
@@ -881,6 +871,21 @@ mod tests {
         result
     }
 
+    #[test]
+    fn byoc_game_archives_never_mutate_drive_files() {
+        let url = drive_url("/drive/v3/files/test-id");
+        for method in ["DELETE", "PATCH", "PUT", "POST"] {
+            assert!(
+                Curl.request(method, &url, Some("fixture"), None, None, 64)
+                    .is_err()
+            );
+        }
+        let url = Url::parse("https://oauth2.googleapis.com/revoke").unwrap();
+        assert!(
+            Curl.request("POST", &url, None, None, Some("x"), 64)
+                .is_err()
+        );
+    }
     #[test]
     fn actual_picker_ingress_keeps_multiple_selected_ids_and_checks_ranges() {
         let fake = Arc::new(Fixture::new());

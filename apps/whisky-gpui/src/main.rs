@@ -24,6 +24,7 @@ mod controls;
 mod create_bottle;
 mod container_import;
 mod cloud_archive;
+mod google_byoc;
 mod immersive;
 mod library_layout;
 mod library_view;
