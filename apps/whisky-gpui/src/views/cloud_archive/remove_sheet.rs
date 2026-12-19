@@ -8,9 +8,27 @@ use maltoria_saves::{GameIdentity, archive_install::local_removal::physical_remo
 
 pub(super) struct RemovePrompt {
     pub(super) id: Uuid,
-    keys: BTreeSet<Key>,
+    selection: RemoveSelection,
     title: Option<String>,
     intent: Option<Uuid>,
+}
+
+enum RemoveSelection {
+    Cards(BTreeSet<Key>),
+    Shelf(ShelfRemoval),
+}
+
+#[derive(Clone)]
+pub(super) struct ShelfRemoval {
+    pub(super) work: Uuid,
+    container: String,
+    registered: bool,
+}
+
+impl ShelfRemoval {
+    pub(super) fn matches(&self, work: &CloudWork) -> bool {
+        work.id == self.work && work.container == self.container && work.registered == self.registered
+    }
 }
 
 #[derive(Clone)]
@@ -169,10 +187,44 @@ impl WhiskyApp {
         target: Option<RemovalTarget>,
         cx: &mut Context<Self>,
     ) {
+        self.review_cloud_removal(RemoveSelection::Cards(keys), title, target, cx);
+    }
+
+    pub(super) fn review_shelf_unlink(&mut self, work: Uuid, cx: &mut Context<Self>) {
+        if self.preview.sheet != Some(PreviewSheet::CloudArchiveShelf) {
+            return;
+        }
+        let Some(row) = self.cloud_archive_shelf.as_ref()
+            .filter(|shelf| shelf.manage && !shelf.failed && !shelf.migration.occupied())
+            .and_then(|shelf| shelf.works.iter().find(|row| row.id == work))
+        else {
+            return;
+        };
+        let selection = ShelfRemoval {
+            work,
+            container: row.container.clone(),
+            registered: row.registered,
+        };
+        let title = row.title.clone();
+        if !self.cancel_cloud_remove() {
+            return;
+        }
+        // A shelf removal only detaches the selected Work. It never acts on
+        // a local catalogue entry or offers physical uninstall.
+        self.review_cloud_removal(RemoveSelection::Shelf(selection), Some(title), None, cx);
+    }
+
+    fn review_cloud_removal(
+        &mut self,
+        selection: RemoveSelection,
+        title: Option<String>,
+        target: Option<RemovalTarget>,
+        cx: &mut Context<Self>,
+    ) {
         let intent = target.map(|target| self.cloud_library.removal.open(target));
         self.cloud_library.remove_prompt = Some(RemovePrompt {
             id: Uuid::new_v4(),
-            keys,
+            selection,
             title,
             intent,
         });
@@ -196,7 +248,16 @@ impl WhiskyApp {
         {
             return;
         }
-        let selected = prompt.keys.clone();
+        let selected = match &prompt.selection {
+            RemoveSelection::Shelf(reviewed) => {
+                let reviewed = reviewed.clone();
+                if self.unlink_shelf_work(&reviewed, cx) {
+                    self.preview_back(cx);
+                }
+                return;
+            }
+            RemoveSelection::Cards(keys) => keys.clone(),
+        };
         // The helper excludes a folder, not an individual executable entry.
         // Never promise to remove only the selected acknowledged cloud card
         // when that command also affects an unselected entry in the bottle.
@@ -604,11 +665,18 @@ impl WhiskyApp {
         let can_move = physical_removal_available();
         let retained = flow.is_some_and(|f| f.recovery_path.is_some());
         let token = prompt.intent;
+        let shelf = match &prompt.selection {
+            RemoveSelection::Shelf(reviewed) => Some(reviewed),
+            RemoveSelection::Cards(_) => None,
+        };
         let title = prompt
             .title
             .clone()
             .unwrap_or_else(|| t.multiple.to_string());
         let description = match stage {
+            RemovalStage::Choice if shelf.is_some_and(|reviewed| reviewed.registered) => {
+                t.shelf_link_detail
+            }
             RemovalStage::Choice => t.keep_detail,
             RemovalStage::BackupChoice => t.backup_detail,
             RemovalStage::BackingUp => t.backup_banner,
@@ -630,11 +698,14 @@ impl WhiskyApp {
             )
             .child(muted(description))
             .when(stage == RemovalStage::Choice && token.is_none(), |d| {
-                d.child(muted(if prompt.keys.len() == 1 {
-                    t.ownership_unconfirmed
-                } else {
-                    t.keep_only
-                }))
+                match &prompt.selection {
+                    RemoveSelection::Cards(keys) => d.child(muted(if keys.len() == 1 {
+                        t.ownership_unconfirmed
+                    } else {
+                        t.keep_only
+                    })),
+                    RemoveSelection::Shelf(_) => d,
+                }
             })
             .when(retained, |d| d.child(muted(t.retained_disk)))
             .when(matches!(stage, RemovalStage::Confirm), |mut d| {
@@ -710,7 +781,11 @@ impl WhiskyApp {
                 actions = actions.child(
                     Button::new("cloud-remove-keep-files")
                         .primary()
-                        .label(t.keep_action)
+                        .label(if shelf.is_some_and(|reviewed| reviewed.registered) {
+                            s().cloud_library.unlink
+                        } else {
+                            t.keep_action
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.keep_cloud_removal_files(dialog, cx)
                         })),

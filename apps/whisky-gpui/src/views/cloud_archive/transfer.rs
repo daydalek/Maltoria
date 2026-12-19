@@ -185,13 +185,13 @@ impl ArchiveSource for CancellableSource<'_> {
         if self.cancel.load(Ordering::Acquire) {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        self.source.refresh(object)
+        self.source.refresh(object).map_err(|e| archive::download_issue(queue::source_failure(&e)))
     }
     fn read_range(&self, object: &archive::RemoteObject, range: std::ops::Range<u64>) -> io::Result<Vec<u8>> {
         if self.cancel.load(Ordering::Acquire) {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        self.source.read_range(object, range)
+        self.source.read_range(object, range).map_err(|e| archive::download_issue(queue::source_failure(&e)))
     }
 }
 impl WhiskyApp {

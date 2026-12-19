@@ -11,15 +11,85 @@ pub(crate) enum Phase {
     LowSpace,
     SourceChanged,
     IncompleteVolumes,
+    DownloadFailed(DownloadFailure),
     AwaitingReview,
     Installing,
     Complete,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DownloadFailure {
+    Connection,
+    Provider,
+    Integrity,
+    Local,
+    Destination,
+    RateLimited { retry_after: u64 },
+}
+
 impl Phase {
     pub(crate) fn is_terminal(self) -> bool {
         matches!(self, Self::Complete | Self::Cancelled)
     }
+
+    pub(crate) fn cancellable_download(self) -> bool {
+        matches!(self, Self::Downloading | Self::Paused | Self::NeedsLogin | Self::LowSpace
+            | Self::SourceChanged | Self::IncompleteVolumes | Self::DownloadFailed(_))
+    }
+
+    pub(crate) fn explicit_retry(self) -> bool {
+        matches!(self, Self::NeedsLogin | Self::LowSpace | Self::DownloadFailed(_))
+    }
+
+    pub(crate) fn download_retry_allowed(self, now: u64) -> bool {
+        match self {
+            Self::SourceChanged | Self::IncompleteVolumes | Self::DownloadFailed(DownloadFailure::Integrity) => false,
+            Self::DownloadFailed(DownloadFailure::RateLimited { retry_after }) => now >= retry_after,
+            _ => true,
+        }
+    }
 }
+
+/// At this boundary an error came from a read-only provider operation, not
+/// from writing the caller's disk. Never persist provider text or credentials.
+pub(crate) fn source_failure(e: &io::Error) -> Phase {
+    if let Some(phase) = super::download_issue_phase(e) {
+        return phase;
+    }
+    if super::is_incomplete_volumes(e) {
+        return Phase::IncompleteVolumes;
+    }
+    if super::google_drive::binding_changed(e) {
+        return Phase::SourceChanged;
+    }
+    if maltoria_saves::remote::cloud::persist::needs_reauthorization(e)
+        || e.kind() == io::ErrorKind::PermissionDenied {
+        return Phase::NeedsLogin;
+    }
+    use io::ErrorKind::*;
+    match e.kind() {
+        TimedOut | ConnectionAborted | ConnectionRefused | ConnectionReset
+        | NetworkDown | NetworkUnreachable | HostUnreachable | NotConnected | UnexpectedEof
+        => Phase::DownloadFailed(DownloadFailure::Connection),
+        _ => Phase::DownloadFailed(DownloadFailure::Provider),
+    }
+}
+
+pub(crate) fn download_failure(e: &io::Error) -> Phase {
+    if super::is_incomplete_volumes(e) {
+        Phase::IncompleteVolumes
+    } else if e.kind() == io::ErrorKind::StorageFull {
+        Phase::LowSpace
+    } else {
+        super::download_issue_phase(e).unwrap_or(Phase::DownloadFailed(DownloadFailure::Local))
+    }
+}
+
+pub(crate) fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Cleanup {
     #[default]
@@ -40,6 +110,10 @@ pub(crate) struct Job {
     pub binding: Binding,
     pub client: Option<String>,
     pub phase: Phase,
+    /// Changes whenever the same job transitions, including an explicit retry.
+    /// Old records fall back to their stable ID until the first transition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    action_epoch: Option<Uuid>,
     /// Original bound manifest opener. Missing on older task records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_entry: Option<usize>,
@@ -82,6 +156,7 @@ impl Job {
             binding,
             client,
             phase: Phase::Downloading,
+            action_epoch: None,
             group_entry:None,
         };
         job.validate()?;
@@ -93,6 +168,7 @@ impl Job {
         if let Some(entry)=self.group_entry { self.binding.group_entry(Some(entry))?; }
         if !digest(&self.key)
             || self.id.get_version_num() != 4
+            || self.action_epoch.is_some_and(|id| id.get_version_num() != 4)
             || self.title.trim().is_empty()
             || self.title.len() > 4096
             || self.title.chars().any(char::is_control)
@@ -139,7 +215,26 @@ impl Job {
         if self.phase == Phase::Cancelled && phase != Phase::Cancelled {
             return Err(io::ErrorKind::Interrupted.into());
         }
+        self.set_phase(phase);
+        Ok(())
+    }
+
+    pub(crate) fn action_epoch(&self) -> Uuid {
+        self.action_epoch.unwrap_or(self.id)
+    }
+
+    fn set_phase(&mut self, phase: Phase) {
         self.phase = phase;
+        self.action_epoch = Some(Uuid::new_v4());
+    }
+
+    pub(crate) fn start_download(&mut self) -> io::Result<()> {
+        if !self.phase.download_retry_allowed(unix_now()) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        // Unlike an implicit transition, a new explicit user action may
+        // reactivate a cancelled job. Its old buttons still become stale.
+        self.set_phase(Phase::Downloading);
         Ok(())
     }
 
@@ -261,6 +356,19 @@ impl Lease {
         dir_safe(&self.dir)?;
         atomic_json(&self.dir.join(format!("{}.json", self.key)), j)
     }
+    /// User-facing Cancel uses the same leased routine from the sidebar and
+    /// the details sheet. A stale snapshot is not authority to cancel a retry.
+    pub(crate) fn cancel_download(&self, data: &Path, expected_epoch: Uuid) -> io::Result<Option<Job>> {
+        let Some(mut job) = load(data, &self.key)?.filter(|job|
+            job.action_epoch() == expected_epoch && job.phase.cancellable_download())
+        else {
+            return Ok(None);
+        };
+        job.transition(Phase::Cancelled)?;
+        self.save(&job)?;
+        Ok(Some(job))
+    }
+
     pub(crate) fn cancel_pending(&self, data: &Path) -> io::Result<()> {
         if let Some(mut job) = load(data, &self.key)? {
             match job.phase {
@@ -454,6 +562,52 @@ mod tests {
         drop(batch);
         fs::remove_dir_all(p).unwrap();
     }
+    #[test]
+    fn failed_tasks_are_durable_not_startable_and_only_the_current_epoch_can_cancel() {
+        let p = root();
+        let (_, binding) = fixture();
+        let mut task = job(&p, binding);
+        let lock = Lease::acquire(&p, &key()).unwrap();
+        lock.save(&task).unwrap();
+        let legacy = load(&p, &key()).unwrap().unwrap();
+        assert_eq!(legacy.action_epoch(), legacy.id);
+        assert!(legacy.can_auto_resume());
+        task.transition(Phase::DownloadFailed(DownloadFailure::Connection)).unwrap();
+        lock.save(&task).unwrap();
+        let saved = pending(&p).unwrap().pop().unwrap();
+        assert!(!saved.can_auto_resume());
+        assert_eq!(saved.phase, Phase::DownloadFailed(DownloadFailure::Connection));
+        let stale = saved.action_epoch();
+        task.start_download().unwrap();
+        lock.save(&task).unwrap();
+        assert!(lock.cancel_download(&p, stale).unwrap().is_none());
+        assert_eq!(load(&p, &key()).unwrap().unwrap().phase, Phase::Downloading);
+        let cancelled = lock.cancel_download(&p, task.action_epoch()).unwrap().unwrap();
+        assert_eq!(cancelled.phase, Phase::Cancelled);
+        assert!(pending(&p).unwrap().is_empty());
+        drop(lock);
+        fs::remove_dir_all(p).unwrap();
+    }
+
+    #[test]
+    fn provider_failure_classification_keeps_throttle_integrity_and_scope_distinct() {
+        let error = |kind| io::Error::from(kind);
+        assert_eq!(source_failure(&error(io::ErrorKind::TimedOut)), Phase::DownloadFailed(DownloadFailure::Connection));
+        assert_eq!(source_failure(&error(io::ErrorKind::NotFound)), Phase::SourceChanged);
+        assert_eq!(source_failure(&error(io::ErrorKind::PermissionDenied)), Phase::NeedsLogin);
+        assert_eq!(download_failure(&error(io::ErrorKind::PermissionDenied)), Phase::DownloadFailed(DownloadFailure::Local));
+        assert_eq!(download_failure(&error(io::ErrorKind::StorageFull)), Phase::LowSpace);
+        let lower = unix_now() + 110;
+        let Phase::DownloadFailed(DownloadFailure::RateLimited { retry_after }) =
+            source_failure(&provider_http_error(429, Some(120)).unwrap()) else { panic!("expected throttle") };
+        assert!(retry_after > lower);
+        let rate_limit = Phase::DownloadFailed(DownloadFailure::RateLimited { retry_after });
+        assert!(!rate_limit.download_retry_allowed(retry_after - 1));
+        assert!(rate_limit.download_retry_allowed(retry_after));
+        assert!(!Phase::DownloadFailed(DownloadFailure::Integrity).download_retry_allowed(u64::MAX));
+        assert!(!Phase::SourceChanged.download_retry_allowed(u64::MAX));
+    }
+
     #[test]
     fn new_job_cannot_reapprove_replaced_install_folder_after_selection() {
         let p = root();

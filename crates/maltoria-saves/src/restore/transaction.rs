@@ -3,7 +3,59 @@
 //! snapshot. Rollback only touches paths whose current state is the recorded pre- or
 //! post-image. A third state indicates external changes: retain log and refuse to clobber.
 use super::*;
-use std::os::fd::FromRawFd;
+use std::{fmt, os::fd::FromRawFd};
+
+const PREPARATION: &str = "preparing.v1";
+const APPLY_STARTED: &str = "apply.started";
+
+/// Read-only inventory, not evidence authorizing deletion, marker clearing or replay.
+/// Legacy/unclassified entries may include incomplete copies or protected snapshots.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RetainedPreparations {
+    pub recorded: Vec<Uuid>,
+    pub unclassified: Vec<Uuid>,
+}
+
+#[derive(Debug)]
+struct UnverifiedStage(PathBuf);
+
+impl fmt::Display for UnverifiedStage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "recovery paused: unrecognized staged file retained for review: {}. Keep the game closed and cloud sync paused; preserve this file and the safety copy",
+            self.0.display()
+        )
+    }
+}
+impl std::error::Error for UnverifiedStage {}
+
+#[derive(Debug)]
+struct RollbackFailed {
+    apply: io::Error,
+    rollback: io::Error,
+}
+
+impl fmt::Display for RollbackFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}; recovery required: {}", self.apply, self.rollback)
+    }
+}
+impl std::error::Error for RollbackFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.rollback)
+    }
+}
+
+/// For a caller to explain a paused recovery without treating the path as a deletion target.
+pub fn unverified_stage(error: &io::Error) -> Option<&Path> {
+    let inner = error.get_ref()?;
+    if let Some(stage) = inner.downcast_ref::<UnverifiedStage>() {
+        return Some(&stage.0);
+    }
+    unverified_stage(&inner.downcast_ref::<RollbackFailed>()?.rollback)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Record {
     version: u32,
@@ -297,6 +349,8 @@ fn space(r: &Request, v: &Preview) -> io::Result<()> {
         Ok::<(), io::Error>(())
     };
     for i in 0..r.locations.len() {
+        // The private on-disk preimage and any public history CAS objects must
+        // both fit. Do not assume existing objects will deduplicate the copy.
         add(&r.repository, &v.old[i])?;
         add(&r.repository, &v.old[i])?;
         add(&v.anchors[i].0, &v.new[i])?;
@@ -719,9 +773,8 @@ fn rollback(dir: &Path, rec: &Record) -> io::Result<()> {
             if Some(&staged) != old.as_ref() && Some(&staged) != new.as_ref() {
                 // Could be a partial stage or an unexpected displaced version.
                 // Keep both the journal and the bytes for explicit recovery.
-                return Err(err(format!(
-                    "unrecognized staged file retained for review: {}",
-                    p.parent.join(tmp.to_str().map_err(err)?).display()
+                return Err(io::Error::other(UnverifiedStage(
+                    p.parent.join(tmp.to_str().map_err(err)?),
                 )));
             }
             unlink_at(&p.dir, &tmp, staged == Node::Dir)?;
@@ -751,6 +804,13 @@ fn rollback(dir: &Path, rec: &Record) -> io::Result<()> {
     }
     finish(dir, rec, "rolled-back.json")
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApplyCheckpoint {
+    PreimagesRetained,
+    SafetyBarrier,
+    Started,
+    Mutated(usize),
+}
 pub fn apply(
     r: &Request,
     v: &Preview,
@@ -764,7 +824,7 @@ fn apply_inner(
     v: &Preview,
     a: &Approval,
     mut stopped: impl FnMut(&Path) -> io::Result<()>,
-    mut after: impl FnMut(usize) -> io::Result<()>,
+    mut checkpoint: impl FnMut(ApplyCheckpoint) -> io::Result<()>,
 ) -> io::Result<Uuid> {
     if &v.request != r {
         return Err(err("approval belongs to another request"));
@@ -814,19 +874,25 @@ fn apply_inner(
         }
     }
     let id = Uuid::new_v4();
+    let rec = journal(r, v, id);
+    let log = serde_json::to_vec(&rec).map_err(err)?;
+    if log.len() > MAX_JOURNAL {
+        return Err(err("restore inventory exceeds journal size limit"));
+    }
     let root = log_root(r);
     ensure_dir(&root)?;
     let dir = root.join(id.to_string());
     create_dir(&dir)?;
+    // Index preparation before retaining any data. This record grants no
+    // authority over live paths. An interruption here preserves any copies;
+    // it does not fence subsequent backups with a false pending transaction.
+    write_new(&dir.join(PREPARATION), id.to_string().as_bytes())?;
     make_safety(&dir, r, v)?;
+    checkpoint(ApplyCheckpoint::PreimagesRetained)?;
     publish_bound_safety(&dir, r, v, &_guard, id)?;
-    let rec = journal(r, v, id);
+    checkpoint(ApplyCheckpoint::SafetyBarrier)?;
     if preview(r)? != *v {
         return Err(err("restore input changed before commit"));
-    }
-    let log = serde_json::to_vec(&rec).map_err(err)?;
-    if log.len() > MAX_JOURNAL {
-        return Err(err("restore inventory exceeds journal size limit"));
     }
     write_new(
         &dir.join("scope.json"),
@@ -834,13 +900,14 @@ fn apply_inner(
     )?;
     write_new(&dir.join("prepared.tmp"), &log)?;
     rename_local(&dir.join("prepared.tmp"), &dir.join("pending.json"))?;
-    let start = install_markers(&rec).and_then(|()| write_new(&dir.join("apply.started"), b""));
+    let start = install_markers(&rec).and_then(|()| write_new(&dir.join(APPLY_STARTED), b""));
     if let Err(e) = start {
         finish(&dir, &rec, "rolled-back.json")
             .map_err(|cleanup| err(format!("{e}; marker cleanup required: {cleanup}")))?;
         return Err(e);
     }
     let changes = (|| {
+        checkpoint(ApplyCheckpoint::Started)?;
         let mut dirs = approved_dirs(&rec);
         for (idx, (i, k, old, new)) in operations(&rec).into_iter().enumerate() {
             let path = rec.targets[i].1.join(&k);
@@ -849,7 +916,7 @@ fn apply_inner(
             if old.is_none() && new == Some(Node::Dir) {
                 let id = prepare_directory(&p, &tmp, &created_dir_record(&dir, idx))?;
                 dirs.insert(path, id);
-                after(idx)?;
+                checkpoint(ApplyCheckpoint::Mutated(idx))?;
                 continue;
             }
             mutate(
@@ -859,7 +926,7 @@ fn apply_inner(
                 new.as_ref(),
                 &payload(r, &r.locations[i], &k, new.as_ref()),
             )?;
-            after(idx)?;
+            checkpoint(ApplyCheckpoint::Mutated(idx))?;
         }
         for (i, (_, p)) in rec.targets.iter().enumerate() {
             let (actual, bound) = inventory(p)?;
@@ -871,8 +938,10 @@ fn apply_inner(
         Ok::<(), io::Error>(())
     })();
     if let Err(e) = changes {
-        rollback(&dir, &rec).map_err(|rb| err(format!("{e}; recovery required: {rb}")))?;
-        return Err(e);
+        return match rollback(&dir, &rec) {
+            Ok(()) => Err(e),
+            Err(rollback) => Err(io::Error::other(RollbackFailed { apply: e, rollback })),
+        };
     }
     finish(&dir, &rec, "committed.json")?;
     Ok(id)
@@ -1016,6 +1085,76 @@ fn read_record(path: &Path) -> io::Result<Record> {
     }
     Ok(r)
 }
+/// Describe material retained before a restore journal, without looking into
+/// preimages, assuming they are intact, or touching any on-disk contents.
+pub fn retained_preparations(repository: &Path) -> io::Result<Option<RetainedPreparations>> {
+    // Do not call Repository::lock(): its exclusive writer guard also tidies
+    // repository staging. A shared observation lock neither creates that lock
+    // file nor mistakes a running restore for an interrupted preparation.
+    let lock = match anchored_open(&repository.join(".repository.lock")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    if !lock.metadata()?.is_file() {
+        return Err(err("invalid repository lock"));
+    }
+    match lock.try_lock_shared().map_err(io::Error::from) {
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+        result => result?,
+    }
+    let _observation = Lease(lock);
+    let mut report = RetainedPreparations::default();
+    let root = repository.join("restores");
+    if absent(&root)? {
+        return Ok(Some(report));
+    }
+    canonical_existing(&root)?;
+    for item in fs::read_dir(root)? {
+        let item = item?;
+        if !item.file_type()?.is_dir() {
+            continue;
+        }
+        let filename = item.file_name();
+        let Some(name) = filename.to_str() else {
+            continue;
+        };
+        let Ok(id) = Uuid::parse_str(name) else {
+            continue;
+        };
+        if id.to_string() != name || id.get_version_num() != 4 {
+            continue;
+        }
+        let dir = item.path();
+        let dir_fd = open_dir(&dir)?;
+        if !absent(&dir.join("pending.json"))?
+            || !absent(&dir.join("committed.json"))?
+            || !absent(&dir.join("rolled-back.json"))?
+            || !absent(&dir.join(APPLY_STARTED))?
+        {
+            continue;
+        }
+        let recorded = (|| -> io::Result<bool> {
+            let marker = crate::scan::openat(&dir_fd, PREPARATION, libc::O_RDONLY)?;
+            let meta = marker.metadata()?;
+            if !meta.is_file() || meta.len() != name.len() as u64 {
+                return Ok(false);
+            }
+            let mut label = Vec::new();
+            marker.take(name.len() as u64 + 1).read_to_end(&mut label)?;
+            Ok(label == name.as_bytes())
+        })()
+        .unwrap_or(false);
+        if recorded {
+            report.recorded.push(id);
+        } else {
+            report.unclassified.push(id);
+        }
+    }
+    report.recorded.sort_unstable();
+    report.unclassified.sort_unstable();
+    Ok(Some(report))
+}
+
 pub fn pending_transactions(repository: &Path) -> io::Result<Vec<Uuid>> {
     let root = repository.join("restores");
     if absent(&root)? {
@@ -1030,7 +1169,14 @@ pub fn pending_transactions(repository: &Path) -> io::Result<Vec<Uuid>> {
         }
         let p = item.path();
         canonical_existing(&p)?;
-        if !absent(&p.join("pending.json"))? {
+        let pending = !absent(&p.join("pending.json"))?;
+        // A missing journal must not make proven start evidence invisible.
+        // Healthy transactions publish and sync the journal before this sentinel.
+        let missing_journal = !pending
+            && !absent(&p.join(APPLY_STARTED))?
+            && absent(&p.join("committed.json"))?
+            && absent(&p.join("rolled-back.json"))?;
+        if pending || missing_journal {
             out.push(
                 Uuid::parse_str(
                     item.file_name()
@@ -1099,7 +1245,7 @@ pub fn recover(
             return Err(err("journal differs from trusted local bindings"));
         }
         if name == "pending.json" {
-            let started = rec.version < 2 || !absent(&dir.join("apply.started"))?;
+            let started = rec.version < 2 || !absent(&dir.join(APPLY_STARTED))?;
             if started {
                 // Journal replay is a write just like a forward restore.
                 // Keep both protective fences and preimages if the destination
@@ -1229,6 +1375,144 @@ mod tests {
         })
     }
     #[test]
+    fn interrupted_preflight_is_visible_without_fencing_saves_or_deleting_safety_history() {
+        for halt in [
+            ApplyCheckpoint::PreimagesRetained,
+            ApplyCheckpoint::SafetyBarrier,
+        ] {
+            let mut f = fixture();
+            f.r.locations.truncate(1);
+            let target = f.r.locations[0].target.clone();
+            record_existing_claim(&f, &target).unwrap();
+            crate::identity::Registry::update(&f.r.repository, |reg| {
+                reg.installations[0].id = f.r.game.to_string();
+                Ok(())
+            })
+            .unwrap();
+            let repo = crate::Repository::open(&f.r.repository).unwrap();
+            let v = preview(&f.r).unwrap();
+            let interrupted = std::panic::catch_unwind(|| {
+                apply_inner(
+                    &f.r,
+                    &v,
+                    &f.a,
+                    |_| Ok(()),
+                    |event| {
+                        if event == halt {
+                            assert!(retained_preparations(repo.root()).unwrap().is_none());
+                            panic!("simulated worker exit before live writes");
+                        }
+                        Ok(())
+                    },
+                )
+            });
+            assert!(interrupted.is_err());
+            let report = retained_preparations(repo.root()).unwrap().unwrap();
+            assert_eq!(report.recorded.len(), 1);
+            assert!(report.unclassified.is_empty());
+            let id = report.recorded[0];
+            let dir = log_root(&f.r).join(id.to_string());
+            assert_eq!(fs::read(dir.join("before/0/slot")).unwrap(), b"old");
+            assert_eq!(fs::read(target.join("slot")).unwrap(), b"old");
+            assert!(!f.r.containers[0].join(MARKER).exists());
+            assert!(pending_transactions(repo.root()).unwrap().is_empty());
+            assert!(recover(&f.r, |_| Ok(())).unwrap().is_empty());
+
+            let published = halt == ApplyCheckpoint::SafetyBarrier;
+            assert_eq!(repo.list_snapshots().unwrap().len(), usize::from(published));
+            if published {
+                let safety = repo.read_snapshot(&id.to_string()).unwrap();
+                assert_eq!(safety.trigger, crate::Trigger::Safety);
+                // Emulate a retained pre-upgrade restore and prove its valid
+                // safety snapshot remains in protected regular history.
+                fs::remove_file(dir.join(PREPARATION)).unwrap();
+                let legacy = retained_preparations(repo.root()).unwrap().unwrap();
+                assert_eq!(legacy.unclassified, [id]);
+                assert!(legacy.recorded.is_empty());
+                assert_eq!(repo.read_snapshot(&safety.id).unwrap(), safety);
+            }
+            apply(&f.r, &v, &f.a, |_| Ok(())).unwrap();
+            assert_eq!(fs::read(target.join("slot")).unwrap(), b"new");
+            assert_eq!(fs::read(dir.join("before/0/slot")).unwrap(), b"old");
+            assert_eq!(
+                repo.list_snapshots().unwrap().len(),
+                1 + usize::from(published)
+            );
+        }
+    }
+
+    #[test]
+    fn known_start_without_journal_is_not_safe_preparation_and_never_autoclears() {
+        let f = fixture();
+        let id = Uuid::new_v4();
+        let dir = log_root(&f.r).join(id.to_string());
+        fs::create_dir_all(&dir).unwrap();
+        write_new(&dir.join(PREPARATION), id.to_string().as_bytes()).unwrap();
+        write_new(&dir.join(APPLY_STARTED), b"").unwrap();
+        write_new(&f.r.containers[0].join(MARKER), id.to_string().as_bytes()).unwrap();
+        assert_eq!(
+            retained_preparations(&f.r.repository).unwrap().unwrap(),
+            RetainedPreparations::default()
+        );
+        assert_eq!(pending_transactions(&f.r.repository).unwrap(), [id]);
+        let problem = recover(&f.r, |_| Ok(())).unwrap_err();
+        assert!(problem.to_string().contains("missing recovery journal"));
+        assert!(dir.join(APPLY_STARTED).exists());
+        assert!(f.r.containers[0].join(MARKER).exists());
+        assert_eq!(
+            fs::read(f.r.locations[0].target.join("slot")).unwrap(),
+            b"old"
+        );
+    }
+
+    #[test]
+    fn an_interrupted_copy_retains_unknown_bytes_and_reports_the_same_path_on_retry() {
+        let mut f = fixture();
+        f.r.locations.truncate(1);
+        let v = preview(&f.r).unwrap();
+        let slot = f.r.locations[0].target.join("slot");
+        let mut leftover = None;
+        let mut id = None;
+        let failure = apply_inner(
+            &f.r,
+            &v,
+            &f.a,
+            |_| Ok(()),
+            |event| {
+                if event != ApplyCheckpoint::Started {
+                    return Ok(());
+                }
+                let txn = marker_value(&f.r.containers[0].join(MARKER))?.unwrap();
+                let rec = journal(&f.r, &v, txn);
+                let idx = operations(&rec)
+                    .iter()
+                    .position(|(_, path, _, _)| path == Path::new("slot"))
+                    .unwrap();
+                let path = slot.with_file_name(stage(txn, idx).to_str().unwrap());
+                // Simulate a write stopped midway, without sourcing any real saves.
+                write_new(&path, b"ne")?;
+                leftover = Some(path);
+                id = Some(txn);
+                Err(err("simulated interrupted copy"))
+            },
+        )
+        .unwrap_err();
+        let id = id.unwrap();
+        let leftover = leftover.unwrap();
+        let preimage = log_root(&f.r).join(id.to_string()).join("before/0/slot");
+        assert_eq!(unverified_stage(&failure), Some(leftover.as_path()));
+        for _ in 0..2 {
+            let retry = recover(&f.r, |_| Ok(())).unwrap_err();
+            assert_eq!(unverified_stage(&retry), Some(leftover.as_path()));
+            assert_eq!(fs::read(&leftover).unwrap(), b"ne");
+            assert_eq!(fs::read(&preimage).unwrap(), b"old");
+            assert_eq!(fs::read(&slot).unwrap(), b"old");
+            assert_eq!(pending_transactions(&f.r.repository).unwrap(), [id]);
+            assert!(f.r.containers[0].join(MARKER).exists());
+        }
+    }
+
+    #[test]
     fn preview_rejects_existing_cross_install_ancestor_descendant_and_equal_roots() {
         for relation in 0..3 {
             let mut f = fixture();
@@ -1296,7 +1580,7 @@ mod tests {
                 &f.a,
                 |_| Ok(()),
                 |i| {
-                    if i == 1 {
+                    if i == ApplyCheckpoint::Mutated(1) {
                         panic!("simulated worker exit");
                     }
                     Ok(())
@@ -1570,7 +1854,7 @@ mod tests {
             &f.a,
             |_| Ok(()),
             |i| {
-                if i == 3 {
+                if i == ApplyCheckpoint::Mutated(3) {
                     Err(err("simulated ENOSPC"))
                 } else {
                     Ok(())
@@ -1597,7 +1881,7 @@ mod tests {
                 &f.a,
                 |_| Ok(()),
                 |i| {
-                    if i == 3 {
+                    if i == ApplyCheckpoint::Mutated(3) {
                         panic!("simulated worker exit")
                     }
                     Ok(())
@@ -1705,7 +1989,7 @@ mod tests {
                 &a,
                 |_| Ok(()),
                 |i| {
-                    if i == 3 {
+                    if i == ApplyCheckpoint::Mutated(3) {
                         std::process::exit(71)
                     }
                     Ok(())

@@ -146,29 +146,38 @@ impl WhiskyApp {
         }
     }
 
-    fn archive_auth_error(&mut self, e: &io::Error, provider: Provider, fetch: bool) {
-        if fetch
-            && (e.kind() == io::ErrorKind::NotFound
-                || provider == Provider::GoogleDrive && archive::google_drive::binding_changed(e))
+    fn archive_auth_error(&mut self, e: &io::Error, provider: Provider, fetch: bool, cx: &mut Context<Self>) {
+        if fetch && queue::source_failure(e) == Phase::SourceChanged
         {
             if let Some(v) = self.cloud_archive_view.as_mut() {
                 v.active_source = None;
                 if v.mark_job(Phase::SourceChanged) {
-                    v.result = Some(Notice::SourceChanged);
+                    v.result = v.durable.is_none().then_some(Notice::SourceChanged);
                 }
             }
+            self.refresh_saved_downloads(cx);
             return;
         }
         if fetch && provider == Provider::GoogleDrive
             && archive::google_drive::wrong_account(e)
         {
             self.archive_auth_attention(Notice::GoogleAuth(google_auth_hint(e)));
+            self.refresh_saved_downloads(cx);
             return;
         }
         if fetch
             && (persist::needs_reauthorization(e) || e.kind() == io::ErrorKind::PermissionDenied)
         {
             self.archive_auth_attention(Notice::SignInAgain);
+            self.refresh_saved_downloads(cx);
+            return;
+        }
+        if fetch && let Some(v) = self.cloud_archive_view.as_mut()
+            && v.durable.as_ref().is_some_and(|d| d.job.phase.cancellable_download())
+        {
+            v.active_source = None;
+            if v.mark_job(queue::source_failure(e)) { v.result = None; }
+            self.refresh_saved_downloads(cx);
             return;
         }
         if let Some(v) = self.cloud_archive_view.as_mut() {
@@ -198,6 +207,7 @@ impl WhiskyApp {
     }
 
     pub(super) fn google_archive(&mut self, fetch: bool, cx: &mut Context<Self>) {
+        if fetch && !self.archive_retry_allowed() { return; }
         if self.cloud_pref_pending() {
             return;
         }
@@ -230,6 +240,7 @@ impl WhiskyApp {
         silent: bool,
         cx: &mut Context<Self>,
     ) {
+        if fetch && !self.archive_retry_allowed() { return; }
         if self.cloud_pref_pending() {
             return;
         }
@@ -362,7 +373,7 @@ impl WhiskyApp {
                                         Err(e) => v.result = Some(if archive::is_incomplete_volumes(&e){Notice::IncompleteVolumes}else{Notice::Failed}),
                                     }
                                 }
-                                Err(e) => this.archive_auth_error(&e, provider, fetch),
+                                Err(e) => this.archive_auth_error(&e, provider, fetch, cx),
                             },
                         );
                     }
@@ -371,7 +382,7 @@ impl WhiskyApp {
                         this.archive_auth_attention(Notice::ClientChanged)
                     }
                     Ok(_) => this.archive_auth_attention(Notice::SignInAgain),
-                    Err(e) => this.archive_auth_error(&e, provider, fetch),
+                    Err(e) => this.archive_auth_error(&e, provider, fetch, cx),
                 }
             },
         );
@@ -385,6 +396,7 @@ impl WhiskyApp {
     }
 
     fn lookup_onedrive_archive(&mut self, fetch: bool, silent: bool, cx: &mut Context<Self>) {
+        if fetch && !self.archive_retry_allowed() { return; }
         if self.cloud_pref_pending() {
             return;
         }
@@ -464,14 +476,14 @@ impl WhiskyApp {
                             move |cancel| auth.finish(&cancel),
                             move |this, result, cx| match result {
                                 Ok(source) => this.one_archive_authorized(source, binding, cx),
-                                Err(e) => this.archive_auth_error(&e, provider, fetch),
+                                Err(e) => this.archive_auth_error(&e, provider, fetch, cx),
                             },
                         );
                     }
                     Ok(Lookup::Skipped) => (),
                     Ok(Lookup::ClientChanged) => this.archive_auth_attention(Notice::ClientChanged),
                     Ok(_) => this.archive_auth_attention(Notice::SignInAgain),
-                    Err(e) => this.archive_auth_error(&e, provider, fetch),
+                    Err(e) => this.archive_auth_error(&e, provider, fetch, cx),
                 }
             },
         );

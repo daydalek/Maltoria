@@ -486,7 +486,7 @@ pub(super) struct Panel {
     state: Page,
     notice: Option<String>,
     imported: Vec<String>,
-    pub(super) page: usize,
+    page: usize,
 }
 #[derive(Default)]
 enum Page {
@@ -990,7 +990,6 @@ impl WhiskyApp {
         let start = p.page * PAGE;
         match &p.state {
             Page::Start => {
-                count = shelf.works.len();
                 let ready = !self.loading
                     && self.failures.is_empty()
                     && self.load_error.is_none()
@@ -1046,18 +1045,15 @@ impl WhiskyApp {
                 );
             }
             Page::Select(plan, selected) => {
-                let size = plan
-                    .selected(selected)
-                    .iter()
-                    .map(|(_, tree)| tree.bytes())
-                    .sum();
+                let folders = plan.selected(selected);
+                let size = folders.iter().map(|(_, tree)| tree.bytes()).sum();
                 count = plan.records.works.len();
                 body = body
-                    .child(muted(t.totals(count, plan.history.len(), selected.len())))
+                    .child(muted(t.totals(count, plan.history.len(), folders.len())))
                     .child(muted(bytes(size)))
                     .child(muted(t.hint));
-                if p.options.games {
-                    body = body.child(muted(t.large));
+                if let Some(note) = local_game_files_notice(p.options.games, folders.len()) {
+                    body = body.child(muted(note));
                 }
                 if !plan.unavailable.is_empty() {
                     body = body.child(muted(t.excluded(&plan.unavailable.join(" · "))))
@@ -1096,18 +1092,19 @@ impl WhiskyApp {
                 );
             }
             Page::Confirm(plan, selected, out, path) => {
+                let folder_count = plan.selected(selected).len();
                 body = body
                     .child(muted(path.display().to_string()))
                     .child(muted(t.totals(
                         plan.records.works.len(),
                         plan.history.len(),
-                        selected.len(),
+                        folder_count,
                     )))
                     .child(muted(s().save_packs.estimate(&bytes(out.estimate))))
                     .child(muted(t.free(&bytes(out.available))))
                     .child(muted(t.hint));
-                if !selected.is_empty() {
-                    body = body.child(muted(t.large));
+                if let Some(note) = local_game_files_notice(p.options.games, folder_count) {
+                    body = body.child(muted(note));
                 }
                 if out.exceeds_file_limit() {
                     body = body.child(muted(t.fat_limit));
@@ -1261,6 +1258,23 @@ impl WhiskyApp {
     }
 }
 
+fn local_game_files_notice(requested: bool, folders: usize) -> Option<&'static str> {
+    match (requested, folders) {
+        (true, 0) => Some(s().migration.no_game_files),
+        (_, 0) => None,
+        _ => Some(s().migration.large),
+    }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn requested_but_empty_local_game_selection_warns_without_changing_export_options() {
+    let t = &s().migration;
+    assert_eq!(local_game_files_notice(true, 0), Some(t.no_game_files));
+    assert_eq!(local_game_files_notice(false, 0), None);
+    assert_eq!(local_game_files_notice(true, 1), Some(t.large));
+}
+
 fn summary(record: &Record, size: u64) -> String {
     let mut parts = vec![record.bottle.clone()];
     if let Some(o) = record.objects.first() {
@@ -1279,10 +1293,10 @@ fn summary(record: &Record, size: u64) -> String {
     }
     if let Some(p) = &record.profile {
         if let Some(r) = p.rating {
-            parts.push(format!("★ {r}/10"))
+            parts.push(s().migration.rating(r))
         }
         if let Some(seconds) = p.play_time {
-            parts.push(format!("{}:{:02}", seconds / 3600, seconds / 60 % 60))
+            parts.push(crate::i18n::fmt::statistics_duration(seconds / 60))
         }
         parts.extend(p.tags.clone());
     }

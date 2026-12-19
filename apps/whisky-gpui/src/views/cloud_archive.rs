@@ -308,10 +308,25 @@ pub(crate) struct ArchiveShelf {
     search: library::Search,
     manage: bool,
     works: Vec<CloudWork>,
+    works_page: usize,
     title: Entity<InputState>,
     _input: Subscription,
     container: Option<String>,
     failed: bool,
+}
+
+fn catalogue_page(requested: usize, count: usize) -> usize {
+    requested.min(count.div_ceil(migration::PAGE).saturating_sub(1))
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn catalogue_pagination_clamps_after_removed_works() {
+    let size = migration::PAGE;
+    assert_eq!(catalogue_page(0, 0), 0);
+    assert_eq!(catalogue_page(3, size * 4), 3);
+    assert_eq!(catalogue_page(3, size * 2 + 1), 2);
+    assert_eq!(catalogue_page(3, size), 0);
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -713,6 +728,7 @@ impl WhiskyApp {
                 search
             },
             manage: false,
+            works_page: 0,
             title,
             _input: input,
             container: self.selected_container().or_else(|| {
@@ -890,8 +906,11 @@ impl WhiskyApp {
                         .label(bottle.name.clone())
                         .when(shelf.container.as_ref() == Some(&path), |b| b.primary())
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(shelf) = this.cloud_archive_shelf.as_mut() {
+                            if let Some(shelf) = this.cloud_archive_shelf.as_mut()
+                                .filter(|shelf| shelf.container.as_ref() != Some(&path))
+                            {
                                 shelf.container = Some(path.clone());
+                                shelf.search.invalidate();
                             }
                             cx.notify();
                         })),
@@ -929,11 +948,14 @@ impl WhiskyApp {
             return self.form("archive-search-scroll", vec![body.into_any_element()], cx);
         }
         body = body.child(self.migration_controls(shelf, cx));
+        let work_count = shelf.works.len();
+        let work_page = catalogue_page(shelf.works_page, work_count);
+        let work_pages = work_count.div_ceil(migration::PAGE);
         for (index, work) in shelf
             .works
             .iter()
             .enumerate()
-            .skip(shelf.migration.page * migration::PAGE)
+            .skip(work_page * migration::PAGE)
             .take(migration::PAGE)
         {
             let title = work.title.clone();
@@ -960,9 +982,9 @@ impl WhiskyApp {
                             .child(
                                 Button::new(("archive-shelf-remove", index))
                                     .ghost()
-                                    .label(s().common.remove)
+                                    .label(s().cloud_remove.title)
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.unlink_works([id].into(), cx);
+                                        this.review_shelf_unlink(id, cx);
                                     })),
                             )
                             .child(
@@ -982,6 +1004,25 @@ impl WhiskyApp {
                     )
                     .child(extra),
             ));
+        }
+        if work_pages > 1 {
+            body = body.child(
+                row().gap(px(theme::SPACE_SM))
+                    .child(muted(t.shelf))
+                    .child(
+                        Button::new("cloud-works-prev")
+                            .label(s().common.previous_page)
+                            .disabled(work_page == 0)
+                            .on_click(cx.listener(|this, _, _, cx| this.move_works_page(-1, cx))),
+                    )
+                    .child(muted(format!("{} / {}", work_page + 1, work_pages)))
+                    .child(
+                        Button::new("cloud-works-next")
+                            .label(s().common.next_page)
+                            .disabled(work_page + 1 >= work_pages)
+                            .on_click(cx.listener(|this, _, _, cx| this.move_works_page(1, cx))),
+                    ),
+            );
         }
         self.form("archive-shelf-scroll", vec![body.into_any_element()], cx)
     }
@@ -1049,6 +1090,20 @@ impl WhiskyApp {
                     ArchiveExit::Back | ArchiveExit::Dismiss => unreachable!(),
                 }
             }
+        }
+    }
+
+    fn move_works_page(&mut self, step: isize, cx: &mut Context<Self>) {
+        if self.preview.sheet != Some(PreviewSheet::CloudArchiveShelf) {
+            return;
+        }
+        if let Some(shelf) = self.cloud_archive_shelf.as_mut()
+            .filter(|shelf| shelf.manage && !shelf.failed && !shelf.migration.occupied())
+        {
+            let count = shelf.works.len();
+            let current = catalogue_page(shelf.works_page, count);
+            shelf.works_page = catalogue_page(current.saturating_add_signed(step), count);
+            cx.notify();
         }
     }
 
@@ -2020,14 +2075,11 @@ impl WhiskyApp {
                 body=body.child(Button::new("archive-check-interrupted-install").label(t.review)
                     .on_click(cx.listener(|this,_,_,cx|this.review_interrupted_install(cx))));
             }
-            if matches!(d.job.phase,Phase::Downloading|Phase::Paused|Phase::NeedsLogin|Phase::LowSpace|Phase::SourceChanged){
-                body=body.child(Button::new("archive-cancel-saved").label(s().common.cancel).on_click(cx.listener(|this,_,_,cx|{
-                    if let Some(v)=this.cloud_archive_view.as_mut() && v.mark_job(Phase::Cancelled){
-                        v.tracking=false;v.recovered_download=false;
-                    }
-                    this.refresh_saved_downloads(cx);
-                    cx.notify();
-                })));
+            if d.job.phase.cancellable_download() {
+                let key = d.job.key.clone();
+                let epoch = d.job.action_epoch();
+                body = body.child(Button::new("archive-cancel-saved").label(s().common.cancel)
+                    .on_click(cx.listener(move |this, _, _, cx| this.cancel_archive_task(&key, epoch, cx))));
             }
         }
         if v.cleanup_choice {
@@ -2345,10 +2397,20 @@ impl WhiskyApp {
                     }
                     body=body.child(self.archive_group_rows(binding,v.bound_group(),false,busy,cx));
                     let provider = first.provider;
-                    body = body.child(
+                    let phase = v.durable.as_ref().map(|d| d.job.phase);
+                    let needs_reselection = matches!(phase, Some(Phase::SourceChanged | Phase::IncompleteVolumes
+                        | Phase::DownloadFailed(queue::DownloadFailure::Integrity)));
+                    let label = if phase.is_some_and(Phase::explicit_retry) {
+                        t.retry_download
+                    } else if v.recovered_download {
+                        s().cloud_library.resume
+                    } else {
+                        t.download_install
+                    };
+                    if !needs_reselection { body = body.child(
                         Button::new("archive-download-install")
                             .primary()
-                            .label(if v.recovered_download{s().cloud_library.resume}else{t.download_install})
+                            .label(label)
                             .disabled(
                                 busy || v.install_root.is_none() || v.bound_group().is_none()
                                     || !v.local_files.is_empty()
@@ -2356,6 +2418,10 @@ impl WhiskyApp {
                                     || v.durable.as_ref().is_some_and(|d|d.job.phase==Phase::AwaitingReview),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.archive_retry_allowed() {
+                                    this.show_notice(s().cloud_archive.download_rate_limited, cx);
+                                    return;
+                                }
                                 let Some(v)=this.cloud_archive_view.as_mut().filter(|v|v.bound_group().is_some()) else {return;};
                                 // A restarted/paused download never prepares an
                                 // install. Only this explicit foreground action can.
@@ -2373,7 +2439,7 @@ impl WhiskyApp {
                                     }
                                 }
                             })),
-                    );
+                    ); }
                 }
                 if self.preview.sheet == Some(PreviewSheet::CloudArchive)
                     && cx.active_window().is_some()

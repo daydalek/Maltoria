@@ -17,10 +17,19 @@ pub(crate) enum DownloadStage {
     Review,
     Installing,
     NeedsLogin,
+    Failed(Phase),
     Attention,
 }
 
 impl DownloadStage {
+    pub(super) fn failure_stage(phase: Phase) -> Option<Self> {
+        Some(match phase {
+            Phase::NeedsLogin => Self::NeedsLogin,
+            Phase::LowSpace | Phase::SourceChanged | Phase::IncompleteVolumes | Phase::DownloadFailed(_) => Self::Failed(phase),
+            _ => return None,
+        })
+    }
+
     pub(crate) fn label(self, percent: Option<u8>) -> SharedString {
         let t = &s().cloud_library;
         match self {
@@ -37,6 +46,10 @@ impl DownloadStage {
             Self::Review => t.download_review,
             Self::Installing => s().dialogs.installing,
             Self::NeedsLogin => t.download_sign_in,
+            Self::Failed(Phase::LowSpace) => t.download_no_space,
+            Self::Failed(Phase::SourceChanged | Phase::IncompleteVolumes) => t.download_reselect,
+            Self::Failed(Phase::DownloadFailed(queue::DownloadFailure::RateLimited { .. })) => t.download_rate_limited,
+            Self::Failed(_) => t.download_failed,
             Self::Attention => t.download_attention,
         }.into()
     }
@@ -251,6 +264,9 @@ impl WhiskyApp {
             let t = &mut slot.task;
             t.attempt = Some(attempt);
             if t.foreground_install.as_mut().is_some_and(|it|!it.begin(attempt)){t.foreground_install=None;}
+            // A queued or earlier worker's controls cannot act on this attempt,
+            // including automatic disk-budget deferral/re-dispatch.
+            t.action = Uuid::new_v4();
             t.blocked_volume = None;
             let binding = t.durable.job.binding.clone();
             let job = t.durable.job.clone();
@@ -269,7 +285,7 @@ impl WhiskyApp {
                 if !job.matches(&job.key, &binding, &job.container, job.cloud_work)
                     || !job.destination_valid()
                 {
-                    return Err(io::ErrorKind::InvalidInput.into());
+                    return Err(archive::download_issue(Phase::DownloadFailed(queue::DownloadFailure::Destination)));
                 }
                 // Pause requests cancel this attempt at a safe boundary instead
                 // of parking a worker in one of the two network lanes.
@@ -380,6 +396,7 @@ impl WhiskyApp {
         let mut durable = slot.task.durable;
         let mut handoff = None;
         let mut notice = None;
+        let mut journal_failed = false;
         if durable.job.phase == Phase::Downloading && !slot.task.cancel.load(Ordering::Acquire) {
             let transition = match result {
                 Ok((batch, opening)) => {
@@ -389,31 +406,20 @@ impl WhiskyApp {
                     handoff = Some((batch, opening));
                     Some(Phase::AwaitingReview)
                 }
-                Err(e) if e.kind() == io::ErrorKind::StorageFull => {
-                    notice = Some(Notice::LowSpace);
-                    Some(Phase::LowSpace)
-                }
-                Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
-                    notice = Some(Notice::SourceChanged);
-                    Some(Phase::SourceChanged)
-                }
-                Err(e) if archive::is_incomplete_volumes(&e) => {
-                    notice = Some(Notice::IncompleteVolumes);
-                    Some(Phase::IncompleteVolumes)
-                }
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                    notice = Some(Notice::SignInAgain);
-                    Some(Phase::NeedsLogin)
-                }
-                Err(_) => {
-                    notice = Some(Notice::Failed);
-                    None
-                }
+                Err(e) => Some(queue::download_failure(&e)),
             };
             if transition.is_some_and(|phase| durable.update(|job| job.transition(phase)).is_err())
             {
                 handoff = None;
+                journal_failed = true;
+                // No claim that a new state reached disk; a later launch may
+                // find the previous record if its volume could not be written.
                 notice = Some(Notice::Failed);
+                if let Some(phase) = transition.filter(|p| *p != Phase::AwaitingReview) {
+                    durable.job.transition(phase).ok();
+                } else {
+                    durable.job.transition(Phase::DownloadFailed(queue::DownloadFailure::Local)).ok();
+                }
             }
         }
         let summary = durable.job.clone();
@@ -427,8 +433,7 @@ impl WhiskyApp {
             view.restore_job_intent(&summary);
             view.recovered_download = !matches!(summary.phase, Phase::Cancelled | Phase::Complete);
             view.tracking = view.recovered_download;
-            view.result = notice
-                .or_else(|| (summary.phase == Phase::NeedsLogin).then_some(Notice::SignInAgain));
+            view.result = notice;
             if let Some((batch, opening)) = handoff {
                 foreground = slot.task.foreground_install;
                 view.active_source = Some(slot.task.source);
@@ -441,6 +446,9 @@ impl WhiskyApp {
             view.durable = Some(durable);
         }
         self.apply_parallel_summary(summary);
+        if journal_failed {
+            self.show_notice(s().cloud_archive.download_status_unsaved, cx);
+        }
         if self.adopt_import_intent(foreground,attempt,cx) {
             self.prepare_archive_with_intent(None, true, cx);
         }
@@ -474,6 +482,8 @@ impl WhiskyApp {
         }
         self.cloud_library.task_scan_generation =
             self.cloud_library.task_scan_generation.wrapping_add(1);
+        self.cloud_library.startup_queue
+            .retain(|job| job.key != summary.key || job.id != summary.id);
         self.cloud_library
             .saved_tasks
             .retain(|j| j.key != summary.key);
@@ -513,48 +523,6 @@ impl WhiskyApp {
             }
         }
         for id in waiting {
-            self.finish_parallel_download(id, None, Err(io::ErrorKind::Interrupted.into()), cx);
-        }
-        cx.notify();
-    }
-
-    fn stop_parallel_task(
-        &mut self,
-        key: &str,
-        action: Uuid,
-        phase: Phase,
-        cx: &mut Context<Self>,
-    ) {
-        let Some((id, _)) = self
-            .download_registry
-            .0
-            .find(key)
-            .filter(|(_, s)| s.task.action == action)
-        else {
-            return;
-        };
-        let Some(slot) = self
-            .download_registry
-            .0
-            .get_mut(id)
-            .filter(|s| !s.task.cancel.load(Ordering::Acquire))
-        else {
-            return;
-        };
-        if !matches!(
-            slot.task.durable.job.phase,
-            Phase::Paused | Phase::Downloading
-        ) {
-            return;
-        }
-        let transition = slot.task.durable.update(|job| job.transition(phase));
-        // Disconnect must stop I/O even if writing the advisory record failed.
-        if transition.is_err() && phase != Phase::NeedsLogin {
-            self.show_notice(s().cloud_archive.failed, cx);
-            return;
-        }
-        slot.task.cancel.store(true, Ordering::Release);
-        if !slot.running {
             self.finish_parallel_download(id, None, Err(io::ErrorKind::Interrupted.into()), cx);
         }
         cx.notify();
@@ -620,72 +588,69 @@ impl WhiskyApp {
         cx.notify();
     }
 
-    pub(super) fn cancel_archive_task(&mut self, key: &str, id: Uuid, cx: &mut Context<Self>) {
-        if self
-            .download_registry
-            .0
-            .find(key)
-            .is_some_and(|(_, s)| s.task.action == id)
-        {
-            self.stop_parallel_task(key, id, Phase::Cancelled, cx);
-            return;
-        }
-        if self.download_registry.worker(key).is_some() {
-            return;
-        }
-        let cancellable = |phase| {
-            matches!(
-                phase,
-                Phase::Downloading
-                    | Phase::Paused
-                    | Phase::NeedsLogin
-                    | Phase::LowSpace
-                    | Phase::SourceChanged
-                    | Phase::IncompleteVolumes
-            )
-        };
-        let result = if let Some(v) = self.cloud_archive_view.as_mut().filter(|v| v.key == key) {
-            if v.busy()
-                || v.recovery_warning
-                || v.prepared.is_some()
-                || v.committed.is_some()
-                || !v.recovered.is_empty()
-            {
-                return;
-            }
-            let Some(d) = v
-                .durable
-                .as_mut()
-                .filter(|d| d.job.id == id && cancellable(d.job.phase))
-            else {
+    pub(super) fn cancel_archive_task(&mut self, key: &str, epoch: Uuid, cx: &mut Context<Self>) {
+        if let Some((id, _)) = self.download_registry.0.find(key) {
+            let Some(slot) = self.download_registry.0.get_mut(id).filter(|s|
+                s.task.action == epoch && !s.task.cancel.load(Ordering::Acquire)
+                && matches!(s.task.durable.job.phase, Phase::Paused | Phase::Downloading)
+            ) else {
+                self.refresh_stale_archive_action(cx);
                 return;
             };
-            d.update(|j| j.transition(Phase::Cancelled)).map(|_| {
-                v.tracking = false;
-                v.recovered_download = false;
-                d.job.clone()
-            })
-        } else {
-            data_root().and_then(|data| {
-                let lease = queue::Lease::acquire(&data, key)?;
-                let mut job = queue::load(&data, key)?
-                    .filter(|j| j.id == id && cancellable(j.phase))
-                    .ok_or(io::ErrorKind::NotFound)?;
-                job.transition(Phase::Cancelled)?;
-                lease.save(&job)?;
-                Ok(job)
-            })
-        };
-        if let Ok(job) = result {
-            self.cloud_library
-                .startup_queue
-                .retain(|pending| pending.id != id || pending.key != key);
-            self.apply_parallel_summary(job);
-            self.advance_archive_startup(cx);
+            if slot.task.durable.update(|j| j.transition(Phase::Cancelled)).is_err() {
+                self.show_notice(s().cloud_archive.download_status_unsaved, cx);
+                return;
+            }
+            slot.task.cancel.store(true, Ordering::Release);
+            if !slot.running {
+                self.finish_parallel_download(id, None, Err(io::ErrorKind::Interrupted.into()), cx);
+            }
             cx.notify();
-        } else {
-            self.show_notice(s().cloud_archive.failed, cx);
+            return;
         }
+
+        // A foreground sheet may hold the lease; use it only if it still
+        // owns the requested job. Otherwise acquire the same per-work lock.
+        let opened = self.cloud_archive_view.as_ref().filter(|v| v.key == key);
+        if opened.is_some_and(|v| v.busy() || v.recovery_warning || v.prepared.is_some()
+            || v.committed.is_some() || !v.recovered.is_empty())
+        {
+            self.refresh_stale_archive_action(cx);
+            return;
+        }
+        let result = data_root().and_then(|data| {
+            if let Some(d) = opened.and_then(|v| v.durable.as_ref()) {
+                if d.job.action_epoch() != epoch { return Ok(None); }
+                d.lease.cancel_download(&data, epoch)
+            } else {
+                queue::Lease::acquire(&data, key)?.cancel_download(&data, epoch)
+            }
+        });
+        match result {
+            Ok(Some(job)) => {
+                if let Some(v) = self.cloud_archive_view.as_mut().filter(|v| v.key == job.key)
+                    && let Some(d) = v.durable.as_mut().filter(|d| d.job.action_epoch() == epoch)
+                {
+                    d.job = job.clone();
+                    v.tracking = false;
+                    v.recovered_download = false;
+                    v.foreground_install_intent = false;
+                    v.result = None;
+                }
+                self.apply_parallel_summary(job);
+                self.advance_archive_startup(cx);
+                cx.notify();
+            }
+            Ok(None) => self.refresh_stale_archive_action(cx),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.refresh_stale_archive_action(cx),
+            Err(_) => self.show_notice(s().cloud_archive.download_status_unsaved, cx),
+        }
+    }
+
+    fn refresh_stale_archive_action(&mut self, cx: &mut Context<Self>) {
+        self.refresh_saved_downloads(cx);
+        self.show_notice(s().cloud_archive.download_task_updated, cx);
+        cx.notify();
     }
 
     pub(super) fn open_archive_task(&mut self, key: &str, id: Uuid, cx: &mut Context<Self>) {
@@ -711,10 +676,13 @@ impl WhiskyApp {
             .cloud_library
             .saved_tasks
             .iter()
-            .find(|j| j.key == key && j.id == id)
+            .find(|j| j.key == key && j.action_epoch() == id)
             .cloned()
         {
-            self.open_saved_download(&job, true, false, cx);
+            if self.open_saved_download(&job, true, false, cx) == OpenOutcome::Invalid {
+                self.show_notice(durable::phase_label(job.phase), cx);
+                self.refresh_saved_downloads(cx);
+            }
         }
     }
 
@@ -789,12 +757,11 @@ impl WhiskyApp {
                         Phase::Paused => DownloadStage::Paused,
                         Phase::Installing if self.archive_install_active(&j.key) => DownloadStage::Installing,
                         Phase::AwaitingReview | Phase::Installing => DownloadStage::Review,
-                        Phase::NeedsLogin => DownloadStage::NeedsLogin,
-                        _ => DownloadStage::Attention,
+                        phase => DownloadStage::failure_stage(phase).unwrap_or(DownloadStage::Attention),
                     };
                     Some(DownloadJobUi {
                         key: j.key.clone(),
-                        id: j.id,
+                        id: j.action_epoch(),
                         title: j.title.clone(),
                         stage,
                         done: if verified_progress { total } else { 0 },
@@ -804,10 +771,7 @@ impl WhiskyApp {
                         eta: None,
                         part: None,
                         can_pause: false,
-                        can_cancel: !matches!(
-                            stage,
-                            DownloadStage::Review | DownloadStage::Restoring | DownloadStage::Installing
-                        ),
+                        can_cancel: j.phase.cancellable_download() && stage != DownloadStage::Restoring,
                     })
                 }),
         );

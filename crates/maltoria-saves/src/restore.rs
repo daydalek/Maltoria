@@ -16,7 +16,10 @@ mod policy;
 mod transaction;
 pub(crate) use policy::check_host_target;
 pub(crate) use transaction::check_capture;
-pub use transaction::{apply, pending_transactions, recover};
+pub use transaction::{
+    RetainedPreparations, apply, pending_transactions, recover, retained_preparations,
+    unverified_stage,
+};
 const MARKER: &str = ".maltoria-restore-pending";
 const MAX_ITEMS: usize = 100_000;
 const MAX_DEPTH: usize = 128;

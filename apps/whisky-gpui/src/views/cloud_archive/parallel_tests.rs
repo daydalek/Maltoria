@@ -11,7 +11,7 @@ use std::{
     ops::Range,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -28,6 +28,8 @@ struct Source {
     started: AtomicUsize,
     release: AtomicBool,
     pass_first: AtomicBool,
+    fail_tail: AtomicBool,
+    last_requested: AtomicU64,
     shared: Arc<Concurrency>,
     bytes: Vec<u8>,
 }
@@ -41,6 +43,8 @@ impl Source {
             started: AtomicUsize::new(0),
             release: AtomicBool::new(false),
             pass_first: AtomicBool::new(false),
+            fail_tail: AtomicBool::new(false),
+            last_requested: AtomicU64::new(0),
             shared,
             bytes,
         })
@@ -53,6 +57,7 @@ impl ArchiveSource for Source {
     fn read_range(&self, _: &archive::RemoteObject, range: Range<u64>) -> io::Result<Vec<u8>> {
         let actual = self.shared.live.fetch_add(1, Ordering::SeqCst) + 1;
         self.shared.peak.fetch_max(actual, Ordering::SeqCst);
+        self.last_requested.store(range.start, Ordering::Release);
         let first = self.started.fetch_add(1, Ordering::Release) == 0;
         let ready = || (first && self.pass_first.load(Ordering::Acquire)) || self.release.load(Ordering::Acquire);
         let deadline = Instant::now() + Duration::from_secs(9);
@@ -60,7 +65,7 @@ impl ArchiveSource for Source {
             std::thread::sleep(Duration::from_millis(2));
         }
         self.shared.live.fetch_sub(1, Ordering::SeqCst);
-        if !ready() {
+        if !ready() || (range.start > 0 && self.fail_tail.load(Ordering::Acquire)) {
             return Err(io::ErrorKind::TimedOut.into());
         }
         Ok(self.bytes[range.start as usize..range.end as usize].to_vec())
@@ -189,8 +194,9 @@ fn two_archive_ranges_overlap_and_pause_acknowledgement_admits_the_next_job(
     assert_eq!(c.started.load(Ordering::Acquire), 0);
     let old_attempt = w
         .update(cx, |app, _, cx| {
-            let old_attempt = app.download_registry.0.get(slot_a).unwrap().task.attempt;
-            app.toggle_archive_task_pause(&key_a, slot_a, cx);
+            let old_task = &app.download_registry.0.get(slot_a).unwrap().task;
+            let old_attempt = old_task.attempt;
+            app.toggle_archive_task_pause(&key_a, old_task.action, cx);
             let rows = app.archive_download_rows();
             assert_eq!(
                 rows.iter().find(|row| row.key == key_a).unwrap().stage,
@@ -235,7 +241,8 @@ fn two_archive_ranges_overlap_and_pause_acknowledgement_admits_the_next_job(
                 .stage,
             DownloadStage::Queued
         );
-        app.cancel_archive_task(&key_b, slot_b, cx);
+        let active_action = app.download_registry.0.get(slot_b).unwrap().task.action;
+        app.cancel_archive_task(&key_b, active_action, cx);
         assert_eq!(
             app.archive_download_rows()
                 .iter()
@@ -314,6 +321,51 @@ fn two_live_task_cards_report_speed_and_group_eta_after_one_checkpoint(cx: &mut 
     a.release.store(true, Ordering::Release);
     b.release.store(true, Ordering::Release);
     crate::saves::await_save_worker(cx, w, |app| app.download_registry.is_active());
+}
+
+#[gpui_kit::test]
+fn actual_failed_worker_keeps_checkpoint_and_requires_user_retry(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(|app| { gpui_kit::init(app); crate::bind_shortcuts(app); });
+    let (_events, rx) = smol::channel::unbounded();
+    let w = cx.add_window(|window, cx| WhiskyApp::new_with_bridge(
+        window, cx, crate::bridge::BridgeSupervisor::disconnected_for_tests(), rx, false,
+    ));
+    let data = data_root().unwrap();
+    let container = data.join(format!("failure-{}", Uuid::new_v4()));
+    fs::create_dir(&container).unwrap();
+    let chunk = 4 * 1024 * 1024;
+    let mut bytes = SAMPLE.to_vec();
+    bytes.resize(chunk + 11, 0xab);
+    let source = Source::with_bytes(Default::default(), bytes);
+    source.pass_first.store(true, Ordering::Release);
+    source.fail_tail.store(true, Ordering::Release);
+    let (key, token) = w.update(cx, |app, _, cx|
+        queue_test_work(app, "Fixture timeout", container, source.clone(), cx)
+    ).unwrap();
+    crate::saves::await_save_worker(cx, w, |_| source.started.load(Ordering::Acquire) < 2);
+    w.update(cx, |app, _, cx| {
+        let attempt = app.download_registry.0.get(token).unwrap().task.attempt;
+        app.cancel_archive_task(&key, Uuid::new_v4(), cx);
+        let task = &app.download_registry.0.get(token).unwrap().task;
+        assert!(!task.cancel.load(Ordering::Acquire));
+        assert_eq!(task.attempt, attempt);
+    }).unwrap();
+    source.release.store(true, Ordering::Release);
+    crate::saves::await_save_worker(cx, w, |app| app.download_registry.is_active());
+    let failed = queue::Phase::DownloadFailed(queue::DownloadFailure::Connection);
+    let job = queue::load(&data, &key).unwrap().unwrap();
+    assert_eq!(job.phase, failed);
+    assert!(!job.can_auto_resume());
+    w.update(cx, |app, _, _| {
+        assert_eq!(archive_stage(app, &key), DownloadStage::Failed(failed));
+        assert!(!app.cloud_library.startup_queue.iter().any(|p| p.key == key));
+    }).unwrap();
+    source.fail_tail.store(false, Ordering::Release);
+    archive::download_with_progress(&data.join("downloads"), &job.binding, source.as_ref(),
+        &AtomicBool::new(false), |_| {}).unwrap();
+    assert_eq!(source.started.load(Ordering::Acquire), 3);
+    assert_eq!(source.last_requested.load(Ordering::Acquire), chunk as u64);
 }
 
 fn archive_stage(app: &WhiskyApp, key: &str) -> DownloadStage {
@@ -525,6 +577,10 @@ fn dismissed_local_archive_staging_admits_a_waiting_same_volume_download(cx: &mu
                 .is_none()
     });
     assert_eq!(source.started.load(Ordering::Acquire), 0);
+    let (key, old_action) = w.update(cx, |app, _, _| {
+        let prior = app.download_registry.0.get(slot_b).unwrap();
+        (prior.key.clone(), prior.task.action)
+    }).unwrap();
     w.update(cx, |app, _, cx| {
         app.archive_job(
             cx,
@@ -539,6 +595,13 @@ fn dismissed_local_archive_staging_admits_a_waiting_same_volume_download(cx: &mu
     })
     .unwrap();
     crate::saves::await_save_worker(cx, w, |_| source.started.load(Ordering::Acquire) == 0);
+    w.update(cx, |app, _, cx| {
+        let current = app.download_registry.0.get(slot_b).unwrap().task.action;
+        assert_ne!(current, old_action);
+        app.cancel_archive_task(&key, old_action, cx);
+        assert_eq!(app.notice.as_deref(), Some(crate::i18n::s().cloud_archive.download_task_updated));
+        assert!(!app.download_registry.0.get(slot_b).unwrap().task.cancel.load(Ordering::Acquire));
+    }).unwrap();
     source.release.store(true, Ordering::Release);
     crate::saves::await_save_worker(cx, w, |app| app.download_registry.is_active());
 }
@@ -608,16 +671,28 @@ fn terminal_archive_summary_does_not_return_or_retire_a_new_attempt(cx: &mut Tes
         let mut b = next;
         b.key = format!("{:x}", Sha256::digest(Uuid::new_v4().as_bytes()));
         b.phase = queue::Phase::Downloading;
+        b.client = Some(format!("{:x}", Sha256::digest(b"fixture-client")));
+        assert!(b.can_auto_resume());
+        let mut c = b.clone();
+        c.key = format!("{:x}", Sha256::digest(Uuid::new_v4().as_bytes()));
+        c.id = Uuid::new_v4();
+        // This request was marked failed in the latest read. The older read
+        // still calls it Downloading, but must not schedule an implicit retry.
+        let earlier_c = c.clone();
+        c.transition(queue::Phase::DownloadFailed(queue::DownloadFailure::Connection)).unwrap();
+        assert!(!c.can_auto_resume());
         let startup = app.cloud_library.startup_generation;
         let stale = app.cloud_library.task_scan_generation;
         app.cloud_library.task_scan_generation += 1;
-        assert!(app.accept_saved_task_scan(stale + 1, vec![a.clone(), b.clone()]));
+        assert!(app.accept_saved_task_scan(stale + 1, vec![a.clone(), b.clone(), c.clone()]));
         app.reconcile_terminal_download(&a.key, a.id);
         app.preview.toggles.insert("offline", true);
-        app.finish_archive_startup_scan(startup, stale, true, Some(vec![a, b.clone()]), cx);
+        app.finish_archive_startup_scan(startup, stale, true, Some(vec![a, b.clone(), earlier_c]), cx);
         assert!(app.cloud_library.startup_enabled);
         assert_eq!(app.cloud_library.startup_queue.len(), 1);
         assert_eq!(app.cloud_library.startup_queue.front().unwrap().id, b.id);
+        assert!(app.archive_download_rows().iter().any(|row|
+            row.key == c.key && row.stage == DownloadStage::Failed(c.phase)));
         app.disable_archive_startup();
         app.finish_archive_startup_scan(startup, stale, true, Some(vec![b]), cx);
         assert!(!app.cloud_library.startup_enabled);

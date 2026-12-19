@@ -10,6 +10,7 @@ pub struct ArchiveSession(Session);
 
 pub struct ArchiveHttpResponse {
     pub status: u16,
+    pub retry_after: Option<u64>,
     pub body: Vec<u8>,
     pub location: Option<String>,
     pub content_range: Option<String>,
@@ -87,6 +88,7 @@ impl ArchiveAuthorization {
 fn response(response: super::Response, content_range: Option<String>) -> ArchiveHttpResponse {
     ArchiveHttpResponse {
         status: response.status,
+        retry_after: response.retry_after,
         body: response.body,
         location: response.location,
         content_range,

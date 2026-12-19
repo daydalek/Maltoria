@@ -234,6 +234,8 @@ struct Page<T> {
 }
 
 fn decode<T: serde::de::DeserializeOwned>(response: ArchiveHttpResponse) -> io::Result<T> {
+    if let Some(error) = super::provider_http_error(response.status, response.retry_after) { return Err(error); }
+    if matches!(response.status, 401 | 403) { return Err(io::ErrorKind::PermissionDenied.into()); }
     if response.status != 200 {
         return Err(invalid("OneDrive archive metadata unavailable"));
     }
@@ -534,6 +536,8 @@ impl OneDriveArchive {
         let redirect = self
             .transport
             .graph_get(&format!("{version_url}/content"), 4096)?;
+        if let Some(error) = super::provider_http_error(redirect.status, redirect.retry_after) { return Err(error); }
+        if matches!(redirect.status, 401 | 403) { return Err(io::ErrorKind::PermissionDenied.into()); }
         let url = redirect
             .location
             .filter(|s| redirect.status == 302 && !s.is_empty())
@@ -561,9 +565,7 @@ impl ArchiveSource for OneDriveArchive {
         let url = self.version_url(object)?;
         let version: Version = self.get(&url)?;
         if version.id != object.revision || version.size != Some(object.length) {
-            return Err(invalid(
-                "OneDrive archive version no longer matches its binding",
-            ));
+            return Err(super::download_issue(super::queue::Phase::SourceChanged));
         }
         // Version resources describe immutable bytes, not the head item's
         // current folder. Check the selected item's parent only for a binding
@@ -593,10 +595,16 @@ impl ArchiveSource for OneDriveArchive {
         let mut response = self
             .transport
             .content_get(&signed, range.start, range.end)?;
-        // A signed CDN URL can expire independently of the Graph session.
-        if matches!(response.status, 401 | 403) {
+        // The signed CDN location can expire or disappear independently of
+        // the pinned Graph item. Only a Graph 404/410 proves source failure.
+        if matches!(response.status, 401 | 403 | 404 | 410) {
             let fresh = self.signed_url(object, &url, true)?;
             response = self.transport.content_get(&fresh, range.start, range.end)?;
+        }
+        if !matches!(response.status, 404 | 410)
+            && let Some(error) = super::provider_http_error(response.status, response.retry_after)
+        {
+            return Err(error);
         }
         let expected = format!("bytes {}-{}/{}", range.start, range.end - 1, object.length);
         if response.status != 206
@@ -622,6 +630,7 @@ mod tests {
         redirects: usize,
         malformed_range: bool,
         ignored_range: bool,
+        cdn_missing: bool,
         stale_version: bool,
         part2_reads: usize,
         part2_moves_on_read: Option<usize>,
@@ -632,6 +641,7 @@ mod tests {
     struct Fake(Arc<Mutex<State>>);
     fn reply(value: Value) -> ArchiveHttpResponse {
         ArchiveHttpResponse {
+            retry_after: None,
             status: 200,
             body: serde_json::to_vec(&value).unwrap(),
             location: None,
@@ -691,6 +701,7 @@ mod tests {
                 "items/part1/versions/2.0/content" | "items/part2/versions/2.0/content" => {
                     state.redirects += 1;
                     Ok(ArchiveHttpResponse {
+                        retry_after: None,
                         status: 302,
                         body: vec![],
                         location: Some("https://storage.live.com/signed".into()),
@@ -711,12 +722,25 @@ mod tests {
                 format!("bytes {start}-{}/{}", end - 1, data.len())
             };
             Ok(ArchiveHttpResponse {
-                status: if state.ignored_range { 200 } else { 206 },
+                retry_after: None,
+                status: if state.cdn_missing { 404 } else if state.ignored_range { 200 } else { 206 },
                 body: data[start as usize..end as usize].to_vec(),
                 location: None,
                 content_range: Some(range),
             })
         }
+    }
+
+    #[test]
+    fn disappearing_cdn_location_does_not_mark_pinned_source_missing() {
+        use super::super::queue::{self, DownloadFailure, Phase};
+        let fake = Fake::default();
+        let reader = OneDriveArchive::with_transport(Box::new(fake.clone())).unwrap();
+        let bound = reader.bind_one("part1", "folder").unwrap();
+        fake.0.lock().unwrap().cdn_missing = true;
+        let error = reader.read_range(&bound, 0..2).unwrap_err();
+        assert_eq!(queue::source_failure(&error), Phase::DownloadFailed(DownloadFailure::Provider));
+        assert_eq!(fake.0.lock().unwrap().redirects, 2);
     }
 
     #[test]

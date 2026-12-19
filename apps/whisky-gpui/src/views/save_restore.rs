@@ -39,6 +39,7 @@ pub(crate) struct SaveRestore {
     approval: Approval,
     expanded: bool,
     has_pending: bool,
+    retained_preparations: usize,
     queued: Vec<(Request, Preview, Approval, Installation)>,
     page: usize,
     busy: bool,
@@ -46,6 +47,14 @@ pub(crate) struct SaveRestore {
 }
 fn invalid(s: &str) -> io::Error {
     io::Error::other(s)
+}
+fn describe_restore_error(error: &io::Error) -> String {
+    if let Some(path) = restore::unverified_stage(error) {
+        s().save_restore
+            .unverified_stage(&path.display().to_string())
+    } else {
+        crate::saves::describe_error(error)
+    }
 }
 fn date(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms)
@@ -325,7 +334,13 @@ impl WhiskyApp {
                 list.retain(|s| selected.contains(&s.id))
             }
             let pending = restore::pending_transactions(repo.root())?;
-            Ok::<_, io::Error>((repo.root().to_owned(), registry, list, pending))
+            // This advisory inventory does not block browsing backups while
+            // another writer is active or a preparation cannot be classified.
+            let retained = restore::retained_preparations(repo.root())
+                .ok()
+                .flatten()
+                .map_or(0, |p| p.recorded.len().saturating_add(p.unclassified.len()));
+            Ok::<_, io::Error>((repo.root().to_owned(), registry, list, pending, retained))
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
@@ -337,12 +352,14 @@ impl WhiskyApp {
                 w.version = None;
                 w.target = None;
                 w.versions.clear();
+                w.retained_preparations = 0;
                 match result {
-                    Ok((root, registry, versions, pending)) => {
+                    Ok((root, registry, versions, pending, retained)) => {
                         w.root = root;
                         w.registry = registry;
                         w.versions = versions;
                         w.has_pending = !pending.is_empty();
+                        w.retained_preparations = retained;
                         if requested && w.versions.len() == 1 {
                             w.select_version(0);
                             if pending.is_empty() && w.select_exact() {
@@ -454,7 +471,7 @@ impl WhiskyApp {
                             this.refresh_global_saves(cx);
                         }
                     }
-                    Err(e) => w.message = Some(crate::saves::describe_error(&e)),
+                    Err(e) => w.message = Some(describe_restore_error(&e)),
                 }
                 cx.notify()
             });
@@ -519,7 +536,7 @@ impl WhiskyApp {
                             "{}: {}: {}",
                             r.game,
                             s().common.error,
-                            crate::saves::describe_error(&e)
+                            describe_restore_error(&e)
                         ));
                         retry.push(entry);
                         continue;
@@ -638,6 +655,13 @@ impl WhiskyApp {
                             .child(m.clone()),
                     ),
             );
+        }
+
+        if w.retained_preparations != 0 {
+            body = body.child(muted(
+                s().save_restore
+                    .preparations_retained(&w.retained_preparations.to_string()),
+            ));
         }
 
         // Step 1: Version list

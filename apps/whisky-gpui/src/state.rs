@@ -3948,7 +3948,9 @@ impl WhiskyApp {
                             container, entry_id, generation, request, reason,
                         } => {
                             if entry_id == "cloud:search" {
-                                self.cloud_search_reply(&container, generation, request, Err(reason), cx);
+                                // The catalog can render only its localized failure state,
+                                // never a helper's diagnostic or provider response.
+                                self.cloud_search_reply(&container, generation, request, Err(()), cx);
                                 cx.notify();
                                 return;
                             }

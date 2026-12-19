@@ -1,5 +1,7 @@
 //! Google desktop Picker for game archives. The registration is user-provided;
 //! no appDataFolder token or session is shared. Drive grants drive.file; we only read.
+mod callback_request;
+
 use super::{ArchiveSource, Binding, Provider, RemoteObject};
 use maltoria_saves::remote::cloud::{
     GoogleAuthIssue, persist::{self, Lease, Role, Ticket},
@@ -41,7 +43,8 @@ impl std::fmt::Display for Changed {
 }
 impl std::error::Error for Changed {}
 pub(crate) fn binding_changed(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::NotFound
+    super::download_issue_phase(error) == Some(super::queue::Phase::SourceChanged)
+        || error.kind() == io::ErrorKind::NotFound
         || error.get_ref().is_some_and(|cause| cause.is::<Changed>())
 }
 pub(crate) fn wrong_account(error: &io::Error) -> bool {
@@ -438,15 +441,9 @@ fn read_callback(
             Err(_) => return Ok(None),
         }
     };
-    let Some(request) = std::str::from_utf8(&data[..end])
+    let Some(target) = std::str::from_utf8(&data[..end])
         .ok()
-        .and_then(|s| s.split("\r\n").next())
-    else {
-        return Ok(None);
-    };
-    let mut fields = request.split_ascii_whitespace();
-    let (Some("GET"), Some(target), Some("HTTP/1.1" | "HTTP/1.0"), None) =
-        (fields.next(), fields.next(), fields.next(), fields.next())
+        .and_then(|head| callback_request::target(head, callback.authority()))
     else {
         return Ok(None);
     };
@@ -791,8 +788,8 @@ impl GoogleArchiveSource {
         }
         let data: Metadata = serde_json::from_slice(&response.body)
             .map_err(|_| bad("invalid Google archive metadata"))?;
+        if data.trashed { return Err(changed()); }
         if data.id != item
-            || data.trashed
             || !data.capabilities.can_download
             || data.mime_type.is_empty()
             || data.mime_type.starts_with("application/vnd.google-apps.")
@@ -901,18 +898,9 @@ impl ArchiveSource for GoogleArchiveSource {
 }
 
 fn http_error(status: u16) -> io::Error {
+    if let Some(error) = super::provider_http_error(status, None) { return error; }
     match status {
         401 | 403 => denied("Google Drive archive access denied"),
-        404 => io::Error::new(
-            io::ErrorKind::NotFound,
-            "selected Google Drive archive not found",
-        ),
-        408 => io::ErrorKind::TimedOut.into(),
-        500..=599 => io::ErrorKind::ConnectionAborted.into(),
-        429 => io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "Google Drive archive requests rate limited",
-        ),
         _ => bad("Google Drive archive request failed"),
     }
 }
@@ -982,6 +970,9 @@ impl Http for Curl {
         }
         let reply =
             maltoria_saves::remote::cloud::google_archive_request(url, token, range, form, cap, before_attempt)?;
+        if method == "GET" && let Some(error) = super::provider_http_error(reply.status, reply.retry_after) {
+            return Err(error);
+        }
         Ok(HttpReply {
             status: reply.status,
             body: reply.body,
@@ -1140,7 +1131,7 @@ mod tests {
         let query = callback.query().unwrap().to_owned();
         let browser = std::thread::spawn(move || {
             let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-            write!(s, "GET /?{query} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+            write!(s, "GET /?{query} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").unwrap();
             let mut answer = String::new();
             s.read_to_string(&mut answer).unwrap();
             assert!(answer.starts_with("HTTP/1.1 204 "));
@@ -1428,7 +1419,7 @@ mod tests {
         let query = callback.query().unwrap().to_owned();
         let browser = std::thread::spawn(move || {
             let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-            write!(stream, "GET /?{query} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+            write!(stream, "GET /?{query} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").unwrap();
             let mut answer = String::new();
             stream.read_to_string(&mut answer).unwrap();
             assert!(answer.starts_with("HTTP/1.1 204 "));

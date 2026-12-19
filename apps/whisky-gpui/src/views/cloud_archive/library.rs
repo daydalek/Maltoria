@@ -186,7 +186,22 @@ pub(super) struct Search {
     selected_source: Option<String>,
     pending: Option<PendingSearch>,
     pub(super) hits: Vec<MetadataCandidate>,
-    pub(super) message: Option<String>,
+    message: Option<SearchMessage>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchMessage {
+    Failed,
+    Empty,
+}
+
+impl SearchMessage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Failed => s().bridge.metadata_search_failed,
+            Self::Empty => s().cloud_library.empty,
+        }
+    }
 }
 
 struct PendingSearch {
@@ -754,7 +769,7 @@ impl WhiskyApp {
         container: &str,
         generation: u64,
         request: u64,
-        result: Result<Vec<MetadataSearchGroupDto>, String>,
+        result: Result<Vec<MetadataSearchGroupDto>, ()>,
         cx: &Context<Self>,
     ) {
         let enabled = self.metadata_sources();
@@ -768,12 +783,14 @@ impl WhiskyApp {
         else {
             return;
         };
+        if form.container.as_deref() != Some(container) {
+            return;
+        }
         match result {
-            Err(reason) => search.message = Some(reason),
+            Err(()) => search.message = Some(SearchMessage::Failed),
             Ok(groups) => {
-                if form.container.as_deref() != Some(container)
-                    || groups.iter().any(|group| group.source != source)
-                {
+                if groups.iter().any(|group| group.source != source) {
+                    search.message = Some(SearchMessage::Failed);
                     return;
                 }
                 let failed = groups.iter().any(|g| g.error.is_some());
@@ -787,14 +804,7 @@ impl WhiskyApp {
                     .filter(|c| valid_title(&c.title))
                     .collect();
                 if search.hits.is_empty() {
-                    search.message = Some(
-                        if failed {
-                            s().cloud_archive.failed
-                        } else {
-                            s().cloud_library.empty
-                        }
-                        .into(),
-                    );
+                    search.message = Some(if failed { SearchMessage::Failed } else { SearchMessage::Empty });
                 }
             }
         }
@@ -849,8 +859,8 @@ impl WhiskyApp {
         if busy {
             body = body.child(Spinner::new());
         }
-        if let Some(message) = &search.message {
-            body = body.child(muted(message.clone()));
+        if let Some(message) = search.message {
+            body = body.child(muted(message.label()));
         }
         for (i, hit) in search.hits.iter().enumerate() {
             let source = hit
@@ -970,7 +980,7 @@ impl WhiskyApp {
                 return false;
             }
         }
-        if !cloud.is_empty() && !self.unlink_works(cloud, cx) {
+        if !cloud.is_empty() && !self.unlink_works(cloud, None, cx) {
             return false;
         }
         self.write_exclusions(paths, true, cx);
@@ -978,46 +988,70 @@ impl WhiskyApp {
         cx.notify();
         true
     }
-    pub(super) fn unlink_works(&mut self, ids: BTreeSet<Uuid>, cx: &mut Context<Self>) -> bool {
+    pub(super) fn unlink_shelf_work(
+        &mut self,
+        reviewed: &super::remove_sheet::ShelfRemoval,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.unlink_works([reviewed.work].into(), Some(reviewed), cx)
+    }
+
+    fn unlink_works(
+        &mut self,
+        ids: BTreeSet<Uuid>,
+        reviewed: Option<&super::remove_sheet::ShelfRemoval>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.cloud_library.removal.get().is_some_and(|intent| {
             intent.stage == super::removal::RemovalStage::Running && ids.contains(&intent.target.work)
         }) || self.cloud_library.removal_recoveries.iter().any(|pending| ids.contains(&pending.work)) {
             self.show_notice(s().cloud_library.busy, cx);
             return false;
         }
-        if let Some(view) = self
+        let selected_view = self
             .cloud_archive_view
             .as_ref()
-            .filter(|v| v.cloud_work.is_some_and(|id| ids.contains(&id)))
-        {
-            if view.busy()
+            .filter(|v| v.cloud_work.is_some_and(|id| ids.contains(&id)));
+        if selected_view.is_some_and(|view| {
+            view.busy()
+                || (view.tracking && !view.recovered_download)
                 || view.cleanup_choice
+                || view.prepared.is_some()
                 || view.committed.is_some()
                 || !view.recovered.is_empty()
                 || view.published_or_unknown()
-            {
-                self.show_notice(s().cloud_library.busy, cx);
-                return false;
-            }
-            self.cloud_archive_view = None;
+        }) {
+            self.show_notice(s().cloud_library.busy, cx);
+            return false;
         }
-        let leases = data_root().and_then(|r| {
-            ids.iter()
-                .map(|id| queue::Lease::acquire(&r, &cloud_work_key(*id)))
-                .collect::<io::Result<Vec<_>>>()
+        let close_view = selected_view.is_some();
+        let guarded = data_root().and_then(|root| {
+            let leases = ids.iter()
+                .map(|id| queue::Lease::acquire(&root, &cloud_work_key(*id)))
+                .collect::<io::Result<Vec<_>>>()?;
+            Ok((root, leases))
         });
-        let Ok(leases) = leases else {
+        let Ok((root, leases)) = guarded else {
             self.show_notice(s().cloud_library.busy, cx);
             return false;
         };
-        if data_root()
-            .and_then(|r| leases.iter().try_for_each(|l| l.cancel_pending(&r)))
-            .is_err()
-        {
+        // Check every selected job while all leases are held, before changing
+        // any. A batch containing an in-flight registration must not cancel
+        // an earlier member's pending download.
+        if ids.iter().any(|id| {
+            !queue::load(&root, &cloud_work_key(*id))
+                .is_ok_and(|job| job.is_none_or(|job| job.phase != Phase::Installing))
+        }) {
             self.show_notice(s().cloud_archive.registration_pending, cx);
             return false;
         }
         let result = update_shelf(|rows| {
+            if reviewed.is_some_and(|expected| !rows.iter().any(|work| expected.matches(work))) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            // This only invalidates pending queue records. Download bytes,
+            // installed game files, and all cloud originals are untouched.
+            leases.iter().try_for_each(|lease| lease.cancel_pending(&root))?;
             rows.retain(|w| !ids.contains(&w.id));
             Ok(())
         });
@@ -1025,6 +1059,9 @@ impl WhiskyApp {
             self.show_notice(s().cloud_archive.failed, cx);
             return false;
         };
+        if close_view {
+            self.cloud_archive_view = None;
+        }
         if let Some(shelf) = self.cloud_archive_shelf.as_mut() {
             shelf.works = rows.clone();
         }
@@ -1162,7 +1199,7 @@ fn toggle(set: &mut BTreeSet<Key>, k: Key) {
 mod tests {
     use super::{
         Arc, ArchiveSource, AtomicU64, BTreeSet, Binding, CloudWork, Digest,
-        MetadataSearchGroupDto, Ordering, PreviewSheet, Provider, Sha256, Uuid, WhiskyApp, archive,
+        MetadataSearchGroupDto, Ordering, PreviewSheet, Provider, SearchMessage, Sha256, Uuid, WhiskyApp, archive,
         binding_store, cloud_id, cloud_work_key, data_root, fs, io, key, load_archive_shelf,
         toggle,
     };
@@ -1422,18 +1459,42 @@ mod tests {
                 &container,
                 generation,
                 request.wrapping_sub(1),
-                Err("stale".into()),
+                Err(()),
                 cx,
             );
-            assert!(
-                app.cloud_archive_shelf
-                    .as_ref()
-                    .unwrap()
-                    .search
-                    .pending
-                    .is_some()
+            {
+                let search = &app.cloud_archive_shelf.as_ref().unwrap().search;
+                assert!(search.pending.is_some() && search.message.is_none());
+            }
+            app.cloud_search_reply(&container, generation, request, Err(()), cx);
+            let form = app.cloud_archive_shelf.as_mut().unwrap();
+            assert_eq!(form.search.message, Some(SearchMessage::Failed));
+            {
+                let _locale = crate::i18n::LocaleGuard::new(crate::i18n::Locale::ZhHans);
+                assert_eq!(SearchMessage::Failed.label(), "元数据搜索失败");
+            }
+            let retry = form.search.submit(&container, "Cloud sample", "steam").unwrap();
+            app.cloud_search_reply(&container, generation, request, Err(()), cx);
+            {
+                let search = &app.cloud_archive_shelf.as_ref().unwrap().search;
+                assert!(search.pending.is_some() && search.message.is_none());
+            }
+            app.cloud_search_reply(
+                &container,
+                generation,
+                retry,
+                Ok(vec![MetadataSearchGroupDto {
+                    source: "vndb".into(),
+                    error: None,
+                    games: Vec::new(),
+                }]),
+                cx,
             );
-            app.cloud_search_reply(&container,generation,request,Ok(vec![MetadataSearchGroupDto{
+            let search = &mut app.cloud_archive_shelf.as_mut().unwrap().search;
+            assert!(search.pending.is_none() && search.hits.is_empty());
+            assert_eq!(search.message, Some(SearchMessage::Failed));
+            let retry = search.submit(&container, "Cloud sample", "steam").unwrap();
+            app.cloud_search_reply(&container,generation,retry,Ok(vec![MetadataSearchGroupDto{
                 source:"steam".into(),error:None,games:vec![serde_json::json!({
                     "source":"steam","sourceID":"987","title":"Cloud sample","developer":"Studio"
                 })]
@@ -1494,7 +1555,7 @@ mod tests {
         })
         .unwrap();
         crate::saves::await_save_worker(cx, w, |app| app.downloading_archive());
-        w.update(cx, |app, _, cx| {
+        w.update(cx, |app, window, cx| {
             assert_eq!(source.1.load(Ordering::SeqCst), 1);
             let file = app
                 .cloud_archive_view
@@ -1523,6 +1584,28 @@ mod tests {
             );
             assert_eq!(app.entries.len(), 1);
             app.preview_dismiss(cx);
+            app.open_archive_shelf(window, cx);
+            app.show_migration_controls();
+            app.review_shelf_unlink(id, cx);
+            assert!(app.preview.sheet == Some(PreviewSheet::CloudRemove));
+            assert!(load_archive_shelf().unwrap().iter().any(|row| row.id == id));
+            app.preview_back(cx);
+            assert!(app.preview.sheet == Some(PreviewSheet::CloudArchiveShelf));
+            assert!(load_archive_shelf().unwrap().iter().any(|row| row.id == id));
+            // A second approval while an active owner has the lease cannot
+            // drop the record or dismiss the confirmation.
+            let lease = crate::cloud_archive::queue::Lease::acquire(
+                &data_root().unwrap(), &cloud_work_key(id),
+            ).unwrap();
+            app.review_shelf_unlink(id, cx);
+            let dialog = app.cloud_library.remove_prompt.as_ref().unwrap().id;
+            app.keep_cloud_removal_files(dialog, cx);
+            assert!(app.preview.sheet == Some(PreviewSheet::CloudRemove));
+            assert!(load_archive_shelf().unwrap().iter().any(|row| row.id == id));
+            assert_eq!(fs::read(&file).unwrap(), source.0);
+            drop(lease);
+            app.preview_back(cx);
+            app.preview_dismiss(cx);
             app.mode = 1;
             app.cover_width = 210.;
             app.toggle_library_edit(cx);
@@ -1532,10 +1615,15 @@ mod tests {
             app.remove_cards(app.cloud_library.selected.clone(), cx);
             assert!(app.preview.sheet == Some(PreviewSheet::CloudRemove));
             assert_eq!(app.entries.len(), 1); // no removal until explicit confirmation
-            let prompt = app.cloud_library.remove_prompt.as_ref().unwrap().id;
-            app.keep_cloud_removal_files(prompt, cx);
+            app.preview_back(cx);
             app.toggle_library_edit(cx);
             assert_eq!((app.mode, app.cover_width), (1, 210.));
+            app.open_archive_shelf(window, cx);
+            app.show_migration_controls();
+            app.review_shelf_unlink(id, cx);
+            let dialog = app.cloud_library.remove_prompt.as_ref().unwrap().id;
+            app.keep_cloud_removal_files(dialog, cx);
+            assert!(app.preview.sheet == Some(PreviewSheet::CloudArchiveShelf));
             assert!(app.entries.is_empty() && load_archive_shelf().unwrap().is_empty());
             assert_eq!(fs::read(file).unwrap(), source.0);
         })

@@ -62,6 +62,18 @@ cargo run --locked --manifest-path crates/maltoria-saves/Cargo.toml --example pl
   injected failure and real child-process death between writes roll back
   across directories. For a known owner, the successful restore's protected
   safety version is usable to put original and unrelated bytes back.
+- Interrupted preparation: the repository records a preparation before
+  writing private preimages. The restore view reports retained attempts
+  separately from backups; older or unclassified attempts are not replayed
+  or removed. The existing barrier is unchanged: private preimages and any
+  bound safety version are made durable before a pending journal, container
+  markers and the live-write sentinel. Regressions cover interruption on
+  either side of safety publication and an unaffected subsequent restore.
+  If a live-write sentinel lacks its journal, recovery stops. If rollback
+  encounters unverified scratch bytes, it retains them and the previous
+  safety copy and reports the location; a matching filename is not proof
+  that the bytes are disposable. The game and sync must remain stopped
+  while the interruption is reviewed. Linux fixtures are not real saves.
 - Retention: shared objects and protected versions survive cleanup; invalid
   graphs block it; reviewed candidates are quarantined before the seven-day
   grace period. Cleanup does not reclaim space immediately on quarantine.

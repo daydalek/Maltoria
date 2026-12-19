@@ -24,6 +24,42 @@ const CHUNK: u64 = 4 * 1024 * 1024;
 const MAX_PARTS: usize = 128;
 const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024 * 1024;
 
+#[derive(Debug)]
+pub(crate) struct DownloadIssue(pub(crate) queue::Phase);
+
+impl std::fmt::Display for DownloadIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("archive download failed")
+    }
+}
+impl std::error::Error for DownloadIssue {}
+
+pub(crate) fn download_issue(phase: queue::Phase) -> io::Error {
+    io::Error::other(DownloadIssue(phase))
+}
+
+pub(crate) fn download_issue_phase(error: &io::Error) -> Option<queue::Phase> {
+    error.get_ref()?.downcast_ref::<DownloadIssue>().map(|issue| issue.0)
+}
+
+pub(crate) fn provider_http_error(status: u16, retry_after: Option<u64>) -> Option<io::Error> {
+    use queue::{DownloadFailure as Failure, Phase};
+    let phase = match status {
+        404 | 410 => Phase::SourceChanged,
+        429 | 503 if status == 429 || retry_after.is_some() => {
+            // No sleep and no silent retry at task level. The user can act
+            // after the provider's advertised delay, or a 30s fallback.
+            Phase::DownloadFailed(Failure::RateLimited {
+                retry_after: queue::unix_now().saturating_add(retry_after.filter(|delay| *delay != u64::MAX).unwrap_or(30)),
+            })
+        }
+        408 => Phase::DownloadFailed(Failure::Connection),
+        500..=599 => Phase::DownloadFailed(Failure::Provider),
+        _ => return None,
+    };
+    Some(download_issue(phase))
+}
+
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -1468,7 +1504,7 @@ fn acquire_batch(cache_root:&Path,binding:&Binding,entry:Option<usize>,source:Op
         let item=&binding.objects[i];
         interrupted(cancel)?;
         if let Some(source)=source && !same_version(item,&source.refresh(item)?){
-            return Err(io::Error::new(io::ErrorKind::InvalidInput,"remote binding changed"));
+            return Err(download_issue(queue::Phase::SourceChanged));
         }
         let dest = object_dir.join(&item.name);
         let checkpoint = work.join(format!("{i}.json"));
@@ -1542,7 +1578,7 @@ fn acquire_batch(cache_root:&Path,binding:&Binding,entry:Option<usize>,source:Op
                 let end=range.end;
                 let bytes=source.read_range(item,range)?;
                 if bytes.len() as u64 != end - offset {
-                    return Err(invalid("cloud download range length mismatch"));
+                    return Err(download_issue(queue::Phase::DownloadFailed(queue::DownloadFailure::Provider)));
                 }
                 interrupted(cancel)?;
                 if !unchanged(&last, &f.metadata()?) {
@@ -1568,11 +1604,11 @@ fn acquire_batch(cache_root:&Path,binding:&Binding,entry:Option<usize>,source:Op
             interrupted(cancel)?;
             let final_hash = hash_text(&hash.sha);
             if !same_version(item, &source.refresh(item)?) {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "remote binding changed"));
+                return Err(download_issue(queue::Phase::SourceChanged));
             }
             if !hash.matches(item) {
                 let _ = retire_partial(&work, &partial, &f.metadata()?, Some(&final_hash));
-                return Err(invalid("cloud download integrity check failed"));
+                return Err(download_issue(queue::Phase::DownloadFailed(queue::DownloadFailure::Integrity)));
             }
             if !unchanged(&last, &fs::symlink_metadata(&partial)?)
                 || last.len() != item.length

@@ -1127,6 +1127,7 @@ pub fn google_archive_request(
     };
     Ok(ArchiveHttpResponse {
         status: response.status,
+        retry_after: response.retry_after,
         body: response.body,
         content_range,
         location: None,
@@ -1400,6 +1401,15 @@ fn parse_transfer_with_range(
     success: bool,
     exit: Option<i32>,
 ) -> io::Result<(Response, Option<String>)> {
+    // A transport failure can end before an HTTP status exists (curl writes
+    // 000), or after a successful status but before the body is complete.
+    if !success {
+        match exit {
+            Some(28) => return Err(io::ErrorKind::TimedOut.into()),
+            Some(5 | 6 | 7 | 18 | 52 | 55 | 56) => return Err(io::ErrorKind::ConnectionAborted.into()),
+            _ => (),
+        }
+    }
     let n = data
         .len()
         .checked_sub(4)
@@ -1722,7 +1732,10 @@ mod tests {
             parse_transfer(b"\n404", 0, false, Some(22)).unwrap().status,
             404
         );
-        assert!(parse_transfer(b"\n000", 0, false, Some(7)).is_err());
+        assert_eq!(parse_transfer(b"\n000", 0, false, Some(7)).err().unwrap().kind(),
+            io::ErrorKind::ConnectionAborted);
+        assert_eq!(parse_transfer(b"\n000", 0, false, Some(28)).err().unwrap().kind(),
+            io::ErrorKind::TimedOut);
         assert_eq!(
             parse_transfer(
                 b"HTTP/1.1 100 Continue\r\n\r\nHTTP/2 200\r\n\r\n\0\xff\n\n200",

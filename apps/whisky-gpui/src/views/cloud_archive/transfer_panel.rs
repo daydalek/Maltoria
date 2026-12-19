@@ -262,7 +262,7 @@ fn fraction(done: u64, total: u64) -> f32 {
 fn tone(stage: &Stage) -> u32 {
     match stage {
         Stage::Pausing | Stage::Paused | Stage::Stopping => theme::subtext(),
-        Stage::NeedsLogin | Stage::Attention => theme::warning_fg(),
+        Stage::NeedsLogin | Stage::Failed(_) | Stage::Attention => theme::warning_fg(),
         _ => theme::accent_fg(),
     }
 }
@@ -301,6 +301,12 @@ fn meter(task: &DownloadJobUi, vertical: bool) -> Option<Div> {
 /// a journal phase names the task, but does not attest cache bytes or rate.
 pub(super) fn render_snapshot_progress(task: &DownloadJobUi, file_id: &'static str) -> Div {
     let mut progress = col().gap(px(5.));
+    if let Stage::Failed(phase) = task.stage {
+        return progress.child(muted(super::durable::phase_label(phase)));
+    }
+    if task.stage == Stage::NeedsLogin {
+        return progress.child(muted(s().cloud_archive.sign_in_again));
+    }
     match verified_bytes(task) {
         Some((done, total)) => {
             progress = progress

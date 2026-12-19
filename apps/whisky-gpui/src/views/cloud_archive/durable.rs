@@ -23,6 +23,18 @@ pub(crate) fn phase_label(p: Phase) -> &'static str {
         Phase::LowSpace => s().global_saves.low_space,
         Phase::SourceChanged => s().cloud_archive.source_changed,
         Phase::IncompleteVolumes => s().cloud_archive.incomplete_volumes,
+        Phase::DownloadFailed(reason) => {
+            use queue::DownloadFailure::*;
+            let t = &s().cloud_archive;
+            match reason {
+                Connection => t.download_connection_failed,
+                Provider => t.download_provider_failed,
+                Integrity => t.download_integrity_failed,
+                Local => t.download_local_failed,
+                Destination => t.download_destination_changed,
+                RateLimited { .. } => t.download_rate_limited,
+            }
+        },
         Phase::AwaitingReview => s().cloud_archive.review_download,
         Phase::Installing => s().cloud_archive.install_interrupted,
         Phase::Complete => s().cloud_archive.installed,
@@ -117,7 +129,6 @@ impl ArchiveView {
         self.tracking = self.recovered_download;
         self.result = match job.phase {
             Phase::Complete => Some(Notice::Installed),
-            Phase::IncompleteVolumes => Some(Notice::IncompleteVolumes),
             _ => self.result,
         };
         self.durable = Some(Durable { job, lease });
@@ -177,7 +188,7 @@ impl ArchiveView {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         d.update(|j| {
-            j.phase = Phase::Downloading;
+            j.start_download()?;
             j.group_entry=Some(entry);
             j.client = self.active_client.clone();
             j.cleanup = self.cleanup_pref;
@@ -205,7 +216,7 @@ impl WhiskyApp {
             Phase::Downloading if self.cloud_library.startup_queue.iter().any(|p| p.key == j.key) => Some(DownloadStage::Queued),
             Phase::Installing if self.archive_install_active(&j.key) => Some(DownloadStage::Installing),
             Phase::AwaitingReview => Some(DownloadStage::Review),
-            _ => None,
+            phase => DownloadStage::failure_stage(phase),
         };
         let percent = view.is_some_and(|v| v.batch.is_some() && matches!(j.phase,
             Phase::AwaitingReview | Phase::Installing | Phase::Complete)).then_some(100);
@@ -224,7 +235,7 @@ impl WhiskyApp {
         if let Some(v) = self.cloud_archive_view.as_mut().filter(|v| {
             v.durable
                 .as_ref()
-                .is_some_and(|d| matches!(d.job.phase, Phase::Downloading | Phase::NeedsLogin))
+                .is_some_and(|d| d.job.phase.cancellable_download())
         }) && v.mark_job(Phase::NeedsLogin)
         {
             v.result = Some(Notice::SignInAgain);
@@ -305,7 +316,7 @@ impl WhiskyApp {
         if library.startup_enabled && library.startup_needs_rows && library.saved_tasks_scanned {
             library.startup_needs_rows = false;
             library.startup_queue = library.saved_tasks.iter()
-                .filter(|row| row.phase == Phase::Downloading)
+                .filter(|row| row.can_auto_resume())
                 .cloned().collect();
         }
     }
@@ -469,6 +480,11 @@ impl WhiskyApp {
             cx,
         )
     }
+    pub(super) fn archive_retry_allowed(&self) -> bool {
+        self.cloud_archive_view.as_ref().and_then(|v| v.durable.as_ref())
+            .is_none_or(|d| d.job.phase.download_retry_allowed(queue::unix_now()))
+    }
+
     pub(super) fn restore_download_action(&mut self, auto: bool, cx: &mut Context<Self>) {
         let Some(v) = self.cloud_archive_view.as_ref() else {
             return;
