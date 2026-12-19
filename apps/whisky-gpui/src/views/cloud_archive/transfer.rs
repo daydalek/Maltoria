@@ -298,3 +298,60 @@ mod tests {
         assert_eq!(d.eta(500), Some(2));
     }
 }
+
+#[cfg(all(test, feature = "visual-test", target_os = "linux"))]
+impl WhiskyApp {
+    pub(crate) fn capture_cloud_transfer_fixture(&mut self, title: String) {
+        // Pretend 768 MiB have already been verified out of 1.5 GiB. Nothing
+        // here goes through the transport, filesystem journal, or provider.
+        let done = 768 * 1024 * 1024;
+        let total = 2 * done;
+        let mut transfer = Transfer::new(
+            total,
+            Arc::new(AtomicU64::new(done)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        transfer.rate = (8 * 1024 * 1024) as f64;
+        self.cloud_archive_view = Some(ArchiveView {
+            id: Uuid::nil(),
+            title,
+            key: "visual-fixture".into(),
+            cloud_work: None,
+            migration: None,
+            container: String::new(),
+            binding: None,
+            one_available: false,
+            review_binding: None,
+            authorizing: None,
+            remembered: None,
+            active_source: None,
+            transfer: Some(transfer),
+            durable: None,
+            active_client: None,
+            recovered_download: false,
+            tracking: true,
+            profile: None,
+            local_files: Vec::new(),
+            batch: None,
+            opening: Vec::new(),
+            prepared: None,
+            prepared_approval: None,
+            committed: None,
+            recovered: Vec::new(),
+            alternate_leaf: None,
+            registration: Registration::default(),
+            retry_on_connect: false,
+            recovery_warning: false,
+            timeout: None,
+            cancel: Some(Arc::new(AtomicBool::new(false))),
+            picker_pending: false,
+            install_root: None,
+            picked_target: None,
+            container_node: None,
+            result: None,
+            cleanup_choice: false,
+            cleanup_pref: Cleanup::Ask,
+            one: None,
+        });
+    }
+}

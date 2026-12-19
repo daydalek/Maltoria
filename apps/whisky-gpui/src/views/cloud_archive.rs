@@ -141,6 +141,8 @@ pub(crate) struct ArchiveView {
     cancel: Option<Arc<AtomicBool>>,
     picker_pending: bool,
     install_root: Option<PathBuf>,
+    picked_target: Option<archive::InstallApproval>,
+    container_node: Option<(u64,u64)>,
     result: Option<Notice>,
     cleanup_choice: bool,
     cleanup_pref: Cleanup,
@@ -485,6 +487,11 @@ impl WhiskyApp {
         let profile = work
             .filter(|w| w.metadata.is_some())
             .map(|w| serde_json::json!(migration::Profile::game(&w.card(0))));
+        let container_node=archive::container_identity(Path::new(&container)).ok();
+        let picked_target=default_install_root().ok().and_then(|library|
+            archive::InstallApproval::capture(Path::new(&container),&library).ok())
+            .filter(|approval|Some(approval.container_node)==container_node);
+        let install_root=picked_target.as_ref().map(|approval|approval.library.clone());
         let mut view = ArchiveView {
             migration,
             id: Uuid::new_v4(),
@@ -516,7 +523,9 @@ impl WhiskyApp {
             timeout: None,
             cancel: None,
             picker_pending: false,
-            install_root: default_install_root().ok(),
+            install_root,
+            picked_target,
+            container_node,
             result: None,
             cleanup_choice: false,
             cleanup_pref: Cleanup::load(),
@@ -1254,6 +1263,7 @@ impl WhiskyApp {
                 executable: executable.to_owned(),
                 container_node:approval.container_node,
                 library_node:approval.library_node,
+                registration_targets: committed.registration_targets(),
                 profile: v
                     .migration
                     .as_ref()

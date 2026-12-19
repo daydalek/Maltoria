@@ -43,20 +43,32 @@ impl Job {
         title: String,
         cloud_work: Option<Uuid>,
         container: PathBuf,
-        destination: Option<PathBuf>,
+        container_node: (u64, u64),
+        destination: Option<InstallApproval>,
         cleanup: Cleanup,
         binding: Binding,
         client: Option<String>,
     ) -> io::Result<Self> {
+        if container_identity(&container)? != container_node {
+            return Err(invalid("approved install container changed"));
+        }
+        if let Some(target) = &destination {
+            if target.container != container || target.container_node != container_node {
+                return Err(invalid(
+                    "installation destination belongs to a different container",
+                ));
+            }
+            target.check()?;
+        }
         let job = Self {
             id: Uuid::new_v4(),
             key,
             title,
             cloud_work,
-            container_node: container_identity(&container)?,
-            destination_node: destination.as_deref().map(container_identity).transpose()?,
+            container_node,
+            destination_node: destination.as_ref().map(|a| a.library_node),
             container,
-            destination,
+            destination: destination.map(|a| a.library),
             cleanup,
             binding,
             client,
@@ -135,12 +147,13 @@ impl Job {
         Ok(approved)
     }
 
-    pub(crate) fn destination(&mut self, path: PathBuf) -> io::Result<()> {
-        if container_identity(&self.container)? != self.container_node {
+    pub(crate) fn destination(&mut self, approval: &InstallApproval) -> io::Result<()> {
+        if approval.container != self.container || approval.container_node != self.container_node {
             return Err(invalid("approved install container changed"));
         }
-        self.destination_node = Some(container_identity(&path)?);
-        self.destination = Some(path);
+        approval.check()?;
+        self.destination_node = Some(approval.library_node);
+        self.destination = Some(approval.library.clone());
         Ok(())
     }
     pub(crate) fn destination_valid(&self) -> bool {
@@ -281,7 +294,8 @@ mod tests {
             "Fixture".into(),
             None,
             root.into(),
-            Some(root.into()),
+            container_identity(root).unwrap(),
+            Some(InstallApproval::capture(root, root).unwrap()),
             Cleanup::Keep,
             binding,
             Some("b".repeat(64)),
@@ -377,6 +391,34 @@ mod tests {
         drop(batch);
         fs::remove_dir_all(p).unwrap();
     }
+    #[test]
+    fn new_job_cannot_reapprove_replaced_install_folder_after_selection() {
+        let p = root();
+        let target = p.join("target");
+        fs::create_dir(&target).unwrap();
+        let picked = InstallApproval::capture(&p, &target).unwrap();
+        fs::rename(&target, p.join("old-target")).unwrap();
+        fs::create_dir(&target).unwrap();
+        let (_, binding) = fixture();
+        let create = |approval: InstallApproval| {
+            Job::new(
+                key(),
+                "Fixture".into(),
+                None,
+                p.clone(),
+                approval.container_node,
+                Some(approval),
+                Cleanup::Keep,
+                binding.clone(),
+                None,
+            )
+        };
+        assert!(create(picked).is_err());
+        let reselected = InstallApproval::capture(&p, &target).unwrap();
+        assert!(create(reselected).unwrap().destination_valid());
+        fs::remove_dir_all(p).unwrap();
+    }
+
     #[test]
     fn lease_and_terminal_state_protect_cancelled_jobs_and_pending_receipts() {
         let p = root();

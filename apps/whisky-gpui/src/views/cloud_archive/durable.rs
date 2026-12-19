@@ -31,7 +31,14 @@ impl ArchiveView {
     pub(super) fn install_approval(&self, path: &Path) -> io::Result<archive::InstallApproval> {
         match &self.durable {
             Some(d) => d.job.approved_install(path),
-            None => archive::InstallApproval::capture(Path::new(&self.container), path),
+            None => {
+                let approval=self.picked_target.as_ref()
+                    .filter(|a|a.library==path && a.container==Path::new(&self.container)
+                        && Some(a.container_node)==self.container_node)
+                    .ok_or(io::ErrorKind::InvalidInput)?;
+                approval.check()?;
+                Ok(approval.clone())
+            }
         }
     }
     pub(super) fn published_or_unknown(&self) -> bool {
@@ -61,14 +68,15 @@ impl ArchiveView {
         if self.published_or_unknown() || self.committed.is_some() || !self.recovered.is_empty() {
             return false;
         }
-        if self
-            .durable
-            .as_mut()
-            .is_some_and(|d| d.update(|j| j.destination(path.into())).is_err())
-        {
-            self.result = Some(Notice::Failed);
-            return false;
+        let approval=archive::InstallApproval::capture(Path::new(&self.container),path)
+            .ok().filter(|approval|Some(approval.container_node)==self.container_node);
+        let Some(approval)=approval else {
+            self.result=Some(Notice::Failed);return false;
+        };
+        if self.durable.as_mut().is_some_and(|d|d.update(|j|j.destination(&approval)).is_err()){
+            self.result=Some(Notice::Failed);return false;
         }
+        self.picked_target=Some(approval);
         true
     }
     pub(super) fn restore_journal(&mut self) -> io::Result<()> {
@@ -98,6 +106,7 @@ impl ArchiveView {
             .destination
             .clone()
             .filter(|p| local_install_path(p) && job.destination_valid());
+        self.picked_target=self.install_root.as_deref().and_then(|root|job.approved_install(root).ok());
         self.cleanup_pref = job.cleanup;
         self.recovered_download = !matches!(job.phase, Phase::Cancelled | Phase::Complete);
         self.tracking = self.recovered_download;
@@ -131,7 +140,8 @@ impl ArchiveView {
                     self.title.clone(),
                     self.cloud_work,
                     self.container.clone().into(),
-                    self.install_root.clone(),
+                    self.container_node.ok_or(io::ErrorKind::InvalidInput)?,
+                    self.install_root.as_deref().map(|p|self.install_approval(p)).transpose()?,
                     self.cleanup_pref,
                     binding.clone(),
                     self.active_client.clone(),

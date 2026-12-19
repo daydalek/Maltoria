@@ -303,7 +303,7 @@ pub(crate) enum FolderEdit {
     Exclude { path: String, excluded: bool },
     ExcludeMany { paths: Vec<String>, excluded: bool },
     Executable { path: String, executable: Option<String> },
-    InstallArchive { request: uuid::Uuid, path: String, executable: String, container_node:(u64,u64), library_node:(u64,u64), profile: Option<serde_json::Value> },
+    InstallArchive { request: uuid::Uuid, path: String, executable: String, container_node:(u64,u64), library_node:(u64,u64), registration_targets:maltoria_saves::archive_install::RegistrationTargets, profile: Option<serde_json::Value> },
     AutomaticMetadata(bool),
     Visibility(bool),
 }
@@ -339,10 +339,15 @@ impl FolderEdit {
                     "executable": executable.clone().map_or(serde_json::Value::Null, Into::into),
                 }),
             ),
-            Self::InstallArchive { path, executable, container_node, library_node, profile, .. } => {
+            Self::InstallArchive { path, executable, container_node, library_node, registration_targets, profile, .. } => {
                 let node=|(dev,ino):(u64,u64)|[dev.to_string(),ino.to_string()];
+                let (bytes,modified,modified_ns,changed,changed_ns)=registration_targets.executable_stamp;
                 let mut args = json!({ "container": container, "path": path, "executable": executable,
-                    "containerNode":node(*container_node),"libraryNode":node(*library_node) });
+                    "containerNode":node(*container_node),"libraryNode":node(*library_node),
+                    "gameNode":node(registration_targets.game),
+                    "entryNode":node(registration_targets.executable),
+                    "entryStamp":[bytes.to_string(),modified.to_string(),modified_ns.to_string(),
+                        changed.to_string(),changed_ns.to_string()] });
                 if let Some(profile) = profile {
                     args["migrationProfile"] = profile.clone();
                 }
@@ -10316,7 +10321,10 @@ mod tests {
         let (events, received) = smol::channel::unbounded();
         let request = uuid::Uuid::new_v4();
         tx.send(Command::EditFolders { container: "/fixture".into(), edit:
-            FolderEdit::InstallArchive { request, profile: None, container_node:(1,2),library_node:(3,4), path: "/fixture/game".into(), executable: "/fixture/game/Game.exe".into() } }).unwrap();
+            FolderEdit::InstallArchive { request, profile: None, container_node:(1,2),library_node:(3,4),
+                registration_targets:maltoria_saves::archive_install::RegistrationTargets{
+                    game:(3,5),executable:(3,6),executable_stamp:(2,0,0,0,0)},
+                path: "/fixture/game".into(), executable: "/fixture/game/Game.exe".into() } }).unwrap();
         tx.send(Command::Shutdown).unwrap();
         assert!(matches!(wait(&events, &rx, Duration::from_millis(200), &mut true, "test"), Wake::Stop));
         assert!(matches!(received.try_recv(), Ok(BridgeEvent::ArchiveRegistered { request: r, success: false }) if r == request));

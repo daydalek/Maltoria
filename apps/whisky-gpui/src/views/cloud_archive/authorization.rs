@@ -261,7 +261,7 @@ impl WhiskyApp {
                     return Ok((None, Lookup::ClientChanged));
                 }
                 let restored = match expected.as_ref() {
-                    Some(b) => picker.clone().restore(b),
+                    Some(b) => picker.clone().restore(b, prefs.remember_login),
                     None => Ok(None),
                 };
                 Ok((
@@ -390,7 +390,7 @@ impl WhiskyApp {
                     return Ok(Lookup::ClientChanged);
                 }
                 let account = expected.as_ref().map(|b| b.objects()[0].account.as_str());
-                resolve(picker.restore(account), prefs.remember_login, silent)
+                resolve(picker.restore(account, prefs.remember_login), prefs.remember_login, silent)
             },
             move |this, result, cx| {
                 if binding

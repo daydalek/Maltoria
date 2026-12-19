@@ -214,7 +214,7 @@ impl WhiskyApp {
         };
         let task = smol::unblock(move || {
             let remember = crate::cloud_preferences::CloudPreferences::load().remember_login;
-            let restored = registration.restore(None);
+            let restored = registration.restore(None, remember);
             (registration, remember, restored)
         });
         cx.spawn(async move |this, cx| {

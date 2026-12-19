@@ -212,46 +212,59 @@ extension ApplicationService {
         let destinationPath = folder.deletingLastPathComponent()
         let bottle = try ArchiveRegistrationRoot(container, expected: params["containerNode"])
         let destination = try ArchiveRegistrationRoot(destinationPath, expected: params["libraryNode"])
-        var current = try destination.directory(folder.lastPathComponent)
+        let game = try destination.directory(folder.lastPathComponent)
+        try game.checkIdentity(expected: params["gameNode"])
+        var current = game
         let executableSuffix = executable.pathComponents.dropFirst(prefix.count)
         for segment in executableSuffix.dropLast() { current = try current.directory(segment) }
-        try current.checkRegular(executable.lastPathComponent)
         let key = FolderGameLibrary.key(for: folder, bottleURL: container)
         let executableKey = FolderGameLibrary.key(for: executable, bottleURL: container)
         let profile = try params["migrationProfile"].map(ArchiveProfile.read)
-        let updated = try bottle.withLock("Folder Games.json.lock") { () -> FolderGameLibrary in
-            var library = try bottle.load("Folder Games.json", fallback: FolderGameLibrary())
-            func normalized(_ stored: String) -> String {
-                let url = FolderGameLibrary.url(for: stored, bottleURL: container)
-                return FolderGameLibrary.key(for: url.resolvingSymlinksInPath().standardizedFileURL, bottleURL: container)
+        return try current.withApprovedEntrypoint(
+            executable.lastPathComponent, node: params["entryNode"], stamp: params["entryStamp"]
+        ) { checkEntrypoint in
+            func checkApprovedGame() throws {
+                try game.checkVisible(at: folder)
+                try current.checkVisible(at: executable.deletingLastPathComponent())
+                try checkEntrypoint()
             }
-            let assigned = library.assignedFolders.first { normalized($0) == key }
-            let existing = library.executables.filter { normalized($0.key) == key }
-            guard existing.values.allSatisfy({ normalized($0) == executableKey }) else {
-                throw BridgeFailure("invalid_params", "An existing entry uses a different executable")
+            let updated = try bottle.withLock("Folder Games.json.lock") { () -> FolderGameLibrary in
+                var library = try bottle.load("Folder Games.json", fallback: FolderGameLibrary())
+                func normalized(_ stored: String) -> String {
+                    let url = FolderGameLibrary.url(for: stored, bottleURL: container)
+                    return FolderGameLibrary.key(for: url.resolvingSymlinksInPath().standardizedFileURL, bottleURL: container)
+                }
+                let assigned = library.assignedFolders.first { normalized($0) == key }
+                let existing = library.executables.filter { normalized($0.key) == key }
+                guard existing.values.allSatisfy({ normalized($0) == executableKey }) else {
+                    throw BridgeFailure("invalid_params", "An existing entry uses a different executable")
+                }
+                guard !library.roots.contains(where: { normalized($0) == key }),
+                      !library.excludedFolders.contains(where: { normalized($0) == key }) else {
+                    throw BridgeFailure("invalid_params", "The installed folder is already managed separately")
+                }
+                if assigned == nil { library.assignedFolders.append(key) }
+                // Do not add a duplicate absolute/relative mapping when retrying an old install.
+                if existing.isEmpty { library.executables[assigned ?? key] = executableKey }
+                try checkApprovedGame()
+                try bottle.save(library, as: "Folder Games.json")
+                return library
             }
-            guard !library.roots.contains(where: { normalized($0) == key }),
-                  !library.excludedFolders.contains(where: { normalized($0) == key }) else {
-                throw BridgeFailure("invalid_params", "The installed folder is already managed separately")
+            if let profile {
+                let entry = LibraryEntry(
+                    id: "folder:\(container.path):\(key)", name: folder.lastPathComponent, iconURL: executable,
+                    bottleURL: container, source: .folder, launch: .program(folder)
+                )
+                try checkApprovedGame()
+                try profile.restore(for: entry, in: bottle)
             }
-            if assigned == nil { library.assignedFolders.append(key) }
-            // Do not add a duplicate absolute/relative mapping when retrying an old install.
-            if existing.isEmpty { library.executables[assigned ?? key] = executableKey }
-            try bottle.save(library, as: "Folder Games.json")
-            return library
+            // A rename cannot redirect writes. Don't acknowledge the name while
+            // it no longer resolves to the original receipt directories.
+            try bottle.checkVisible(at: container)
+            try destination.checkVisible(at: destinationPath)
+            try checkApprovedGame()
+            return try Self.encodeFolders(updated, container: container)
         }
-        if let profile {
-            let entry = LibraryEntry(
-                id: "folder:\(container.path):\(key)", name: folder.lastPathComponent, iconURL: executable,
-                bottleURL: container, source: .folder, launch: .program(folder)
-            )
-            try profile.restore(for: entry, in: bottle)
-        }
-        // A rename cannot redirect writes. Don't acknowledge the name while
-        // it no longer resolves to the original receipt directories.
-        try bottle.checkVisible(at: container)
-        try destination.checkVisible(at: destinationPath)
-        return try Self.encodeFolders(updated, container: container)
     }
 
     /// Every `.exe` under a folder, for a frontend that offers its own picker

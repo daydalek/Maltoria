@@ -5494,7 +5494,7 @@ impl WhiskyApp {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if self.settings_section == SettingsSection::Cloud { self.close_cloud_accounts(); }
+        self.close_cloud_accounts();
         self.clear_settings_scroll_handles();
         let handle = self.settings_window.handle();
         self.settings_window = DetachedWindow::Closed;
@@ -5525,7 +5525,7 @@ impl WhiskyApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.settings_section == SettingsSection::Cloud { self.close_cloud_accounts(); }
+        self.close_cloud_accounts();
         self.clear_settings_scroll_handles();
         self.translation_page.close(window, cx);
         self.settings = false;

@@ -450,7 +450,8 @@ pub(crate) fn current_registration(data:&Path,key:&str,container:&Path,
     let approved=registration_approval(data,key,container,expected)?;
     Ok(maltoria_saves::archive_install::recover_transaction(&approved.library,expected.transaction_id())?
         .is_some_and(|r|r.registration_proof()==expected.registration_proof()
-            && r.directory()==expected.directory() && r.entrypoint()==expected.entrypoint()))
+            && r.directory()==expected.directory() && r.entrypoint()==expected.entrypoint()
+            && r.registration_targets()==expected.registration_targets()))
 }
 
 pub(crate) fn forget_registration(data: &Path, key: &str, id: Uuid) -> io::Result<()> {
@@ -1344,6 +1345,31 @@ mod tests {
             count+=r.end-r.start;offset=r.end;
         }
         assert_eq!(count,30_000_000_000);
+    }
+
+    #[test]
+    fn recovered_registration_targets_only_come_from_verified_receipt() {
+        use std::os::unix::fs::MetadataExt;
+        with_root(|root|{
+            let library=root.join("library");
+            let source=root.join("source");
+            fs::create_dir(&library).unwrap();fs::create_dir(&source).unwrap();
+            let exe=Path::new("Game.exe");
+            fs::write(source.join(exe),b"MZoriginal").unwrap();
+            let prepared=maltoria_saves::archive_install::prepare_directory(&source,&library,&AtomicBool::new(false)).unwrap();
+            let published=prepared.commit("Published",exe).unwrap();
+            let verified=maltoria_saves::archive_install::recover_transaction(&library,published.transaction_id()).unwrap().unwrap();
+            let targets=verified.registration_targets();
+            assert_eq!(targets,published.registration_targets());
+            let directory=fs::metadata(published.directory()).unwrap();
+            let entry=fs::metadata(published.entrypoint()).unwrap();
+            assert_eq!(targets.game,(directory.dev(),directory.ino()));
+            assert_eq!(targets.executable,(entry.dev(),entry.ino()));
+            assert_eq!(targets.executable_stamp.0,entry.len());
+            fs::write(published.entrypoint(),b"MZlocal edit").unwrap();
+            assert!(maltoria_saves::archive_install::recover_transaction(&library,published.transaction_id()).is_err());
+            assert_eq!(fs::read(published.entrypoint()).unwrap(),b"MZlocal edit");
+        });
     }
 
     #[test]

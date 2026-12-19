@@ -132,7 +132,9 @@ impl Consent {
 
 impl WhiskyApp {
     pub(crate) fn cloud_accounts_open(&self) -> bool {
-        self.settings && self.settings_section == SettingsSection::Cloud
+        self.settings
+            && (self.settings_section == SettingsSection::Cloud
+                || (self.inline_settings_active() && !self.translation_page.active))
     }
 
     pub(crate) fn close_cloud_accounts(&mut self) {
@@ -216,6 +218,7 @@ impl WhiskyApp {
             let prefs = CloudPreferences::load();
             let rows = ROLES.map(|role| match persist::status(role) {
                 Ok(None) => LocalStatus::Disconnected,
+                Ok(Some(info)) if info.remembered && !prefs.remember_login => LocalStatus::Cleanup,
                 Ok(Some(info)) => LocalStatus::Connected(info),
                 Err(err) if persist::cleanup_pending(&err) => LocalStatus::Cleanup,
                 Err(_) => LocalStatus::Unavailable,
@@ -256,22 +259,41 @@ impl WhiskyApp {
         } else {
             value.resume_downloads_on_startup = !value.resume_downloads_on_startup;
         }
-        let revoke = login && !value.remember_login;
         self.cloud_accounts.pref_pending = true;
         self.cloud_accounts.notice = None;
-        if revoke {
+        if login {
             for role in ROLES {
                 self.clear_cloud_role(role);
             }
         }
         let task = smol::unblock(move || {
-            value.save()?;
-            let cleanup = revoke
-                && ROLES
-                    .into_iter()
-                    .map(persist::forget)
-                    .fold(false, |failed, result| result.is_err() || failed);
-            Ok::<_, io::Error>(cleanup)
+            // Enable only after legacy remembered grants are erased or
+            // durably fenced. A crash on the previous OFF action cannot
+            // otherwise resurrect a still-saved account.
+            fn remove_saved_grants() -> (bool, bool) {
+                ROLES.into_iter().map(persist::forget).fold(
+                    (false, false),
+                    |(pending, unfenced), result| match result {
+                        Ok(()) => (pending, unfenced),
+                        Err(err) => (true, unfenced || !persist::cleanup_pending(&err)),
+                    },
+                )
+            }
+            let cleanup = if login && value.remember_login {
+                let (pending, unfenced) = remove_saved_grants();
+                if unfenced {
+                    return Err(s().cloud_accounts.cleanup_pending);
+                }
+                pending
+            } else {
+                false
+            };
+            value
+                .save()
+                .map_err(|_| s().cloud_accounts.preference_failed)?;
+            // OFF is committed before attempting to remove the old copies;
+            // provider restores enforce OFF even if cleanup never runs.
+            Ok(cleanup || (login && !value.remember_login && remove_saved_grants().0))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -287,9 +309,7 @@ impl WhiskyApp {
                             this.cloud_accounts.notice = Some(s().cloud_accounts.cleanup_pending);
                         }
                     }
-                    Err(_) => {
-                        this.cloud_accounts.notice = Some(s().cloud_accounts.preference_failed)
-                    }
+                    Err(message) => this.cloud_accounts.notice = Some(message),
                 }
                 this.cloud_accounts.load = None;
                 this.refresh_cloud_accounts(cx);
@@ -549,5 +569,28 @@ impl WhiskyApp {
                 )
             })
             .into_any_element()
+    }
+}
+
+#[cfg(all(test, feature = "visual-test", target_os = "linux"))]
+impl WhiskyApp {
+    pub(crate) fn capture_cloud_accounts_fixture(&mut self, connected: bool) {
+        self.settings = true;
+        self.settings_section = SettingsSection::Cloud;
+        self.cloud_accounts = CloudAccounts {
+            prefs: Some(CloudPreferences {
+                remember_login: connected,
+                resume_downloads_on_startup: connected,
+            }),
+            rows: Some(std::array::from_fn(|index| match (connected, index) {
+                (true, 0 | 3) => LocalStatus::Connected(ConnectionInfo {
+                    account: format!("Fixture account {}", index + 1),
+                    client: "synthetic-client".into(),
+                    remembered: index == 0,
+                }),
+                _ => LocalStatus::Disconnected,
+            })),
+            ..Default::default()
+        };
     }
 }

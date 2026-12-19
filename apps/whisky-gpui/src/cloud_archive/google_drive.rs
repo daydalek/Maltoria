@@ -111,10 +111,10 @@ impl GoogleArchivePicker {
         self.authorize(Intent::SignIn(binding.cloned()), remember)
     }
 
-    pub(crate) fn restore(self, binding: &Binding) -> io::Result<Option<GoogleArchiveSource>> {
+    pub(crate) fn restore(self, binding: &Binding, permit_saved_login: bool) -> io::Result<Option<GoogleArchiveSource>> {
         validate_binding(binding)?;
         let account = &binding.objects()[0].account;
-        let ticket = Ticket::new(Role::GoogleArchives, &self.id, true)?;
+        let ticket = Ticket::new(Role::GoogleArchives, &self.id, permit_saved_login)?;
         let Some((saved, lease)) = ticket.restore(Some(account))? else {
             return Ok(None);
         };

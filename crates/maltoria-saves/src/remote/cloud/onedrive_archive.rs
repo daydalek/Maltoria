@@ -49,8 +49,8 @@ impl ArchiveRegistration {
     pub fn client_fingerprint(&self) -> String {
         super::persist::client_fingerprint(&self.0.id)
     }
-    pub fn restore(&self, expected: Option<&str>) -> io::Result<Option<ArchiveSession>> {
-        Ok(self.0.restore(expected)?.map(ArchiveSession))
+    pub fn restore(&self, expected: Option<&str>, permit_saved_login: bool) -> io::Result<Option<ArchiveSession>> {
+        Ok(self.0.restore(expected, permit_saved_login)?.map(ArchiveSession))
     }
     pub fn start_with_policy(
         self,

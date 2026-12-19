@@ -54,6 +54,8 @@ mod upscale;
 mod views;
 mod windows;
 mod winetricks;
+#[cfg(all(test, feature = "visual-test", target_os = "linux"))]
+mod cloud_capture_tests;
 #[cfg(test)]
 mod headless_state_machine_tests;
 #[cfg(test)]

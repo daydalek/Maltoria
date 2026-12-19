@@ -21,6 +21,11 @@ import Testing
 @testable import WhiskyApplication
 import WhiskyBridgeProtocol
 import WhiskyCore
+#if os(Linux)
+import Glibc
+#elseif os(macOS)
+import Darwin
+#endif
 
 @MainActor
 private final class PortableTestDriver: LibraryRuntimeDriver {
@@ -345,13 +350,10 @@ struct RuntimeAndLinuxBridgeTests {
             try Data([0x4D, 0x5A]).write(to: path)
         }
         let service = ApplicationService(workspace: ApplicationWorkspace(containers: [container]))
-        let containerNode = try archiveDirectoryNode(container)
-        let libraryNode = try archiveDirectoryNode(folder.deletingLastPathComponent())
-        func params(_ exe: URL) -> [String: JSONValue] {
-            ["container": .string(container.path), "path": .string(folder.path), "executable": .string(exe.path),
-             "containerNode":containerNode, "libraryNode":libraryNode]
+        func params(_ exe: URL) throws -> [String: JSONValue] {
+            try archiveInstallParams(bottle: container, game: folder, entry: exe)
         }
-        var migrated = params(selected)
+        var migrated = try params(selected)
         migrated["migrationProfile"] = .object([
             "title": .string("Migrated title"), "rating": .integer(9), "playTime": .integer(420),
             "playStatus": .string("on_hold"), "lastPlayed": .integer(1_741_200_000),
@@ -397,9 +399,7 @@ struct RuntimeAndLinuxBridgeTests {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try Data([0x4D, 0x5A]).write(to: exe)
         let service = ApplicationService(workspace: ApplicationWorkspace(containers: [bottle]))
-        let params: [String: JSONValue] = ["container": .string(bottle.path), "path": .string(folder.path), "executable": .string(exe.path),
-            "containerNode":try archiveDirectoryNode(bottle),
-            "libraryNode":try archiveDirectoryNode(folder.deletingLastPathComponent())]
+        let params = try archiveInstallParams(bottle: bottle, game: folder, entry: exe)
         var state = FolderGameLibrary()
         state.excludedFolders = [folder.path]
         try state.save(bottleURL: bottle)
@@ -768,4 +768,55 @@ private func archiveDirectoryNode(_ path: URL) throws -> JSONValue {
     #expect(try LibraryTags.load(bottleURL: original).tags(for: entry) == ["VN"])
     #expect(try LibraryVisibility.load(bottleURL: original).isHidden(entry))
     #expect(throws: (any Error).self) { try held.checkVisible(at: bottle) }
+}
+
+
+private func archiveInstallParams(bottle: URL, game: URL, entry: URL) throws -> [String: JSONValue] {
+    var info = stat()
+    guard lstat(entry.path, &info) == 0 else { throw CocoaError(.fileReadNoSuchFile) }
+    #if os(macOS)
+    let modified = info.st_mtimespec, changed = info.st_ctimespec
+    #else
+    let modified = info.st_mtim, changed = info.st_ctim
+    #endif
+    return [
+        "container": .string(bottle.path), "path": .string(game.path), "executable": .string(entry.path),
+        "containerNode": try archiveDirectoryNode(bottle),
+        "libraryNode": try archiveDirectoryNode(game.deletingLastPathComponent()),
+        "gameNode": try archiveDirectoryNode(game),
+        "entryNode": .array([.string(String(UInt64(truncatingIfNeeded: info.st_dev))), .string(String(info.st_ino))]),
+        "entryStamp": .array([String(info.st_size), String(modified.tv_sec), String(modified.tv_nsec),
+                             String(changed.tv_sec), String(changed.tv_nsec)].map(JSONValue.string))
+    ]
+}
+
+@Test @MainActor func archiveRegistrationRejectsChangedVerifiedTargets() async throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("approved-targets-" + UUID().uuidString)
+    defer { try? fm.removeItem(at: root) }
+    let bottle = root.appendingPathComponent("Bottle")
+    let game = root.appendingPathComponent("Library/Installed")
+    let entry = game.appendingPathComponent("Game.exe")
+    try fm.createDirectory(at: bottle, withIntermediateDirectories: true)
+    try fm.createDirectory(at: game, withIntermediateDirectories: true)
+    try Data("MZ-original".utf8).write(to: entry)
+    let service = ApplicationService(workspace: ApplicationWorkspace(containers: [bottle]))
+    let verified = try archiveInstallParams(bottle: bottle, game: game, entry: entry)
+    try Data("MZ-local edit".utf8).write(to: entry)
+    let edited = try? await service.call("folders.installArchive", params: verified)
+    #expect(edited == nil)
+    let editedVerified = try archiveInstallParams(bottle: bottle, game: game, entry: entry)
+    let retained = game.deletingLastPathComponent().appendingPathComponent("Retained")
+    try fm.moveItem(at: game, to: retained)
+    try fm.createDirectory(at: game, withIntermediateDirectories: true)
+    try Data("MZ-local edit".utf8).write(to: entry)
+    // Even if the newly opened executable is legitimate, it belongs to a
+    // different physical game directory than the transaction had approved.
+    var replacement = try archiveInstallParams(bottle: bottle, game: game, entry: entry)
+    replacement["gameNode"] = editedVerified["gameNode"]
+    let changedDirectory = try? await service.call("folders.installArchive", params: replacement)
+    #expect(changedDirectory == nil)
+    #expect(try fm.contentsOfDirectory(atPath: bottle.path).isEmpty)
+    #expect(try Data(contentsOf: retained.appendingPathComponent("Game.exe")) == Data("MZ-local edit".utf8))
+    await service.shutdown()
 }

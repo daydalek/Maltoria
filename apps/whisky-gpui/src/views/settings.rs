@@ -454,9 +454,7 @@ impl WhiskyApp {
         let metadata = self.metadata_section(window, cx);
         let network = self.network_section(cx);
         let native_engines = self.native_engines_section(window, cx);
-        self.form(
-            "app-settings-scroll",
-            vec![
+        let mut sections = vec![
                 self.general_section(cx),
                 self.library_prefs_section(cx),
                 self.translation_entry_section(cx),
@@ -470,8 +468,9 @@ impl WhiskyApp {
                 self.gptk_section(cx),
                 self.engines_section(cx),
                 native_engines,
-            ], cx,
-        )
+            ];
+        sections.extend(self.cloud_accounts_section(cx));
+        self.form("app-settings-scroll", sections, cx)
     }
 
     pub(crate) fn settings_section_page(

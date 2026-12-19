@@ -19,7 +19,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 pub use transaction::{
-    CommittedInstall, discard_unpublished, recover_pending, recover_transaction,
+    CommittedInstall, RegistrationTargets, discard_unpublished, recover_pending, recover_transaction,
 };
 use transaction::{Root, Stage};
 use zip::{

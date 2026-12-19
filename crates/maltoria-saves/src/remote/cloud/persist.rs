@@ -297,7 +297,9 @@ impl Ticket {
             self.client == client && expected.is_none_or(|a| a == account)
         };
         let grant = if let Some(g) = &live.active {
-            if !matches(&g.account, &g.client) {
+            if !matches(&g.account, &g.client)
+                || (!self.remember && g.remembered.load(Ordering::Acquire))
+            {
                 return Ok(None);
             }
             if g.refresh.lock().map_err(|_| unavailable())?.is_none()
@@ -521,7 +523,25 @@ mod tests {
             .bind("account", Some("old-fixture"))
             .unwrap();
         assert!(first.remembered());
+        assert!(
+            Ticket::new(role, "client", false)
+                .unwrap()
+                .restore(Some("account"))
+                .unwrap()
+                .is_none()
+        );
         reopen();
+        // Crash after Remember was turned off, but before the old vault entry was removed.
+        fake.locked.store(true, Ordering::Release);
+        assert!(
+            Ticket::new(role, "client", false)
+                .unwrap()
+                .restore(None)
+                .unwrap()
+                .is_none()
+        );
+        fake.locked.store(false, Ordering::Release);
+        assert!(fake.storage.lock().unwrap().contains_key(role.name()));
         assert!(
             ticket(Role::OneDriveArchives, "client")
                 .restore(None)
@@ -617,6 +637,13 @@ mod tests {
             .unwrap();
         assert!(
             ticket(role, "client")
+                .restore(Some("new"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            Ticket::new(role, "client", false)
+                .unwrap()
                 .restore(Some("new"))
                 .unwrap()
                 .is_some()

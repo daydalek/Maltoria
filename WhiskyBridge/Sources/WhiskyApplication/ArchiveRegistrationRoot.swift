@@ -60,6 +60,56 @@ final class ArchiveRegistrationRoot {
         }
     }
 
+    private static func matchesIdentity(_ info: stat, expected: JSONValue?) -> Bool {
+        guard case let .array(node)? = expected, node.count == 2,
+              let deviceString = node[0].string, let device = UInt64(deviceString),
+              let inodeString = node[1].string, let inode = UInt64(inodeString)
+        else { return false }
+        return UInt64(truncatingIfNeeded: info.st_dev) == device && UInt64(info.st_ino) == inode
+    }
+
+    func checkIdentity(expected: JSONValue?) throws {
+        var info = stat()
+        guard fstat(fd, &info) == 0, Self.matchesIdentity(info, expected: expected)
+        else { throw BridgeFailure("invalid_params", "The registered game is not the verified installation") }
+    }
+
+    /// Read-only file identity comparison against Rust's verified receipt inventory.
+    private func checkEntrypoint(_ file: Int32, node: JSONValue?, stamp: JSONValue?) throws {
+        var info = stat()
+        guard fstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+              Self.matchesIdentity(info, expected: node), case let .array(wire)? = stamp
+        else { throw BridgeFailure("invalid_params", "The verified executable has changed") }
+        #if os(macOS)
+        let modified = info.st_mtimespec, changed = info.st_ctimespec
+        #else
+        let modified = info.st_mtim, changed = info.st_ctim
+        #endif
+        let observed = [String(info.st_size), String(modified.tv_sec), String(modified.tv_nsec),
+                        String(changed.tv_sec), String(changed.tv_nsec)].map(JSONValue.string)
+        guard observed == wire
+        else { throw BridgeFailure("invalid_params", "The verified executable has changed") }
+    }
+
+    func withApprovedEntrypoint<T>(
+        _ name: String, node: JSONValue?, stamp: JSONValue?, operation: (() throws -> Void) throws -> T
+    ) throws -> T {
+        try Self.checkName(name)
+        let flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+        let held = openat(fd, name, flags)
+        guard held >= 0 else { throw Self.failure() }
+        defer { close(held) }
+        func revalidate() throws {
+            try checkEntrypoint(held, node: node, stamp: stamp)
+            let live = openat(fd, name, flags)
+            guard live >= 0 else { throw Self.failure() }
+            defer { close(live) }
+            try checkEntrypoint(live, node: node, stamp: stamp)
+        }
+        try revalidate()
+        return try operation(revalidate)
+    }
+
     func checkVisible(at url: URL) throws {
         let live = try Self.openDirectory(url)
         defer { close(live) }

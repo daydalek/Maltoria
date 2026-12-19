@@ -238,9 +238,9 @@ impl Registration {
         })
     }
     /// Cold restoration silently reattests identity with the original provider.
-    pub fn restore(&self, expected: Option<&str>) -> io::Result<Option<Session>> {
+    pub fn restore(&self, expected: Option<&str>, permit_saved_login: bool) -> io::Result<Option<Session>> {
         let Some((binding, lease)) =
-            persist::Ticket::new(self.role(), &self.id, true)?.restore(expected)?
+            persist::Ticket::new(self.role(), &self.id, permit_saved_login)?.restore(expected)?
         else {
             return Ok(None);
         };

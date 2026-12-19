@@ -58,9 +58,9 @@ impl OneDriveArchivePicker {
     pub(crate) fn client_fingerprint(&self) -> String {
         self.0.client_fingerprint()
     }
-    pub(crate) fn restore(self, expected: Option<&str>) -> io::Result<Option<OneDriveArchive>> {
+    pub(crate) fn restore(self, expected: Option<&str>, permit_saved_login: bool) -> io::Result<Option<OneDriveArchive>> {
         self.0
-            .restore(expected)?
+            .restore(expected, permit_saved_login)?
             .map(OneDriveArchive::new)
             .transpose()
     }

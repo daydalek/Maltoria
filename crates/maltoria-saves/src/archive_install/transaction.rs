@@ -28,19 +28,23 @@ pub(super) struct Root {
 }
 impl Root {
     pub(super) fn open(path: &Path) -> io::Result<Self> {
-        Self::open_expected(path,None)
+        Self::open_expected(path, None)
     }
-    pub(super) fn open_expected(input:&Path,expected:Option<(u64,u64)>)->io::Result<Self>{
-        let path=fs::canonicalize(input)?;
-        if expected.is_some() && input!=path {return Err(invalid("approved library path changed"));}
+    pub(super) fn open_expected(input: &Path, expected: Option<(u64, u64)>) -> io::Result<Self> {
+        let path = fs::canonicalize(input)?;
+        if expected.is_some() && input != path {
+            return Err(invalid("approved library path changed"));
+        }
 
         if path.parent().is_none() {
             return Err(invalid("cannot use filesystem root as library"));
         }
         let fd = scan::open_abs(&path, true)?;
-        if let Some(node)=expected {
-            let m=fd.metadata()?;
-            if (m.dev(),m.ino())!=node {return Err(invalid("approved library directory changed"));}
+        if let Some(node) = expected {
+            let m = fd.metadata()?;
+            if (m.dev(), m.ino()) != node {
+                return Err(invalid("approved library directory changed"));
+            }
         }
         let mount = scan::mount_id(&fd)?;
         Ok(Self { path, fd, mount })
@@ -85,9 +89,11 @@ impl Stage {
         }
         Ok(())
     }
-    pub(super) fn verify_root(&self,path:&Path,node:(u64,u64))->io::Result<()>{
-        let m=self.root.fd.metadata()?;
-        if self.root.path!=path || (m.dev(),m.ino())!=node {return Err(invalid("approved install root changed"));}
+    pub(super) fn verify_root(&self, path: &Path, node: (u64, u64)) -> io::Result<()> {
+        let m = self.root.fd.metadata()?;
+        if self.root.path != path || (m.dev(), m.ino()) != node {
+            return Err(invalid("approved install root changed"));
+        }
         self.verify()
     }
     pub(super) fn track(&mut self, path: &str, file: &File) -> io::Result<()> {
@@ -424,12 +430,22 @@ fn rename_exclusive(parent: &File, from: &str, to: &str) -> io::Result<()> {
     }
 }
 
+/// Physical identities obtained from the inventory whose receipt proof was
+/// reverified. Consumers must compare them with their own opened descriptors.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RegistrationTargets {
+    pub game: (u64, u64),
+    pub executable: (u64, u64),
+    pub executable_stamp: (u64, i64, i64, i64, i64),
+}
+
 #[derive(Clone, Debug)]
 pub struct CommittedInstall {
     root: PathBuf,
     directory: PathBuf,
     entrypoint: PathBuf,
     receipt: Receipt,
+    targets: RegistrationTargets,
 }
 impl CommittedInstall {
     fn from_receipt(root: &Root, receipt: Receipt) -> io::Result<Self> {
@@ -438,15 +454,23 @@ impl CommittedInstall {
         if identity(&fd)? != receipt.staged
             || scan::mount_id(&fd)? != root.mount
             || !valid_entrypoint(&fd, &receipt.entry)?
-            || proof(
-                &fd,
-                receipt.id,
-                &inventory(&fd, root.mount)?,
-                &receipt.entry,
-            )? != receipt.proof
         {
             return Err(invalid("installed game does not match the receipt"));
         }
+        let items = inventory(&fd, root.mount)?;
+        if proof(&fd, receipt.id, &items, &receipt.entry)? != receipt.proof {
+            return Err(invalid("installed game does not match the receipt"));
+        }
+        let executable = items
+            .get(&inventory_key(&receipt.entry))
+            .ok_or_else(|| invalid("missing verified executable"))?;
+        let targets = RegistrationTargets {
+            game: (receipt.staged.dev, receipt.staged.ino),
+            executable: (executable.identity.dev, executable.identity.ino),
+            executable_stamp: executable
+                .file
+                .ok_or_else(|| invalid("invalid verified executable stamp"))?,
+        };
         let directory = root.path.join(&receipt.directory);
         let entrypoint = directory.join(&receipt.entry);
         Ok(Self {
@@ -454,7 +478,11 @@ impl CommittedInstall {
             directory,
             entrypoint,
             receipt,
+            targets,
         })
+    }
+    pub fn registration_targets(&self) -> RegistrationTargets {
+        self.targets
     }
     pub fn registration_proof(&self) -> &str {
         &self.receipt.proof
