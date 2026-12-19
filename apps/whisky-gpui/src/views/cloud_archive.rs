@@ -2,6 +2,7 @@
 //! receives only verified, app-managed downloads; it never proves completion.
 mod authorization;
 mod durable;
+mod extraction;
 mod parallel;
 mod parallel_core;
 pub(crate) mod removal;
@@ -12,6 +13,8 @@ use durable::Durable;
 pub(crate) use durable::phase_label as download_phase_label;
 mod library;
 mod migration;
+mod presentation;
+mod display_links;
 mod remove_sheet;
 mod transfer;
 mod transfer_panel;
@@ -89,7 +92,11 @@ impl Registration {
 
 #[cfg(test)]
 mod tests {
-    use super::{Registration, Uuid};
+    use super::{ArchiveExit, ArchivePreparation, OpenOutcome, Registration, Uuid, data_root};
+    use crate::state::{PreviewSheet, WhiskyApp};
+    use gpui_kit::TestAppContext;
+    use sha2::Digest;
+    use std::{fs, sync::{Arc, atomic::{AtomicBool, Ordering}}};
     #[test]
     fn late_archive_success_wins_over_replay_and_stale_failures() {
         let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
@@ -112,6 +119,81 @@ mod tests {
         assert!(!state.timeout(second));
         assert!(state.acknowledge(second, true));
     }
+
+    #[gpui_kit::test]
+    fn leaving_local_archive_preparation_requires_confirmation(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|app| {
+            gpui_kit::init(app);
+            crate::bind_shortcuts(app);
+        });
+        let (_events, rx) = smol::channel::unbounded();
+        let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
+        let w = cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false));
+        let container = data_root().unwrap().join(format!("leave-preparation-{}", Uuid::new_v4()));
+        fs::create_dir(&container).unwrap();
+        let key = format!("{:x}", sha2::Sha256::digest(Uuid::new_v4().as_bytes()));
+        w.update(cx, |app, _, cx| {
+            assert_eq!(app.open_archive_view_mode(
+                "Synthetic prepared game".into(), key, container.to_str().unwrap().into(),
+                None, true, false, cx,
+            ), OpenOutcome::Opened);
+        }).unwrap();
+        crate::saves::await_save_worker(cx, w, |app| app.cloud_archive_view.as_ref().unwrap().busy());
+        w.update(cx, |app, _, cx| {
+            let v = app.cloud_archive_view.as_mut().unwrap();
+            let id = v.id;
+            let real_stop = Arc::new(AtomicBool::new(false));
+            v.cancel = Some(real_stop.clone());
+            v.preparation = Some(ArchivePreparation::default());
+            app.preview_back(cx);
+            let v = app.cloud_archive_view.as_ref().unwrap();
+            assert!(v.preparation.as_ref().unwrap().exit == Some(ArchiveExit::Back));
+            assert!(app.preview.sheet == Some(PreviewSheet::CloudArchive));
+            assert!(!real_stop.load(Ordering::Relaxed));
+
+            app.answer_archive_leave(id, &Arc::new(AtomicBool::new(false)), true, cx);
+            assert!(!real_stop.load(Ordering::Relaxed));
+            app.answer_archive_leave(id, &real_stop, false, cx);
+            let v = app.cloud_archive_view.as_ref().unwrap();
+            assert!(v.preparation.as_ref().unwrap().exit.is_none());
+
+            app.open_settings(cx);
+            let v = app.cloud_archive_view.as_ref().unwrap();
+            assert!(v.preparation.as_ref().unwrap().exit == Some(ArchiveExit::Settings));
+            assert!(!app.settings && !real_stop.load(Ordering::Relaxed));
+            app.answer_archive_leave(id, &real_stop, false, cx);
+            app.open_preview_sheet(PreviewSheet::CloudArchiveShelf, cx);
+            assert!(app.cloud_archive_view.as_ref().unwrap().preparation.as_ref().unwrap().exit
+                == Some(ArchiveExit::Sheet(PreviewSheet::CloudArchiveShelf)));
+            assert!(app.preview.sheet == Some(PreviewSheet::CloudArchive));
+            app.answer_archive_leave(id, &real_stop, false, cx);
+
+            app.preview_dismiss(cx);
+            let v = app.cloud_archive_view.as_ref().unwrap();
+            assert!(v.preparation.as_ref().unwrap().exit == Some(ArchiveExit::Dismiss));
+            assert!(!real_stop.load(Ordering::Relaxed));
+            app.answer_archive_leave(id, &real_stop, true, cx);
+            assert!(real_stop.load(Ordering::Relaxed));
+            assert!(app.preview.sheet.is_none());
+            assert!(app.cloud_archive_view.is_none());
+        }).unwrap();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArchiveExit {
+    Back,
+    Dismiss,
+    Settings,
+    Page(crate::state::PreviewPage),
+    Detail(usize),
+    Sheet(PreviewSheet),
+}
+
+#[derive(Default)]
+struct ArchivePreparation {
+    exit: Option<ArchiveExit>,
 }
 
 pub(crate) struct ArchiveView {
@@ -132,6 +214,7 @@ pub(crate) struct ArchiveView {
     transfer: Option<Transfer>,
     worker: Option<Uuid>,
     foreground_install_intent: bool,
+    external: extraction::Flow,
     durable: Option<Durable>,
     active_client:Option<String>,
     recovered_download:bool,
@@ -150,6 +233,7 @@ pub(crate) struct ArchiveView {
     recovery_warning: bool,
     timeout: Option<Task<()>>,
     cancel: Option<Arc<AtomicBool>>,
+    preparation: Option<ArchivePreparation>,
     picker_pending: bool,
     install_root: Option<PathBuf>,
     picked_target: Option<archive::InstallApproval>,
@@ -241,6 +325,8 @@ struct CloudWork {
     metadata: Option<crate::bridge::dto::MetadataDto>,
     #[serde(default)]
     art: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    presentation: Option<presentation::Presentation>,
     #[serde(default)]
     directory: Option<PathBuf>,
     #[serde(default)]
@@ -515,6 +601,7 @@ impl WhiskyApp {
             transfer: None,
             worker,
             foreground_install_intent: false,
+            external: Default::default(),
             durable:None,active_client:None,recovered_download:false,
             tracking: worker.is_some(),
             profile,
@@ -531,6 +618,7 @@ impl WhiskyApp {
             recovery_warning: false,
             timeout: None,
             cancel: None,
+            preparation: None,
             picker_pending: false,
             install_root,
             picked_target,
@@ -672,7 +760,15 @@ impl WhiskyApp {
                 m.characters = None;
                 m
             });
-        let art = hit.and_then(|h| h.thumbnail.clone());
+        let selected = hit.and_then(|h| {
+            presentation::SelectedSource::from_hit(&h.raw, crate::i18n::locale().code())
+        });
+        // A cache key, not a file path, may be handed back to the exact
+        // metadata store to retain the chosen thumbnail if details fail.
+        let cached_thumbnail = hit.and_then(|h| h.thumbnail.as_deref())
+            .filter(|path| path.parent() == Some(Path::new(&container).join("Game Metadata/Covers").as_path()))
+            .and_then(Path::file_name).and_then(|leaf| leaf.to_str())
+            .filter(|leaf| maltoria_saves::is_hash(leaf)).map(str::to_owned);
         if let Some(pair) = library::provider_id(metadata.as_ref())
             && let Some(work) = shelf.works.iter().find(|w| {
                 w.container == container && library::provider_id(w.metadata.as_ref()) == Some(pair)
@@ -690,6 +786,10 @@ impl WhiskyApp {
             return;
         }
         let id = Uuid::new_v4();
+        let presentation = selected.map(|source| presentation::Presentation::new(id, source));
+        let details = presentation.as_ref().map(|presentation| serde_json::json!({
+            "selection": presentation.request(), "thumbnailID": cached_thumbnail,
+        }));
         let Ok(rows) = update_shelf(|rows| {
             if rows.len() >= 4096 {
                 return Err(io::ErrorKind::InvalidData.into());
@@ -700,7 +800,8 @@ impl WhiskyApp {
                 container: container.clone(),
                 registered: false,
                 metadata,
-                art,
+                art: None,
+                presentation,
                 migration: None,
                 directory: None,
             });
@@ -713,6 +814,21 @@ impl WhiskyApp {
         shelf.works = rows.clone();
         self.cloud_library.replace(rows);
         self.rebuild_entries();
+        let details_service = "metadata.configuration.cloud-details";
+        if let Some(details) = details
+            && !self.demo && self.service_available(details_service)
+        {
+            // One request on addition. Never redispatch on render, installation,
+            // restart, language switch or linking the existing work.
+            self.bridge.metadata_record(
+                &container,
+                &format!("cloud:{id}"),
+                0,
+                presentation::OPERATION,
+                Some(details),
+                None,
+            );
+        }
         if coordinator_busy {
             self.show_notice(s().cloud_library.work_added, cx);
         } else {
@@ -870,9 +986,75 @@ impl WhiskyApp {
         self.form("archive-shelf-scroll", vec![body.into_any_element()], cx)
     }
 
+    /// Sheet navigation may stop private local preparation, but must never
+    /// discard an installed result or stop a background network transfer.
+    pub(crate) fn request_archive_leave(&mut self, route: ArchiveExit, cx: &mut Context<Self>) -> bool {
+        if self.preview.sheet != Some(PreviewSheet::CloudArchive) {
+            return true;
+        }
+        if let Some(v) = self.cloud_archive_view.as_mut()
+            && v.cancel.as_ref().is_some_and(|stop| !stop.load(Ordering::Relaxed))
+            && let Some(preparation) = v.preparation.as_mut()
+        {
+            if preparation.exit.is_none() {
+                preparation.exit = Some(route);
+                cx.notify();
+            }
+            return false;
+        }
+        // Returning to a still-running download does not renew the earlier
+        // foreground approval to open another app or register an install.
+        self.revoke_foreground_install_intent();
+        true
+    }
+
+    fn answer_archive_leave(
+        &mut self,
+        view: Uuid,
+        stop: &Arc<AtomicBool>,
+        leave: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.preview.sheet != Some(PreviewSheet::CloudArchive) {
+            return;
+        }
+        let Some(v) = self.cloud_archive_view.as_mut().filter(|v| {
+            v.id == view && v.cancel.as_ref().is_some_and(|flag| Arc::ptr_eq(flag, stop))
+        }) else {
+            return;
+        };
+        let Some(exit) = v.preparation.as_mut().and_then(|prep| prep.exit.take()) else {
+            return;
+        };
+        if !leave {
+            cx.notify();
+            return;
+        }
+        // This flag belongs to a local staging run only. Nothing enters the
+        // download registry or changes the durable verified-download record.
+        stop.store(true, Ordering::Relaxed);
+        match exit {
+            ArchiveExit::Back => self.preview_back(cx),
+            ArchiveExit::Dismiss => self.preview_dismiss(cx),
+            other => {
+                if !self.dismiss_archive_view() {
+                    return;
+                }
+                self.preview.sheet = self.preview.sheet_history.pop();
+                match other {
+                    ArchiveExit::Settings => self.open_settings(cx),
+                    ArchiveExit::Page(page) => self.navigate(page, cx),
+                    ArchiveExit::Detail(index) => self.open_detail(index, cx),
+                    ArchiveExit::Sheet(sheet) => self.open_preview_sheet(sheet, cx),
+                    ArchiveExit::Back | ArchiveExit::Dismiss => unreachable!(),
+                }
+            }
+        }
+    }
+
     pub(crate) fn dismiss_archive_view(&mut self) -> bool {
         self.revoke_foreground_install_intent();
-        if self.cloud_archive_view.as_ref().is_some_and(|v| v.worker.is_some()) {
+        if self.cloud_archive_view.as_ref().is_some_and(|v| v.worker.is_some() || (self.has_external_session(v) && !v.busy() && !v.installed())) {
             self.cloud_library.expanded = false;
             return true;
         }
@@ -921,11 +1103,36 @@ impl WhiskyApp {
         Work: FnOnce(Arc<AtomicBool>) -> io::Result<T> + Send + 'static,
         Done: FnOnce(&mut Self, io::Result<T>, &mut Context<Self>) + 'static,
     {
+        self.archive_job_with_preparation(cx, false, work, done);
+    }
+
+    fn archive_prepare_job<T, Work, Done>(&mut self, cx: &mut Context<Self>, work: Work, done: Done)
+    where
+        T: Send + 'static,
+        Work: FnOnce(Arc<AtomicBool>) -> io::Result<T> + Send + 'static,
+        Done: FnOnce(&mut Self, io::Result<T>, &mut Context<Self>) + 'static,
+    {
+        self.archive_job_with_preparation(cx, true, work, done);
+    }
+
+    fn archive_job_with_preparation<T, Work, Done>(
+        &mut self,
+        cx: &mut Context<Self>,
+        preparing: bool,
+        work: Work,
+        done: Done,
+    )
+    where
+        T: Send + 'static,
+        Work: FnOnce(Arc<AtomicBool>) -> io::Result<T> + Send + 'static,
+        Done: FnOnce(&mut Self, io::Result<T>, &mut Context<Self>) + 'static,
+    {
         let Some(view) = self.cloud_archive_view.as_mut().filter(|v| !v.busy()) else {
             return;
         };
         let cancel = Arc::new(AtomicBool::new(false));
         view.cancel = Some(cancel.clone());
+        view.preparation = preparing.then(ArchivePreparation::default);
         let id = view.id;
         let task = cx.background_executor().spawn(async move { work(cancel) });
         cx.spawn(async move |this, cx| {
@@ -933,6 +1140,12 @@ impl WhiskyApp {
             let _ = this.update(cx, |this, cx| {
                 if let Some(view) = this.cloud_archive_view.as_mut().filter(|v| v.id == id) {
                     view.authorizing = None;
+                    if view.preparation.take().is_some_and(|p| p.exit.is_some()) {
+                        // If the local worker finishes during the question,
+                        // leave its result for review. Do not open an app or
+                        // register anything while the user is deciding.
+                        view.external.revoke();
+                    }
                     let downloading = view.transfer.take().is_some();
                     let canceled = view
                         .cancel
@@ -1026,7 +1239,7 @@ impl WhiskyApp {
                             }
                         }
                         Picker::ExtractedFolder if paths.len() == 1 => {
-                            this.prepare_archive(Some(paths[0].clone()), cx)
+                            this.accepted_manual_folder(paths[0].clone(), cx)
                         }
                         _ => (),
                     }
@@ -1085,10 +1298,10 @@ impl WhiskyApp {
         cx.notify();
     }
     fn prepare_archive(&mut self, extracted: Option<PathBuf>, cx: &mut Context<Self>) {
-        self.prepare_archive_with_intent(extracted, false, cx);
+        self.prepare_archive_with_intent(extracted.map(extraction::Folder::Chosen), false, cx);
     }
 
-    fn prepare_archive_with_intent(&mut self, extracted: Option<PathBuf>, explicit_install: bool, cx: &mut Context<Self>) {
+    fn prepare_archive_with_intent(&mut self, extracted: Option<extraction::Folder>, explicit_install: bool, cx: &mut Context<Self>) {
         let Some(v) = self
             .cloud_archive_view
             .as_mut()
@@ -1103,10 +1316,10 @@ impl WhiskyApp {
         let files=if let Some(batch)=&v.batch {
             let Some(index)=cloud_group else{return;};
             if extracted.is_some() {
-                if !v.uses_external_extraction(index) {return;}
+                if !v.uses_external_extraction(index) && !v.external.has_result(v) {return;}
                 Vec::new()
             }else if v.uses_external_extraction(index){
-                v.result=Some(Notice::OpenOutside);cx.notify();return;
+                v.result=Some(Notice::OpenOutside);if explicit_install { self.start_external(index,true,cx); }cx.notify();return;
             }else{
                 match batch.checked_group_files(index){
                     Ok(paths)=>paths,
@@ -1117,10 +1330,10 @@ impl WhiskyApp {
             if extracted.is_some(){return;}
             v.local_files.clone()
         };
-        if extracted.as_ref().is_some_and(|p|!fs::canonicalize(p).is_ok_and(|path|local_install_path(&path))){
+        if extracted.as_ref().is_some_and(|p|!p.check()){
             v.result=Some(Notice::Failed);cx.notify();return;
         }
-        let can_finish = explicit_install && extracted.is_none();
+        let can_finish = explicit_install;
         let Ok(approved)=v.install_approval(&root) else{v.result=Some(Notice::Failed);cx.notify();return;};
         let permit = match self.download_registry.prepare_install_permit(approved.library_node.0) {
             Ok(permit) => permit,
@@ -1130,13 +1343,13 @@ impl WhiskyApp {
                 return;
             }
         };
-        self.archive_job(
+        self.archive_prepare_job(
             cx,
             move |cancel| {
                 let _permit = permit;
                 approved.check()?;
                 let stage=if let Some(path)=extracted {
-                    archive_install::prepare_directory_at(&path,&root,approved.library_node,&cancel)
+                    path.prepare(&root,approved.library_node,&cancel)
                 }else{
                     archive_install::prepare_archives_at(&files,&root,approved.library_node,&cancel)
                 }?;
@@ -1148,8 +1361,11 @@ impl WhiskyApp {
                 match result {
                     Ok((prepared,approved)) => {
                         v.prepared_approval=Some(approved);
+                        let allow_finish = can_finish && this.import_eligible(cx);
+                        let v = this.cloud_archive_view.as_mut().unwrap();
+                        v.external.intent=None;
                         let single = match prepared.entrypoints() {
-                            [only] if can_finish => Some(only.clone()),
+                            [only] if allow_finish => Some(only.clone()),
                             _ => None,
                         };
                         v.prepared = Some(prepared);
@@ -1167,6 +1383,7 @@ impl WhiskyApp {
                                 && v.batch.as_mut().is_some_and(|batch| batch.allow_external_zip(index, &e))
                         });
                         v.result = Some(if external { Notice::OpenOutside } else { Notice::Failed });
+                        if external && explicit_install && let Some(index)=cloud_group { this.start_external(index,true,cx); }
                     }
                 }
             },
@@ -1174,29 +1391,7 @@ impl WhiskyApp {
     }
 
     fn open_archive_volume(&mut self, index: usize, cx: &mut Context<Self>) {
-        if !self.service_available("system.open") {
-            return;
-        }
-        let Some(v) = self
-            .cloud_archive_view
-            .as_mut()
-            .filter(|v| !v.busy() && !v.installed())
-        else {
-            return;
-        };
-        if v.batch_group()!=Some(index) || !v.uses_external_extraction(index){return;}
-        let Some(batch)=v.batch.as_ref() else{return;};
-        let container=v.container.clone();
-        let bridge=&self.bridge;
-        let opened=batch.dispatch_opener(index,|path|{
-            if let Some(path)=path.to_str(){bridge.open(&container,path);}
-        });
-        v.result=Some(match opened {
-            Ok(())=>Notice::OpenOutside,
-            Err(e) if archive::is_incomplete_volumes(&e)=>Notice::IncompleteVolumes,
-            Err(_)=>Notice::Failed,
-        });
-        cx.notify();
+        self.start_external(index,false,cx);
     }
 
     fn commit_archive(&mut self, selected: PathBuf, cx: &mut Context<Self>) {
@@ -1366,6 +1561,11 @@ impl WhiskyApp {
         let Ok(approval)=data_root().and_then(|r|archive::registration_approval(&r,&v.key,Path::new(&v.container),committed)) else{
             v.result=Some(Notice::RegistrationPending);cx.notify();return;
         };
+        let profile = v.migration.as_ref().and_then(migration::Link::profile).or_else(|| {
+            v.cloud_work.and_then(|id| self.cloud_library.work(id))
+                .filter(|work| work.container == v.container)
+                .and_then(|work| migration::Profile::cloud_install_value(&work.card(0)))
+        }).or_else(|| v.cloud_work.is_none().then(|| v.profile.clone()).flatten());
         let request = Uuid::new_v4();
         let queued = self.bridge.edit_folders(
             &v.container,
@@ -1380,11 +1580,7 @@ impl WhiskyApp {
                     "work": work, "install": committed.transaction_id(),
                     "proof": committed.registration_proof(),
                 })),
-                profile: v
-                    .migration
-                    .as_ref()
-                    .and_then(migration::Link::profile)
-                    .or_else(|| v.profile.clone()),
+                profile,
             },
         );
         if queued {
@@ -1472,10 +1668,10 @@ impl WhiskyApp {
         let cloud_work = v.cloud_work;
         let container = v.container.clone();
         let key = v.key.clone();
-        self.refresh_library(cx);
         self.archive_job(
             cx,
             move |_| {
+                let mut verified_hint = None;
                 if let Some(id) = cloud_work {
                     let data = data_root()?;
                     if let Some(entry_id) = entry_id {
@@ -1486,6 +1682,7 @@ impl WhiskyApp {
                             id, &approval.container, approval.container_node, entry_id,
                         )?;
                         archive::ownership::record(&data, &claim)?;
+                        verified_hint = Some((id, container.clone(), claim.entry_id().to_owned()));
                     }
                     update_shelf(|works| {
                         let work = works
@@ -1504,13 +1701,16 @@ impl WhiskyApp {
                 if let Ok(root) = data_root() {
                     let _ = archive::forget_registration(&root, &key, committed.transaction_id());
                 }
-                Ok(())
+                Ok(verified_hint)
             },
             |this, result, cx| {
                 let v = this.cloud_archive_view.as_mut().unwrap();
-                if result.is_ok() {
+                if let Ok(verified_hint) = result {
                     let directory = v.committed.take().map(|c| c.directory().to_owned());
-                    if let Some(d)=v.durable.as_mut(){d.job.phase=Phase::Complete;}
+                    let terminal = v.durable.as_mut().map(|durable| {
+                        durable.job.phase = Phase::Complete;
+                        (durable.job.key.clone(), durable.job.id)
+                    });
                     v.result = Some(Notice::Installed);
                     let cleanup = v.durable.as_ref().map_or(v.cleanup_pref, |d| d.job.cleanup);
                     v.cleanup_choice = v.batch.as_ref().is_some_and(|batch|batch.group_count()==1)
@@ -1524,7 +1724,16 @@ impl WhiskyApp {
                         }
                     }
                     let auto = cleanup == Cleanup::Auto;
+                    if let Some((key, id)) = terminal {
+                        this.reconcile_terminal_download(&key, id);
+                    }
+                    if let Some((work, container, entry)) = verified_hint {
+                        this.cloud_library.pending_display.insert(work, (container, entry));
+                    }
                     this.refresh_cloud_cards();
+                    // Refresh the native catalogue after provenance and
+                    // presentation state are ready, not before the ACK is durable.
+                    this.refresh_library(cx);
                     this.refresh_cloud_remove_hints(cx);
                     if auto {
                         this.clean_archive_download(cx);
@@ -1544,12 +1753,13 @@ impl WhiskyApp {
         else {
             return;
         };
+        let workspace=v.external.workspace_for_cleanup(v);
         let Some(batch) = v.batch.take() else { return };
         v.cleanup_choice = false;
         v.opening.clear();
         self.archive_job(
             cx,
-            move |_| batch.cleanup_after_success(),
+            move |_| {batch.cleanup_after_success()?;if let Some(ws)=workspace {ws.cleanup_verified_copies_after_success()?;}Ok(())},
             |this, result, _| {
                 let v = this.cloud_archive_view.as_mut().unwrap();
                 v.result = Some(if result.is_ok() {
@@ -1735,6 +1945,40 @@ impl WhiskyApp {
             return col().into_any_element();
         };
         let t = &s().cloud_archive;
+        if v.preparation.as_ref().is_some_and(|prep| prep.exit.is_some())
+            && let Some(stop) = v.cancel.as_ref()
+        {
+            let id = v.id;
+            let continue_flag = stop.clone();
+            let leave_flag = stop.clone();
+            let content = col()
+                .gap(px(theme::SPACE_MD))
+                .child(muted(t.leave_preparation_detail))
+                .child(
+                    row()
+                        .gap(px(theme::SPACE_SM))
+                        .child(
+                            Button::new("archive-stay-preparing")
+                                .primary()
+                                .label(t.keep_preparing)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.answer_archive_leave(id, &continue_flag, false, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("archive-confirm-leave-preparing")
+                                .label(t.stop_preparing)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.answer_archive_leave(id, &leave_flag, true, cx);
+                                })),
+                        ),
+                );
+            return self.form(
+                "archive-leave-preparation",
+                vec![section_card(t.leave_preparation_title, None, content).into_any_element()],
+                cx,
+            );
+        }
         let busy = v.busy() || self.google_setup.busy();
         let installed = v.installed();
         let mut body = col()
@@ -1745,7 +1989,7 @@ impl WhiskyApp {
                     .items_center()
                     .when_some(
                         v.cloud_work
-                            .and_then(|id| self.cloud_library.work(id)?.art.clone()),
+                            .and_then(|id| self.cloud_library.work(id)?.display_art()),
                         |r, path| {
                             r.child(
                                 img(path)
@@ -2131,6 +2375,14 @@ impl WhiskyApp {
                             })),
                     );
                 }
+                if self.preview.sheet == Some(PreviewSheet::CloudArchive)
+                    && cx.active_window().is_some()
+                    && (v.foreground_install_intent
+                        || v.worker.is_some_and(|id| self.has_foreground_archive_intent(id))
+                        || self.import_eligible(cx))
+                {
+                    body = body.child(muted(t.extraction_start_hint));
+                }
                 body = body.child(muted(t.cleanup_setting)).child(
                     row().flex_wrap().gap(px(theme::SPACE_SM)).children(
                         [
@@ -2158,7 +2410,7 @@ impl WhiskyApp {
                     }
                 }
                 let group=v.batch_group();
-                let outside=group.is_some_and(|i|v.uses_external_extraction(i));
+                let outside=group.is_some_and(|i|v.uses_external_extraction(i) || self.has_external_session(v));
                 if !outside && (group.is_some() || v.batch.is_none()){
                     body=body.child(Button::new("archive-prepare").label(t.inspect_zip)
                         .disabled(busy || v.install_root.is_none())
@@ -2170,9 +2422,9 @@ impl WhiskyApp {
                             .disabled(busy || !self.service_available("system.open"))
                             .on_click(cx.listener(move|this,_,_,cx|this.open_archive_volume(index,cx))));
                     }
-                    body=body.child(Button::new("archive-extracted").label(t.extracted_folder)
+                    if self.has_external_session(v) { body=body.child(self.external_controls(v,busy,cx)); } else { body=body.child(Button::new("archive-extracted").label(t.extracted_folder)
                         .disabled(busy || v.install_root.is_none())
-                        .on_click(cx.listener(|this,_,_,cx|this.archive_picker(Picker::ExtractedFolder,cx))));
+                        .on_click(cx.listener(|this,_,_,cx|this.archive_picker(Picker::ExtractedFolder,cx)))); }
                 }
             }
         }

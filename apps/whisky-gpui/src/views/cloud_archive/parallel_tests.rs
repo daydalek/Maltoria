@@ -542,3 +542,85 @@ fn dismissed_local_archive_staging_admits_a_waiting_same_volume_download(cx: &mu
     source.release.store(true, Ordering::Release);
     crate::saves::await_save_worker(cx, w, |app| app.download_registry.is_active());
 }
+
+
+#[gpui_kit::test]
+fn terminal_archive_summary_does_not_return_or_retire_a_new_attempt(cx: &mut TestAppContext) {
+    cx.update(|app| {
+        gpui_kit::init(app);
+        crate::bind_shortcuts(app);
+    });
+    let (_events, rx) = smol::channel::unbounded();
+    let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
+    let w = cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false));
+    let container = data_root()
+        .unwrap()
+        .join(format!("terminal-summary-{}", Uuid::new_v4()));
+    fs::create_dir(&container).unwrap();
+    let key = format!("{:x}", Sha256::digest(Uuid::new_v4().as_bytes()));
+    let binding = Binding::new(vec![archive::RemoteObject {
+        provider: Provider::GoogleDrive,
+        account: "test-account".into(),
+        drive: "test-drive".into(),
+        item: "terminal fixture".into(),
+        revision: "1".into(),
+        name: "fixture.zip".into(),
+        length: 16,
+        sha256: Some(format!("{:x}", Sha256::digest([0u8; 16]))),
+        quick_xor: None,
+        parent_key: None,
+    }]).unwrap();
+    let mut first = queue::Job::new(
+        key.clone(), "Finished game".into(), None, container.clone(),
+        archive::container_identity(&container).unwrap(), None, queue::Cleanup::Keep, binding, None,
+    ).unwrap();
+    first.phase = queue::Phase::AwaitingReview;
+    let mut next = first.clone();
+    next.id = Uuid::new_v4();
+    next.phase = queue::Phase::Paused;
+    w.update(cx, |app, _, cx| {
+        let scan = app.cloud_library.task_scan_generation;
+        assert!(app.accept_saved_task_scan(scan, vec![first.clone()]));
+        assert_eq!(app.archive_download_rows()[0].id, first.id);
+        app.cloud_library.startup_queue.push_back(first.clone());
+        app.reconcile_terminal_download(&key, first.id);
+        assert!(app.archive_download_rows().is_empty());
+        assert!(app.cloud_library.startup_queue.is_empty());
+
+        // A cold scan predating the terminal commit cannot resurrect the row.
+        assert!(!app.accept_saved_task_scan(scan, vec![first.clone()]));
+        let generation = app.cloud_library.task_scan_generation;
+        let mut complete = first.clone();
+        complete.phase = queue::Phase::Complete;
+        let mut cancelled = first.clone();
+        cancelled.phase = queue::Phase::Cancelled;
+        assert!(app.accept_saved_task_scan(generation, vec![complete, cancelled, next.clone()]));
+        app.reconcile_terminal_download(&key, first.id);
+        let rows = app.archive_download_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, next.id);
+        assert_eq!(rows[0].stage, DownloadStage::Paused);
+
+        // A UI scan has overtaken startup. One exact task became terminal
+        // while the stale startup scan still carried both A and B.
+        let mut a = first.clone();
+        a.phase = queue::Phase::Downloading;
+        let mut b = next;
+        b.key = format!("{:x}", Sha256::digest(Uuid::new_v4().as_bytes()));
+        b.phase = queue::Phase::Downloading;
+        let startup = app.cloud_library.startup_generation;
+        let stale = app.cloud_library.task_scan_generation;
+        app.cloud_library.task_scan_generation += 1;
+        assert!(app.accept_saved_task_scan(stale + 1, vec![a.clone(), b.clone()]));
+        app.reconcile_terminal_download(&a.key, a.id);
+        app.preview.toggles.insert("offline", true);
+        app.finish_archive_startup_scan(startup, stale, true, Some(vec![a, b.clone()]), cx);
+        assert!(app.cloud_library.startup_enabled);
+        assert_eq!(app.cloud_library.startup_queue.len(), 1);
+        assert_eq!(app.cloud_library.startup_queue.front().unwrap().id, b.id);
+        app.disable_archive_startup();
+        app.finish_archive_startup_scan(startup, stale, true, Some(vec![b]), cx);
+        assert!(!app.cloud_library.startup_enabled);
+        assert!(app.cloud_library.startup_queue.is_empty());
+    }).unwrap();
+}

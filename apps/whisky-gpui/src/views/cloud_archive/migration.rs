@@ -57,6 +57,16 @@ impl Profile {
             last_session_ended_at: g.last_session_ended_at,
         }
     }
+    /// Registration consumes a portable local value only. Invalid or
+    /// oversized decorations must never prevent installing the game.
+    pub(super) fn cloud_install_value(game: &Game) -> Option<serde_json::Value> {
+        let profile = Self::game(game);
+        if !profile.valid() || profile.title.len() > 240 {
+            return None;
+        }
+        serde_json::to_value(profile).ok()
+    }
+
     fn valid(&self) -> bool {
         valid_title(&self.title)
             && self.rating.is_none_or(|v| v <= 10)
@@ -443,6 +453,7 @@ impl Opened {
                 id: Uuid::new_v4(),
                 metadata: None,
                 art: None,
+                presentation: None,
                 title: r.title.clone(),
                 container: targets
                     .get(&r.key)

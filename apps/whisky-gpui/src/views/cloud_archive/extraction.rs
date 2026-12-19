@@ -1,0 +1,1076 @@
+//! One-use foreground approval and the resulting private (never provider-owned) workspace.
+use super::*;
+use maltoria_saves::archive_install::external::{Candidate, Workspace};
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(super) struct Scope {
+    #[serde(skip)]
+    view: Uuid,
+    job: Uuid,
+    work: Option<Uuid>,
+    key: String,
+    binding: Uuid,
+    group: usize,
+    target: PathBuf,
+    target_node: (u64, u64),
+    container: PathBuf,
+    container_node: (u64, u64),
+}
+impl Scope {
+    fn capture(v: &ArchiveView, j: &Job) -> Option<Self> {
+        let binding = v.binding.as_ref()?;
+        if !j.matches(&v.key, binding, Path::new(&v.container), v.cloud_work)
+            || v.bound_group() != j.group_entry
+        {
+            return None;
+        }
+        let a = j.approved_install(v.install_root.as_deref()?).ok()?;
+        Some(Self {
+            view: v.id,
+            job: j.id,
+            work: v.cloud_work,
+            key: v.key.clone(),
+            binding: binding.cache_id(),
+            group: j.group_entry?,
+            target: a.library,
+            target_node: a.library_node,
+            container: a.container,
+            container_node: a.container_node,
+        })
+    }
+    fn durable_key(&self) -> io::Result<String> {
+        Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(self)?)))
+    }
+    fn still_bound(v: &ArchiveView) -> bool {
+        let Some(b) = v.binding.as_ref() else {
+            return false;
+        };
+        let Ok(stored) = binding_store().and_then(|store| store.load(&v.key)) else {
+            return false;
+        };
+        let stored = stored.or_else(|| {
+            let work = v.cloud_work?;
+            load_archive_shelf()
+                .ok()?
+                .into_iter()
+                .find(|w| w.id == work && w.container == v.container && !w.registered)?
+                .migration?
+                .binding()
+        });
+        stored.is_some_and(|current| {
+            current.same_id(b)
+                && current.objects() == b.objects()
+                && current.group_entry(v.chosen_archive_group).ok() == v.bound_group()
+                && current.preferred_group() == b.preferred_group()
+        })
+    }
+    fn current(v: &ArchiveView) -> Option<Self> {
+        Self::capture(v, &v.durable.as_ref()?.job)
+    }
+}
+#[derive(Debug)]
+pub(super) struct Foreground {
+    scope: Scope,
+    generation: Uuid,
+    attempt: Option<Uuid>,
+}
+impl Foreground {
+    pub(super) fn new(v: &ArchiveView, j: &Job) -> Option<Self> {
+        Some(Self {
+            scope: Scope::capture(v, j)?,
+            generation: v.external.generation,
+            attempt: None,
+        })
+    }
+    pub(super) fn begin(&mut self, attempt: Uuid) -> bool {
+        if self.attempt.is_some() {
+            return false;
+        }
+        self.attempt = Some(attempt);
+        true
+    }
+    pub(super) fn authorizes(
+        &self,
+        scope: Option<&Scope>,
+        generation: Uuid,
+        attempt: Option<Uuid>,
+        visible: bool,
+    ) -> bool {
+        visible
+            && attempt.is_some()
+            && self.attempt == attempt
+            && self.generation == generation
+            && Some(&self.scope) == scope
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dispatch {
+    // Only set by this process, for a freshly copied workspace it has never sent.
+    NeverSent,
+    Requested,
+    // A recovered locator or another attempt can never prove it was not opened.
+    Unknown,
+}
+
+pub(super) struct Followup {
+    scope: Scope,
+    workspace: Arc<Workspace>,
+    previous: Option<Arc<Workspace>>,
+    dispatch: Dispatch,
+    choices: Vec<Candidate>,
+    /// Only a plausible suggestion; consent is the explicit import action.
+    selected: Option<usize>,
+    picker: Option<Uuid>,
+    scan_error: bool,
+}
+impl Followup {
+    fn selected_choice(&self) -> Option<&Candidate> {
+        self.selected.and_then(|i| self.choices.get(i))
+    }
+
+    fn browse_path(&self) -> io::Result<PathBuf> {
+        self.workspace
+            .browse_path(self.selected_choice())
+            .or_else(|_| self.workspace.browse_path(None))
+    }
+}
+pub(super) struct Flow {
+    pub(super) generation: Uuid,
+    pub(super) intent: Option<Foreground>,
+    followup: Option<Followup>,
+}
+impl Default for Flow {
+    fn default() -> Self {
+        Self {
+            generation: Uuid::new_v4(),
+            intent: None,
+            followup: None,
+        }
+    }
+}
+impl Flow {
+    pub(super) fn has_result(&self, v: &ArchiveView) -> bool {
+        self.followup
+            .as_ref()
+            .is_some_and(|f| Some(&f.scope) == Scope::current(v).as_ref())
+    }
+
+    pub(super) fn workspace_for_cleanup(&self, v: &ArchiveView) -> Option<Arc<Workspace>> {
+        self.followup
+            .as_ref()
+            .filter(|f| Some(&f.scope) == Scope::current(v).as_ref())
+            .map(|f| f.workspace.clone())
+    }
+    pub(super) fn revoke(&mut self) {
+        self.intent = None;
+        self.generation = Uuid::new_v4();
+    }
+}
+
+impl WhiskyApp {
+    pub(super) fn adopt_import_intent(
+        &mut self,
+        token: Option<Foreground>,
+        attempt: Option<Uuid>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let visible = !self.offline()
+            && self.preview.sheet == Some(PreviewSheet::CloudArchive)
+            && cx.active_window().is_some();
+        let Some(v) = self.cloud_archive_view.as_mut() else {
+            return false;
+        };
+        let Some(token) = token.filter(|t| {
+            t.authorizes(
+                Scope::current(v).as_ref(),
+                v.external.generation,
+                attempt,
+                visible
+                    && !v.busy()
+                    && !v.recovery_warning
+                    && v.recovered.is_empty()
+                    && v.prepared.is_none()
+                    && v.committed.is_none(),
+            )
+        }) else {
+            return false;
+        };
+        v.external.intent = Some(token);
+        true
+    }
+    pub(super) fn import_eligible(&self, cx: &Context<Self>) -> bool {
+        let Some(v) = self.cloud_archive_view.as_ref() else {
+            return false;
+        };
+        v.external.intent.as_ref().is_some_and(|t| {
+            t.authorizes(
+                Scope::current(v).as_ref(),
+                v.external.generation,
+                t.attempt,
+                !self.offline()
+                    && self.preview.sheet == Some(PreviewSheet::CloudArchive)
+                    && cx.active_window().is_some()
+                    && !v.busy()
+                    && !v.recovery_warning
+                    && v.recovered.is_empty()
+                    && v.committed.is_none(),
+            )
+        })
+    }
+
+    /// Revalidate the exact cached group, then copy/re-hash off the UI thread.
+    pub(super) fn start_external(&mut self, index: usize, automatic: bool, cx: &mut Context<Self>) {
+        if !self.service_available("system.open")
+            || self.offline()
+            || self.preview.sheet != Some(PreviewSheet::CloudArchive)
+            || (automatic && !self.import_eligible(cx))
+        {
+            return;
+        }
+        let Some(v) = self.cloud_archive_view.as_mut().filter(|v| {
+            !v.busy()
+                && !v.installed()
+                && !v.published_or_unknown()
+                && v.recovered.is_empty()
+                && !v.recovery_warning
+                && v.prepared.is_none()
+                && v.committed.is_none()
+        }) else {
+            return;
+        };
+        let Some(scope) = Scope::current(v) else {
+            return;
+        };
+        if v.batch_group() != Some(index)
+            || (!v.uses_external_extraction(index) && (automatic || !v.external.has_result(v)))
+        {
+            return;
+        }
+        // If visibility changed during local preparation, the user can open that
+        // exact fresh copy once without copying all volumes a second time. A
+        // bookmark, prior request, or uncertain proof cannot use this path.
+        if !automatic
+            && cx.active_window().is_some()
+            && Scope::still_bound(v)
+            && v.batch
+                .as_ref()
+                .is_some_and(|b| b.checked_group_files(index).is_ok())
+            && let Some(f) = v
+                .external
+                .followup
+                .as_mut()
+                .filter(|f| f.scope == scope && f.dispatch == Dispatch::NeverSent)
+        {
+            if let Ok(path) = f.workspace.dispatch_path()
+                && let Some(path) = path.to_str()
+            {
+                // Consume before sending even if the system helper won't answer.
+                f.dispatch = Dispatch::Requested;
+                f.picker = None;
+                v.external.intent = None;
+                v.result = Some(Notice::OpenOutside);
+                self.bridge.open(&v.container, path);
+                cx.notify();
+                return;
+            }
+            // Failed proof must never be "repaired" by reusing this path later.
+            f.dispatch = Dispatch::Unknown;
+        }
+        // Real retries stage fresh, never using a previous archive application's
+        // working directory or releasing its output. Cold recovery only reviews.
+        let previous = v
+            .external
+            .followup
+            .as_ref()
+            .filter(|f| f.scope == scope)
+            .map(|f| f.workspace.clone());
+        if previous.is_some() && automatic {
+            v.external.intent = None;
+            return;
+        }
+        let attempt = if automatic {
+            let Some(t) = v.external.intent.take() else {
+                return;
+            };
+            let Some(id) = t.attempt else {
+                return;
+            };
+            id
+        } else {
+            v.external.intent = None;
+            Uuid::new_v4()
+        };
+        let generation = v.external.generation;
+        let result = (|| {
+            if !Scope::still_bound(v) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            let root = data_root()?;
+            let batch = v.batch.as_ref().ok_or(io::ErrorKind::NotFound)?;
+            let (entry, parts) = if previous.is_some() {
+                // The bound prior attempt already established external handling;
+                // a cold batch can forget the retired in-process ZIP override.
+                batch.extraction_inputs_for_review(index)?
+            } else {
+                batch.external_inputs(index)?
+            };
+            let device = fs::metadata(&root)?.dev();
+            let permit = self.download_registry.prepare_install_permit(device)?;
+            Ok::<_, io::Error>((root, entry, parts, permit))
+        })();
+        let (root, entry, parts, permit) = match result {
+            Ok(x) => x,
+            Err(e) => {
+                v.result = Some(if e.kind() == io::ErrorKind::WouldBlock {
+                    Notice::VolumeBusy
+                } else {
+                    Notice::Failed
+                });
+                cx.notify();
+                return;
+            }
+        };
+        let Ok(bookmark_key) = scope.durable_key() else {
+            return;
+        };
+        self.archive_prepare_job(
+            cx,
+            move |stop| {
+                let _guard = permit;
+                let space = Workspace::prepare(&root, attempt, entry, parts, &stop)?;
+                archive::remember_extraction(&root, &bookmark_key, &space)?;
+                Ok(space)
+            },
+            move |this, result, cx| {
+                let visible = !this.offline()
+                    && this.preview.sheet == Some(PreviewSheet::CloudArchive)
+                    && cx.active_window().is_some()
+                    && this.service_available("system.open");
+                let Some(v) = this.cloud_archive_view.as_mut() else {
+                    return;
+                };
+                let Ok(space) = result else {
+                    v.result = Some(
+                        if result
+                            .err()
+                            .is_some_and(|e| e.kind() == io::ErrorKind::StorageFull)
+                        {
+                            Notice::LowSpace
+                        } else {
+                            Notice::Failed
+                        },
+                    );
+                    return;
+                };
+                if Scope::current(v).as_ref() != Some(&scope) || v.batch_group() != Some(index) {
+                    return;
+                }
+                let can_send = visible
+                    && Scope::still_bound(v)
+                    && v.external.generation == generation
+                    && !v.busy()
+                    && v.prepared.is_none()
+                    && v.committed.is_none()
+                    && v.batch
+                        .as_ref()
+                        .is_some_and(|b| b.checked_group_files(index).is_ok());
+                let path = can_send.then(|| space.dispatch_path()).transpose();
+                let dispatch = path
+                    .as_ref()
+                    .ok()
+                    .and_then(|p| p.as_deref())
+                    .and_then(Path::to_str);
+                v.external.followup = Some(Followup {
+                    scope,
+                    workspace: Arc::new(space),
+                    previous,
+                    dispatch: if dispatch.is_some() {
+                        Dispatch::Requested
+                    } else if path.is_err() {
+                        Dispatch::Unknown
+                    } else {
+                        Dispatch::NeverSent
+                    },
+                    choices: vec![],
+                    selected: None,
+                    picker: None,
+                    scan_error: false,
+                });
+                v.result = Some(Notice::OpenOutside);
+                if let Some(path) = dispatch {
+                    // This is only a dispatch. Discovery never implies extraction completion.
+                    this.bridge.open(&v.container, path);
+                }
+                this.observe_external_results(cx);
+            },
+        );
+    }
+
+    /// Materialize a remembered locator only on a user-opened review sheet.
+    /// No repeated OS open, implicit import, or search for unrelated workspaces.
+    pub(super) fn recover_external_result(&mut self, cx: &mut Context<Self>) {
+        if self.preview.sheet != Some(PreviewSheet::CloudArchive) {
+            return;
+        }
+        let Some(v) = self
+            .cloud_archive_view
+            .as_ref()
+            .filter(|v| !v.busy() && v.external.followup.is_none())
+        else {
+            return;
+        };
+        let Some(scope) = Scope::current(v) else {
+            return;
+        };
+        let setup = (|| -> io::Result<_> {
+            let root = data_root()?;
+            let mark = archive::read_extraction(&root, &scope.durable_key()?)?
+                .ok_or(io::ErrorKind::NotFound)?;
+            let index = v.batch_group().ok_or(io::ErrorKind::InvalidInput)?;
+            let batch = v.batch.as_ref().ok_or(io::ErrorKind::NotFound)?;
+            let (entry, parts) = batch.extraction_inputs_for_review(index)?;
+            Ok((root, mark, entry, parts))
+        })();
+        let Ok((root, mark, entry, parts)) = setup else {
+            return;
+        };
+        self.archive_job(
+            cx,
+            move |stop| Workspace::recover(&root, mark, &entry, parts, &stop),
+            move |app, result, cx| {
+                let Some(v) = app.cloud_archive_view.as_mut() else {
+                    return;
+                };
+                if let Ok(space) = result
+                    && Scope::current(v).as_ref() == Some(&scope)
+                    && Scope::still_bound(v)
+                {
+                    v.external.followup = Some(Followup {
+                        scope,
+                        workspace: Arc::new(space),
+                        previous: None,
+                        dispatch: Dispatch::Unknown,
+                        choices: vec![],
+                        selected: None,
+                        picker: None,
+                        scan_error: false,
+                    });
+                    v.result = Some(Notice::OpenOutside);
+                    app.observe_external_results(cx);
+                }
+            },
+        );
+    }
+
+    fn observe_external_results(&mut self, cx: &mut Context<Self>) {
+        let Some(v) = self.cloud_archive_view.as_ref() else {
+            return;
+        };
+        let Some(f) = v.external.followup.as_ref() else {
+            return;
+        };
+        let space = Arc::downgrade(&f.workspace);
+        let id = v.id;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(2))
+                    .await;
+                let Ok(run) = this.update(cx, |app, cx| {
+                    let Some(v) = app.cloud_archive_view.as_ref().filter(|v| v.id == id) else {
+                        return None;
+                    };
+                    let f = v.external.followup.as_ref()?;
+                    if !std::sync::Weak::ptr_eq(&space, &Arc::downgrade(&f.workspace))
+                        || v.prepared.is_some()
+                        || v.committed.is_some()
+                        || v.installed()
+                    {
+                        return None;
+                    }
+                    Some(
+                        !v.busy()
+                            && app.preview.sheet == Some(PreviewSheet::CloudArchive)
+                            && cx.active_window().is_some(),
+                    )
+                }) else {
+                    break;
+                };
+                match run {
+                    None => break,
+                    Some(false) => continue,
+                    Some(true) => {}
+                }
+                let Some(ws) = space.upgrade() else {
+                    break;
+                };
+                let elapsed = cx
+                    .background_executor()
+                    .spawn(async move { ws.candidates() })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    if let Some(v) = app.cloud_archive_view.as_mut().filter(|v| v.id == id)
+                        && let Some(f) = v.external.followup.as_mut().filter(|f| {
+                            std::sync::Weak::ptr_eq(&space, &Arc::downgrade(&f.workspace))
+                        })
+                    {
+                        let failed = elapsed.is_err();
+                        let list = elapsed.unwrap_or_default();
+                        if list != f.choices || failed != f.scan_error {
+                            let prev = f.selected.and_then(|i| f.choices.get(i)).cloned();
+                            f.selected = if list.len() == 1 {
+                                Some(0)
+                            } else {
+                                prev.and_then(|p| list.iter().position(|x| x == &p))
+                            };
+                            f.choices = list;
+                            f.scan_error = failed;
+                            cx.notify();
+                        }
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+}
+use std::os::unix::fs::MetadataExt;
+
+pub(super) enum Folder {
+    Chosen(PathBuf),
+    Suggested(Arc<Workspace>, Candidate),
+}
+impl Folder {
+    pub(super) fn check(&self) -> bool {
+        match self {
+            Self::Chosen(p) => p
+                .canonicalize()
+                .is_ok_and(|x| x == *p && local_install_path(&x)),
+            // Matched/revalidated by the background worker on either side of copying.
+            Self::Suggested(_, _) => true,
+        }
+    }
+    pub(super) fn prepare(
+        self,
+        root: &Path,
+        node: (u64, u64),
+        stop: &AtomicBool,
+    ) -> io::Result<PreparedInstall> {
+        match self {
+            Self::Chosen(path) => archive_install::prepare_directory_at(&path, root, node, stop),
+            Self::Suggested(ws, c) => ws.prepare_candidate(&c, root, node, stop),
+        }
+    }
+}
+impl WhiskyApp {
+    pub(super) fn accepted_manual_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(v) = self.cloud_archive_view.as_mut() else {
+            return;
+        };
+        let result = (|| -> io::Result<()> {
+            let path = path.canonicalize()?;
+            let data = data_root()?;
+            // No selecting another job, the shared cache, mixed input volumes or the library itself.
+            if path.starts_with(&data) {
+                let f = v
+                    .external
+                    .followup
+                    .as_ref()
+                    .filter(|f| Some(&f.scope) == Scope::current(v).as_ref())
+                    .ok_or(io::ErrorKind::InvalidInput)?;
+                let private = f.workspace.workspace_path()?;
+                let result = private.join("result");
+                let volumes = private.join("volumes");
+                if !path.starts_with(result) && !(path != volumes && path.starts_with(volumes)) {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            v.result = Some(Notice::Failed);
+            cx.notify();
+            return;
+        }
+        self.prepare_archive_with_intent(Some(Folder::Chosen(path)), false, cx);
+    }
+    fn confirm_suggestion(&mut self, choice: Candidate, cx: &mut Context<Self>) {
+        let Some(v) = self.cloud_archive_view.as_mut().filter(|v| !v.busy()) else {
+            return;
+        };
+        let Some(f) = v
+            .external
+            .followup
+            .as_ref()
+            .filter(|f| Some(&f.scope) == Scope::current(v).as_ref())
+        else {
+            return;
+        };
+        if f.selected.and_then(|i| f.choices.get(i)) != Some(&choice) {
+            return;
+        }
+        let ws = f.workspace.clone();
+        let Some(mut grant) = v.durable.as_ref().and_then(|d| Foreground::new(v, &d.job)) else {
+            return;
+        };
+        grant.begin(Uuid::new_v4());
+        v.external.intent = Some(grant);
+        self.prepare_archive_with_intent(Some(Folder::Suggested(ws, choice)), true, cx);
+    }
+    fn choose_external_folder(&mut self, cx: &mut Context<Self>) {
+        let available = self.service_available("system.chooseFolders");
+        let Some(v) = self.cloud_archive_view.as_mut().filter(|v| !v.busy()) else {
+            return;
+        };
+        let current = Scope::current(v);
+        if available
+            && let Some(f) = v
+                .external
+                .followup
+                .as_mut()
+                .filter(|f| Some(&f.scope) == current.as_ref())
+            && let Ok(root) = f.browse_path()
+            && let Some(start) = root.to_str()
+        {
+            // Correlated request instead of a global next-picker bit; late replies cannot
+            // attach an old directory to the new work or another extraction attempt.
+            let id = Uuid::new_v4();
+            f.picker = Some(id);
+            self.bridge
+                .choose_folders(&format!("external-extraction-{id}"), start);
+        } else {
+            self.archive_picker(Picker::ExtractedFolder, cx);
+        }
+    }
+    pub(crate) fn external_folder_chosen(
+        &mut self,
+        purpose: String,
+        paths: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.preview.sheet != Some(PreviewSheet::CloudArchive) {
+            return;
+        }
+        let Some(v) = self.cloud_archive_view.as_mut().filter(|v| !v.busy()) else {
+            return;
+        };
+        let current = Scope::current(v);
+        let Some(f) = v
+            .external
+            .followup
+            .as_mut()
+            .filter(|f| Some(&f.scope) == current.as_ref())
+        else {
+            return;
+        };
+        if purpose
+            .strip_prefix("external-extraction-")
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .is_none_or(|id| Some(id) != f.picker)
+        {
+            return;
+        }
+        f.picker = None;
+        if let [path] = paths.as_slice() {
+            let path = Path::new(path);
+            // Choosing a suggested folder only selects it for explicit import.
+            // In particular a mixed flat output beside the archives must go
+            // through the filtered trusted Candidate path, not generic copy.
+            if let Some(i) = f.choices.iter().position(|c| {
+                f.workspace
+                    .browse_path(Some(c))
+                    .is_ok_and(|candidate| candidate == path)
+            }) {
+                f.selected = Some(i);
+                cx.notify();
+                return;
+            }
+            self.accepted_manual_folder(path.into(), cx);
+        }
+    }
+
+    pub(super) fn external_controls(&self, v: &ArchiveView, busy: bool, cx: &Context<Self>) -> Div {
+        let t = &s().cloud_archive;
+        let mut box_ = col().gap(px(theme::SPACE_SM));
+        // Rendering should not walk the filesystem. Mutations clear this state;
+        // every action revalidates the full scope again before use.
+        let Some(f) = v.external.followup.as_ref().filter(|f| {
+            Some(f.scope.binding) == v.binding.as_ref().map(Binding::cache_id)
+                && Some(f.scope.group) == v.chosen_archive_group
+                && v.install_root.as_ref() == Some(&f.scope.target)
+        }) else {
+            return box_;
+        };
+        box_ = box_.child(muted(if f.scan_error {
+            t.extraction_scan_hint
+        } else if f.choices.is_empty() {
+            if f.dispatch == Dispatch::Requested {
+                t.extraction_waiting
+            } else {
+                t.extraction_ready
+            }
+        } else {
+            t.extraction_choose_hint
+        }));
+        for (i, c) in f.choices.iter().enumerate() {
+            let (source, relative) = if let Ok(p) = c.folder.strip_prefix("volumes") {
+                (t.extraction_source_volumes, p)
+            } else {
+                (
+                    t.extraction_source_output,
+                    c.folder.strip_prefix("result").unwrap_or(&c.folder),
+                )
+            };
+            let name = if relative.as_os_str().is_empty() {
+                format!("{source} / {}", t.extraction_flat)
+            } else {
+                format!("{source} / {}", relative.display())
+            };
+            let entry = c
+                .executables
+                .iter()
+                .take(3)
+                .map(|p| p.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let selected = f.selected == Some(i);
+            let expected = c.clone();
+            let button = Button::new(("external-candidate", i))
+                .label(format!(
+                    "{}{name} · {entry}",
+                    if selected { "✓ " } else { "" }
+                ))
+                .disabled(busy)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(f) = this
+                        .cloud_archive_view
+                        .as_mut()
+                        .and_then(|v| v.external.followup.as_mut())
+                    {
+                        f.selected = f.choices.iter().position(|c| c == &expected);
+                        cx.notify();
+                    }
+                }));
+            box_ = box_.child(if selected { button.primary() } else { button });
+        }
+        if !f.choices.is_empty() {
+            let choice = f.selected.and_then(|i| f.choices.get(i)).cloned();
+            box_ = box_.child(
+                Button::new("external-import-result")
+                    .primary()
+                    .label(t.extraction_import)
+                    .disabled(busy || choice.is_none())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let Some(v) = this.cloud_archive_view.as_ref() else {
+                            return;
+                        };
+                        let Some(f) = v
+                            .external
+                            .followup
+                            .as_ref()
+                            .filter(|f| Some(&f.scope) == Scope::current(v).as_ref())
+                        else {
+                            return;
+                        };
+                        if let Some(c) = choice
+                            .clone()
+                            .filter(|c| f.selected.and_then(|i| f.choices.get(i)) == Some(c))
+                        {
+                            this.confirm_suggestion(c, cx);
+                        }
+                    })),
+            );
+        }
+        let mut actions = row()
+            .gap(px(theme::SPACE_SM))
+            .flex_wrap()
+            .child(
+                Button::new("external-show-result")
+                    .label(t.extraction_show)
+                    .disabled(busy || !self.service_available("system.open"))
+                    .on_click(cx.listener(|this, _, _, _| {
+                        if let Some(v) = this.cloud_archive_view.as_ref()
+                            && let Some(f) = v
+                                .external
+                                .followup
+                                .as_ref()
+                                .filter(|f| Some(&f.scope) == Scope::current(v).as_ref())
+                            && let Ok(p) = f.browse_path()
+                            && let Some(path) = p.to_str()
+                        {
+                            this.bridge.open(&v.container, path);
+                        }
+                    })),
+            )
+            .child(
+                Button::new("external-choose-result")
+                    .label(t.extracted_folder)
+                    .disabled(busy || v.install_root.is_none())
+                    .on_click(cx.listener(|this, _, _, cx| this.choose_external_folder(cx))),
+            );
+        if f.previous.is_some() {
+            actions = actions.child(
+                Button::new("external-show-previous")
+                    .label(t.extraction_previous)
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(v) = this.cloud_archive_view.as_mut()
+                            && !v.busy()
+                        {
+                            let current = Scope::current(v);
+                            if let Some(f) = v
+                                .external
+                                .followup
+                                .as_mut()
+                                .filter(|f| Some(&f.scope) == current.as_ref())
+                                && let Some(previous) = f.previous.take()
+                            {
+                                f.previous = Some(std::mem::replace(&mut f.workspace, previous));
+                                f.choices.clear();
+                                f.picker = None;
+                                f.selected = None;
+                                f.dispatch = Dispatch::Unknown;
+                                f.scan_error = false;
+                                this.observe_external_results(cx);
+                                cx.notify();
+                            }
+                        }
+                    })),
+            );
+        }
+        box_.child(actions)
+    }
+    pub(super) fn has_external_session(&self, v: &ArchiveView) -> bool {
+        v.external.followup.as_ref().is_some_and(|f| {
+            Some(f.scope.binding) == v.binding.as_ref().map(Binding::cache_id)
+                && Some(f.scope.group) == v.chosen_archive_group
+                && v.install_root.as_ref() == Some(&f.scope.target)
+        })
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::{
+        Arc, ArchiveSource, Binding, Foreground, Path, Provider, Scope, Sha256, Uuid, WhiskyApp,
+        archive, binding_store, data_root, fs, io,
+    };
+    use gpui_kit::TestAppContext;
+    use sha2::Digest;
+    use std::ops::Range;
+    struct Fake(Vec<u8>, Arc<std::sync::atomic::AtomicBool>);
+    impl ArchiveSource for Fake {
+        fn refresh(&self, o: &archive::RemoteObject) -> io::Result<archive::RemoteObject> {
+            Ok(o.clone())
+        }
+        fn read_range(&self, _: &archive::RemoteObject, r: Range<u64>) -> io::Result<Vec<u8>> {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !self.1.load(std::sync::atomic::Ordering::Acquire) {
+                if std::time::Instant::now() > deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Ok(self.0[r.start as usize..r.end as usize].to_vec())
+        }
+    }
+    #[test]
+    fn external_grant_is_scoped_and_only_one_attempt_is_admitted() {
+        let scope = Scope {
+            view: Uuid::new_v4(),
+            job: Uuid::new_v4(),
+            work: Some(Uuid::new_v4()),
+            key: "fixture".into(),
+            binding: Uuid::new_v4(),
+            group: 2,
+            target: "/tmp/fixture".into(),
+            target_node: (1, 2),
+            container: "/tmp/bottle".into(),
+            container_node: (1, 3),
+        };
+        let generation = Uuid::new_v4();
+        let attempt = Uuid::new_v4();
+        let mut t = Foreground {
+            scope: scope.clone(),
+            generation,
+            attempt: None,
+        };
+        assert!(!t.authorizes(Some(&scope), generation, None, true));
+        assert!(t.begin(attempt));
+        assert!(!t.begin(Uuid::new_v4()));
+        assert!(t.authorizes(Some(&scope), generation, Some(attempt), true));
+        assert!(!t.authorizes(Some(&scope), generation, Some(attempt), false));
+        assert!(!t.authorizes(Some(&scope), Uuid::new_v4(), Some(attempt), true));
+        assert!(!t.authorizes(Some(&scope), generation, Some(Uuid::new_v4()), true));
+        let mut changed = scope.clone();
+        changed.group = 1;
+        assert!(!t.authorizes(Some(&changed), generation, Some(attempt), true));
+        changed = scope.clone();
+        changed.target_node = (1, 4);
+        assert!(!t.authorizes(Some(&changed), generation, Some(attempt), true));
+        changed = scope.clone();
+        changed.view = Uuid::new_v4();
+        assert!(!t.authorizes(Some(&changed), generation, Some(attempt), true));
+    }
+    #[gpui_kit::test]
+    fn foreground_external_download_dispatches_one_private_archive_not_game_launch(
+        cx: &mut TestAppContext,
+    ) {
+        external_download_foreground_case(cx, false);
+    }
+
+    #[gpui_kit::test]
+    fn returning_to_a_still_running_download_does_not_restore_automatic_opening(
+        cx: &mut TestAppContext,
+    ) {
+        external_download_foreground_case(cx, true);
+    }
+
+    fn external_download_foreground_case(cx: &mut TestAppContext, leave_and_return: bool) {
+        cx.executor().allow_parking();
+        cx.update(|app| {
+            gpui_kit::init(app);
+            crate::bind_shortcuts(app);
+        });
+        let (events, rx) = smol::channel::unbounded();
+        let (bridge, drain) = crate::bridge::BridgeSupervisor::record_external_for_tests();
+        let w =
+            cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false));
+        let data = data_root().unwrap();
+        let key = format!("{:x}", Sha256::digest(Uuid::new_v4().as_bytes()));
+        let container = data.join(Uuid::new_v4().to_string());
+        fs::create_dir(&container).unwrap();
+        let bytes = b"Rar!\x1a\x07\0fixture".to_vec();
+        let binding = Binding::new(vec![archive::RemoteObject {
+            provider: Provider::GoogleDrive,
+            account: "test".into(),
+            drive: "drive".into(),
+            item: "item".into(),
+            revision: "1".into(),
+            name: "novel.rar".into(),
+            length: bytes.len() as u64,
+            sha256: Some(format!("{:x}", Sha256::digest(&bytes))),
+            quick_xor: None,
+            parent_key: None,
+        }])
+        .unwrap();
+        binding_store().unwrap().save(&key, &binding).unwrap();
+        w.update(cx, |app, win, cx| {
+            win.activate_window();
+            app.bridge_status = crate::bridge::BridgeStatus::Connected {
+                helper: "synthetic".into(),
+                version: "1".into(),
+                methods: 1,
+            };
+            app.service_methods.insert("system.open".into());
+            app.open_archive_view_mode(
+                "Synthetic novel".into(),
+                key,
+                container.to_str().unwrap().into(),
+                None,
+                true,
+                false,
+                cx,
+            )
+        })
+        .unwrap();
+        crate::saves::await_save_worker(cx, w, |a| a.cloud_archive_view.as_ref().unwrap().busy());
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(!leave_and_return));
+        w.update(cx, |app, _, cx| {
+            let v = app.cloud_archive_view.as_mut().unwrap();
+            v.foreground_install_intent = true;
+            app.enqueue_parallel_download(Arc::new(Fake(bytes, release.clone())), cx);
+            if leave_and_return {
+                let id = app.cloud_archive_view.as_ref().unwrap().worker.unwrap();
+                assert!(app.has_foreground_archive_intent(id));
+                app.open_preview_sheet(crate::state::PreviewSheet::CloudArchiveShelf, cx);
+                assert!(!app.has_foreground_archive_intent(id));
+                app.preview_back(cx);
+                let v = app.cloud_archive_view.as_ref().unwrap();
+                assert_eq!(v.worker, Some(id));
+                assert!(!app.has_foreground_archive_intent(id));
+            }
+        })
+        .unwrap();
+        if leave_and_return {
+            release.store(true, std::sync::atomic::Ordering::Release);
+            crate::saves::await_save_worker(cx, w, |a| {
+                let v = a.cloud_archive_view.as_ref().unwrap();
+                v.worker.is_some() || v.batch.is_none()
+            });
+            assert!(drain().is_empty());
+            w.update(cx, |a, _, cx| {
+                let v = a.cloud_archive_view.as_ref().unwrap();
+                assert!(v.external.followup.is_none() && v.prepared.is_none());
+                a.start_external(0, false, cx);
+                // Revoke before the async local-copy callback can deliver an
+                // OS-open request. The correctly prepared files are still usable.
+                a.cloud_archive_view.as_mut().unwrap().external.revoke();
+            })
+            .unwrap();
+            crate::saves::await_save_worker(cx, w, |a| {
+                let v = a.cloud_archive_view.as_ref().unwrap();
+                v.busy() || v.external.followup.is_none()
+            });
+            assert!(drain().is_empty());
+            w.update(cx, |a, _, cx| {
+                let v = a.cloud_archive_view.as_ref().unwrap();
+                let before = v.external.followup.as_ref().unwrap().workspace.clone();
+                let verified_path = before.dispatch_path().unwrap();
+                assert_eq!(
+                    v.external.followup.as_ref().unwrap().dispatch,
+                    super::Dispatch::NeverSent
+                );
+                a.start_external(0, false, cx);
+                let v = a.cloud_archive_view.as_ref().unwrap();
+                let followup = v.external.followup.as_ref().unwrap();
+                assert!(Arc::ptr_eq(&before, &followup.workspace));
+                assert!(!v.busy() && followup.previous.is_none());
+                assert_eq!(followup.dispatch, super::Dispatch::Requested);
+                assert_eq!(drain(), [verified_path.to_str().unwrap()]);
+                a.start_external(0, true, cx);
+                assert!(drain().is_empty());
+            })
+            .unwrap();
+            return;
+        }
+        crate::saves::await_save_worker(cx, w, |a| {
+            let v = a.cloud_archive_view.as_ref().unwrap();
+            v.busy() || v.external.followup.is_none()
+        });
+        let opened = drain();
+        assert_eq!(opened.len(), 1);
+        let p = Path::new(&opened[0]);
+        assert!(p.starts_with(&data));
+        assert_eq!(p.file_name().unwrap(), "novel.rar");
+        assert_eq!(p.parent().unwrap().file_name().unwrap(), "volumes");
+        w.update(cx, |app, _, cx| {
+            assert!(app.cloud_archive_view.as_ref().unwrap().prepared.is_none());
+            app.start_external(0, true, cx);
+            assert!(drain().is_empty());
+        })
+        .unwrap();
+        let prior = p.parent().unwrap().join("extracted.exe");
+        fs::write(&prior, b"MZprevious output").unwrap();
+        w.update(cx, |app, _, cx| app.start_external(0, false, cx))
+            .unwrap();
+        crate::saves::await_save_worker(cx, w, |a| {
+            let v = a.cloud_archive_view.as_ref().unwrap();
+            v.busy() || v.external.followup.as_ref().unwrap().previous.is_none()
+        });
+        let reopened = drain();
+        assert_eq!(reopened.len(), 1);
+        let fresh = Path::new(&reopened[0]);
+        assert_ne!(fresh.parent(), p.parent());
+        assert_eq!(fresh.file_name().unwrap(), "novel.rar");
+        assert_eq!(fs::read(fresh).unwrap(), fs::read(p).unwrap());
+        assert!(
+            fresh
+                .with_file_name("extracted.exe")
+                .symlink_metadata()
+                .is_err()
+        );
+        assert_eq!(fs::read(prior).unwrap(), b"MZprevious output");
+        drop(events);
+    }
+}

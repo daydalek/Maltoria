@@ -30,7 +30,7 @@ public final class LibraryMetadataService {
     public static let methods = [
         "metadata.search", "metadata.sync", "metadata.apply", "metadata.clear",
         "metadata.configuration.get", "metadata.configuration.save", "metadata.refresh",
-        "metadata.cover.import", "metadata.cover.reset"
+        "metadata.cover.import", "metadata.cover.reset", cloudPresentationMethod
     ] + bangumiTokenMethods + bangumiSyncMethods
     private static let searchThumbnailLimit = 8
     let jobs: BridgeJobStore
@@ -68,6 +68,9 @@ public final class LibraryMetadataService {
         }
         if Self.bangumiSyncMethods.contains(method) {
             return try await bangumiSync(method, params: params, workspace: workspace)
+        }
+        if method == Self.cloudPresentationMethod {
+            return try await cloudPresentation(params: params, workspace: workspace)
         }
         bangumiAccessToken = await loadBangumiAccessToken()
         if method == "metadata.sync" {

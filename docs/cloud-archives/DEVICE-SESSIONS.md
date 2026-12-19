@@ -43,6 +43,41 @@ registration keeps a receipt; verify the existing copy before choosing to
 install again. Successful import can clean only the local temporary downloads
 for this import, according to the choice for this task.
 
+## Extracting a downloaded game package
+
+A complete, verified archive group is handled as one input. For a format
+that needs a system archive tool, Maltoria copies the group into a private
+local workspace, keeps the volumes together, and opens only the entry volume.
+It does not extract inside the Google Drive or OneDrive folder or manage the
+archive password. Enter any password in the archive tool itself.
+
+If you explicitly selected **Download and install**, the foreground flow can
+open that archive tool once while the same task is still visible and its
+source and destination are unchanged. A resumed/background task or an
+interrupted app session waits for review instead. Seeing a folder with an
+executable only makes it a suggested output; Maltoria does not treat the
+system opener returning as extraction completion, run a suggested executable,
+or register a game without the existing review. Choose from the detected
+folders or point Maltoria to the actual result if the tool writes elsewhere.
+A restarted app can reopen the review for the exact remembered workspace
+without opening the archive tool again.
+
+Once a local install is registered, the offer to clean the download applies to
+Maltoria's verified temporary archive copies for this task. It does not erase
+an extracted result, an existing game folder, any save, or a cloud original.
+An external extractor may leave additional files; if Maltoria cannot prove
+which copy it owns or the copy has changed, it leaves it in place.
+
+## Artwork and details while installing
+
+The cloud work keeps its selected catalogue identity and a Maltoria-owned
+copy of its artwork. Local installation uses that saved information, rather
+than searching again. Once the helper confirms the exact local library entry,
+that entry shows the same work's saved information while preserving any local
+edits or custom cover. Another game with the same title or folder name is not
+a match. Older installs without an exact receipt stay ordinary local entries;
+Maltoria does not guess which cloud work they belong to.
+
 ## Removing an installed cloud game
 
 **Remove from library** keeps local installation files, saves, downloaded

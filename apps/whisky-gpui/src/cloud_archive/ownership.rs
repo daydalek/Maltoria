@@ -110,6 +110,23 @@ pub(crate) fn registered_entry_hints(
     Ok(out)
 }
 
+/// Existing catalogue key plus fresh physical evidence. The native path is
+/// corroboration only; it is never used to search for a different work.
+pub(crate) fn live_display_work(
+    data: &Path,
+    container: &str,
+    entry: &str,
+    directory: &Path,
+) -> io::Result<Option<uuid::Uuid>> {
+    let Some(owner) = find(data, container, entry)? else { return Ok(None); };
+    if owner.owned_directory() != directory
+        || maltoria_saves::archive_install::local_removal::installed_location(&owner)? != directory
+    {
+        return Ok(None);
+    }
+    Ok(Some(owner.work()))
+}
+
 /// Read only app-private ownership records. Stale, unrelated, malformed
 /// and currently locked installations do not hide other verified recoveries.
 pub(crate) fn pending(data: &Path) -> io::Result<Vec<(InstallOwnership, PendingRemoval)>> {

@@ -308,6 +308,18 @@ fn atomic_json(path: &Path, data: &impl Serialize) -> io::Result<()> {
     File::open(parent)?.sync_all()
 }
 
+/// Only exact, locally-derived job keys can address the no-authority workspace marker.
+pub(crate) fn read_extraction(root:&Path,key:&str)->io::Result<Option<maltoria_saves::archive_install::external::Bookmark>>{
+    if !digest(key){return Err(invalid("invalid external workspace key"));}
+    dir_safe(root)?;
+    read_json(&root.join(format!("extract-state-{key}.json")),128<<10)
+}
+pub(crate) fn remember_extraction(root:&Path,key:&str,space:&maltoria_saves::archive_install::external::Workspace)->io::Result<()>{
+    if !digest(key){return Err(invalid("invalid external workspace key"));}
+    dir_safe(root)?;
+    atomic_json(&root.join(format!("extract-state-{key}.json")),&space.bookmark()?)
+}
+
 /// Durable intent, stored by Maltoria *before* publishing a game directory. A shared
 /// library root is not ownership proof. Never adopt a root receipt just by title/path.
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
@@ -988,6 +1000,26 @@ impl DownloadBatch {
         let entry=self.checked_group_entry(index)?;
         open(&entry);
         Ok(())
+    }
+    /// Pin each verified published input before starting a private external copy.
+    pub(crate) fn external_inputs(&self,index:usize)->io::Result<(String,Vec<maltoria_saves::archive_install::external::Volume>)>{
+        if self.group_requires_external(index)!=Some(true){return Err(invalid("use native archive verification"));}
+        self.extraction_inputs_for_review(index)
+    }
+    pub(crate) fn extraction_inputs_for_review(&self,index:usize)->io::Result<(String,Vec<maltoria_saves::archive_install::external::Volume>)>{
+        let entry=self.checked_group_entry(index)?;
+        let mut parts=Vec::new();
+        for path in self.group_files(index)? {
+            let owned=self.owned.iter().find(|p|p.path==path).ok_or_else(||invalid("unverified archive volume"))?;
+            let reader=regular(&path)?;
+            if !unchanged(&owned.metadata,&reader.metadata()?){return Err(invalid("verified volume replaced"));}
+            parts.push(maltoria_saves::archive_install::external::Volume{
+                name:path.file_name().and_then(|x|x.to_str()).ok_or_else(||invalid("invalid archive name"))?.into(),
+                reader, len:owned.metadata.len(),sha256:owned.sha256.clone(),
+            });
+        }
+        self.check_directories()?;
+        Ok((entry.file_name().and_then(|x|x.to_str()).ok_or_else(||invalid("invalid opener"))?.into(),parts))
     }
     fn checked_group_entry(&self,index:usize)->io::Result<PathBuf>{
         self.check_directories()?;

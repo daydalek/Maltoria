@@ -36,7 +36,7 @@ use crate::runtime::{
     RuntimeAction, RuntimeState, RuntimeTable, primary_action_for,
 };
 use crate::scan::JobStatus;
-use crate::views::Command;
+use crate::views::{Command, cloud_archive::ArchiveExit};
 use crate::winetricks::{InstallJob, WinetricksState};
 
 /// Toast copy for the demo-only menu actions, which still do not mutate
@@ -1421,6 +1421,7 @@ impl WhiskyApp {
         bridge.set_active(window.is_window_active());
         let activation = cx.observe_window_activation(window, |this, window, _| {
             this.bridge.set_active(window.is_window_active());
+            if !window.is_window_active(){ this.revoke_foreground_install_intent(); }
         });
         let appearance = crate::ui_state::load_appearance();
         cx.set_window_appearance(appearance.window_override());
@@ -2441,6 +2442,7 @@ impl WhiskyApp {
                         })
                         .collect();
                     self.bottle_entries.insert(container.clone(), games);
+                    self.verify_cloud_display_catalogue(&container, cx);
                     self.rebuild_entries();
                     self.maybe_start_tag_bar_hint(cx);
                     self.pending.remove(&index);
@@ -3064,6 +3066,9 @@ impl WhiskyApp {
                     self.show_notice(reason, cx);
                 }
             }
+            BridgeEvent::FoldersChosen { purpose, paths } if purpose.starts_with("external-extraction-") => {
+                self.external_folder_chosen(purpose,paths,cx);
+            }
             BridgeEvent::FoldersChosen { purpose, paths } if purpose.starts_with("save-relink-") => {
                 self.finish_relink_picker(&purpose, paths, cx);
             }
@@ -3303,6 +3308,7 @@ impl WhiskyApp {
                                 })
                                 .collect();
                             self.bottle_entries.insert(container.clone(), games);
+                            self.verify_cloud_display_catalogue(&container, cx);
                             // A bottle that vanished mid-scan must not clear
                             // another bottle's pending marker.
                             if let Some(index) = index {
@@ -3887,7 +3893,9 @@ impl WhiskyApp {
                 if !self.demo {
                     match update {
                         MetadataUpdate::Record { container, entry_id, generation, operation, result } => {
-                            self.metadata_record_result(container, entry_id, generation, operation, result, cx);
+                            if !self.receive_cloud_presentation(&container, &entry_id, &operation, result.as_ref().ok(), cx) {
+                                self.metadata_record_result(container, entry_id, generation, operation, result, cx);
+                            }
                         }
                         MetadataUpdate::SearchStarted {
                             container,
@@ -4473,23 +4481,35 @@ impl WhiskyApp {
     /// Per-bottle caches keep every `(container, id)` record; only identical
     /// title+artwork cards are collapsed, and the first bottle wins.
     pub(crate) fn rebuild_entries(&mut self) {
-        let cloud_work = self.detail
-            .and_then(|index| self.game(index))
-            .and_then(|game| crate::model::cloud_work_id(&game.id));
+        let current_detail = self.detail.and_then(|index| self.game(index));
+        let cloud_work = current_detail.and_then(|game| crate::model::cloud_work_id(&game.id)
+            .or_else(|| self.cloud_library.installed_work(game))
+            .or_else(|| self.cloud_library.pending_work_for_entry(game)));
+        let previous_key = current_detail.map(|game| (game.container.clone(), game.id.clone()));
         // Editing must address each installation, including duplicates that
         // normally collapse to a single cover across bottles.
         self.entries = if self.cloud_library.editing() {
             self.bottles.iter().filter_map(|b| self.bottle_entries.get(&b.path))
-                .flatten().cloned().collect()
+                .flatten()
+                .filter(|game| self.cloud_library.pending_work_for_entry(game).is_none())
+                .cloned().collect()
         } else {
-            library_view::merge_bottles(&self.bottles, &self.bottle_entries)
+            library_view::merge_bottles_preserving(
+                &self.bottles,
+                &self.bottle_entries,
+                |game| self.cloud_library.pending_work_for_entry(game).is_none(),
+                |game| self.cloud_library.installed_work(game).is_some(),
+            )
         };
+        self.project_cloud_installs();
         self.append_cloud_cards();
         if let Some(work) = cloud_work {
             self.detail = self.cloud_detail_target(work);
-            if self.detail.is_none() {
-                self.detail_open = false;
-            }
+        } else if let Some((container, entry)) = previous_key {
+            self.detail = self.games().iter().position(|game| game.container == container && game.id == entry);
+        }
+        if self.detail.is_none() {
+            self.detail_open = false;
         }
         self.invalidate_view();
     }
@@ -4607,6 +4627,9 @@ impl WhiskyApp {
     }
 
     pub(crate) fn open_detail(&mut self, index: usize, cx: &mut Context<Self>) {
+        if !self.request_archive_leave(ArchiveExit::Detail(index), cx) {
+            return;
+        }
         if self.cloud_library.editing() {
             self.select_card(index, cx);
             return;
@@ -5396,6 +5419,9 @@ impl WhiskyApp {
     /// Opens Preferences/Settings in an independent native window on macOS (or
     /// inline on Linux where X11 coordinate smoke tests target the main window).
     pub(crate) fn open_settings(&mut self, cx: &mut Context<Self>) {
+        if !self.request_archive_leave(ArchiveExit::Settings, cx) {
+            return;
+        }
         #[cfg(target_os = "linux")]
         {
             self.capture.panel_open = false;
@@ -11510,6 +11536,9 @@ impl WhiskyApp {
         }
     }
     pub(crate) fn navigate(&mut self, page: PreviewPage, cx: &mut Context<Self>) {
+        if !self.request_archive_leave(ArchiveExit::Page(page), cx) {
+            return;
+        }
         if matches!(
             page,
             PreviewPage::ConfigureBottle
@@ -11573,6 +11602,9 @@ impl WhiskyApp {
         }
     }
     pub(crate) fn open_preview_sheet(&mut self, sheet: PreviewSheet, cx: &mut Context<Self>) {
+        if !self.request_archive_leave(ArchiveExit::Sheet(sheet), cx) {
+            return;
+        }
         let was_sheet_open = self.preview.sheet.is_some();
         let closing_detail = self.detail_open;
         if let Some(previous) = self.preview.sheet {
@@ -11760,7 +11792,7 @@ impl WhiskyApp {
             return;
         }
         if self.preview.sheet == Some(PreviewSheet::CloudArchive) {
-            if !self.dismiss_archive_view() {
+            if !self.request_archive_leave(ArchiveExit::Back, cx) || !self.dismiss_archive_view() {
                 return;
             }
             if self.return_to_cloud_detail(cx) {
@@ -11795,7 +11827,7 @@ impl WhiskyApp {
             return;
         }
         if self.preview.sheet == Some(PreviewSheet::CloudArchive) {
-            if !self.dismiss_archive_view() {
+            if !self.request_archive_leave(ArchiveExit::Dismiss, cx) || !self.dismiss_archive_view() {
                 return;
             }
             if self.return_to_cloud_detail(cx) {

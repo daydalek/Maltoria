@@ -15,6 +15,11 @@ pub(crate) enum Phase {
     Installing,
     Complete,
 }
+impl Phase {
+    pub(crate) fn is_terminal(self) -> bool {
+        matches!(self, Self::Complete | Self::Cancelled)
+    }
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Cleanup {
     #[default]
@@ -205,7 +210,7 @@ pub(crate) fn pending(data: &Path) -> io::Result<Vec<Job>> {
                 .and_then(|s| s.to_str())
                 .filter(|s| digest(s))
             && let Ok(Some(job)) = load(data, key)
-            && !matches!(job.phase, Phase::Cancelled | Phase::Complete)
+            && !job.phase.is_terminal()
         {
             jobs.push(job);
         }

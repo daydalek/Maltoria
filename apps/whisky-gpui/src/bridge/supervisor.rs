@@ -1488,6 +1488,15 @@ impl BridgeSupervisor {
         (supervisor, drain)
     }
 
+    #[cfg(test)]
+    pub(crate) fn record_external_for_tests() -> (Self, impl Fn() -> Vec<String>) {
+        let (commands, worker)=mpsc::channel();
+        (Self{commands,_thread:None},move||worker.try_iter().filter_map(|cmd|match cmd{
+            Command::System{path,reveal:false,..}=>path,
+            Command::Launch{..}=>Some("unexpected game launch".into()), _=>None
+        }).collect())
+    }
+
     /// Queue a read-only library request. The worker coalesces nothing: callers
     /// only send this on an explicit bottle switch or retry, never per frame.
     pub(crate) fn load_entries(&self, container: &str) {

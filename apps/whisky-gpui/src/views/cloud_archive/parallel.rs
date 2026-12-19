@@ -67,7 +67,7 @@ struct DownloadTask {
     action: Uuid,
     /// Separate from stable Job.id and task slot: only this worker may report completion.
     attempt: Option<Uuid>,
-    foreground_install: Option<Uuid>,
+    foreground_install: Option<extraction::Foreground>,
     blocked_volume: Option<u64>,
 }
 
@@ -180,6 +180,7 @@ impl WhiskyApp {
         let total = selected.iter().map(|item| item.length).sum();
         let meter =
             Transfer::new(total, Default::default(), Default::default()).with_manifest(&selected);
+        let intent = std::mem::take(&mut view.foreground_install_intent).then(||extraction::Foreground::new(view,&durable.job)).flatten();
         let task = DownloadTask {
             durable,
             source,
@@ -188,8 +189,7 @@ impl WhiskyApp {
             verified: Default::default(),
             action: id,
             attempt: None,
-            foreground_install: std::mem::take(&mut view.foreground_install_intent)
-                .then_some(view.id),
+            foreground_install: intent,
             blocked_volume: None,
         };
         if let Err(task) =
@@ -250,6 +250,7 @@ impl WhiskyApp {
             let slot = self.download_registry.0.get_mut(id).unwrap();
             let t = &mut slot.task;
             t.attempt = Some(attempt);
+            if t.foreground_install.as_mut().is_some_and(|it|!it.begin(attempt)){t.foreground_install=None;}
             t.blocked_volume = None;
             let binding = t.durable.job.binding.clone();
             let job = t.durable.job.clone();
@@ -416,7 +417,7 @@ impl WhiskyApp {
             }
         }
         let summary = durable.job.clone();
-        let mut prepare_foreground = false;
+        let mut foreground = None;
         if let Some(view) = self
             .cloud_archive_view
             .as_mut()
@@ -429,10 +430,7 @@ impl WhiskyApp {
             view.result = notice
                 .or_else(|| (summary.phase == Phase::NeedsLogin).then_some(Notice::SignInAgain));
             if let Some((batch, opening)) = handoff {
-                prepare_foreground = slot.task.foreground_install == Some(view.id)
-                    && self.preview.sheet == Some(PreviewSheet::CloudArchive)
-                    && view.install_root.is_some()
-                    && !batch.external_required();
+                foreground = slot.task.foreground_install;
                 view.active_source = Some(slot.task.source);
                 view.batch = Some(batch);
                 view.opening = opening;
@@ -443,7 +441,7 @@ impl WhiskyApp {
             view.durable = Some(durable);
         }
         self.apply_parallel_summary(summary);
-        if prepare_foreground {
+        if self.adopt_import_intent(foreground,attempt,cx) {
             self.prepare_archive_with_intent(None, true, cx);
         }
         self.pump_parallel_downloads(cx);
@@ -451,9 +449,15 @@ impl WhiskyApp {
         cx.notify();
     }
 
-    pub(super) fn revoke_foreground_install_intent(&mut self) {
+    pub(super) fn has_foreground_archive_intent(&self, worker: Uuid) -> bool {
+        self.download_registry.0.get(worker)
+            .is_some_and(|slot| slot.task.foreground_install.is_some())
+    }
+
+    pub(crate) fn revoke_foreground_install_intent(&mut self) {
         if let Some(view) = self.cloud_archive_view.as_mut() {
             view.foreground_install_intent = false;
+            view.external.revoke();
             if let Some(worker) = view
                 .worker
                 .and_then(|id| self.download_registry.0.get_mut(id))
@@ -464,14 +468,16 @@ impl WhiskyApp {
     }
 
     fn apply_parallel_summary(&mut self, summary: Job) {
+        if summary.phase.is_terminal() {
+            self.reconcile_terminal_download(&summary.key, summary.id);
+            return;
+        }
         self.cloud_library.task_scan_generation =
             self.cloud_library.task_scan_generation.wrapping_add(1);
         self.cloud_library
             .saved_tasks
             .retain(|j| j.key != summary.key);
-        if !matches!(summary.phase, Phase::Cancelled | Phase::Complete) {
-            self.cloud_library.saved_tasks.push(summary);
-        }
+        self.cloud_library.saved_tasks.push(summary);
     }
 
     pub(super) fn stop_parallel_for_provider(
@@ -743,13 +749,16 @@ impl WhiskyApp {
                 .saved_tasks
                 .iter()
                 .filter(|j| self.download_registry.worker(&j.key).is_none())
-                .map(|saved| {
+                .filter_map(|saved| {
                     let view = self.cloud_archive_view.as_ref()
                         .filter(|v| v.key == saved.key);
                     // A bounded automatic disk scan cannot overwrite an
                     // already open transfer's current local transition.
                     let j = view.and_then(|v| v.durable.as_ref().map(|d| &d.job))
                         .filter(|job| job.id == saved.id).unwrap_or(saved);
+                    if j.phase.is_terminal() {
+                        return None;
+                    }
                     let verified_progress = view.is_some_and(|v| v.batch.is_some())
                         && matches!(j.phase, Phase::AwaitingReview | Phase::Installing | Phase::Complete);
                     let total = j
@@ -783,7 +792,7 @@ impl WhiskyApp {
                         Phase::NeedsLogin => DownloadStage::NeedsLogin,
                         _ => DownloadStage::Attention,
                     };
-                    DownloadJobUi {
+                    Some(DownloadJobUi {
                         key: j.key.clone(),
                         id: j.id,
                         title: j.title.clone(),
@@ -799,7 +808,7 @@ impl WhiskyApp {
                             stage,
                             DownloadStage::Review | DownloadStage::Restoring | DownloadStage::Installing
                         ),
-                    }
+                    })
                 }),
         );
         #[cfg(all(test, feature = "visual-test", target_os = "linux"))]

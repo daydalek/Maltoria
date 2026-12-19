@@ -36,6 +36,17 @@ pub(crate) fn merge_bottles(
     bottles: &[BottleVm],
     caches: &BTreeMap<String, Vec<Game>>,
 ) -> Vec<Game> {
+    merge_bottles_preserving(bottles, caches, |_| true, |_| false)
+}
+
+/// Cloud works already have an exact installation identity. Keep those
+/// entries independent of the ordinary title+art convenience deduplication.
+pub(crate) fn merge_bottles_preserving(
+    bottles: &[BottleVm],
+    caches: &BTreeMap<String, Vec<Game>>,
+    visible: impl Fn(&Game) -> bool,
+    distinct: impl Fn(&Game) -> bool,
+) -> Vec<Game> {
     let total: usize = bottles
         .iter()
         .filter_map(|b| caches.get(&b.path))
@@ -46,7 +57,7 @@ pub(crate) fn merge_bottles(
     for bottle in bottles {
         if let Some(games) = caches.get(&bottle.path) {
             for game in games {
-                if seen.insert((game.title.as_str(), artwork_key(game))) {
+                if visible(game) && (distinct(game) || seen.insert((game.title.as_str(), artwork_key(game)))) {
                     merged.push(game.clone());
                 }
             }

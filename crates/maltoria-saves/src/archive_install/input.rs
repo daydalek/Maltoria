@@ -13,7 +13,7 @@ const MAX_COMPRESSED: u64 = 64 << 30;
 pub(super) const MAX_ENTRIES: usize = 50_000;
 pub(super) const MAX_CENTRAL_BYTES: u64 = 32 << 20;
 
-#[derive(PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Fingerprint {
     dev: u64,
     ino: u64,

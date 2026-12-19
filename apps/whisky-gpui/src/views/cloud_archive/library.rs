@@ -16,6 +16,11 @@ pub(crate) struct CloudLibrary {
     blocked: BTreeSet<Key>,
     pub(super) remove_pending: Option<Uuid>,
     pub(super) remove_hints: BTreeSet<Key>,
+    pub(super) display_links: super::display_links::DisplayLinks,
+    pub(super) pending_display: BTreeMap<Uuid, Key>,
+    pending_display_art: BTreeMap<Uuid, PathBuf>,
+    rechecking_display: BTreeSet<Uuid>,
+    catalogue_proof_epoch: BTreeMap<String, u64>,
     pub(super) remove_hint_generation: u64,
     pub(super) remove_prompt: Option<super::remove_sheet::RemovePrompt>,
     pub(super) removal: super::removal::RemovalFlow,
@@ -34,6 +39,9 @@ pub(crate) struct CloudLibrary {
     pub(super) saved_tasks: Vec<Job>,
     pub(super) startup_queue: VecDeque<Job>,
     pub(super) startup_enabled: bool,
+    pub(super) startup_generation: u64,
+    pub(super) startup_needs_rows: bool,
+    pub(super) saved_tasks_scanned: bool,
     pub(super) task_scan_generation: u64,
 }
 
@@ -57,6 +65,23 @@ impl CloudLibrary {
     pub(crate) fn selected(&self, game: &Game) -> bool {
         self.selected.contains(&key(game))
     }
+    pub(crate) fn pending_work_for_entry(&self, game: &Game) -> Option<Uuid> {
+        self.pending_display.iter().find_map(|(&work, (container, entry))| {
+            (game.container == *container && game.id == *entry
+                && self.work(work).is_some_and(|row| row.registered && row.container == *container))
+                .then_some(work)
+        })
+    }
+
+    pub(crate) fn installed_work(&self, game: &Game) -> Option<Uuid> {
+        if !game.is_folder || game.is_launcher || cloud_id(game).is_some() {
+            return None;
+        }
+        let id = self.display_links.work(&game.container, &game.id)?;
+        self.work(id).filter(|work| work.registered && work.container == game.container)?;
+        Some(id)
+    }
+
     pub(super) fn work(&self, id: Uuid) -> Option<&CloudWork> {
         self.works.iter().find(|w| w.id == id)
     }
@@ -106,6 +131,12 @@ pub(crate) fn cloud_id(game: &Game) -> Option<Uuid> {
 }
 
 impl CloudWork {
+    pub(super) fn display_art(&self) -> Option<PathBuf> {
+        self.presentation.as_ref()
+            .and_then(|p| p.cover_path(self.id, Path::new(&self.container)))
+            .or_else(|| self.art.clone())
+    }
+
     pub(super) fn card(&self, bottle: usize) -> Game {
         let id = format!("cloud:{}", self.id);
         let metadata = self
@@ -126,7 +157,11 @@ impl CloudWork {
             alternate_titles: m
                 .and_then(|m| m.alternate_titles.clone())
                 .unwrap_or_default(),
-            art: self.art.clone(),
+            series: m.and_then(|m| m.series.clone()),
+            sort_title: m.and_then(|m| m.sort_title.clone()),
+            notes: m.and_then(|m| m.notes.clone()),
+            characters: m.and_then(|m| m.characters.clone()).unwrap_or_default(),
+            art: self.display_art(),
             ..Game::default()
         };
         if let Some((source, id)) = provider_id(m) {
@@ -220,16 +255,158 @@ impl Search {
     }
 }
 impl WhiskyApp {
+    /// A new native catalogue reply invalidates all old physical projections
+    /// for this container. Resolve the receipt outside the UI and publish only
+    /// to the same catalogue generation.
+    pub(crate) fn verify_cloud_display_catalogue(&mut self, container: &str, cx: &mut Context<Self>) -> bool {
+        let library = &mut self.cloud_library;
+        let revision = library.catalogue_proof_epoch.entry(container.to_owned()).or_default();
+        *revision = revision.wrapping_add(1);
+        let revision = *revision;
+        // Any D3 projection requires a registered Work in the current shelf.
+        // A just-acknowledged or previously proved link can require retirement
+        // even if that shelf changed. Only a plain catalogue with none of the
+        // three can skip I/O; the epoch still fences any earlier worker.
+        if !library.works.iter().any(|work| work.registered && work.container == container)
+            && !library.pending_display.values().any(|(path, _)| path == container)
+            && library.display_links.in_container(container).next().is_none()
+        {
+            return false;
+        }
+        let active: Vec<_> = self.cloud_library.display_links.in_container(container)
+            .map(|(entry, work)| {
+                let art = self.entries.iter().find(|game| game.container == container && game.id == entry)
+                    .and_then(|game| game.art.clone());
+                (work, entry.to_owned(), art)
+            }).collect();
+        for (work, entry, art) in active {
+            self.cloud_library.pending_display.insert(work, (container.to_owned(), entry));
+            self.cloud_library.rechecking_display.insert(work);
+            if let Some(art) = art {
+                self.cloud_library.pending_display_art.insert(work, art);
+            }
+        }
+        self.cloud_library.display_links.replace_container(container, Vec::new());
+        let Some(entries) = self.bottle_entries.get(container) else { return false; };
+        let native = entries.iter()
+            .filter(|game| game.is_folder && !game.is_launcher)
+            .map(|game| (game.id.clone(), game.game_directory()))
+            .collect::<Vec<_>>();
+        let container = container.to_owned();
+        let check_container = container.clone();
+        let worker = cx.background_executor().spawn(async move {
+            smol::unblock(move || {
+                let present = native.iter().map(|(key, _)| key.clone()).collect::<BTreeSet<_>>();
+                let Ok(data) = data_root() else { return (present, Vec::new()); };
+                let proofs = native.into_iter().filter_map(|(entry, directory)| {
+                    let work = archive::ownership::live_display_work(
+                        &data, &check_container, &entry, &directory?,
+                    ).ok().flatten()?;
+                    Some((work, check_container.clone(), entry))
+                }).collect();
+                (present, proofs)
+            }).await
+        });
+        cx.spawn(async move |this, cx| {
+            let (present, proofs) = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.cloud_library.catalogue_proof_epoch.get(&container) != Some(&revision) {
+                    return;
+                }
+                // Once the exact native row was considered, a transient ACK
+                // placeholder cannot outlive a failed physical verification.
+                let pending = &mut this.cloud_library.pending_display;
+                let rechecking = &mut this.cloud_library.rechecking_display;
+                pending.retain(|work, (path, key)| {
+                    path != &container || !(rechecking.remove(work) || present.contains(key))
+                });
+                this.cloud_library.pending_display_art.retain(|work, _| pending.contains_key(work));
+                this.cloud_library.display_links.replace_container(&container, proofs);
+                this.rebuild_entries();
+                cx.notify();
+            });
+        }).detach();
+        true
+    }
+
+    pub(crate) fn project_cloud_installs(&mut self) {
+        let library = &self.cloud_library;
+        for game in &mut self.entries {
+            if let Some(work) = library.installed_work(game).and_then(|id| library.work(id)) {
+                let cover = work.presentation.as_ref()
+                    .and_then(|p| p.cover_path(work.id, Path::new(&work.container)));
+                presentation::overlay_installed(game, &work.title, work.metadata.as_ref(), cover);
+            }
+        }
+    }
+
     pub(crate) fn append_cloud_cards(&mut self) {
-        for work in self.cloud_library.works.iter().filter(|w| !w.registered) {
+        let library = &self.cloud_library;
+        let shown: BTreeSet<_> = self.entries.iter().filter_map(|game| library.installed_work(game)).collect();
+        for work in library.works.iter().filter(|work| {
+            if !work.registered {
+                return true;
+            }
+            // Registered legacy entries without exact receipts stay plain
+            // local rows. A verified install with no matching catalogue row
+            // yet retains its single, non-launchable cloud presentation.
+            library.pending_display.get(&work.id).is_some_and(|(container, _)| {
+                container == &work.container && !shown.contains(&work.id)
+            })
+        }) {
             let slot = self
                 .bottles
                 .iter()
                 .position(|b| b.path == work.container)
                 .map_or(0, |n| n + 1);
-            self.entries.push(work.card(slot));
+            let mut card = work.card(slot);
+            if let Some(previous) = library.pending_display_art.get(&work.id) {
+                card.art = Some(previous.clone());
+            }
+            self.entries.push(card);
         }
     }
+    pub(crate) fn receive_cloud_presentation(
+        &mut self,
+        container: &str,
+        entry: &str,
+        operation: &str,
+        result: Option<&serde_json::Value>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if operation != presentation::OPERATION {
+            return false;
+        }
+        let Some(work) = crate::model::cloud_work_id(entry) else { return true };
+        let Some(reply) = result.cloned().and_then(|v| serde_json::from_value::<presentation::Hydrated>(v).ok()) else {
+            return true;
+        };
+        let container = container.to_owned();
+        let save = smol::unblock(move || update_shelf(|rows| {
+            let row = rows.iter_mut().find(|row| row.id == work && row.container == container)
+                .ok_or(io::ErrorKind::NotFound)?;
+            let metadata = row.presentation.as_mut().and_then(|p| {
+                p.accept(work, Path::new(&row.container), row.metadata.as_ref(), reply)
+            }).ok_or(io::ErrorKind::InvalidData)?;
+            row.metadata = Some(metadata);
+            Ok(())
+        }));
+        cx.spawn(async move |this, cx| {
+            if save.await.is_ok() {
+                let _ = this.update(cx, |this, cx| {
+                    this.refresh_cloud_cards();
+                    if let Some(shelf) = this.cloud_archive_shelf.as_mut()
+                        && let Ok(rows) = load_archive_shelf()
+                    {
+                        shelf.works = rows;
+                    }
+                    cx.notify();
+                });
+            }
+        }).detach();
+        true
+    }
+
     pub(super) fn refresh_cloud_cards(&mut self) {
         if let Ok(rows) = load_archive_shelf() {
             self.cloud_library.works = rows;
@@ -240,7 +417,7 @@ impl WhiskyApp {
         let Some(id) = self.game(index).and_then(cloud_id) else {
             return false;
         };
-        if let Some(work) = self.cloud_library.work(id) {
+        if let Some(work) = self.cloud_library.work(id).filter(|work| !work.registered) {
             self.open_archive_work(
                 work.title.clone(),
                 cloud_work_key(id),
@@ -252,20 +429,8 @@ impl WhiskyApp {
         true
     }
     pub(crate) fn cloud_detail_target(&self, id: Uuid) -> Option<usize> {
-        if let Some(index) = self
-            .games()
-            .iter()
-            .position(|game| cloud_id(game) == Some(id))
-        {
-            return Some(index);
-        }
-        let work = self.cloud_library.work(id).filter(|work| work.registered)?;
-        let directory = work.directory.as_deref()?;
         self.games().iter().position(|game| {
-            cloud_id(game).is_none()
-                && !game.is_launcher
-                && game.container == work.container
-                && game.game_directory().as_deref() == Some(directory)
+            cloud_id(game) == Some(id) || self.cloud_library.installed_work(game) == Some(id)
         })
     }
 
@@ -280,6 +445,9 @@ impl WhiskyApp {
         }
         self.cloud_library.detail_bound = None;
         let Some(work) = work else { return };
+        if self.cloud_library.work(work).is_some_and(|row| row.registered) {
+            return;
+        }
         let generation = self.detail_open_generation;
         let migrated = self
             .cloud_library
@@ -338,6 +506,11 @@ impl WhiskyApp {
                 Some(DownloadStage::Running),
             ));
         }
+        if self.cloud_library.work(work).is_some_and(|row| row.registered)
+            && self.cloud_library.pending_display.contains_key(&work)
+        {
+            return Some((crate::cloud_archive::queue::Phase::Installing, Some(100), None));
+        }
         self.cloud_work_task(work)
     }
 
@@ -355,7 +528,7 @@ impl WhiskyApp {
         if self.cloud_library.detail_fixture.is_some() {
             return;
         }
-        let Some(row) = self.cloud_library.work(work) else {
+        let Some(row) = self.cloud_library.work(work).filter(|row| !row.registered) else {
             return;
         };
         self.open_archive_work(
@@ -1055,6 +1228,153 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn plain_native_catalogue_does_not_start_cloud_proof_io(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|app| {
+            gpui_kit::init(app);
+            crate::bind_shortcuts(app);
+        });
+        let (_tx, rx) = smol::channel::unbounded();
+        let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
+        let window =
+            cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false));
+        window.update(cx, |app, _, cx| {
+            let container = "/ordinary-native-library";
+            app.bottle_entries.insert(container.into(), vec![crate::model::Game {
+                id: "folder:ordinary".into(),
+                container: container.into(),
+                is_folder: true,
+                game_directory: Some("/ordinary-native-library/Game".into()),
+                ..Default::default()
+            }]);
+            // A nonregistered work in the same bottle is not authority to
+            // perform physical checks on ordinary native rows.
+            let unrelated: CloudWork = serde_json::from_value(serde_json::json!({
+                "id": Uuid::new_v4(), "title": "Uninstalled fixture", "container": container, "registered": false
+            })).unwrap();
+            app.cloud_library.replace(vec![unrelated]);
+            assert!(!app.verify_cloud_display_catalogue(container, cx));
+            let before = app.cloud_library.catalogue_proof_epoch[container];
+            assert!(!app.verify_cloud_display_catalogue(container, cx));
+            assert_eq!(app.cloud_library.catalogue_proof_epoch[container], before + 1);
+        }).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn exact_cloud_handoff_retains_the_detail_and_does_not_merge_same_title_rows(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        cx.update(|app| {
+            gpui_kit::init(app);
+            crate::bind_shortcuts(app);
+        });
+        let (_tx, rx) = smol::channel::unbounded();
+        let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
+        let window =
+            cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false));
+        let id = Uuid::new_v4();
+        let data = data_root().unwrap();
+        let fixture = data.join(format!("cloud-presentation-{id}"));
+        let bottle = fixture.join("bottle");
+        let library = fixture.join("library");
+        let input = fixture.join("input");
+        for path in [&bottle, &library, &input] { fs::create_dir_all(path).unwrap(); }
+        fs::write(input.join("Game.exe"), b"MZsynthetic original").unwrap();
+        let committed = maltoria_saves::archive_install::prepare_directory(
+            &input, &library, &std::sync::atomic::AtomicBool::new(false),
+        ).unwrap().commit("Same Title", std::path::Path::new("Game.exe")).unwrap();
+        let directory = committed.directory().to_owned();
+        let container = bottle.to_str().unwrap().to_owned();
+        let art = fixture.join("approved-cover.png");
+        fs::write(&art, b"synthetic artwork path").unwrap();
+        let key = "folder:exact-ack";
+        let owner = committed.completed_ownership(
+            id, &bottle, archive::container_identity(&bottle).unwrap(), key.into(),
+        ).unwrap();
+        archive::ownership::record(&data, &owner).unwrap();
+        committed.finish_registration().unwrap();
+        window.update(cx, |app, _, cx| {
+            let mut work: CloudWork = serde_json::from_value(serde_json::json!({
+                "id": id, "title": "Same Title", "container": container, "registered": false,
+                "art": art,
+                "metadata": {"source":"steam","sourceID":"123","summary":"Original Work synopsis"}
+            })).unwrap();
+            let item = |id: &str| crate::model::Game {
+                id: id.into(), identity: format!("native:{id}"),
+                title: "Same Title".into(), container: container.clone(),
+                is_folder: true, game_directory: Some(directory.clone()),
+                ..Default::default()
+            };
+            app.bottles = vec![BottleVm { path: container.clone(), name: "Fixture".into(), available: true }];
+            app.bottle_entries.insert(container.clone(), vec![item("folder:unrelated")]);
+            app.cloud_library.replace(vec![work.clone()]);
+            app.rebuild_entries();
+            app.open_detail(app.cloud_detail_target(id).unwrap(), cx);
+
+            // Helper ACK alone keeps a non-launchable placeholder. It cannot
+            // project onto a same-path native row before the receipt is checked.
+            app.cloud_library.pending_display.insert(id, (container.clone(), key.into()));
+            work.registered = true;
+            work.directory = Some(directory.clone());
+            app.cloud_library.replace(vec![work]);
+            app.rebuild_entries();
+            let pending = app.detail.and_then(|i| app.game(i)).unwrap();
+            assert_eq!(cloud_id(pending), Some(id));
+            assert!(!app.primary_action(app.detail.unwrap()).enabled);
+
+            app.bottle_entries.get_mut(&container).unwrap().push(item(key));
+            assert!(app.verify_cloud_display_catalogue(&container, cx));
+            app.rebuild_entries();
+            assert!(app.cloud_library.display_links.work(&container, key).is_none());
+            assert_eq!(app.entries.len(), 2);
+            assert!(app.entries.iter().all(|row| row.id != key));
+            let pending = app.detail.and_then(|i| app.game(i)).unwrap();
+            assert_eq!(pending.art.as_ref(), Some(&art));
+            assert!(!app.primary_action(app.detail.unwrap()).enabled);
+        }).unwrap();
+        crate::saves::await_save_worker(cx, window, |app| {
+            app.cloud_library.display_links.work(&container, key) != Some(id)
+        });
+        window.update(cx, |app, _, _| {
+            let attached = app.detail.and_then(|i| app.game(i)).unwrap();
+            assert!(app.detail_open);
+            assert_eq!(attached.id, key);
+            assert_eq!(attached.identity, format!("native:{key}"));
+            assert_eq!(attached.description.as_deref(), Some("Original Work synopsis"));
+            assert_eq!(app.entries.len(), 2);
+            assert!(app.entries.iter().find(|game| game.id == "folder:unrelated").unwrap().description.is_none());
+        }).unwrap();
+
+        // Replace only files in the synthetic fixture. The native key and
+        // title stay unchanged, but the physical install is now different.
+        fs::rename(&directory, library.join("Original held aside")).unwrap();
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("Game.exe"), b"MZsynthetic replacement").unwrap();
+        assert!(archive::ownership::live_display_work(&data, &container, key, &directory).ok().flatten().is_none());
+        window.update(cx, |app, _, cx| {
+            assert!(app.verify_cloud_display_catalogue(&container, cx));
+            app.rebuild_entries();
+            assert!(app.entries.iter().all(|row| row.id != key));
+            let pending = app.cloud_detail_target(id).unwrap();
+            assert_eq!(app.game(pending).unwrap().art.as_ref(), Some(&art));
+            assert!(!app.primary_action(pending).enabled);
+        }).unwrap();
+        crate::saves::await_save_worker(cx, window, |app| app.cloud_library.pending_display.contains_key(&id));
+        window.update(cx, |app, _, cx| {
+            assert!(app.cloud_detail_target(id).is_none());
+            assert!(app.entries.iter().all(|game| game.description.is_none()));
+            // Ordinary same-title/no-art cards are deduplicated in the grid.
+            // Editing exposes the retained native entry with no old Work data.
+            assert!(app.entries.iter().all(|row| row.id != key));
+            app.toggle_library_edit(cx);
+            let replacement = app.entries.iter().find(|row| row.id == key).unwrap();
+            assert!(replacement.art.is_none());
+            assert!(replacement.description.is_none());
+            assert!(app.cloud_library.installed_work(replacement).is_none());
+        }).unwrap();
     }
 
     struct Source(Vec<u8>, AtomicU64);

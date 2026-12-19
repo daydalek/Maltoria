@@ -27,7 +27,7 @@ impl Tree {
 
     fn inspect(source: &Root, cancel: &AtomicBool) -> io::Result<(Self, Manifest, Vec<u8>)> {
         let mut manifest = Manifest::default();
-        scan_directory(source, &source.fd, "", &mut manifest, cancel)?;
+        scan_directory(source, &source.fd, "", &mut manifest, cancel, None)?;
         let mut exe = false;
         let mut table = vec![];
         let mut inventory = Sha256::new();

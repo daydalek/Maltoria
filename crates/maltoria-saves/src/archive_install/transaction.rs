@@ -65,6 +65,7 @@ pub(super) struct Stage {
     owned: Inventory,
 }
 impl Stage {
+    pub(super) fn path_leaf(&self)->&str{&self.stage_name}
     pub(super) fn new(root: Root) -> io::Result<Self> {
         root.verify()?;
         let id = Uuid::new_v4();
@@ -190,7 +191,7 @@ impl Drop for Stage {
     }
 }
 
-fn unlink(parent: &File, name: &str, flags: libc::c_int) -> io::Result<()> {
+pub(super) fn unlink(parent: &File, name: &str, flags: libc::c_int) -> io::Result<()> {
     let name = CString::new(name).map_err(|_| invalid("invalid cleanup name"))?;
     if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) } == 0 {
         Ok(())
@@ -405,7 +406,7 @@ fn invalid_json(_: serde_json::Error) -> io::Error {
     invalid("invalid archive install journal")
 }
 
-fn rename_exclusive(parent: &File, from: &str, to: &str) -> io::Result<()> {
+pub(super) fn rename_exclusive(parent: &File, from: &str, to: &str) -> io::Result<()> {
     let from = CString::new(from).map_err(|_| invalid("invalid rename source"))?;
     let to = CString::new(to).map_err(|_| invalid("invalid rename target"))?;
     let fd = parent.as_raw_fd();

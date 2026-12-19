@@ -1,5 +1,6 @@
 //! Staged import for a local game ZIP or an explicitly selected extracted folder.
 //! This module never launches a game, updates the app's library, or removes inputs.
+pub mod external;
 mod input;
 pub mod local_removal;
 pub mod portable;
@@ -280,12 +281,12 @@ pub fn prepare_directory(
     library_root: &Path,
     cancel: &AtomicBool,
 ) -> io::Result<PreparedInstall> {
-    prepare_directory_impl(extracted_root,library_root,None,cancel)
+    prepare_directory_impl(extracted_root,library_root,None,cancel,None)
 }
 pub fn prepare_directory_at(extracted_root: &Path,library_root:&Path,node:(u64,u64),cancel:&AtomicBool)->io::Result<PreparedInstall>{
-    prepare_directory_impl(extracted_root,library_root,Some(node),cancel)
+    prepare_directory_impl(extracted_root,library_root,Some(node),cancel,None)
 }
-fn prepare_directory_impl(extracted_root: &Path,library_root:&Path,node:Option<(u64,u64)>,cancel:&AtomicBool)->io::Result<PreparedInstall>{
+fn prepare_directory_impl(extracted_root: &Path,library_root:&Path,node:Option<(u64,u64)>,cancel:&AtomicBool, exclude_root:Option<&std::collections::BTreeSet<String>>)->io::Result<PreparedInstall>{
     stopped(cancel)?;
     let root = Root::open_expected(library_root,node)?;
     if fs::symlink_metadata(extracted_root)?
@@ -299,7 +300,7 @@ fn prepare_directory_impl(extracted_root: &Path,library_root:&Path,node:Option<(
         return Err(invalid("extracted directory and library overlap"));
     }
     let mut manifest = Manifest::default();
-    scan_directory(&source, &source.fd, "", &mut manifest, cancel)?;
+    scan_directory(&source, &source.fd, "", &mut manifest, cancel,exclude_root)?;
     let install = extract(manifest, root, cancel, |node, out| {
         let mut src = open_relative(&source.fd, &node.path)?;
         let before = src.metadata()?;
@@ -326,11 +327,13 @@ fn scan_directory(
     prefix: &str,
     manifest: &mut Manifest,
     cancel: &AtomicBool,
+    exclude_root:Option<&std::collections::BTreeSet<String>>,
 ) -> io::Result<()> {
     stopped(cancel)?;
     let pin = fd.metadata()?;
     for name in scan::names_native(fd, MAX_ENTRIES)? {
         stopped(cancel)?;
+        if prefix.is_empty() && exclude_root.is_some_and(|names|names.contains(&folded_path(&name))){continue;}
         if !crate::safe_component(&name) {
             return Err(invalid("nonportable extracted path"));
         }
@@ -346,7 +349,7 @@ fn scan_directory(
         }
         if meta.is_dir() {
             manifest.insert(&key, 0, None, None)?;
-            scan_directory(source, &item, &key, manifest, cancel)?;
+            scan_directory(source, &item, &key, manifest, cancel,None)?;
         } else if meta.is_file() && meta.nlink() == 1 {
             manifest.insert(
                 &key,

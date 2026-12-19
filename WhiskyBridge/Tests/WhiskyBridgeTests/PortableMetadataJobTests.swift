@@ -485,3 +485,97 @@ private final class ConcurrentSyncProtocol: URLProtocol, @unchecked Sendable {
         client?.urlProtocolDidFinishLoading(self)
     }
 }
+
+private final class SelectedCloudCatalogueProtocol: URLProtocol, @unchecked Sendable {
+    override static func canInit(with request: URLRequest) -> Bool { true }
+    override static func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let query = Dictionary(uniqueKeysWithValues: (components?.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        let data: Data
+        let type: String
+        if url.host == "store.steampowered.com", url.path == "/api/appdetails",
+           query == ["appids": "123", "l": "english"] {
+            type = "application/json"
+            data = Data(#"{"123":{"success":true,"data":{"name":"Same title","short_description":"Selected details","developers":["Fixture studio"]}}}"#.utf8)
+        } else if url.host == "cdn.akamai.steamstatic.com", url.path == "/steam/apps/123/library_600x900.jpg" {
+            type = "image/png"
+            data = pngPixel
+        } else {
+            Issue.record("Cloud presentation requested an unexpected catalogue URL")
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        guard let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                                             headerFields: ["Content-Type": type]) else { return }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+@Test @MainActor func cloudPresentationFetchesOnlyTheSelectedIdentityAndOwnsTheCover() async throws {
+    let fixture = try MetadataFixture()
+    defer { fixture.remove() }
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [SelectedCloudCatalogueProtocol.self]
+    let session = URLSession(configuration: configuration)
+    defer { session.invalidateAndCancel() }
+    let jobs = BridgeJobStore()
+    let service = LibraryMetadataService(jobs: jobs, session: session, networkAccess: {})
+    let work = UUID().uuidString.lowercased()
+    var params = fixture.params
+    params["entryID"] = .string("cloud:" + work)
+    params["record"] = .object(["selection": .object([
+        "source": .string("steam"), "sourceID": .string("123"), "language": .string("en")
+    ])])
+    let started = try await service.call("metadata.configuration.cloud-details", params: params, workspace: fixture.workspace)
+    let reply = try await waitForMetadataJob(started, jobs: jobs)
+    #expect(reply.object?["workID"]?.string == work)
+    let metadata = try #require(reply.object?["metadata"]).decoded(GameMetadata.self)
+    #expect(metadata.sourceID == "123" && metadata.summary == "Selected details")
+    #expect(metadata.displayLanguage == "en" && metadata.coverURL == nil)
+    let coverID = try #require(reply.object?["coverID"]?.string)
+    let directory = fixture.bottle.appendingPathComponent("Game Metadata")
+    let cover = directory.appendingPathComponent("Custom Covers").appendingPathComponent(coverID)
+    #expect(try Data(contentsOf: cover) == pngPixel)
+    let cache = directory.appendingPathComponent("Covers")
+    try FileManager.default.removeItem(at: cache)
+    #expect(try Data(contentsOf: cover) == pngPixel)
+}
+
+@Test @MainActor func cloudPresentationCanOwnTheSelectedCachedCoverWithoutProviderAccess() async throws {
+    let fixture = try MetadataFixture()
+    defer { fixture.remove() }
+    let directory = fixture.bottle.appendingPathComponent("Game Metadata/Covers")
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let cacheID = String(repeating: "a", count: 64)
+    let staged = directory.appendingPathComponent(cacheID)
+    try pngPixel.write(to: staged)
+    let jobs = BridgeJobStore()
+    let service = LibraryMetadataService(jobs: jobs, networkAccess: {
+        throw URLError(.notConnectedToInternet)
+    })
+    let work = UUID().uuidString.lowercased()
+    var params = fixture.params
+    params["entryID"] = .string("cloud:" + work)
+    params["record"] = .object([
+        "selection": .object([
+            "source": .string("steam"), "sourceID": .string("123"), "language": .string("en")
+        ]),
+        "thumbnailID": .string(cacheID),
+    ])
+    let started = try await service.call("metadata.configuration.cloud-details", params: params, workspace: fixture.workspace)
+    let reply = try await waitForMetadataJob(started, jobs: jobs)
+    let coverID = try #require(reply.object?["coverID"]?.string)
+    try FileManager.default.removeItem(at: staged)
+    let cover = fixture.bottle.appendingPathComponent("Game Metadata/Custom Covers").appendingPathComponent(coverID)
+    #expect(try Data(contentsOf: cover) == pngPixel)
+}

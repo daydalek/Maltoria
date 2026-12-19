@@ -84,7 +84,7 @@ impl WhiskyApp {
             self.cloud_library.remove_hint_generation.wrapping_add(1);
         let generation = self.cloud_library.remove_hint_generation;
         let work = cx.background_executor().spawn(async {
-            smol::unblock(move || -> io::Result<BTreeSet<Key>> {
+            smol::unblock(move || -> io::Result<Vec<(Uuid, String, String)>> {
                 let registered: BTreeSet<_> = load_archive_shelf()?
                     .into_iter()
                     .filter(|w| w.registered)
@@ -93,7 +93,6 @@ impl WhiskyApp {
                 Ok(archive::ownership::registered_entry_hints(&data_root()?)?
                     .into_iter()
                     .filter(|(work, container, _)| registered.contains(&(*work, container.clone())))
-                    .map(|(_, container, entry)| (container, entry))
                     .collect())
             })
             .await
@@ -102,7 +101,9 @@ impl WhiskyApp {
             let hints = work.await.unwrap_or_default();
             let _ = this.update(cx, |this, cx| {
                 if this.cloud_library.remove_hint_generation == generation {
-                    this.cloud_library.remove_hints = hints;
+                    this.cloud_library.remove_hints = hints.iter()
+                        .map(|(_, container, entry)| (container.clone(), entry.clone()))
+                        .collect();
                     cx.notify();
                 }
             });

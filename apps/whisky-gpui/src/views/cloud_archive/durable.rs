@@ -265,16 +265,51 @@ impl WhiskyApp {
         }) else {
             return;
         };
-        let cancelling_job = v.transfer.is_some()
-            || v.durable
-                .as_ref()
-                .is_some_and(|d| matches!(d.job.phase, Phase::Downloading | Phase::Paused));
+        let cancelling_job = v.preparation.is_none()
+            && (v.transfer.is_some()
+                || v.durable.as_ref().is_some_and(|d| {
+                    matches!(d.job.phase, Phase::Downloading | Phase::Paused)
+                }));
         if cancelling_job && !v.mark_job(Phase::Cancelled) {
             return;
         }
         flag.store(true, Ordering::Relaxed);
         self.refresh_saved_downloads(cx);
     }
+    /// Retire only the authoritative journal attempt. A quick rebind may
+    /// already have created a new task with the same work key.
+    pub(super) fn reconcile_terminal_download(&mut self, key: &str, id: Uuid) {
+        self.cloud_library.task_scan_generation =
+            self.cloud_library.task_scan_generation.wrapping_add(1);
+        self.cloud_library
+            .saved_tasks
+            .retain(|job| job.key != key || job.id != id);
+        self.cloud_library
+            .startup_queue
+            .retain(|job| job.key != key || job.id != id);
+    }
+
+    pub(super) fn accept_saved_task_scan(&mut self, generation: u64, mut rows: Vec<Job>) -> bool {
+        if self.cloud_library.task_scan_generation != generation {
+            return false;
+        }
+        rows.retain(|job| !job.phase.is_terminal());
+        self.cloud_library.saved_tasks = rows;
+        self.cloud_library.saved_tasks_scanned = true;
+        self.seed_archive_startup();
+        true
+    }
+
+    fn seed_archive_startup(&mut self) {
+        let library = &mut self.cloud_library;
+        if library.startup_enabled && library.startup_needs_rows && library.saved_tasks_scanned {
+            library.startup_needs_rows = false;
+            library.startup_queue = library.saved_tasks.iter()
+                .filter(|row| row.phase == Phase::Downloading)
+                .cloned().collect();
+        }
+    }
+
     pub(super) fn refresh_saved_downloads(&mut self, cx: &mut Context<Self>) {
         self.cloud_library.task_scan_generation =
             self.cloud_library.task_scan_generation.wrapping_add(1);
@@ -285,51 +320,73 @@ impl WhiskyApp {
         cx.spawn(async move |this, cx| {
             if let Ok(rows) = scan.await {
                 let _ = this.update(cx, |this, cx| {
-                    if this.cloud_library.task_scan_generation == generation {
-                        this.cloud_library.saved_tasks = rows;
+                    if this.accept_saved_task_scan(generation, rows) {
+                        this.advance_archive_startup(cx);
+                        cx.notify();
                     }
-                    cx.notify();
                 });
             }
         })
         .detach();
     }
+
     pub(crate) fn restore_archive_startup(&mut self, cx: &mut Context<Self>) {
         if self.demo {
             return;
         }
+        self.cloud_library.startup_generation = self.cloud_library.startup_generation.wrapping_add(1);
+        let startup = self.cloud_library.startup_generation;
         self.cloud_library.task_scan_generation =
             self.cloud_library.task_scan_generation.wrapping_add(1);
         let generation = self.cloud_library.task_scan_generation;
         let scan = cx.background_executor().spawn(async {
             let enabled =
                 crate::cloud_preferences::CloudPreferences::load().resume_downloads_on_startup;
-            data_root()
-                .and_then(|p| queue::pending(&p))
-                .map(|rows| (enabled, rows))
+            (enabled, data_root().and_then(|p| queue::pending(&p)).ok())
         });
         cx.spawn(async move |this, cx| {
-            if let Ok((enabled, rows)) = scan.await {
-                let _ = this.update(cx, |this, cx| {
-                    if this.cloud_library.task_scan_generation == generation {
-                        this.cloud_library.saved_tasks = rows.clone();
-                    }
-                    this.cloud_library.startup_enabled = enabled;
-                    if enabled {
-                        this.cloud_library.startup_queue = rows
-                            .into_iter()
-                            .filter(|j| j.phase == Phase::Downloading)
-                            .collect();
-                    }
-                    this.advance_archive_startup(cx);
-                    cx.notify();
-                });
-            }
+            let (enabled, rows) = scan.await;
+            let _ = this.update(cx, |this, cx| {
+                this.finish_archive_startup_scan(startup, generation, enabled, rows, cx);
+            });
         })
         .detach();
     }
+
+    pub(super) fn finish_archive_startup_scan(
+        &mut self,
+        startup: u64,
+        row_generation: u64,
+        enabled: bool,
+        rows: Option<Vec<Job>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.cloud_library.startup_generation != startup {
+            return;
+        }
+        // A shelf refresh may supersede the snapshot, never initialization of
+        // startup preferences. Use the newer accepted rows (with any exact
+        // terminal reconciliations) or wait for a fresh full read.
+        self.cloud_library.startup_enabled = enabled;
+        self.cloud_library.startup_needs_rows = enabled;
+        if !enabled {
+            self.cloud_library.startup_queue.clear();
+        }
+        if let Some(rows) = rows {
+            self.accept_saved_task_scan(row_generation, rows);
+        }
+        self.seed_archive_startup();
+        if self.cloud_library.startup_needs_rows {
+            self.refresh_saved_downloads(cx);
+        }
+        self.advance_archive_startup(cx);
+        cx.notify();
+    }
+
     pub(crate) fn disable_archive_startup(&mut self) {
+        self.cloud_library.startup_generation = self.cloud_library.startup_generation.wrapping_add(1);
         self.cloud_library.startup_enabled = false;
+        self.cloud_library.startup_needs_rows = false;
         self.cloud_library.startup_queue.clear();
     }
     pub(crate) fn advance_archive_startup(&mut self, cx: &mut Context<Self>) {
@@ -440,13 +497,14 @@ impl WhiskyApp {
                         let opening = b.opening_entries()?;
                         Ok((b, opening))
                     },
-                    |this, r, _| {
+                    |this, r, cx| {
                         let v = this.cloud_archive_view.as_mut().unwrap();
                         match r {
                             Ok((b, op)) => {
                                 if b.group_count()==1 && b.external_required(){v.result=Some(Notice::OpenOutside);}
                                 v.batch = Some(b);
                                 v.opening = op;
+                                this.recover_external_result(cx);
                             }
                             Err(_) => {
                                 if v.mark_job(Phase::Paused) {
