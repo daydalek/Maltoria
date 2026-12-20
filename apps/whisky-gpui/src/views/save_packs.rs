@@ -122,9 +122,11 @@ impl WhiskyApp {
         cx: &mut Context<Self>,
         work: impl FnOnce() -> io::Result<ResultPage> + Send + 'static,
     ) {
-        if self.demo || self.save_packs.busy {
+        if self.demo || self.save_packs.busy || self.save_restore.busy() {
             return;
         }
+        let outgoing = self.global_saves.exporting();
+        let generation = self.preview_sheet_generation;
         self.save_packs.busy = true;
         self.save_packs.status.clear();
         let job = cx.background_executor().spawn(async move { work() });
@@ -134,6 +136,23 @@ impl WhiskyApp {
                 let scope = this.export_scope();
                 let p = &mut this.save_packs;
                 p.busy = false;
+                if outgoing != this.global_saves.exporting() || generation != this.preview_sheet_generation {
+                    match result {
+                        Ok(ResultPage::Imported(ok, failed, versions)) => {
+                            if !ok.is_empty() {
+                                this.global_saves.imported_versions(versions);
+                                this.refresh_visible_save(cx);
+                                this.refresh_global_saves(cx);
+                            }
+                            this.show_notice(if failed.is_empty() { s().save_center.imported } else { s().save_remote.failed_hint }, cx);
+                        }
+                        Ok(ResultPage::File(_)) => this.show_notice(s().common.done, cx),
+                        Err(_) => this.show_notice(s().save_remote.failed_hint, cx),
+                        _ => {}
+                    }
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok(ResultPage::Opened(o)) => {
                         p.opened = Some(o);
@@ -398,7 +417,7 @@ impl WhiskyApp {
         let t = &s().save_packs;
         let c = &s().common;
         let p = &self.save_packs;
-        let busy = p.busy;
+        let busy = p.busy || self.save_restore.busy();
 
         // 1. Export section card
         let mut export_body = col().gap(px(theme::SPACE_MD)).child(
@@ -600,9 +619,21 @@ impl WhiskyApp {
                             .icon(icon("search", theme::ICON_SM))
                             .label(c.search)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.save_packs.input = Some(cx.new(|cx| {
+                                let input = cx.new(|cx| {
                                     InputState::new(window, cx).placeholder(s().common.search)
-                                }));
+                                });
+                                cx.subscribe(&input, |this, input, event: &gpui_kit::component::input::InputEvent, cx| {
+                                    if matches!(event, gpui_kit::component::input::InputEvent::Change) {
+                                        let current = input.read(cx).value().trim().to_lowercase();
+                                        if current.is_empty() && !this.save_packs.search.is_empty() {
+                                            this.save_packs.search.clear();
+                                            this.save_packs.page = 0;
+                                            cx.notify();
+                                        }
+                                    }
+                                })
+                                .detach();
+                                this.save_packs.input = Some(input);
                                 cx.notify()
                             })),
                     ),
@@ -638,25 +669,44 @@ impl WhiskyApp {
                 import_body = import_body.child(warn_box);
             }
 
-            let mut count = 0;
+            let filtered: Vec<_> = o
+                .games
+                .iter()
+                .filter(|g| {
+                    let container_lbl = g.identity.container_label.as_deref().unwrap_or("");
+                    let search_blob = format!(
+                        "{} · {} · {} · {}",
+                        g.title,
+                        g.identity.backend,
+                        container_lbl,
+                        short_id(&g.game_id)
+                    );
+                    search_blob.to_lowercase().contains(&p.search)
+                })
+                .collect();
+            let count = filtered.len();
+            let current_page = p.page.min(count.saturating_sub(1) / 30);
+            if !p.selected.is_empty() {
+                let visible = filtered.iter().skip(current_page * 30).take(30)
+                    .filter(|g| p.selected.contains(&g.game_id)).count();
+                let names = o.games.iter().filter(|g| p.selected.contains(&g.game_id))
+                    .map(|g| format!("{} ({})", g.title, short_id(&g.game_id)))
+                    .collect::<Vec<_>>().join(" · ");
+                import_body = import_body.child(row().items_center().gap(px(theme::SPACE_SM))
+                    .child(muted(t.selection_summary(p.selected.len() - visible, p.selected.len())))
+                    .child(Button::new("pack-clear-selected").small().label(c.clear_selection)
+                        .disabled(busy).on_click(cx.listener(|this, _, _, cx| {
+                            this.save_packs.selected.clear();
+                            cx.notify();
+                        }))))
+                    .child(muted(names));
+            }
             let mut members = col().gap(px(theme::SPACE_SM));
-            for g in &o.games {
+            for (n, g) in filtered.into_iter().enumerate() {
+                if n / 30 != current_page {
+                    continue;
+                }
                 let container_lbl = g.identity.container_label.as_deref().unwrap_or("");
-                let search_blob = format!(
-                    "{} · {} · {} · {}",
-                    g.title,
-                    g.identity.backend,
-                    container_lbl,
-                    short_id(&g.game_id)
-                );
-                if !search_blob.to_lowercase().contains(&p.search) {
-                    continue;
-                }
-                let n = count;
-                count += 1;
-                if n / 30 != p.page {
-                    continue;
-                }
                 let id = g.game_id.clone();
                 let selected = p.selected.contains(&id);
                 let mut item_col = col().gap(px(theme::SPACE_XS)).child(

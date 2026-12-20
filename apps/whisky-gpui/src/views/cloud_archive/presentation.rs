@@ -139,8 +139,7 @@ impl Presentation {
         existing: Option<&MetadataDto>,
         mut reply: Hydrated,
     ) -> Option<MetadataDto> {
-        if self.hydrated
-            || self.work != work
+        if self.work != work
             || reply.work_id != work
             || self.selection != reply.selection
             || !self.selection.matches(&reply.metadata)
@@ -151,6 +150,13 @@ impl Presentation {
                 .is_some_and(|language| language.as_str() != Some(self.selection.language.as_str()))
         {
             return None;
+        }
+        if self.hydrated {
+            if self.cover_path(work, bottle).is_some() { return None; }
+            let cover = reply.cover_id.filter(|c| c.path(bottle).is_some())?;
+            let metadata = existing?.clone();
+            self.cover = Some(cover);
+            return Some(metadata);
         }
         clean_discovered(&mut reply.metadata);
         if serde_json::to_vec(&reply.metadata).ok()?.len() > MAX_SNAPSHOT {
@@ -425,7 +431,11 @@ mod tests {
         let mut reply = details(work, "123", "en");
         reply.cover_id = Some(owned);
         let mut presentation = Presentation::new(work, source("123"));
-        assert!(presentation.accept(work, &bottle.0, None, reply).is_some());
+        let mut text = presentation.accept(work, &bottle.0, None, details(work, "123", "en")).unwrap();
+        assert!(presentation.cover_path(work, &bottle.0).is_none());
+        text.title = Some("Locally edited".to_owned());
+        let merged = presentation.accept(work, &bottle.0, Some(&text), reply).unwrap();
+        assert_eq!(merged.title, text.title);
         assert_eq!(presentation.cover_path(work, &bottle.0), Some(file));
         assert!(presentation.cover_path(Uuid::new_v4(), &bottle.0).is_none());
     }

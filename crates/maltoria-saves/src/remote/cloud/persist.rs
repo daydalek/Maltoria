@@ -208,6 +208,19 @@ fn erase(role: Role) -> io::Result<()> {
     }
     v.unfence(role).map_err(|_| pending())
 }
+/// Fence and erase a legacy on-disk grant without revoking a live
+/// session-only lease or promoting it without fresh consent.
+pub fn erase_saved_only(role: Role) -> io::Result<()> {
+    let mut live = role.state().gate.lock().map_err(|_| unavailable())?;
+    if let Some(g) = &live.active {
+        g.remembered.store(false, Ordering::Release);
+    }
+    live.suppress_restore = true;
+    let result = erase(role);
+    live.pending = result.is_err() && VAULT.get().is_some();
+    result
+}
+
 pub fn forget(role: Role) -> io::Result<()> {
     let state = role.state();
     state.epoch.fetch_add(1, Ordering::AcqRel);
@@ -437,6 +450,9 @@ impl Lease {
         let mut r = self.grant.refresh.lock().map_err(|_| unavailable())?;
         let Some(prior) = r.as_deref().or(local) else {
             *self.grant.access.lock().map_err(|_| unavailable())? = None;
+            live.active = None;
+            live.suppress_restore = true;
+            state.epoch.fetch_add(1, Ordering::AcqRel);
             return Err(reauthorize());
         };
         let (out, next) = match run(prior) {
@@ -668,5 +684,16 @@ mod tests {
         assert!(cleanup_pending(&status(role).err().unwrap()));
         forget(role).unwrap();
         assert!(status(role).unwrap().is_none());
+
+        let once = Ticket::new(role, "client", false).unwrap().bind("session", None).unwrap();
+        once.cache_access("temporary", Instant::now() + std::time::Duration::from_secs(30)).unwrap();
+        erase_saved_only(role).unwrap();
+        assert!(once.check().is_ok());
+        assert!(once.cached_access().unwrap().is_some());
+        assert!(!once.remembered());
+        let expired = once.refresh::<()>(None, |_| unreachable!()).unwrap_err();
+        assert!(needs_reauthorization(&expired));
+        assert!(status(role).unwrap().is_none());
+        assert!(once.check().is_err());
     }
 }

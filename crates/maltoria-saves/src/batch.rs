@@ -75,7 +75,23 @@ pub(crate) fn put_record<T: Serialize>(
         if replace {
             fs::rename(&tmp, p)?;
         } else {
-            fs::hard_link(&tmp, p)?;
+            match fs::hard_link(&tmp, p) {
+                Ok(()) => {}
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::EOPNOTSUPP | libc::ENOTSUP | libc::EXDEV | libc::EPERM)
+                    ) =>
+                {
+                    // Publish a complete, synced inode on the target volume without clobbering.
+                    let dest = crate::publication::Destination::open(p, None)?;
+                    let mut stage = crate::publication::PrivateNode::new(&dest.dir, ".record-", false)?;
+                    stage.file.write_all(&bytes)?;
+                    stage.file.sync_all()?;
+                    dest.publish(&stage)?;
+                }
+                Err(e) => return Err(e),
+            }
         }
         File::open(p.parent().unwrap())?.sync_all()
     })();

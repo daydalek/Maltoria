@@ -70,8 +70,9 @@ extension ApplicationService {
             guard let marker, marker == pending, marker.version == 1, marker.attempt == attempt,
                   marker.owner.work == provenance.work, marker.owner.transaction == provenance.install,
                   marker.owner.proof == provenance.proof, marker.owner.entry_id == rawEntry,
-                  marker.owner.container == container.path, marker.owner.library == library.path,
-                  marker.owner.directory == folder.path
+                  marker.owner.container == container.path,
+                  marker.owner.library == library.path || marker.owner.library == ApplicationWorkspace.physicalDirectory(library)?.path,
+                  URL(fileURLWithPath: marker.owner.library).appendingPathComponent(folder.lastPathComponent).path == marker.owner.directory
             else { throw BridgeFailure("invalid_params", "Local removal journal does not match the registered game") }
         }
         return try bottle.withLock("Folder Games.json.lock") {

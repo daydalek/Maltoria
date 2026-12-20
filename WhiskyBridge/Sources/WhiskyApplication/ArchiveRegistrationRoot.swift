@@ -3,6 +3,10 @@ import Foundation
 import WhiskyBridgeProtocol
 #if os(Linux)
 import Glibc
+
+@_silgen_name("renameat2")
+private func archiveRenameNoReplace(_ oldFD: Int32, _ oldName: UnsafePointer<CChar>,
+                                    _ newFD: Int32, _ newName: UnsafePointer<CChar>, _ flags: UInt32) -> Int32
 #elseif os(macOS)
 import Darwin
 #endif
@@ -12,6 +16,15 @@ import Darwin
 final class ArchiveRegistrationRoot {
     private let fd: Int32
     private static let directoryFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+
+    /// For catalogue maintenance only. Registration still requires receipt nodes.
+    static func existingCatalogue(at url: URL) throws -> ArchiveRegistrationRoot {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { throw failure() }
+        return try ArchiveRegistrationRoot(url, expected: .array([
+            .string(String(UInt64(truncatingIfNeeded: info.st_dev))), .string(String(info.st_ino))
+        ]))
+    }
 
     init(_ url: URL, expected: JSONValue?) throws {
         guard case let .array(node)? = expected, node.count == 2,
@@ -40,15 +53,25 @@ final class ArchiveRegistrationRoot {
     private static func failure() -> POSIXError { POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
 
     private static func openDirectory(_ url: URL) throws -> Int32 {
-        let path = url.pathComponents
+        var path = url.pathComponents
         guard path.first == "/", path.count > 1
         else { throw BridgeFailure("invalid_params", "Expected an absolute installation directory") }
-        var current = open("/", directoryFlags)
+        #if os(macOS)
+        if path.count >= 2, ["var", "tmp", "etc"].contains(path[1]) {
+            path.insert("private", at: 1)
+        }
+        let stepFlags = O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        #else
+        let stepFlags = directoryFlags
+        #endif
+        var current = open("/", stepFlags)
         guard current >= 0 else { throw failure() }
+        let segments = Array(path.dropFirst())
         do {
-            for name in path.dropFirst() {
+            for (idx, name) in segments.enumerated() {
                 try checkName(name)
-                let next = openat(current, name, directoryFlags)
+                let flags = idx + 1 == segments.count ? directoryFlags : stepFlags
+                let next = openat(current, name, flags)
                 guard next >= 0 else { throw failure() }
                 close(current)
                 current = next
@@ -171,31 +194,36 @@ final class ArchiveRegistrationRoot {
     }
 
     func load<T: Decodable>(_ name: String, fallback: @autoclosure () -> T) throws -> T {
+        guard let bytes = try readBytes(name) else { return fallback() }
+        return try JSONDecoder().decode(T.self, from: bytes)
+    }
+
+    func readBytes(_ name: String, limit: Int = 64 * 1024 * 1024) throws -> Data? {
         try Self.checkName(name)
         let file = openat(fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         if file < 0 {
-            if errno == ENOENT { return fallback() }
+            if errno == ENOENT { return nil }
             throw Self.failure()
         }
         defer { close(file) }
         try checkFile(file)
         let reader = FileHandle(fileDescriptor: file, closeOnDealloc: false)
         var bytes = Data()
-        let limit = 64 * 1024 * 1024
         while let part = try reader.read(upToCount: min(65536, limit + 1 - bytes.count)), !part.isEmpty {
             bytes.append(part)
             if bytes.count > limit { throw BridgeFailure("invalid_params", "Archive registration record is too large") }
         }
-        return try JSONDecoder().decode(T.self, from: bytes)
+        return bytes
     }
 
     func save<T: Encodable>(_ value: T, as name: String) throws {
-        try write(JSONEncoder().encode(value), as: name, seedOnly: false)
+        _ = try write(JSONEncoder().encode(value), as: name, seedOnly: false)
     }
 
-    func seed(_ value: Data, as name: String) throws { try write(value, as: name, seedOnly: true) }
+    @discardableResult
+    func seed(_ value: Data, as name: String) throws -> Bool { try write(value, as: name, seedOnly: true) }
 
-    private func write(_ value: Data, as name: String, seedOnly: Bool) throws {
+    private func write(_ value: Data, as name: String, seedOnly: Bool) throws -> Bool {
         try Self.checkName(name)
         let draft = ".archive-registration-" + UUID().uuidString
         let file = openat(fd, draft, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
@@ -206,11 +234,28 @@ final class ArchiveRegistrationRoot {
         guard fsync(file) == 0 else { throw Self.failure() }
         if seedOnly {
             if linkat(fd, draft, fd, name, 0) != 0 {
-                guard errno == EEXIST else { throw Self.failure() }
+                let err = errno
+                if err == EOPNOTSUPP || err == ENOTSUP || err == EXDEV || err == EPERM {
+                    // Publish only the fully synced draft. Never expose a partial record.
+                    #if os(macOS)
+                    let moved = renameatx_np(fd, draft, fd, name, UInt32(RENAME_EXCL))
+                    #elseif os(Linux)
+                    let moved = archiveRenameNoReplace(fd, draft, fd, name, 1)
+                    #endif
+                    guard moved == 0 else {
+                        guard errno == EEXIST else { throw Self.failure() }
+                        try checkRegular(name)
+                        return false
+                    }
+                    published = true
+                    guard fsync(fd) == 0 else { throw Self.failure() }
+                    return true
+                }
+                guard err == EEXIST else { throw Self.failure() }
                 // An interrupted seeding publication may retain its draft alias.
                 // Import replay leaves the existing file untouched.
                 try checkRegular(name, singleLink: false)
-                return
+                return false
             }
             guard unlinkat(fd, draft, 0) == 0 else { throw Self.failure() }
         } else {
@@ -218,5 +263,6 @@ final class ArchiveRegistrationRoot {
         }
         published = true
         guard fsync(fd) == 0 else { throw Self.failure() }
+        return true
     }
 }

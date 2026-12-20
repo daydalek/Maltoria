@@ -19,6 +19,7 @@ pub(crate) enum DownloadStage {
     NeedsLogin,
     Failed(Phase),
     Attention,
+    Cleanup,
 }
 
 impl DownloadStage {
@@ -51,6 +52,7 @@ impl DownloadStage {
             Self::Failed(Phase::DownloadFailed(queue::DownloadFailure::RateLimited { .. })) => t.download_rate_limited,
             Self::Failed(_) => t.download_failed,
             Self::Attention => t.download_attention,
+            Self::Cleanup => t.cleanup_pending,
         }.into()
     }
 }
@@ -66,6 +68,7 @@ pub(super) struct DownloadJobUi {
     pub(super) rate: u64,
     pub(super) eta: Option<u64>,
     pub(super) part: Option<PartProgressView>,
+    pub(super) parts: Vec<PartProgressView>,
     pub(super) can_pause: bool,
     pub(super) can_cancel: bool,
 }
@@ -116,7 +119,7 @@ impl DownloadRegistry {
     pub(super) fn has_capacity(&self) -> bool {
         self.0.has_capacity()
     }
-    pub(super) fn is_active(&self) -> bool {
+    pub(crate) fn is_active(&self) -> bool {
         self.0.ordered().next().is_some()
     }
 
@@ -149,6 +152,7 @@ impl WhiskyApp {
         source: Arc<dyn ArchiveSource>,
         cx: &mut Context<Self>,
     ) {
+        if self.offline() { return; }
         let Some(view) = self
             .cloud_archive_view
             .as_mut()
@@ -496,8 +500,8 @@ impl WhiskyApp {
         }
     }
 
-    fn apply_parallel_summary(&mut self, summary: Job) {
-        if summary.phase.is_terminal() {
+    pub(super) fn apply_parallel_summary(&mut self, summary: Job) {
+        if summary.phase.is_terminal() && !summary.needs_cleanup() {
             self.reconcile_terminal_download(&summary.key, summary.id);
             return;
         }
@@ -719,7 +723,7 @@ impl WhiskyApp {
             .map(|(_, slot)| {
                 let task = &slot.task;
                 let verified_progress = task.verified.load(Ordering::Acquire);
-                let (done, rate, eta, part) = task.meter.snapshot();
+                let (done, rate, eta, part, parts) = task.meter.snapshot();
                 let stage = task.stage(slot.running);
                 DownloadJobUi {
                     key: slot.key.clone(),
@@ -732,6 +736,7 @@ impl WhiskyApp {
                     rate,
                     eta,
                     part,
+                    parts,
                     can_pause: !matches!(stage, DownloadStage::Stopping | DownloadStage::Pausing),
                     can_cancel: !matches!(stage, DownloadStage::Stopping | DownloadStage::Pausing),
                 }
@@ -749,7 +754,7 @@ impl WhiskyApp {
                     // already open transfer's current local transition.
                     let j = view.and_then(|v| v.durable.as_ref().map(|d| &d.job))
                         .filter(|job| job.id == saved.id).unwrap_or(saved);
-                    if j.phase.is_terminal() {
+                    if j.phase.is_terminal() && !j.needs_cleanup() {
                         return None;
                     }
                     let verified_progress = view.is_some_and(|v| v.batch.is_some())
@@ -779,6 +784,7 @@ impl WhiskyApp {
                         {
                             DownloadStage::Queued
                         }
+                        Phase::Complete if j.needs_cleanup() => DownloadStage::Cleanup,
                         Phase::Paused => DownloadStage::Paused,
                         Phase::Installing if self.archive_install_active(&j.key) => DownloadStage::Installing,
                         Phase::AwaitingReview | Phase::Installing => DownloadStage::Review,
@@ -795,6 +801,7 @@ impl WhiskyApp {
                         rate: 0,
                         eta: None,
                         part: None,
+                        parts: Vec::new(),
                         can_pause: false,
                         can_cancel: j.phase.cancellable_download() && stage != DownloadStage::Restoring,
                     })
@@ -804,7 +811,7 @@ impl WhiskyApp {
         if let Some(v) = self.cloud_archive_view.as_ref().filter(|v| v.id.is_nil())
             && let Some(meter) = &v.transfer
         {
-            let (done, rate, eta, part) = meter.snapshot();
+            let (done, rate, eta, part, parts) = meter.snapshot();
             rows.push(DownloadJobUi {
                 key: v.key.clone(),
                 id: v.id,
@@ -816,6 +823,7 @@ impl WhiskyApp {
                 rate,
                 eta,
                 part,
+                parts,
                 can_pause: true,
                 can_cancel: true,
             });

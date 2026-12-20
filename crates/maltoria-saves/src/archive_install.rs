@@ -498,7 +498,7 @@ pub trait StagingBudget {
     }
 }
 
-struct StandaloneBudget;
+pub(crate) struct StandaloneBudget;
 
 fn staged_space_full() -> io::Error {
     io::Error::new(io::ErrorKind::StorageFull, "insufficient space for staged game install")

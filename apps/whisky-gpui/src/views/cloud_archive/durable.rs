@@ -124,6 +124,10 @@ impl ArchiveView {
             }
             return Ok(());
         }
+        // A terminal download is not proof of an installation. Only a
+        // separate, explicit cleanup decision needs to reopen its lease.
+        if job.phase.is_terminal() && !job.needs_cleanup() { return Ok(()); }
+        self.cleanup_choice = job.needs_cleanup();
         self.restore_job_intent(&job);
         self.recovered_download = !matches!(job.phase, Phase::Cancelled | Phase::Complete);
         self.tracking = self.recovered_download;
@@ -149,9 +153,19 @@ impl ArchiveView {
         if !current.is_some_and(|b| b.same_id(binding) && b.objects() == binding.objects()) {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        if self
+            .durable
+            .as_ref()
+            .is_some_and(|d| matches!(d.job.phase, Phase::Complete | Phase::Cancelled))
+        {
+            self.durable = None;
+        }
         if self.durable.is_none() {
             let old = queue::load(&data_root()?, &self.key)?;
-            let job = if let Some(old) = old.filter(|j| j.binding.same_id(binding)) {
+            let job = if let Some(old) = old.filter(|j| {
+                j.binding.same_id(binding)
+                    && !matches!(j.phase, Phase::Complete | Phase::Cancelled)
+            }) {
                 old
             } else {
                 Job::new(
@@ -304,7 +318,7 @@ impl WhiskyApp {
         if self.cloud_library.task_scan_generation != generation {
             return false;
         }
-        rows.retain(|job| !job.phase.is_terminal());
+        rows.retain(|job| !job.phase.is_terminal() || job.needs_cleanup());
         self.cloud_library.saved_tasks = rows;
         self.cloud_library.saved_tasks_scanned = true;
         self.seed_archive_startup();
@@ -461,7 +475,7 @@ impl WhiskyApp {
             let Some(w) = self.cloud_library.work(id).filter(|w| {
                 w.container == container
                     && cloud_work_key(w.id) == j.key
-                    && (!w.registered || j.phase == Phase::Installing)
+                    && (!w.registered || j.phase == Phase::Installing || j.needs_cleanup())
             }) else {
                 return OpenOutcome::Invalid;
             };
@@ -480,6 +494,24 @@ impl WhiskyApp {
             cx,
         )
     }
+    pub(crate) fn schedule_archive_retry(&mut self, cx: &mut Context<Self>) {
+        let Some(Phase::DownloadFailed(queue::DownloadFailure::RateLimited { retry_after })) =
+            self.cloud_archive_view.as_ref().and_then(|v| v.durable.as_ref()).map(|d| d.job.phase)
+        else { return };
+        let wait = retry_after.saturating_sub(queue::unix_now());
+        if wait == 0 || self.cloud_library.retry_wakeup == Some(retry_after) { return; }
+        self.cloud_library.retry_wakeup = Some(retry_after);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs(wait.min(3600))).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.cloud_library.retry_wakeup == Some(retry_after) {
+                    this.cloud_library.retry_wakeup = None;
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
     pub(super) fn archive_retry_allowed(&self) -> bool {
         self.cloud_archive_view.as_ref().and_then(|v| v.durable.as_ref())
             .is_none_or(|d| d.job.phase.download_retry_allowed(queue::unix_now()))

@@ -57,7 +57,7 @@ import WhiskyCore
     let url = ProgramStorageLayout.locations(for: fixture.executable, containerURL: fixture.bottle).identity
     try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
     func settings(_ values: [String: Any]) throws {
-        try PropertyListSerialization.data(fromPropertyList: values, format: .xml, options: 0).write(to: url)
+        try PropertyListSerialization.data(fromPropertyList: values, format: .binary, options: 0).write(to: url)
     }
     try settings(["executionBackend": "native", "nativeEngineID": "ons"])
     #expect(try await query()["backend"] == .string("native:ons"))

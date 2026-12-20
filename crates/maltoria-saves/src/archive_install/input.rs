@@ -21,6 +21,16 @@ pub(super) struct Fingerprint {
     mtime: (i64, i64),
     ctime: (i64, i64),
 }
+impl Fingerprint {
+    /// Compare file identity and content metadata, ignoring `ctime` which macOS
+    /// extended attributes (e.g. quarantine/FinderInfo) can bump without changing bytes.
+    pub(super) fn same_content(&self, other: &Self) -> bool {
+        self.dev == other.dev
+            && self.ino == other.ino
+            && self.len == other.len
+            && self.mtime == other.mtime
+    }
+}
 impl From<&Metadata> for Fingerprint {
     fn from(m: &Metadata) -> Self {
         Self {
@@ -199,12 +209,10 @@ pub(super) fn directory(reader: &mut (impl Read + Seek)) -> io::Result<(usize, u
         return Err(invalid("ambiguous ZIP end record"));
     }
     let end = &tail[i..i + 22];
-    if u16_at(end, 4) != 0 || u16_at(end, 6) != 0 || u16_at(end, 8) != u16_at(end, 10) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "use the system opener for PKZIP spanning",
-        ));
-    }
+    let disk = u16_at(end, 4);
+    let cd_disk = u16_at(end, 6);
+    let disk_entries = u16_at(end, 8);
+    let total_entries = u16_at(end, 10);
     let end_at = tail_start + i as u64;
     let loc = end_at.checked_sub(20);
     let mut locator = [0; 20];
@@ -213,6 +221,17 @@ pub(super) fn directory(reader: &mut (impl Read + Seek)) -> io::Result<(usize, u
         reader.read_exact(&mut locator)?;
     }
     let (count, bytes, start, expected_end) = if &locator[..4] == ZIP64_LOC {
+        if (disk != 0 && disk != u16::MAX)
+            || (cd_disk != 0 && cd_disk != u16::MAX)
+            || (disk_entries != total_entries
+                && disk_entries != u16::MAX
+                && total_entries != u16::MAX)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "use the system opener for PKZIP spanning",
+            ));
+        }
         let zip64_at = u64_at(&locator, 8);
         if u32_at(&locator, 4) != 0
             || u32_at(&locator, 16) != 1
@@ -240,8 +259,14 @@ pub(super) fn directory(reader: &mut (impl Read + Seek)) -> io::Result<(usize, u
             zip64_at,
         )
     } else {
+        if disk != 0 || cd_disk != 0 || disk_entries != total_entries {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "use the system opener for PKZIP spanning",
+            ));
+        }
         (
-            u64::from(u16_at(end, 10)),
+            u64::from(total_entries),
             u64::from(u32_at(end, 12)),
             u64::from(u32_at(end, 16)),
             end_at,
@@ -266,4 +291,51 @@ fn u32_at(b: &[u8], at: usize) -> u32 {
 }
 fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_same_content_ignores_ctime_but_rejects_mtime_or_size_change() {
+        let base = Fingerprint {
+            dev: 1,
+            ino: 2,
+            len: 4096,
+            mtime: (100, 5),
+            ctime: (100, 5),
+        };
+        let ctime_only = Fingerprint {
+            ctime: (200, 9),
+            ..base
+        };
+        assert!(base.same_content(&ctime_only));
+        assert!(!base.same_content(&Fingerprint {
+            mtime: (101, 5),
+            ..base
+        }));
+        assert!(!base.same_content(&Fingerprint { len: 4097, ..base }));
+        assert!(!base.same_content(&Fingerprint { ino: 3, ..base }));
+    }
+}
+
+#[test]
+fn zip64_allows_single_disk_sentinels() {
+    let mut b = vec![0u8; 46 + 56 + 20 + 22];
+    b[46..50].copy_from_slice(b"PK\x06\x06");
+    b[50] = 44;
+    b[70] = 1;
+    b[78] = 1;
+    b[86] = 46;
+    b[102..106].copy_from_slice(b"PK\x06\x07");
+    b[110] = 46;
+    b[118] = 1;
+    b[122..126].copy_from_slice(b"PK\x05\x06");
+    b[130..142].fill(255);
+    let normal = directory(&mut std::io::Cursor::new(&b));
+    b[126..130].fill(255);
+    let sentinel = directory(&mut std::io::Cursor::new(&b));
+    assert_eq!(normal.unwrap(), (1, 0, 46));
+    assert_eq!(sentinel.unwrap(), (1, 0, 46));
 }

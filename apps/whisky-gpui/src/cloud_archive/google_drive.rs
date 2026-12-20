@@ -581,6 +581,10 @@ fn exchange(
         "POST", &Url::parse(TOKEN).unwrap(), None, None, Some(&form.finish()),
         METADATA_LIMIT, before_attempt,
     )?;
+    if matches!(response.status,408 | 429 | 500..=599)
+        && let Some(e) = super::provider_http_error(response.status, None) {
+        return Err(e);
+    }
     if response.status != 200 {
         return Err(
             GoogleAuthIssue::from_response(response.status, &response.body)
@@ -625,6 +629,10 @@ fn account_id(
     url.query_pairs_mut()
         .append_pair("fields", "user(permissionId)");
     let response = http.request_checked("GET", &url, Some(token), None, None, METADATA_LIMIT, before_attempt)?;
+    if matches!(response.status,408 | 429 | 500..=599)
+        && let Some(e) = super::provider_http_error(response.status, None) {
+        return Err(e);
+    }
     if response.status != 200 {
         return Err(
             GoogleAuthIssue::from_response(response.status, &response.body)
@@ -695,6 +703,19 @@ impl GoogleArchiveSource {
             token.bound = false;
             let mut wrong_account = false;
             let refreshed = self.lease.refresh(token.refresh.as_deref(), |prior| {
+                if let Some((cached, expires)) = self.lease.cached_access()?
+                    && rejected != Some(cached.as_str())
+                    && Instant::now() < expires
+                {
+                    return Ok((
+                        persist::Candidate {
+                            access: cached,
+                            expires,
+                            refresh: prior.to_owned(),
+                        },
+                        None,
+                    ));
+                }
                 let candidate = match self.lease.take_candidate(prior)? {
                     Some(candidate) if Instant::now() < candidate.expires => candidate,
                     expired => {
@@ -727,12 +748,17 @@ impl GoogleArchiveSource {
                     }
                     Err(error) => {
                         if !persist::needs_reauthorization(&error) {
+                            let mut candidate = candidate;
+                            if error.kind()==io::ErrorKind::PermissionDenied {
+                                candidate.expires = Instant::now();
+                            }
                             self.lease.park_candidate(prior, candidate)?;
                         }
                         return Err(error);
                     }
                 }
                 let rotated = (candidate.refresh != prior).then(|| candidate.refresh.clone());
+                self.lease.cache_access(&candidate.access, candidate.expires)?;
                 Ok((candidate, rotated))
             });
             if wrong_account {
@@ -970,7 +996,8 @@ impl Http for Curl {
         }
         let reply =
             maltoria_saves::remote::cloud::google_archive_request(url, token, range, form, cap, before_attempt)?;
-        if method == "GET" && let Some(error) = super::provider_http_error(reply.status, reply.retry_after) {
+        if (method == "GET" || matches!(reply.status, 408 | 429 | 500..=599))
+            && let Some(error) = super::provider_http_error(reply.status, reply.retry_after) {
             return Err(error);
         }
         Ok(HttpReply {

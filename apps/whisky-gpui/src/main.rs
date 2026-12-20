@@ -111,6 +111,14 @@ impl Render for WhiskyApp {
         {
             self.leave_remote_panel();
         }
+        if self.preview.sheet == Some(crate::state::PreviewSheet::CloudArchive)
+            || (self.preview.sheet == Some(crate::state::PreviewSheet::GlobalSaves)
+                && self.global_saves.remote_tab_active()) {
+            self.ensure_cloud_preferences(cx);
+        }
+        if self.preview.sheet == Some(crate::state::PreviewSheet::CloudArchive) {
+            self.schedule_archive_retry(cx);
+        }
         self.artwork_cache.update(cx, |cache, cx| cache.begin_frame(cx));
         crate::theme::sync_theme(self.appearance, Some(window), cx);
         self.sync_localized_inputs(window, cx);
@@ -433,7 +441,7 @@ impl Render for WhiskyApp {
                 handle.focus(window, cx);
             }
         }
-        if let Some(sheet) = self.preview.sheet {
+        if let Some(sheet) = self.preview.sheet.clone() {
             root = root.child(self.preview_sheet(sheet, ww, wh, window, cx));
         }
         if self.launch_chooser.is_some() {

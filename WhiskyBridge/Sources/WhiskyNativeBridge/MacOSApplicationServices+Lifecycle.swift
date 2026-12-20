@@ -116,6 +116,10 @@ extension MacOSApplicationServices {
             let target = bottle(container)
             target?.inFlight = true
             defer { target?.inFlight = false }
+            let registry = WorkspaceBottleRegistry(registryURL: workspace.registry) { [weak self] url in
+                self?.bottle(url)
+            }
+            registry.matchAliases(of: container)
             // File deletion can take longer than a request timeout; unlink the
             // tree off the helper's actor, then update the registry.
             if deleteFiles {
@@ -123,9 +127,6 @@ extension MacOSApplicationServices {
                     try FileManager.default.removeItem(at: container)
                 }.value
                 GameRouting().removeRoutes(toBottle: container)
-            }
-            let registry = WorkspaceBottleRegistry(registryURL: workspace.registry) { [weak self] url in
-                self?.bottle(url)
             }
             var paths = registry.bottlePaths
             paths.removeAll { $0.standardizedFileURL == container.standardizedFileURL }
@@ -167,6 +168,7 @@ extension MacOSApplicationServices {
             let registry = WorkspaceBottleRegistry(registryURL: workspace.registry) { [weak self] url in
                 self?.bottle(url)
             }
+            registry.matchAliases(of: container)
             try BottleOperations.move(bottleAt: container, to: destination, registry: registry)
             guard FileManager.default.fileExists(atPath: destination.path),
                   !FileManager.default.fileExists(atPath: container.path)
@@ -386,8 +388,18 @@ private final class WorkspaceBottleRegistry: BottleRegistry {
         self.resolver = resolver
     }
 
+    // Resolve registry aliases before the source disappears. BottleOperations
+    // looks up the exact URL only after the move has completed.
+    private var aliases: [URL: URL] = [:]
+    func matchAliases(of source: URL) {
+        let target = source.resolvingSymlinksInPath().standardizedFileURL.path
+        for path in bottlePaths where path.resolvingSymlinksInPath().standardizedFileURL.path == target {
+            aliases[path] = source
+        }
+    }
+
     var bottlePaths: [URL] {
-        get { BottleData(registryURL: registryURL).paths }
+        get { BottleData(registryURL: registryURL).paths.map { aliases[$0] ?? $0 } }
         set {
             var data = BottleData(registryURL: registryURL)
             data.paths = newValue

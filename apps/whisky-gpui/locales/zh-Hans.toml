@@ -2,6 +2,7 @@
 # keys must match en.toml exactly (build.rs enforces).
 
 [common]
+clear_selection = "取消全选"
 cancel = "取消"
 close = "关闭"
 close_esc = "关闭（Esc）"
@@ -2294,6 +2295,7 @@ loading_entries = "正在载入条目…"
 
 [maps.bridge_static]
 "archive_failed" = "容器导出失败"
+"archive_removal_pending" = "启动前请先处理中断的游戏移除记录"
 "busy" = "另一个操作正在进行，请稍后重试"
 "cancelled" = "操作已取消"
 "candidate_changed" = "目录内容已变化，请重新扫描"
@@ -2516,6 +2518,7 @@ published_hint = "已发布并校验：{digest}"
 empty_hint = "此目标尚无已发布的历史。"
 
 [save_restore]
+new_folder_hint = "输入游戏实际读取的目录名。恢复后可能还需在游戏中指定该目录。"
 preparations_retained = "保留了 {count} 份未完成的恢复准备记录。这些记录与备份历史分开存放，不是可用的恢复点。"
 unverified_stage = "恢复已暂停。Maltoria 保留了一个无法验证的文件：{path}。请保持游戏关闭、暂停云同步，在确认中断原因前请勿移动或删除该文件及安全副本。"
 own_file = "此文件属于本游戏：标记为移除"
@@ -2535,6 +2538,7 @@ queue = "加入待恢复列表"
 apply = "恢复已确认的游戏"
 
 [save_packs]
+selection_summary = "已选 {total} 款 · 当前页以外 {hidden} 款"
 on_exit = "游戏退出时"
 safety_copy = "恢复前的安全副本"
 legacy_reason = "旧版格式：{reason}"
@@ -2569,6 +2573,9 @@ choose_target = "所选安装实例"
 search_candidates = "显示已安装的游戏"
 
 [cloud_archive]
+retry_time = "可在 {time} 后重试"
+cover_failed = "暂时无法获取封面，可在云端作品管理中重试。"
+fetch_cover = "重新获取封面"
 leave_preparation_title = "离开这次导入？"
 leave_preparation_detail = "离开会停止当前的安装准备，已核验的下载文件会保留。"
 keep_preparing = "继续准备"
@@ -2606,6 +2613,10 @@ active_file_progress = "当前文件：{downloaded} / {total}（{percent}%）"
 download_set_eta = "整批文件：{estimate}"
 download_set_eta_unknown = "整批剩余时间：暂无法估算"
 download_checking = "正在校验压缩包…"
+concurrent_download_summary = "{active} 个并行下载中 · 已完成 {done}/{total}"
+part_status_done = "已完成"
+part_status_queued = "等待中"
+part_status_verifying = "校验中…"
 shelf = "云端作品"
 work_title = "搜索作品名称"
 choose_bottle = "选择此作品使用的容器"
@@ -2655,6 +2666,8 @@ source_changed = "所选文件与已绑定的文件不同。请重新选择全�
 auth_received = "已收到授权响应，请返回 Maltoria。"
 
 [migration]
+include_game = "打包此游戏的本地文件"
+preview_invalid = "请检查《{title}》的游戏资料，格式不符或内容过大，暂时无法导出。"
 title = "迁移游戏库"
 hint = "默认只打包元数据、云端绑定和存档标识。迁移包未加密，请保存在可信位置。"
 games = "选择打包未绑定云端的本地游戏目录"
@@ -2734,6 +2747,7 @@ remove_pin = "取消保留"
 clear = "清空选择"
 
 [cloud_library]
+cleanup_pending = "已入库 · 待确认清理"
 download_failed = "下载失败"
 download_no_space = "磁盘空间不足"
 download_reselect = "重新选择来源"

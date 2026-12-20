@@ -391,10 +391,12 @@ impl GoogleDrive {
                 CONTROL_CAP,
                 self.rate,
             );
+            let mut queried_offset = false;
             let response = match sent {
-                Ok(r) if !(500..=599).contains(&r.status) => r,
+                Ok(r) if !matches!(r.status, 429 | 500..=599) => r,
                 _ if retries < 2 => {
                     retries += 1;
+                    queried_offset = true;
                     // Ask what Drive actually accepted; never guess at the cursor
                     // after an ambiguous response, even for the final chunk.
                     self.http.request(
@@ -426,7 +428,9 @@ impl GoogleDrive {
             if confirmed < offset || confirmed > end || confirmed == total {
                 return Err(bad("Google Drive reported an inconsistent upload offset"));
             }
-            if confirmed == offset {
+            if confirmed > offset {
+                retries = 0;
+            } else if !queried_offset {
                 retries += 1;
                 if retries > 2 {
                     return Err(bad("Google Drive upload stopped progressing"));
@@ -449,10 +453,7 @@ impl GoogleDrive {
                 Ok(response) if matches!(response.status, 200 | 201 | 409 | 500..=599) => {}
                 Ok(response) => return Err(response_error(response.status)),
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                    return Err(io::Error::new(
-                        e.kind(),
-                        "Google Drive backup request refused",
-                    ));
+                    return sent.map(|_| ());
                 }
                 Err(_) => {}
             }

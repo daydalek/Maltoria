@@ -2,6 +2,7 @@
 # keys must match en.toml exactly (build.rs enforces).
 
 [common]
+clear_selection = "Auswahl aufheben"
 cancel = "Abbrechen"
 close = "Schließen"
 close_esc = "Schließen (Esc)"
@@ -2294,6 +2295,7 @@ loading_entries = "Einträge werden geladen…"
 
 [maps.bridge_static]
 "archive_failed" = "Container-Export fehlgeschlagen"
+"archive_removal_pending" = "Prüfe das unterbrochene Entfernen des Spiels vor dem Start"
 "busy" = "Eine andere Operation läuft; versuche es später erneut"
 "cancelled" = "Die Operation wurde abgebrochen"
 "candidate_changed" = "Das Verzeichnis hat sich geändert; erneut scannen"
@@ -2516,6 +2518,7 @@ published_hint = "Veröffentlicht und geprüft: {digest}"
 empty_hint = "An diesem Ziel ist noch kein Verlauf veröffentlicht."
 
 [save_restore]
+new_folder_hint = "Gib den vom Spiel erwarteten Ordnernamen ein. Eventuell musst du ihn im Spiel auswählen."
 preparations_retained = "Frühere Wiederherstellungsvorbereitungen: {count}. Sie bleiben getrennt vom Sicherungsverlauf erhalten, sind nicht wiederherstellbar und wurden nicht gelöscht."
 unverified_stage = "Die Wiederherstellung wurde angehalten. Maltoria hat eine nicht verifizierbare Datei behalten: {path}. Lass das Spiel geschlossen und die Cloud-Synchronisierung pausiert. Lass die Datei und die Sicherheitskopie unverändert, bis du die Unterbrechung geprüft hast."
 own_file = "Diese Datei gehört zum Spiel: zum Entfernen vormerken"
@@ -2535,6 +2538,7 @@ queue = "Geprüftes Spiel zur Liste hinzufügen"
 apply = "Geprüfte Spiele wiederherstellen"
 
 [save_packs]
+selection_summary = "Ausgewählt {total} · Auf anderen Seiten {hidden}"
 on_exit = "Beim Beenden des Spiels"
 safety_copy = "Sicherung vor der Wiederherstellung"
 legacy_reason = "Früheres Format: {reason}"
@@ -2569,6 +2573,9 @@ choose_target = "Gewählte Installation"
 search_candidates = "Installierte Spiele anzeigen"
 
 [cloud_archive]
+retry_time = "Erneut versuchen ab {time}"
+cover_failed = "Cover nicht verfügbar. Versuche es in den Cloud-Spielen erneut."
+fetch_cover = "Cover erneut laden"
 leave_preparation_title = "Diesen Import verlassen?"
 leave_preparation_detail = "Beim Verlassen wird die laufende Vorbereitung abgebrochen. Geprüfte Downloads bleiben erhalten."
 keep_preparing = "Vorbereitung fortsetzen"
@@ -2606,6 +2613,10 @@ active_file_progress = "Aktuelle Datei: {downloaded} / {total} ({percent} %)"
 download_set_eta = "Alle Dateien: {estimate}"
 download_set_eta_unknown = "Verbleibende Zeit für alle Dateien: unbekannt"
 download_checking = "Archive werden geprüft…"
+concurrent_download_summary = "{active} werden geladen · {done}/{total} fertig"
+part_status_done = "Fertig"
+part_status_queued = "Wartet"
+part_status_verifying = "Wird geprüft…"
 shelf = "Cloud-Spiele"
 work_title = "Spieltitel suchen"
 choose_bottle = "Flasche für dieses Spiel wählen"
@@ -2655,6 +2666,8 @@ source_changed = "Die Dateien passen nicht zur Verknüpfung. Wähle erneut alle 
 auth_received = "Autorisierungsantwort empfangen. Kehre zu Maltoria zurück."
 
 [migration]
+include_game = "Spieldateien einschließen"
+preview_invalid = "Prüfe vor dem Export die Spieldaten von {title}. Format oder Größe ungültig."
 title = "Spielebibliothek übertragen"
 hint = "Standardmäßig nur Metadaten, Cloud-Verweise und Spielstand-IDs. Das Paket ist unverschlüsselt. Wähle ein sicheres Ziel."
 games = "Lokale Spielordner ohne Cloud-Verknüpfung wählen"
@@ -2734,6 +2747,7 @@ remove_pin = "Schutz aufheben"
 clear = "Auswahl aufheben"
 
 [cloud_library]
+cleanup_pending = "Installiert · Downloads prüfen"
 download_failed = "Download fehlgeschlagen"
 download_no_space = "Nicht genug Speicherplatz"
 download_reselect = "Quelle erneut wählen"

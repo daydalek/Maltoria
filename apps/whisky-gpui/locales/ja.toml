@@ -2,6 +2,7 @@
 # keys must match en.toml exactly (build.rs enforces).
 
 [common]
+clear_selection = "選択を解除"
 cancel = "キャンセル"
 close = "閉じる"
 close_esc = "閉じる（Esc）"
@@ -2294,6 +2295,7 @@ loading_entries = "項目を読み込み中…"
 
 [maps.bridge_static]
 "archive_failed" = "コンテナのエクスポートに失敗しました"
+"archive_removal_pending" = "起動前に中断されたゲームの削除記録を確認してください"
 "busy" = "別の操作が進行中です。しばらくしてから再試行してください"
 "cancelled" = "操作がキャンセルされました"
 "candidate_changed" = "ディレクトリが変更されました。再スキャンしてください"
@@ -2516,6 +2518,7 @@ published_hint = "公開・検証済み：{digest}"
 empty_hint = "この保存先に公開済みの履歴はありません。"
 
 [save_restore]
+new_folder_hint = "ゲームが読み込むフォルダ名を入力してください。復元後にゲーム内での指定が必要な場合があります。"
 preparations_retained = "過去の復元準備 {count} 件はバックアップ履歴とは別に残されています。そのままでは復元に使えず、Maltoria は削除していません。"
 unverified_stage = "復元の再開を一時停止しました。Maltoria は確認できなかったファイルを保持しました：{path}。ゲームは閉じ、クラウド同期は一時停止したままにしてください。中断の原因を確認するまで、このファイルと安全コピーを移動・削除しないでください。"
 own_file = "このゲームのファイルとして削除対象に指定"
@@ -2535,6 +2538,7 @@ queue = "確認済みのゲームをリストに追加"
 apply = "確認済みのゲームを復元"
 
 [save_packs]
+selection_summary = "選択中 {total} 件・他のページ {hidden} 件"
 on_exit = "ゲーム終了時"
 safety_copy = "復元前の安全用コピー"
 legacy_reason = "旧形式：{reason}"
@@ -2569,6 +2573,9 @@ choose_target = "選択したインストール先"
 search_candidates = "インストール済みゲームを表示"
 
 [cloud_archive]
+retry_time = "{time} 以降に再試行"
+cover_failed = "表紙を取得できません。クラウド作品の管理から再試行できます。"
+fetch_cover = "表紙を再取得"
 leave_preparation_title = "このインポートを中断しますか？"
 leave_preparation_detail = "離れると現在の準備を中止します。検証済みのダウンロードは保持されます。"
 keep_preparing = "準備を続ける"
@@ -2606,6 +2613,10 @@ active_file_progress = "現在のファイル：{downloaded} / {total}（{percen
 download_set_eta = "全ファイル：{estimate}"
 download_set_eta_unknown = "全ファイルの残り時間：推定できません"
 download_checking = "アーカイブを確認中…"
+concurrent_download_summary = "{active} 件を同時ダウンロード中 · {done}/{total} 完了"
+part_status_done = "完了"
+part_status_queued = "待機中"
+part_status_verifying = "検証中…"
 shelf = "クラウド作品"
 work_title = "作品名を検索"
 choose_bottle = "この作品のボトルを選択"
@@ -2655,6 +2666,8 @@ source_changed = "選択内容が関連付けと異なります。全分割フ�
 auth_received = "認可応答を受け取りました。Maltoria に戻ってください。"
 
 [migration]
+include_game = "ゲーム本体を含める"
+preview_invalid = "「{title}」の情報が無効か大きすぎます。書き出す前に確認してください。"
 title = "ゲームライブラリの移行"
 hint = "標準ではメタデータ、クラウド参照、セーブIDのみを含みます。暗号化されないため、安全な場所に保存してください。"
 games = "クラウド未連携のゲームフォルダを選ぶ"
@@ -2734,6 +2747,7 @@ remove_pin = "保持を解除"
 clear = "選択を解除"
 
 [cloud_library]
+cleanup_pending = "登録済み・ダウンロードの整理を確認"
 download_failed = "ダウンロード失敗"
 download_no_space = "空き容量不足"
 download_reselect = "リンク元を選び直す"

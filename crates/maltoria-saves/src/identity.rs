@@ -552,19 +552,56 @@ impl Registry {
     }
     /// Set the local data root of a known Hitode profile after moving it.
     pub fn bind_scope(&mut self, set_id: &str, scope: &Path) -> io::Result<()> {
-        if !scope.is_absolute() || !scope.is_dir() {
+        if !scope.is_absolute()
+            || scope
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+            || !scope.is_dir()
+        {
             return Err(invalid("expected existing data directory"));
         }
-        let s = self
+        let canonical = scope.canonicalize()?;
+        let idx = self
             .installations
+            .iter()
+            .position(|i| i.sets.iter().any(|s| s.id == set_id))
+            .ok_or_else(missing)?;
+        let (backend, account, imported_only) = {
+            let s = self.installations[idx]
+                .sets
+                .iter()
+                .find(|s| s.id == set_id)
+                .ok_or_else(missing)?;
+            if !s.backend.starts_with("adv-run") {
+                return Err(invalid("only Hitode scopes have a data directory"));
+            }
+            (s.backend.clone(), s.account.clone(), s.imported_only)
+        };
+        if !imported_only
+            && self.installations[idx].sets.iter().any(|other| {
+                other.id != set_id
+                    && !other.imported_only
+                    && other.backend == backend
+                    && other.account == account
+                    && other.scope_path.as_deref() == Some(canonical.as_path())
+            })
+        {
+            return Err(invalid(
+                "another local profile is already associated with this backend and data directory",
+            ));
+        }
+        let s = self.installations[idx]
+            .sets
             .iter_mut()
-            .flat_map(|i| &mut i.sets)
             .find(|s| s.id == set_id)
             .ok_or_else(missing)?;
-        if !s.backend.starts_with("adv-run") {
-            return Err(invalid("only Hitode scopes have a data directory"));
+        if s.scope_path.as_deref() != Some(canonical.as_path()) {
+            for l in &mut s.locations {
+                l.selected = None;
+                l.physical = None;
+            }
+            s.scope_path = Some(canonical);
         }
-        s.scope_path = Some(scope.to_owned());
         Ok(())
     }
     pub fn select_set(&mut self, install: &str, set: &str) -> io::Result<()> {

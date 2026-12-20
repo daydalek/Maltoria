@@ -9,6 +9,7 @@ use crate::{
 use gpui_kit::component::{
     Disableable, Sizable,
     button::{Button, ButtonVariants},
+    input::{Input, InputState},
     spinner::Spinner,
 };
 use gpui_kit::{prelude::*, *};
@@ -33,18 +34,28 @@ pub(crate) struct SaveRestore {
     target: Option<(usize, usize)>,
     paths: BTreeMap<String, PathBuf>,
     automatic: BTreeMap<String, PathBuf>,
-    picker: Option<(String, String, bool)>,
+    picker: Option<(String, String, Option<String>)>,
+    folder_name: Option<(String, Entity<InputState>)>,
+    create_only: BTreeSet<String>,
     owned: BTreeSet<(Uuid, PathBuf)>,
     preview: Option<(Request, Preview)>,
     approval: Approval,
     expanded: bool,
     has_pending: bool,
+    recovery: Vec<(Uuid, String, RestoreInput)>,
     retained_preparations: usize,
     queued: Vec<(Request, Preview, Approval, Installation)>,
     page: usize,
+    generation: u64,
     busy: bool,
     message: Option<String>,
 }
+fn safe_folder_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 200 && s.trim() == s && !s.ends_with('.')
+        && !s.starts_with('.') && !s.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        && !s.chars().any(char::is_control)
+}
+
 fn invalid(s: &str) -> io::Error {
     io::Error::other(s)
 }
@@ -75,11 +86,13 @@ impl SaveRestore {
         self.preview = None;
         self.approval = Approval::default();
         self.picker = None;
+        self.folder_name = None;
         self.page = 0
     }
     fn select_version(&mut self, i: usize) {
         self.invalidate();
         self.paths.clear();
+        self.create_only.clear();
         self.automatic.clear();
         self.target = None;
         self.version = Some(i);
@@ -156,9 +169,16 @@ impl SaveRestore {
         self.target = None;
         self.version = None;
         self.paths.clear();
+        self.create_only.clear();
         self.invalidate();
         true
     }
+    pub(crate) fn cancel_idle(&mut self) {
+        if !self.busy {
+            *self = Self { generation: self.generation.wrapping_add(1), ..Self::default() };
+        }
+    }
+
     pub(crate) fn busy(&self) -> bool {
         self.busy
     }
@@ -169,6 +189,7 @@ impl SaveRestore {
     fn select_target(&mut self, i: usize, j: usize) {
         self.invalidate();
         self.paths.clear();
+        self.create_only.clear();
         self.automatic.clear();
         self.target = Some((i, j));
         let Some(s) = self.version.and_then(|v| self.versions.get(v)) else {
@@ -210,22 +231,48 @@ impl SaveRestore {
             version: s.id.clone(),
             ids: s.locations.iter().map(|l| l.id.clone()).collect(),
             paths: self.paths.clone(),
+            create_only: self.create_only.clone(),
             automatic: self.automatic.clone(),
             owned: self.owned.clone(),
         })
     }
 }
+#[derive(Clone)]
 struct RestoreInput {
     registry: Registry,
     install_index: usize,
     root: PathBuf,
     version: String,
+    create_only: BTreeSet<String>,
     ids: Vec<String>,
     paths: BTreeMap<String, PathBuf>,
     automatic: BTreeMap<String, PathBuf>,
     owned: BTreeSet<(Uuid, PathBuf)>,
 }
 impl RestoreInput {
+    fn recovery(root: &std::path::Path, registry: &Registry, txn: Uuid) -> Option<(Uuid, String, Self)> {
+        let (game, locations) = restore::pending_binding(root, txn).ok()?;
+        let (index, owner) = registry.installations.iter().enumerate()
+            .find(|(_, i)| i.key.is_some() && i.id == game.to_string())?;
+        let ids: Vec<_> = locations.iter().map(Uuid::to_string).collect();
+        let mut matches = owner.sets.iter().filter(|set| !set.imported_only
+            && ids.iter().all(|id| set.locations.iter().any(|l| l.id == *id)));
+        let set = matches.next()?;
+        if matches.next().is_some() { return None; }
+        let mut paths = BTreeMap::new();
+        let mut automatic = BTreeMap::new();
+        for id in &ids {
+            let loc = set.locations.iter().find(|l| &l.id == id)?;
+            paths.insert(id.clone(), loc.physical.clone()?);
+            automatic.insert(id.clone(), loc.selected.clone()?);
+        }
+        Some((txn, owner.work.title.clone(), Self {
+            registry: registry.clone(), install_index: index, root: root.into(),
+            // Recovery never reads a snapshot. Only target bindings are used.
+            version: String::new(), create_only: BTreeSet::new(), ids, paths, automatic, owned: BTreeSet::new(),
+        }))
+    }
+
     fn build(&self, known: &[PathBuf]) -> io::Result<Request> {
         let install = &self.registry.installations[self.install_index];
         let container = PathBuf::from(
@@ -243,6 +290,11 @@ impl RestoreInput {
             let Some(p) = self.paths.get(id) else {
                 continue;
             };
+            if self.create_only.contains(id)
+                && !matches!(p.symlink_metadata(), Err(error) if error.kind() == io::ErrorKind::NotFound)
+            {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
             if let Some(selected) = self.automatic.get(id) {
                 match selected.canonicalize() {
                     Ok(real) if &real == p => (),
@@ -314,11 +366,13 @@ impl WhiskyApp {
         self.restore_ids(ids, cx)
     }
     pub(super) fn restore_ids(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
-        if self.demo || self.save_restore.busy {
+        if self.demo || self.save_restore.busy || self.global_saves.busy {
             return;
         }
         let requested = ids.len() == 1;
         let root = self.global_store_root();
+        self.save_restore.generation = self.save_restore.generation.wrapping_add(1);
+        let generation = self.save_restore.generation;
         self.save_restore.busy = true;
         let job = cx.background_executor().spawn(async move {
             let repo = maltoria_saves::Repository::open(root?)?;
@@ -334,27 +388,34 @@ impl WhiskyApp {
                 list.retain(|s| selected.contains(&s.id))
             }
             let pending = restore::pending_transactions(repo.root())?;
+            let recovery = pending.iter().filter_map(|id| RestoreInput::recovery(repo.root(), &registry, *id)).collect::<Vec<_>>();
             // This advisory inventory does not block browsing backups while
             // another writer is active or a preparation cannot be classified.
             let retained = restore::retained_preparations(repo.root())
                 .ok()
                 .flatten()
                 .map_or(0, |p| p.recorded.len().saturating_add(p.unclassified.len()));
-            Ok::<_, io::Error>((repo.root().to_owned(), registry, list, pending, retained))
+            Ok::<_, io::Error>((repo.root().to_owned(), registry, list, pending, recovery, retained))
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
                 let w = &mut this.save_restore;
+                if w.generation != generation {
+                    return;
+                }
                 w.busy = false;
                 w.invalidate();
                 w.paths.clear();
+                w.create_only.clear();
                 w.version = None;
                 w.target = None;
                 w.versions.clear();
                 w.retained_preparations = 0;
+                w.recovery.clear();
                 match result {
-                    Ok((root, registry, versions, pending, retained)) => {
+                    Ok((root, registry, versions, pending, recovery, retained)) => {
+                        w.recovery = recovery;
                         w.root = root;
                         w.registry = registry;
                         w.versions = versions;
@@ -370,16 +431,8 @@ impl WhiskyApp {
                         w.message = if pending.is_empty() && w.versions.is_empty() {
                             Some(s().saves.no_history.into())
                         } else {
-                            (!pending.is_empty()).then(|| {
-                                format!(
-                                    "{}: {}",
-                                    s().save_restore.recover,
-                                    pending
-                                        .iter()
-                                        .map(Uuid::to_string)
-                                        .collect::<Vec<_>>()
-                                        .join(", ")
-                                )
+                            (pending.len() > w.recovery.len()).then(|| {
+                                format!("{} · {}", s().save_restore.recover, s().save_restore.choose_install)
                             })
                         }
                     }
@@ -409,17 +462,12 @@ impl WhiskyApp {
             return;
         }
         let mut p = PathBuf::from(&paths[0]);
-        if create {
-            let Some(loc) = w
-                .version
-                .and_then(|i| w.versions.get(i))
-                .and_then(|s| s.locations.iter().find(|l| l.id == id))
-            else {
-                return;
-            };
-            // Do not append raw archive path components; the user sees this final
-            // canonical path before authorizing creation. UUID avoids label collisions.
-            p = p.join(format!("save-{}", loc.id));
+        if let Some(name) = create {
+            if !safe_folder_name(&name) { return; }
+            p.push(name);
+            w.create_only.insert(id.clone());
+        } else {
+            w.create_only.remove(&id);
         }
         w.automatic.remove(&id);
         w.paths.insert(id, p);
@@ -427,12 +475,21 @@ impl WhiskyApp {
         cx.notify()
     }
     fn restore_preview_job(&mut self, recover: bool, cx: &mut Context<Self>) {
-        let w = &mut self.save_restore;
-        if w.busy || self.demo {
+        self.restore_preview_or_recover(recover, None, cx);
+    }
+
+    fn restore_preview_or_recover(&mut self, recover: bool, txn: Option<Uuid>, cx: &mut Context<Self>) {
+        if self.demo || self.save_restore.busy || self.global_saves.busy {
             return;
         }
+        let w = &mut self.save_restore;
         let mut probe = self.bridge.restore_probe();
-        let input = match w.request_input() {
+        let request = match txn {
+            Some(id) => w.recovery.iter().find(|(key, _, _)| *key == id)
+                .map(|(_, _, input)| input.clone()).ok_or_else(|| invalid("recovery no longer available")),
+            None => w.request_input(),
+        };
+        let input = match request {
             Ok(v) => v,
             Err(e) => {
                 w.message = Some(crate::saves::describe_error(&e));
@@ -440,9 +497,11 @@ impl WhiskyApp {
                 return;
             }
         };
+        w.generation = w.generation.wrapping_add(1);
+        let generation = w.generation;
         w.busy = true;
-        w.preview = None;
-        w.approval = Approval::default();
+        let previous = w.preview.take();
+        let mut approval = std::mem::take(&mut w.approval);
         w.message = None;
         let known: Vec<_> = self
             .bottles
@@ -450,10 +509,18 @@ impl WhiskyApp {
             .map(|b| PathBuf::from(&b.path))
             .collect();
         let job = cx.background_executor().spawn(async move {
+            if let Some(id) = txn {
+                let registry = Registry::read(&input.root)?;
+                if registry != input.registry || restore::pending_binding(&input.root, id)?.0.to_string()
+                    != registry.installations[input.install_index].id {
+                    return Err(invalid("recovery binding changed"));
+                }
+            }
             let request = input.build(&known)?;
             if recover {
-                return restore::recover(&request, &mut probe)
-                    .map(|ids| (None, Some(format!("{}: {}", s().common.done, ids.len()))));
+                let ids = restore::recover(&request, &mut probe)?;
+                if ids.is_empty() { return Err(invalid("no matching interrupted restore")); }
+                return Ok((None, Some(format!("{} · {}", s().common.done, ids.len()))));
             }
             let p = restore::preview(&request)?;
             Ok::<_, io::Error>((Some((request, p)), None))
@@ -462,12 +529,33 @@ impl WhiskyApp {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
                 let w = &mut this.save_restore;
+                if w.generation != generation {
+                    return;
+                }
                 w.busy = false;
                 match result {
                     Ok((p, message)) => {
+                        if let (Some((_, before)), Some((_, after))) = (&previous, &p)
+                            && before.same_restore_inputs(after)
+                        {
+                            let removals = |preview: &Preview| preview.changes().iter()
+                                .filter(|c| c.kind == Kind::Remove)
+                                .map(|c| (c.location, c.path.clone()))
+                                .collect::<BTreeSet<_>>();
+                            let old = removals(before);
+                            let new = removals(after);
+                            for (location, _) in old.symmetric_difference(&new) {
+                                approval.confirmed.remove(location);
+                                approval.sensitive.remove(location);
+                            }
+                            approval.remove.retain(|key| old.contains(key) && new.contains(key));
+                            w.approval = approval;
+                        }
+                        w.page = 0;
                         w.preview = p;
                         w.message = message;
                         if recover {
+                            w.recovery.retain(|(id, _, _)| Some(*id) != txn);
                             this.refresh_global_saves(cx);
                         }
                     }
@@ -480,11 +568,12 @@ impl WhiskyApp {
         cx.notify()
     }
     fn apply_restore_queue(&mut self, cx: &mut Context<Self>) {
-        let w = &mut self.save_restore;
-        if self.demo || w.busy || w.queued.is_empty() {
+        if self.demo || self.save_restore.busy || self.global_saves.busy || self.save_restore.queued.is_empty() {
             return;
         }
+        let w = &mut self.save_restore;
         let queue = std::mem::take(&mut w.queued);
+        w.generation = w.generation.wrapping_add(1);
         w.busy = true;
         w.message = None;
         let mut probe = self.bridge.restore_probe();
@@ -534,7 +623,7 @@ impl WhiskyApp {
                     Err(e) => {
                         results.push(format!(
                             "{}: {}: {}",
-                            r.game,
+                            entry.3.work.title,
                             s().common.error,
                             describe_restore_error(&e)
                         ));
@@ -657,6 +746,21 @@ impl WhiskyApp {
             );
         }
 
+        for (index, (txn, title, input)) in w.recovery.iter().enumerate() {
+            let id = *txn;
+            let mut details = col().gap(px(theme::SPACE_SM));
+            for path in input.paths.values() {
+                details = details.child(muted(path.display().to_string()));
+            }
+            body = body.child(section_card(title.clone(), None, details.child(
+                Button::new(("restore-interrupted", index)).label(t.recover)
+                    .disabled(self.global_saves.busy)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.restore_preview_or_recover(true, Some(id), cx);
+                    })),
+            )));
+        }
+
         if w.retained_preparations != 0 {
             body = body.child(muted(
                 s().save_restore
@@ -771,7 +875,7 @@ impl WhiskyApp {
                         Some(theme::card_border()),
                     ))
                     .child(pill_badge(
-                        snap.game.account.as_deref().unwrap_or(c.unknown),
+                        snap.game.account.as_deref().unwrap_or(c.default_label),
                         theme::card_bg(),
                         theme::subtext(),
                         Some(theme::card_border()),
@@ -875,7 +979,7 @@ impl WhiskyApp {
                                 Some(theme::card_border()),
                             ))
                             .child(pill_badge(
-                                set.account.as_deref().unwrap_or(c.unknown),
+                                set.account.as_deref().unwrap_or(c.default_label),
                                 theme::card_bg(),
                                 theme::muted_color(),
                                 Some(theme::card_border()),
@@ -894,6 +998,9 @@ impl WhiskyApp {
                         let mut buttons = row().gap(px(theme::SPACE_SM)).flex_wrap();
                         for (create, label) in [(false, t.choose_folder), (true, t.create_folder)] {
                             let id = id.clone();
+                            let suggestion = std::path::Path::new(&l.relative).file_name()
+                                .and_then(|p| p.to_str()).filter(|s| safe_folder_name(s))
+                                .unwrap_or_default().to_owned();
                             buttons = buttons.child(
                                 Button::new((
                                     if create {
@@ -907,19 +1014,47 @@ impl WhiskyApp {
                                 .label(label)
                                 .disabled(!self.service_available("system.chooseFolders"))
                                 .on_click(cx.listener(
-                                    move |this, _, _, _| {
-                                        let token = format!("save-restore-{}", Uuid::new_v4());
+                                    move |this, _, window, cx| {
                                         let w = &mut this.save_restore;
+                                        if w.busy { return; }
+                                        if create {
+                                            let field = cx.new(|cx| InputState::new(window, cx));
+                                            field.update(cx, |s, cx| s.set_value(suggestion.clone(), window, cx));
+                                            w.folder_name = Some((id.clone(), field));
+                                            cx.notify();
+                                            return;
+                                        }
+                                        let token = format!("save-restore-{}", Uuid::new_v4());
                                         let start = w
                                             .paths
                                             .get(&id)
                                             .map(|p| p.display().to_string())
                                             .unwrap_or_default();
-                                        w.picker = Some((token.clone(), id.clone(), create));
+                                        w.picker = Some((token.clone(), id.clone(), None));
                                         this.bridge.choose_folders(&token, &start);
                                     },
                                 )),
                             );
+                        }
+                        if let Some((_, field)) = w.folder_name.as_ref().filter(|(key, _)| key == &id) {
+                            let field = field.clone();
+                            let target = id.clone();
+                            map_col = map_col.child(muted(t.new_folder_hint))
+                                .child(row().gap(px(theme::SPACE_SM))
+                                    .child(Input::new(&field))
+                                    .child(Button::new(("restore-parent", i)).label(t.choose_folder)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let name = field.read(cx).value().to_string();
+                                            if !safe_folder_name(&name) {
+                                                this.show_notice(s().save_restore.new_folder_hint, cx);
+                                                return;
+                                            }
+                                            let w = &mut this.save_restore;
+                                            if w.busy || w.folder_name.as_ref().is_none_or(|(key, current)| key != &target || current != &field) { return; }
+                                            let token = format!("save-restore-{}", Uuid::new_v4());
+                                            w.picker = Some((token.clone(), target.clone(), Some(name)));
+                                            this.bridge.choose_folders(&token, "");
+                                        }))));
                         }
                         buttons = buttons.child(
                             Button::new(("restore-skip", i))
@@ -928,6 +1063,7 @@ impl WhiskyApp {
                                 .label(t.keep_in_repo)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.save_restore.paths.remove(&skip);
+                                    this.save_restore.create_only.remove(&skip);
                                     this.save_restore.invalidate();
                                     cx.notify()
                                 })),
@@ -1087,12 +1223,15 @@ impl WhiskyApp {
                         .label(if w.expanded { c.collapse } else { c.details })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.save_restore.expanded = !this.save_restore.expanded;
+                            this.save_restore.page = 0;
                             cx.notify()
                         })),
                 ),
             );
             if w.expanded || p.changes().iter().any(|c| c.kind == Kind::Remove) {
-                for (idx, change) in p.changes().iter().enumerate().skip(w.page * 40).take(40) {
+                let visible = p.changes().iter().enumerate().filter(|(_, c)| w.expanded || c.kind == Kind::Remove);
+                let visible_count = visible.clone().count();
+                for (idx, change) in visible.skip(w.page * 40).take(40) {
                     let (kind, k_bg, k_fg, k_border) = match change.kind {
                         Kind::Add => (c.add, theme::installed_bg(), theme::installed_fg(), None),
                         Kind::Replace => (
@@ -1182,7 +1321,7 @@ impl WhiskyApp {
                     diff_col = diff_col.child(change_box);
                 }
 
-                if p.changes().len() > 40 {
+                if visible_count > 40 {
                     diff_col = diff_col.child(
                         row()
                             .gap(px(theme::SPACE_SM))
@@ -1202,7 +1341,7 @@ impl WhiskyApp {
                                 Button::new("restore-next")
                                     .small()
                                     .label(c.next_page)
-                                    .disabled((w.page + 1) * 40 >= p.changes().len())
+                                    .disabled((w.page + 1) * 40 >= visible_count)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.save_restore.page += 1;
                                         cx.notify()
@@ -1242,21 +1381,12 @@ impl WhiskyApp {
                                 .child(l.target.display().to_string()),
                         )
                         .child(
-                            Button::new(("restore-approve", i))
-                                .small()
-                                .label(c.confirm)
-                                .disabled(accepted)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.save_restore.approval.confirmed.insert(id);
-                                    cx.notify()
-                                })),
-                        )
-                        .child(
                             Button::new(("restore-risk", i))
                                 .small()
                                 .label(t.confirm_risk)
-                                .disabled(!accepted || risk_accepted)
+                                .disabled(accepted && risk_accepted)
                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.save_restore.approval.confirmed.insert(id);
                                     this.save_restore.approval.sensitive.insert(id);
                                     cx.notify()
                                 })),
@@ -1301,7 +1431,7 @@ impl WhiskyApp {
         // Step 5: Queued restores
         if !w.queued.is_empty() {
             let mut queue_col = col().gap(px(theme::SPACE_SM));
-            for (r, _, _, _) in &w.queued {
+            for (r, _, _, installation) in &w.queued {
                 for l in &r.locations {
                     queue_col = queue_col.child(
                         row()
@@ -1325,7 +1455,7 @@ impl WhiskyApp {
                                     .typ(theme::TypeRole::LabelLarge)
                                     .text_color(rgb(theme::text()))
                                     .truncate()
-                                    .child(format!("{} · {}", r.game, l.target.display())),
+                                    .child(format!("{} · {}", installation.work.title, l.target.display())),
                             ),
                     );
                 }
@@ -1365,6 +1495,14 @@ mod tests {
     use gpui_kit::TestAppContext;
     use maltoria_saves::{GameIdentity, Repository, Source, Trigger, identity::EntryKey};
     use std::fs;
+
+    #[test]
+    fn proposed_folder_is_one_safe_component() {
+        assert!(super::safe_folder_name("SaveData"));
+        for name in ["", "..", ".hidden", "sub/path", "sub\\path", "C:", "name.", " foo", "a\0b"] {
+            assert!(!super::safe_folder_name(name));
+        }
+    }
 
     // Drive the real GPUI background action, including its helper callback.
     // A reviewed, legitimate plan is still not authority to overwrite a game

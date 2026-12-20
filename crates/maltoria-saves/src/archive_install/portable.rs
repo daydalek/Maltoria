@@ -111,11 +111,22 @@ impl Tree {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn prepare(
+    input: impl Read,
+    size: u64,
+    root: &Path,
+    cancel: &AtomicBool,
+) -> io::Result<PreparedInstall> {
+    prepare_with_budget(input, size, root, cancel, &mut super::StandaloneBudget)
+}
+
+pub(crate) fn prepare_with_budget(
     mut input: impl Read,
     size: u64,
     root: &Path,
     cancel: &AtomicBool,
+    budget: &mut impl StagingBudget,
 ) -> io::Result<PreparedInstall> {
     let mut len = [0; 8];
     input.read_exact(&mut len)?;
@@ -148,7 +159,7 @@ pub(crate) fn prepare(
     {
         return Err(invalid("inconsistent tree inventory"));
     }
-    extract(manifest, Root::open(root)?, cancel, &mut super::StandaloneBudget, |n, out| {
+    extract(manifest, Root::open(root)?, cancel, budget, |n, out| {
         copy_exact(&mut (&mut input).take(n.size), out, n.size, cancel)
     })
 }

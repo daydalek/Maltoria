@@ -1,6 +1,9 @@
 //! Private, per-attempt copies for a user-approved system archive opener.
 //! No GUI launch, cloud access, password, install registration or source deletion.
-use super::{Fingerprint, Root, StagingBudget, StandaloneBudget, create_file, is_exe_name, mkdir_at, preflight, stopped};
+use super::{
+    Fingerprint, Root, StagingBudget, StandaloneBudget, create_file, is_exe_name, mkdir_at,
+    preflight, stopped,
+};
 use crate::{folded_path, invalid, safe_component, scan};
 use sha2::{Digest, Sha256};
 use std::{
@@ -96,7 +99,14 @@ impl Workspace {
         parts: Vec<Volume>,
         cancel: &AtomicBool,
     ) -> io::Result<Self> {
-        Self::prepare_with_budget(app_data, attempt, entry, parts, cancel, &mut StandaloneBudget)
+        Self::prepare_with_budget(
+            app_data,
+            attempt,
+            entry,
+            parts,
+            cancel,
+            &mut StandaloneBudget,
+        )
     }
 
     pub fn prepare_with_budget(
@@ -136,7 +146,8 @@ impl Workspace {
             {
                 return Err(invalid("invalid external volume"));
             }
-            payload = payload.checked_add(part.len)
+            payload = payload
+                .checked_add(part.len)
                 .filter(|n| *n <= 128 << 30)
                 .ok_or_else(|| invalid("external staging size limit"))?;
         }
@@ -239,6 +250,18 @@ impl Workspace {
         parts: Vec<Volume>,
         stop: &AtomicBool,
     ) -> io::Result<Self> {
+        let w = Self::open_bookmark(app_data, mark, entry, &parts)?;
+        w.verify_recovered(&parts, stop)?;
+        Ok(w)
+    }
+
+    /// A cleanup retry may have removed some volumes already. Reuse the exact
+    /// locator checks, never granting permission to dispatch a partial set.
+    pub fn cleanup_bookmark(app_data: &Path, mark: Bookmark, entry: &str, parts: &[Volume]) -> io::Result<()> {
+        Self::open_bookmark(app_data, mark, entry, parts)?.cleanup_verified_copies_after_success()
+    }
+
+    fn open_bookmark(app_data: &Path, mark: Bookmark, entry: &str, parts: &[Volume]) -> io::Result<Self> {
         let data = Root::open(app_data)?;
         let m = data.fd.metadata()?;
         if app_data != data.path
@@ -277,6 +300,16 @@ impl Workspace {
             approved_hashes: parts.iter().map(|p| p.sha256.clone()).collect(),
         };
         w.check()?;
+        for (part, (recorded, _)) in parts.iter().zip(&w.inputs) {
+            if !safe_component(&part.name) || &part.name != recorded {
+                return Err(invalid("external group changed"));
+            }
+        }
+        Ok(w)
+    }
+
+    fn verify_recovered(&self, parts: &[Volume], stop: &AtomicBool) -> io::Result<()> {
+        let w = self;
         let mut buf = vec![0; 128 * 1024];
         for (p, (recorded, _)) in parts.iter().zip(&w.inputs) {
             stopped(stop)?;
@@ -308,7 +341,7 @@ impl Workspace {
             }
         }
         w.opener_path()?;
-        Ok(w)
+        Ok(())
     }
 
     fn check(&self) -> io::Result<()> {
@@ -383,12 +416,21 @@ impl Workspace {
     /// Never remove the result directory, anything produced by the archive app,
     /// or original user/provider files. Preserve a changed/replaced input too.
     pub fn cleanup_verified_copies_after_success(&self) -> io::Result<()> {
-        self.opener_path()?;
+        self.check()?;
         for ((name, stamp), hash) in self.inputs.iter().zip(&self.approved_hashes) {
             self.check()?;
-            let live = scan::openat(&self.volumes, name, libc::O_RDONLY)?;
+            let live = match scan::openat(&self.volumes, name, libc::O_RDONLY) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                other => other?,
+            };
+            if scan::mount_id(&live)? != self.root.mount {
+                return Err(invalid("volume mount changed"));
+            }
             let before = live.metadata()?;
-            if !before.is_file() || before.nlink() != 1 || &Fingerprint::from(&before) != stamp {
+            if !before.is_file()
+                || before.nlink() != 1
+                || !Fingerprint::from(&before).same_content(stamp)
+            {
                 return Err(invalid("preserving changed extraction volume"));
             }
             let held = format!(".retire-{}", Uuid::new_v4());
@@ -616,7 +658,14 @@ impl Workspace {
                 .iter()
                 .map(|(name, _)| folded_path(name))
                 .collect();
-            super::prepare_directory_impl(&selected, library, Some(node), stop, Some(&inputs), budget)?
+            super::prepare_directory_impl(
+                &selected,
+                library,
+                Some(node),
+                stop,
+                Some(&inputs),
+                budget,
+            )?
         } else {
             super::prepare_directory_at_with_budget(&selected, library, node, stop, budget)?
         };
@@ -816,6 +865,61 @@ mod tests {
         );
         assert_eq!(fs::read_dir(&data).unwrap().count(), count);
         assert!(dest.join("game.exe").is_file());
+    }
+    #[test]
+
+    fn dispatch_refuses_modified_volume_even_with_original_mtime() {
+        let (_d, w) = fixture();
+        let path = w.dispatch_path().unwrap();
+        let m = fs::metadata(&path).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let mut data = fs::read(&path).unwrap();
+        *data.last_mut().unwrap() ^= 1;
+        fs::write(&path, &data).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(m.modified().unwrap())
+            .unwrap();
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!(after.modified().unwrap(), m.modified().unwrap());
+        assert_ne!(
+            (after.ctime(), after.ctime_nsec()),
+            (m.ctime(), m.ctime_nsec())
+        );
+        assert!(
+            w.dispatch_path().is_err(),
+            "accepted changed bytes for opening"
+        );
+    }
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn cleanup_allows_xattr_only_changes() {
+        let (_tmp, workspace) = fixture();
+        let path = workspace.opener_path().unwrap();
+        let before = std::fs::metadata(&path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let status = std::process::Command::new("/usr/bin/xattr")
+            .args(["-w", "com.maltoria.review", "test"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(id(&before), id(&after));
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+        assert_eq!(bytes, std::fs::read(&path).unwrap());
+
+        assert!((before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec()));
+        workspace.cleanup_verified_copies_after_success().unwrap();
+        assert!(!path.exists());
+    }
+    #[test]
+    fn cleanup_is_idempotent() {
+        let (_d, w) = fixture();
+        w.cleanup_verified_copies_after_success().unwrap();
+        w.cleanup_verified_copies_after_success().unwrap();
     }
     #[test]
     fn approved_cleanup_only_unlinks_unchanged_private_inputs() {

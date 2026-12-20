@@ -341,10 +341,20 @@ public final class ApplicationWorkspace: Sendable {
             .filter { seen.insert($0.resolvingSymlinksInPath().standardizedFileURL.path).inserted }
     }
 
+    // Foundation may preserve /var even after resolving symlinks. Match the
+    // physical names used by Rust's canonicalize and by the registration journal.
+    static func physicalDirectory(_ url: URL) -> URL? {
+        guard let raw = realpath(url.path, nil) else { return nil }
+        defer { free(raw) }
+        guard let path = String(validatingCString: raw) else { return nil }
+        return URL(fileURLWithPath: path, isDirectory: true)
+    }
+
     public func resolve(_ params: [String: JSONValue]) throws -> URL {
-        let target = try params.path("container").resolvingSymlinksInPath().standardizedFileURL
-        guard let registered = try containers().first(where: {
-            $0.resolvingSymlinksInPath().standardizedFileURL.path == target.path
+        let supplied = try params.path("container")
+        let target = Self.physicalDirectory(supplied) ?? supplied.standardizedFileURL
+        guard try containers().contains(where: {
+            (Self.physicalDirectory($0) ?? $0.standardizedFileURL).path == target.path
         })
         else {
             throw BridgeFailure("unknown_container", "Container is outside this workspace")
@@ -352,7 +362,15 @@ public final class ApplicationWorkspace: Sendable {
         guard try target.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
             throw BridgeFailure("container_unavailable", "Container directory is unavailable", retryable: true)
         }
-        return registered
+        // Older callers persist folder IDs under the system's /var spelling.
+        // Only preserve that spelling when explicitly requested. New catalogue
+        // rows and custom ancestor aliases always use the physical directory.
+        #if os(macOS)
+        if params["container"]?.string?.hasPrefix("/var/") == true && target.path == "/private" + supplied.path {
+            return supplied
+        }
+        #endif
+        return target
     }
 
     public func catalogue() throws -> [ContainerRecord] {
@@ -364,7 +382,7 @@ public final class ApplicationWorkspace: Sendable {
             } else {
                 url.lastPathComponent
             }
-            return ContainerRecord(path: url.path, name: name, available: available)
+            return ContainerRecord(path: Self.physicalDirectory(url)?.path ?? url.path, name: name, available: available)
         }
     }
 
@@ -378,12 +396,35 @@ public final class ApplicationWorkspace: Sendable {
         let excluded = SteamLibrary.enumerate(bottleURL: container).map(\.installURL)
             + [SteamLibrary.detectInstall(bottleURL: container)].compactMap { $0 }
         let folders = try FolderGameLibrary.load(bottleURL: container)
-        return LibraryDiscovery.scan(
+        let entries = LibraryDiscovery.scan(
             in: container,
             folders: folders,
             additionalEntries: pins + steam,
             excluding: excluded
         ).entries
+        // A provider reply may arrive after registration, or while the app is
+        // shutting down. Backfill only an existing local image for a live receipt.
+        if !folders.cloudArchiveInstalls.isEmpty,
+           let bottle = try? ArchiveRegistrationRoot.existingCatalogue(at: container) {
+            for entry in entries {
+                guard let cloud = folders.cloudArchiveInstalls[entry.id], cloud.removal == nil,
+                      case let .program(folder) = entry.launch,
+                      entry.id == FolderGameLibrary.entryID(
+                        forKey: FolderGameLibrary.key(for: folder, bottleURL: container), bottleURL: container
+                      ),
+                      !FileManager.default.fileExists(atPath: LibraryStorageLayout.metadata(for: entry)
+                        .appendingPathExtension("cover-settings").path),
+                      let game = try? ArchiveRegistrationRoot(folder, expected: .array(cloud.gameNode.map(JSONValue.string)))
+                else { continue }
+                try? bottle.withLock("Folder Games.json.lock") {
+                    let current = try bottle.load("Folder Games.json", fallback: FolderGameLibrary())
+                    guard current.cloudArchiveInstalls[entry.id] == cloud else { return }
+                    try game.checkVisible(at: folder)
+                    try bottle.inheritCover(for: entry, from: cloud)
+                }
+            }
+        }
+        return entries
     }
 
     public func entry(_ params: [String: JSONValue]) async throws -> LibraryEntry {

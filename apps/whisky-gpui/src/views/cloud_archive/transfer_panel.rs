@@ -15,7 +15,7 @@ impl WhiskyApp {
     fn panel_download_rows(&self) -> Vec<DownloadJobUi> {
         #[cfg(all(test, feature = "visual-test", target_os = "linux"))]
         if let Some((title, multiple, unverified)) = &self.cloud_library.capture_transfers {
-            use super::transfer::PartProgressView;
+            use super::transfer::{PartProgressView, PartTransferState};
             let current = |id, title, done, total, name: &str, index| DownloadJobUi {
                 id: Uuid::from_u128(id),
                 key: format!("capture-{id}"),
@@ -32,7 +32,9 @@ impl WhiskyApp {
                     name: name.into(),
                     done: done % (1024 * 1024 * 1024),
                     total: 1024 * 1024 * 1024,
+                    state: PartTransferState::Downloading,
                 }),
+                parts: Vec::new(),
                 can_pause: true,
                 can_cancel: true,
             };
@@ -299,7 +301,11 @@ fn meter(task: &DownloadJobUi, vertical: bool) -> Option<Div> {
 
 /// Both the sidebar and the detailed archive sheet use the same truth gate:
 /// a journal phase names the task, but does not attest cache bytes or rate.
-pub(super) fn render_snapshot_progress(task: &DownloadJobUi, file_id: &'static str) -> Div {
+pub(super) fn render_snapshot_progress(
+    task: &DownloadJobUi,
+    file_id: &'static str,
+    detailed: bool,
+) -> Div {
     let mut progress = col().gap(px(5.));
     if let Stage::Failed(phase) = task.stage {
         return progress.child(muted(super::durable::phase_label(phase)));
@@ -319,9 +325,11 @@ pub(super) fn render_snapshot_progress(task: &DownloadJobUi, file_id: &'static s
         progress = progress.child(render_part_breakdown(
             file_id,
             task.part.as_ref(),
+            &task.parts,
             task.rate,
             task.eta,
             !matches!(task.stage, Stage::Running),
+            detailed,
         ));
     }
     progress
@@ -435,7 +443,7 @@ fn task_card(task: DownloadJobUi, cx: &Context<WhiskyApp>) -> AnyElement {
         actions = actions.child(
             Button::new("queue-task-action")
                 .small()
-                .primary()
+                .when(primary != CardAction::Cancel, |b| b.primary())
                 .label(label)
                 .on_click(cx.listener(move |this, _, window, cx| match primary {
                     CardAction::Pause | CardAction::Resume => {
@@ -449,6 +457,15 @@ fn task_card(task: DownloadJobUi, cx: &Context<WhiskyApp>) -> AnyElement {
                     CardAction::None => {}
                 })),
         );
+    }
+    if matches!(primary, CardAction::Pause | CardAction::Resume | CardAction::Cancel) {
+        let open_key = task.key.clone();
+        actions = actions.child(Button::new("queue-open-task").small().ghost()
+            .label(t.download_open_task)
+            .on_click(cx.listener(move |this,_,window,cx| {
+                this.dismiss_archive_download_details(window,cx);
+                this.open_archive_task(&open_key,id,cx);
+            })));
     }
     // Pausing/continuing is the prominent action, but explicit cancellation is
     // still available per eligible job as a lower-emphasis secondary control.
@@ -491,7 +508,7 @@ fn task_card(task: DownloadJobUi, cx: &Context<WhiskyApp>) -> AnyElement {
                         .child(stage_label(&task)),
                 ),
         );
-    body.child(render_snapshot_progress(&task, "queue-current-file"))
+    body.child(render_snapshot_progress(&task, "queue-current-file", false))
         .child(actions)
         .into_any_element()
 }
@@ -500,8 +517,9 @@ fn task_card(task: DownloadJobUi, cx: &Context<WhiskyApp>) -> AnyElement {
 mod tests {
     use super::{
         CardAction, DownloadJobUi, Stage, compact_lanes, download_panel, fraction, list_height_cap,
-        show_current_part, stage_label, task_action, verified_bytes,
+        render_snapshot_progress, show_current_part, stage_label, task_action, verified_bytes,
     };
+    use crate::views::cloud_archive::transfer::{PartProgressView, PartTransferState};
     use crate::{bridge::BridgeSupervisor, state::WhiskyApp};
     use uuid::Uuid;
 
@@ -517,6 +535,7 @@ mod tests {
             rate: 0,
             eta: None,
             part: None,
+            parts: Vec::new(),
             can_pause: true,
             can_cancel: true,
         }
@@ -601,10 +620,47 @@ mod tests {
             WhiskyApp::new_with_bridge(w, cx, BridgeSupervisor::disconnected_for_tests(), rx, false)
         });
         win.update(cx, |_, _, cx| {
-            let alpha = example("Alpha", Stage::Running, 48, 64);
+            let mut alpha = example("Alpha", Stage::Running, 48, 64);
+            alpha.rate = 4 * 1024 * 1024;
+            alpha.eta = Some(4);
+            alpha.parts = vec![
+                PartProgressView {
+                    index: 1,
+                    count: 4,
+                    name: "alpha.7z.001".into(),
+                    done: 16,
+                    total: 16,
+                    state: PartTransferState::Done,
+                },
+                PartProgressView {
+                    index: 2,
+                    count: 4,
+                    name: "alpha.7z.002".into(),
+                    done: 12,
+                    total: 16,
+                    state: PartTransferState::Downloading,
+                },
+                PartProgressView {
+                    index: 3,
+                    count: 4,
+                    name: "alpha.7z.003".into(),
+                    done: 8,
+                    total: 16,
+                    state: PartTransferState::Downloading,
+                },
+                PartProgressView {
+                    index: 4,
+                    count: 4,
+                    name: "alpha.7z.004".into(),
+                    done: 0,
+                    total: 16,
+                    state: PartTransferState::Queued,
+                },
+            ];
             let beta = example("Beta", Stage::Paused, 40, 160);
             assert_ne!(alpha.id, beta.id);
             assert_ne!(stage_label(&alpha), stage_label(&beta));
+            let _detailed = render_snapshot_progress(&alpha, "sheet-task-part", true);
             let _panel = download_panel(vec![alpha, beta], 68., 340., list_height_cap(600.), cx);
         })
         .unwrap();

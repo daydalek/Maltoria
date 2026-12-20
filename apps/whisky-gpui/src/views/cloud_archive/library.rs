@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, VecDeque};
 pub(super) type Key = (String, String);
 #[derive(Default)]
 pub(crate) struct CloudLibrary {
+    pub(super) retry_wakeup: Option<u64>,
+    pub(super) cleaning: BTreeSet<String>,
     works: Vec<CloudWork>,
     previous: Option<(usize, f32)>,
     selected: BTreeSet<Key>,
@@ -89,7 +91,7 @@ impl CloudLibrary {
 
 #[cfg(test)]
 #[::core::prelude::v1::test]
-fn search_waits_for_old_request_but_discards_it_after_switching_sources() {
+fn search_supersedes_old_request_and_discards_stale_reply_after_switching_sources() {
     let mut search = Search {
         generation: 11,
         ..Default::default()
@@ -99,17 +101,13 @@ fn search_waits_for_old_request_but_discards_it_after_switching_sources() {
     let old = search.submit("Bottle", "title", "bangumi").unwrap();
     search.selected_source = Some("steam".into());
     search.invalidate();
-    assert!(search.submit("Bottle", "title", "steam").is_none());
+    let new = search.submit("Bottle", "title", "steam").unwrap();
+    assert_ne!(old, new);
     assert_eq!(
         search.finish("Bottle", 10, old, "title", Some("bangumi")),
         None
     );
     assert!(search.pending.is_some());
-    assert_eq!(
-        search.finish("Bottle", 11, old, "title", Some("steam")),
-        None
-    );
-    let new = search.submit("Bottle", "title", "steam").unwrap();
     assert_eq!(
         search.finish("Bottle", 11, old, "title", Some("steam")),
         None
@@ -131,6 +129,16 @@ pub(crate) fn cloud_id(game: &Game) -> Option<Uuid> {
 }
 
 impl CloudWork {
+    pub(super) fn missing_cover_source(&self) -> Option<presentation::SelectedSource> {
+        if let Some(p) = &self.presentation {
+            return p.cover_path(self.id, Path::new(&self.container)).is_none().then(|| p.request().clone());
+        }
+        let imported = self.migration.as_ref().and_then(|link| link.metadata());
+        let (source, id) = provider_id(self.metadata.as_ref().or(imported.as_ref()))?;
+        presentation::SelectedSource::from_hit(
+            &serde_json::json!({"source": source, "sourceID": id}), crate::i18n::locale().code())
+    }
+
     pub(super) fn display_art(&self) -> Option<PathBuf> {
         self.presentation.as_ref()
             .and_then(|p| p.cover_path(self.id, Path::new(&self.container)))
@@ -221,8 +229,8 @@ impl Search {
     }
 
     pub(super) fn invalidate(&mut self) {
-        if let Some(current) = self.pending.as_mut() {
-            current.invalidated = true;
+        if self.pending.take().is_some() {
+            self.request = self.request.wrapping_add(1);
         }
         self.hits.clear();
         self.message = None;
@@ -348,8 +356,7 @@ impl WhiskyApp {
         let library = &self.cloud_library;
         for game in &mut self.entries {
             if let Some(work) = library.installed_work(game).and_then(|id| library.work(id)) {
-                let cover = work.presentation.as_ref()
-                    .and_then(|p| p.cover_path(work.id, Path::new(&work.container)));
+                let cover = work.display_art();
                 presentation::overlay_installed(game, &work.title, work.metadata.as_ref(), cover);
             }
         }
@@ -381,6 +388,30 @@ impl WhiskyApp {
             self.entries.push(card);
         }
     }
+    pub(super) fn request_missing_cover(&mut self, work: Uuid, cx: &mut Context<Self>) {
+        if self.demo || self.offline() || !self.service_available("metadata.configuration.cloud-details") {
+            return;
+        }
+        let Some(row) = self.cloud_library.work(work) else { return };
+        let Some(selection) = row.missing_cover_source() else { return };
+        let container = row.container.clone();
+        if row.presentation.is_none() && update_shelf(|rows| {
+            let r = rows.iter_mut().find(|r| r.id == work && r.container == container)
+                .ok_or(io::ErrorKind::NotFound)?;
+            if r.missing_cover_source().as_ref() != Some(&selection) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            r.presentation = Some(presentation::Presentation::new(work, selection.clone()));
+            Ok(())
+        }).is_err() {
+            self.show_notice(s().cloud_archive.cover_failed, cx);
+            return;
+        }
+        self.bridge.metadata_record(&container, &format!("cloud:{work}"), 0, presentation::OPERATION,
+            Some(serde_json::json!({"selection":selection})), None);
+        self.show_notice(s().common.processing, cx);
+    }
+
     pub(crate) fn receive_cloud_presentation(
         &mut self,
         container: &str,
@@ -394,10 +425,11 @@ impl WhiskyApp {
         }
         let Some(work) = crate::model::cloud_work_id(entry) else { return true };
         let Some(reply) = result.cloned().and_then(|v| serde_json::from_value::<presentation::Hydrated>(v).ok()) else {
+            self.show_notice(s().cloud_archive.cover_failed, cx);
             return true;
         };
         let container = container.to_owned();
-        let save = smol::unblock(move || update_shelf(|rows| {
+        let save = smol::unblock(move || write_shelf(true, |rows| {
             let row = rows.iter_mut().find(|row| row.id == work && row.container == container)
                 .ok_or(io::ErrorKind::NotFound)?;
             let metadata = row.presentation.as_mut().and_then(|p| {
@@ -407,17 +439,28 @@ impl WhiskyApp {
             Ok(())
         }));
         cx.spawn(async move |this, cx| {
-            if save.await.is_ok() {
-                let _ = this.update(cx, |this, cx| {
+            let saved = save.await.is_ok();
+            let _ = this.update(cx, |this, cx| {
+                    if !saved {
+                        this.show_notice(s().cloud_archive.cover_failed, cx);
+                        return;
+                    }
                     this.refresh_cloud_cards();
+                    if let Some(row) = this.cloud_library.work(work) {
+                        if row.registered {
+                            this.bridge.load_entries(&row.container);
+                        }
+                        if row.missing_cover_source().is_some() {
+                            this.show_notice(s().cloud_archive.cover_failed, cx);
+                        }
+                    }
                     if let Some(shelf) = this.cloud_archive_shelf.as_mut()
                         && let Ok(rows) = load_archive_shelf()
                     {
                         shelf.works = rows;
                     }
                     cx.notify();
-                });
-            }
+            });
         }).detach();
         true
     }
@@ -650,9 +693,8 @@ impl WhiskyApp {
         })
     }
     pub(crate) fn downloading_archive(&self) -> bool {
-        self.download_registry.is_active() || self.cloud_archive_view
-            .as_ref()
-            .is_some_and(|v| v.tracking && v.busy())
+        self.cloud_archive_view.as_ref().is_some_and(|v| v.worker.is_some()
+            || self.download_registry.worker(&v.key).is_some())
     }
     pub(super) fn unlink_source(&mut self, cx: &mut Context<Self>) {
         let Some(v) = self.cloud_archive_view.as_mut().filter(|v| {
@@ -723,6 +765,9 @@ impl WhiskyApp {
         if enabled.contains(&source) && form.search.source(&enabled) != Some(source.as_str()) {
             form.search.selected_source = Some(source);
             form.search.invalidate();
+            if !form.title.read(cx).value().trim().is_empty() {
+                self.search_cloud(cx);
+            }
             cx.notify();
         }
     }
@@ -762,6 +807,19 @@ impl WhiskyApp {
             query.trim(),
             vec![source.to_owned()],
         );
+        let generation = search.generation;
+        cx.spawn(async move |this,cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs(30)).await;
+            let _ = this.update(cx, |this,cx| {
+                if let Some(form) = this.cloud_archive_shelf.as_mut()
+                    && form.search.generation == generation && form.search.request == request
+                    && form.search.pending.is_some() {
+                    form.search.invalidate();
+                    form.search.message = Some(SearchMessage::Failed);
+                    cx.notify();
+                }
+            });
+        }).detach();
         cx.notify();
     }
     pub(crate) fn cloud_search_reply(
@@ -948,9 +1006,8 @@ impl WhiskyApp {
             .child(
                 Button::new("remove-games")
                     .tooltip(s().cloud_library.edit_hint)
-                    .danger()
                     .disabled(count == 0)
-                    .label(format!("{}  ·  {}", s().common.delete, count))
+                    .label(format!("{}  ·  {}", s().cloud_remove.title, count))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let selected = this.cloud_library.selected.clone();
                         this.remove_cards(selected, cx)
@@ -970,15 +1027,31 @@ impl WhiskyApp {
     ) -> bool {
         let mut cloud = BTreeSet::new();
         let mut paths = BTreeSet::new();
+        let mut shared_conflicts = BTreeSet::new();
         for game in self.games().iter().filter(|g| keys.contains(&key(g))) {
             if let Some(id) = cloud_id(game) {
                 cloud.insert(id);
             } else if let Some(path) = game.game_directory().filter(|p| p.is_absolute()) {
+                let conflicts = super::remove_sheet::shared_exclusion_conflicts(
+                    &keys,
+                    game,
+                    self.bottle_entries
+                        .get(&game.container)
+                        .into_iter()
+                        .flatten()
+                        .chain(self.games()),
+                );
+                shared_conflicts.extend(conflicts);
                 paths.insert((game.container.clone(), path.to_string_lossy().into_owned()));
             } else {
                 self.show_notice(s().cloud_archive.failed, cx);
                 return false;
             }
+        }
+        if !shared_conflicts.is_empty() {
+            let names = shared_conflicts.into_iter().collect::<Vec<_>>().join(", ");
+            self.show_notice(format!("{} ({names})", s().cloud_remove.shared_folder), cx);
+            return false;
         }
         if !cloud.is_empty() && !self.unlink_works(cloud, None, cx) {
             return false;
@@ -1004,7 +1077,12 @@ impl WhiskyApp {
     ) -> bool {
         if self.cloud_library.removal.get().is_some_and(|intent| {
             intent.stage == super::removal::RemovalStage::Running && ids.contains(&intent.target.work)
-        }) || self.cloud_library.removal_recoveries.iter().any(|pending| ids.contains(&pending.work)) {
+        }) || self
+            .cloud_library
+            .removal_recoveries
+            .iter()
+            .any(|pending| !pending.retained && ids.contains(&pending.work))
+        {
             self.show_notice(s().cloud_library.busy, cx);
             return false;
         }
@@ -1035,6 +1113,11 @@ impl WhiskyApp {
             self.show_notice(s().cloud_library.busy, cx);
             return false;
         };
+        if archive::ownership::ensure_unlinkable(&root, &ids).is_err()
+        {
+            self.show_notice(s().cloud_library.busy, cx);
+            return false;
+        }
         // Check every selected job while all leases are held, before changing
         // any. A batch containing an in-flight registration must not cancel
         // an earlier member's pending download.

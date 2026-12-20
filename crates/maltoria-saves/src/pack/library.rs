@@ -131,6 +131,20 @@ impl<C: serde::de::DeserializeOwned> Reader<C> {
         root: &Path,
         cancel: &AtomicBool,
     ) -> Result<PreparedInstall> {
+        self.prepare_with_budget(
+            key,
+            root,
+            cancel,
+            &mut crate::archive_install::StandaloneBudget,
+        )
+    }
+    pub fn prepare_with_budget(
+        &mut self,
+        key: &str,
+        root: &Path,
+        cancel: &AtomicBool,
+        budget: &mut impl crate::archive_install::StagingBudget,
+    ) -> Result<PreparedInstall> {
         let part = self
             .catalog
             .games
@@ -143,7 +157,7 @@ impl<C: serde::de::DeserializeOwned> Reader<C> {
             hash: Sha256::new(),
             count: 0,
         };
-        let install = portable::prepare(&mut stream, part.len, root, cancel)?;
+        let install = portable::prepare_with_budget(&mut stream, part.len, root, cancel, budget)?;
         require(
             stream.count == part.len && format!("{:x}", stream.hash.finalize()) == part.sha256,
             "game member digest mismatch",

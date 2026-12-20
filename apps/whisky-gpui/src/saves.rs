@@ -128,6 +128,7 @@ pub(crate) enum Action {
     Setup(maltoria_saves::discovery::Candidate, bool),
     PinSuggestion(maltoria_saves::discovery::Candidate),
     Pin(Vec<PathBuf>),
+    PinSetup(Vec<PathBuf>, bool),
     Unpin(PathBuf),
     Automatic(bool),
     Backup,
@@ -481,7 +482,8 @@ fn run(
         return run(old, ctx, &Action::Inspect, report);
     }
 
-    if !root.try_exists()? && !old.try_exists()? && !matches!(action, Action::Pin(_)) {
+    let is_pin = matches!(action, Action::Pin(_) | Action::PinSetup(..));
+    if !root.try_exists()? && !old.try_exists()? && !is_pin {
         return Ok(Status::Unconfigured);
     }
     let repo = Repository::open(root)?;
@@ -489,7 +491,7 @@ fn run(
         let _ = legacy::migrate_entry(&repo, old)?;
     }
     let mut scoped = ctx.cloned();
-    if let (Some(c), Action::Pin(new)) = (&mut scoped, action) {
+    if let (Some(c), Action::Pin(new) | Action::PinSetup(new, _)) = (&mut scoped, action) {
         if let Some(account) = identity::account_for_selection(c, new)? {
             c.account = Some(account);
         }
@@ -497,7 +499,7 @@ fn run(
     let ctx = scoped.as_ref();
     let info = ctx
         .map(|c| {
-            if matches!(action, Action::Pin(_)) {
+            if is_pin {
                 identity::current_for_pin(repo.root(), c)
             } else {
                 identity::current(repo.root(), c)
@@ -522,12 +524,12 @@ fn run(
     if let Action::BackupBeforeRemoval { expected, approval } = action {
         return capture_before_removal(old, &repo, ctx, expected, approval.as_ref(), report);
     }
-    if !matches!(action, Action::Pin(_)) && info.is_none() {
+    if !is_pin && info.is_none() {
         return Ok(Status::Unconfigured);
     }
     let mut folders = report.settings.folders.clone();
     match action {
-        Action::Pin(new) => {
+        Action::Pin(new) | Action::PinSetup(new, _) => {
             for p in new {
                 checked(p, &repo)?;
                 if !folders.contains(p) {
@@ -545,13 +547,14 @@ fn run(
     // explicitly selected set even when the runtime cannot report an account.
     // Never use that remembered choice as evidence for a *new pin* or exit.
     let mut write_ctx = ctx.clone();
-    if !matches!(action, Action::Pin(_)) && write_ctx.account.is_none() {
+    if !is_pin && write_ctx.account.is_none() {
         write_ctx.account = info.as_ref().and_then(|(g, _)| g.account.clone());
     }
     let (game, sources) = identity::resolve_current(repo.root(), &write_ctx, &folders)?;
     report.game = Some(game.clone());
     let opt = match action {
         Action::Automatic(v) => Some(*v && !sources.is_empty()),
+        Action::PinSetup(_, v) if *v && !sources.is_empty() => Some(true),
         Action::Unpin(_) if sources.is_empty() => Some(false),
         _ => None,
     };
@@ -614,21 +617,14 @@ fn configure_and_capture(
     if let Some(account) = identity::account_for_selection(ctx, std::slice::from_ref(&dir))? {
         scoped.account = Some(account);
     }
-    let status = run(old, Some(&scoped), &Action::Pin(vec![dir.clone()]), report)?;
+    let status = run(old, Some(&scoped), &Action::PinSetup(vec![dir.clone()], automatic), report)?;
     if status == Status::Empty {
         return Ok(status);
     }
     if report.settings.folders != [dir] {
         return Err(Failure::Unstable);
     }
-    let status = run(old, Some(&scoped), &Action::Backup, report)?;
-    if matches!(status, Status::Created | Status::Current) && automatic {
-        let repo = Repository::open(old.parent().ok_or(Failure::Unsafe)?.join("repository-v1"))?;
-        if let Some(game) = &report.game {
-            report.settings.automatic = preference(&repo, &game.set_id, Some(true))?;
-        }
-    }
-    Ok(status)
+    run(old, Some(&scoped), &Action::Backup, report)
 }
 
 fn record_empty_or_fail(report: &mut Report, e: io::Error) -> Result<Status, Failure> {

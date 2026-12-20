@@ -34,6 +34,19 @@ impl InstallOwnership {
     pub fn game_node(&self) -> (u64, u64) { self.game_node }
     pub fn proof(&self) -> &str { &self.proof }
 
+    /// A missing volume (or inaccessible parent) must not retire an install.
+    pub fn vacant(&self) -> io::Result<bool> {
+        self.validate()?;
+        let container = Root::open_expected(&self.container, Some(self.container_node))?;
+        let library = Root::open_expected(&self.library, Some(self.library_node))?;
+        Ok(absent(&container.fd, MARKER)? && absent(&library.fd, game_leaf(self)?)?
+            && terminal_status(self)?.is_none())
+    }
+
+    pub fn same_install_root(&self, container: (u64,u64), library: (u64,u64)) -> bool {
+        self.container_node == container && self.library_node == library
+    }
+
     /// Syntax checks on a private local record, before opening any named path.
     pub fn validate(&self) -> io::Result<()> {
         if self.version != 1 || self.work.get_version_num() != 4
@@ -302,6 +315,33 @@ pub fn installed_location(owner: &InstallOwnership) -> io::Result<PathBuf> {
     container.verify()?;
     library.verify()?;
     verified_game_at(&library.fd, game_leaf(owner)?, owner, library.mount)?;
+    Ok(owner.directory.clone())
+}
+
+/// Verify the original installed directory for read-only display/cover lookup
+/// without requiring the executable inode to remain unchanged across normal
+/// game patches or updates. Never grants removal authority.
+pub fn installed_directory(owner: &InstallOwnership) -> io::Result<PathBuf> {
+    owner.validate()?;
+    let container = Root::open_expected(&owner.container, Some(owner.container_node))?;
+    let library = Root::open_expected(&owner.library, Some(owner.library_node))?;
+    let verify_dir = || -> io::Result<()> {
+        let game = scan::openat(&library.fd, game_leaf(owner)?, libc::O_DIRECTORY)?;
+        require_node(&game, owner.game_node, library.mount)?;
+        let file = open_relative(&game, entry_leaf(owner)?)?;
+        if scan::mount_id(&file)? != library.mount {
+            return Err(invalid("owned executable crosses mount"));
+        }
+        let m = file.metadata()?;
+        if !m.is_file() || m.nlink() != 1 {
+            return Err(invalid("owned executable has changed"));
+        }
+        Ok(())
+    };
+    verify_dir()?;
+    container.verify()?;
+    library.verify()?;
+    verify_dir()?;
     Ok(owner.directory.clone())
 }
 

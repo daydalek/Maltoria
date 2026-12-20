@@ -41,7 +41,7 @@ use crate::controls::*;
 use crate::state::{PreviewPage, PreviewSheet, WhiskyApp};
 use crate::theme;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum Command {
     EditLibrary,
     Page(PreviewPage),
@@ -148,13 +148,14 @@ impl MenuEntry {
         }
     }
     fn build(&self) -> PopupMenuItem {
-        let Some(command) = self.command else {
+        let Some(command) = self.command.clone() else {
             return PopupMenuItem::separator();
         };
         let view = self.view.clone();
         PopupMenuItem::new(self.label.clone())
             .checked(self.checked)
             .on_click(move |_, _, cx| {
+                let command = command.clone();
                 let _ = view.update(cx, |this, cx| this.command(command, cx));
             })
     }
@@ -432,11 +433,7 @@ impl WhiskyApp {
                 if let Some(game) = game.filter(|g| this.cloud_library.editing() || cloud_archive::cloud_id(g).is_some()) {
                     let id = cloud_archive::key(game);
                     let view = view.clone();
-                    let label = if this.has_cloud_remove_menu(game) {
-                        crate::i18n::s().cloud_remove.title
-                    } else {
-                        crate::i18n::s().common.delete
-                    };
+                    let label = crate::i18n::s().cloud_remove.title;
                     return menu.item(PopupMenuItem::new(label)
                         .on_click(move |_, _, cx| {
                             let _ = view.update(cx, |this, cx| this.remove_cards([id.clone()].into(), cx));
@@ -488,8 +485,17 @@ impl WhiskyApp {
                         Command::Translation(index),
                     ),
                 ]);
-                if !this.demo && game.is_some_and(|g| !g.is_launcher) {
-                    items.push(item(strings.saves.title.into(), Command::Sheet(PreviewSheet::Saves(index))));
+                if !this.demo
+                    && let Some(g) = game
+                    && !g.is_launcher
+                {
+                    items.push(item(
+                        strings.saves.title.into(),
+                        Command::Sheet(PreviewSheet::Saves(crate::saves::GameKey {
+                            container: g.container.clone(),
+                            id: g.id.clone(),
+                        })),
+                    ));
                 }
                 if game.is_some_and(|game| game.game_directory().is_some()) {
                     items.push(item(
@@ -626,8 +632,8 @@ impl WhiskyApp {
     ) -> AnyElement {
         Button::new(id)
             .label(label)
-            .disabled(!self.command_available(command))
-            .on_click(cx.listener(move |this, _, _, cx| this.command(command, cx)))
+            .disabled(!self.command_available(command.clone()))
+            .on_click(cx.listener(move |this, _, _, cx| this.command(command.clone(), cx)))
             .into_any_element()
     }
     pub(crate) fn toggle(

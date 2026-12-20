@@ -41,16 +41,26 @@ fn same_reviewed_card(reviewed: Option<&RecoveryCard>, current: &RecoveryCard) -
     reviewed == Some(current)
 }
 
+pub(super) fn shared_exclusion_conflicts<'a>(
+    selected: &BTreeSet<Key>,
+    game: &Game,
+    rows: impl Iterator<Item = &'a Game>,
+) -> BTreeSet<String> {
+    let Some(path) = game.game_directory() else {
+        return BTreeSet::new();
+    };
+    rows.filter(|other| other.container == game.container && !selected.contains(&key(other)))
+        .filter(|other| other.game_directory().as_ref() == Some(&path))
+        .map(|other| other.title.clone())
+        .collect()
+}
+
 fn shares_unselected_exclusion_folder<'a>(
     selected: &BTreeSet<Key>,
     game: &Game,
     rows: impl Iterator<Item = &'a Game>,
 ) -> bool {
-    let Some(path) = game.game_directory() else {
-        return false;
-    };
-    rows.filter(|other| other.container == game.container && !selected.contains(&key(other)))
-        .any(|other| other.game_directory().as_ref() == Some(&path))
+    !shared_exclusion_conflicts(selected, game, rows).is_empty()
 }
 
 #[cfg(test)]
@@ -152,7 +162,7 @@ impl WhiskyApp {
                 id: first.id.clone(),
             };
             let request = Uuid::new_v4();
-            let sheet = self.preview.sheet;
+            let sheet = self.preview.sheet.clone();
             let generation = self.preview_sheet_generation;
             self.cloud_library.remove_pending = Some(request);
             self.resolve_archive_removal_target(identity, cx, move |this, target, cx| {
@@ -163,20 +173,11 @@ impl WhiskyApp {
                 if this.preview.sheet != sheet || this.preview_sheet_generation != generation {
                     return;
                 }
-                if target.is_some() || known_cloud {
-                    // A hint never authorizes moving files. If the exact
-                    // installation can no longer be proven, say why this
-                    // choice is only a catalogue removal.
-                    this.open_cloud_remove(keys, title, target, cx);
-                } else {
-                    // Pure local and unproven imported entries retain the
-                    // existing catalogue-only action; no file removal.
-                    this.remove_cards_keep_only(keys, cx);
-                }
+                this.open_cloud_remove(keys, title, target, cx);
             });
         } else {
             // No mass local uninstall, even when all selected rows came from cloud.
-            self.remove_cards_keep_only(keys, cx);
+            self.open_cloud_remove(keys, title, None, cx);
         }
     }
 
@@ -285,13 +286,16 @@ impl WhiskyApp {
         }
     }
 
-    pub(crate) fn cancel_cloud_remove(&mut self) -> bool {
-        if self
+    pub(crate) fn cloud_remove_running(&self) -> bool {
+        self
             .cloud_library
             .removal
             .get()
             .is_some_and(|intent| intent.stage == RemovalStage::Running)
-        {
+    }
+
+    pub(crate) fn cancel_cloud_remove(&mut self) -> bool {
+        if self.cloud_remove_running() {
             return false;
         }
         self.abandon_removal_save_page();
@@ -332,16 +336,15 @@ impl WhiskyApp {
         let mut candidates = self
             .games()
             .iter()
-            .enumerate()
-            .filter(|(_, game)| game.container == exact.container && game.id == exact.id);
-        let Some((index, _)) = candidates.next() else {
+            .filter(|game| game.container == exact.container && game.id == exact.id);
+        if candidates.next().is_none() {
             self.show_notice(s().cloud_remove.backup_unavailable, cx);
             return;
-        };
+        }
         if candidates.next().is_some() || !self.cloud_library.removal.start_backup(intent, &exact) {
             return;
         }
-        self.open_preview_sheet(PreviewSheet::Saves(index), cx);
+        self.open_preview_sheet(PreviewSheet::Saves(exact.clone()), cx);
         if !self.attach_removal_save_page(intent, &exact) {
             self.cloud_library.removal.back_to_backup_choice(intent);
             self.preview_back(cx);
@@ -639,14 +642,13 @@ impl WhiskyApp {
         else {
             return;
         };
-        let mut rows = self.games().iter().enumerate().filter(|(_, game)| {
-            game.container == owned.target.key.container && game.id == owned.target.key.id
+        let exact = owned.target.key.clone();
+        let mut rows = self.games().iter().filter(|game| {
+            game.container == exact.container && game.id == exact.id
         });
-        if let Some((index, _)) = rows.next()
-            && rows.next().is_none()
-        {
+        if rows.next().is_some() && rows.next().is_none() {
             // This is the normal saves page, not a removal continuation.
-            self.open_preview_sheet(PreviewSheet::Saves(index), cx);
+            self.open_preview_sheet(PreviewSheet::Saves(exact), cx);
         }
     }
 
@@ -697,7 +699,8 @@ impl WhiskyApp {
                     .child(title),
             )
             .child(muted(description))
-            .when(stage == RemovalStage::Choice && token.is_none(), |d| {
+            .when(can_move && stage == RemovalStage::Choice && token.is_none()
+                && matches!(&prompt.selection, RemoveSelection::Cards(keys) if self.games().iter().any(|g| keys.contains(&key(g)) && cloud_id(g).is_none())), |d| {
                 match &prompt.selection {
                     RemoveSelection::Cards(keys) => d.child(muted(if keys.len() == 1 {
                         t.ownership_unconfirmed
@@ -754,10 +757,10 @@ impl WhiskyApp {
             (RemovalStage::Choice, _) | (RemovalStage::Failed, _)
                 if !flow.is_some_and(|f| f.recovery_path.is_some()) =>
             {
-                if can_move && let (RemovalStage::Choice, Some(intent)) = (stage, token) {
+                if can_move && let Some(intent) = token {
                     actions = actions.child(
                         Button::new("cloud-remove-uninstall-choice")
-                            .label(t.local_option)
+                            .label(if stage == RemovalStage::Failed { s().common.retry } else { t.local_option })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if physical_removal_available()
                                     && this.cloud_remove_is_current(intent)
@@ -780,7 +783,7 @@ impl WhiskyApp {
                 }
                 actions = actions.child(
                     Button::new("cloud-remove-keep-files")
-                        .primary()
+                        .when(stage == RemovalStage::Choice, |button| button.primary())
                         .label(if shelf.is_some_and(|reviewed| reviewed.registered) {
                             s().cloud_library.unlink
                         } else {
@@ -957,10 +960,11 @@ mod tests {
                 assert!(!app.has_cloud_remove_menu(&unrelated));
                 let keys = BTreeSet::from([key(&g)]);
                 app.entries = vec![g, unrelated];
+                let expected_key = target.key.clone();
                 app.open_cloud_remove(keys, None, Some(target), cx);
                 let intent = app.cloud_library.removal.get().unwrap().id;
                 app.open_cloud_keep_save_page(intent, cx);
-                assert!(matches!(app.preview.sheet, Some(PreviewSheet::Saves(0))));
+                assert_eq!(app.preview.sheet, Some(PreviewSheet::Saves(expected_key)));
                 assert!(app.removal_test_page().is_none());
                 app.preview_back(cx);
                 assert!(app.preview.sheet == Some(PreviewSheet::CloudRemove));

@@ -1,5 +1,5 @@
 //! Selecting a cloud account restores the destination, not an operation.
-use super::google_setup::{GoogleUse, google_auth_hint};
+use super::google_setup::{GoogleSurface, GoogleUse, google_auth_hint};
 use crate::{
     controls::{TypeExt, col, divider_line, icon, muted, pill_badge, row, section_card},
     i18n::s,
@@ -137,7 +137,7 @@ impl WhiskyApp {
     // credential session. A previously confirmed background transfer may finish,
     // but its completion cannot repopulate a dismissed form or session.
     pub(crate) fn leave_remote_panel(&mut self) {
-        self.dismiss_google_setup(None);
+        self.dismiss_google_setup_saves();
         self.save_remote.pending = None;
         let migrating = self.global_saves.migration_versions.take().is_some();
         if self.cancel_cloud_sign_in() {
@@ -145,10 +145,7 @@ impl WhiskyApp {
         }
         if migrating
             || self.save_remote.form.is_some()
-            || matches!(
-                self.save_remote.destination,
-                Some(Destination::Dav { .. } | Destination::Cloud(_))
-            )
+            || self.save_remote.destination.is_some()
         {
             self.save_remote = SaveRemote::default();
         }
@@ -181,7 +178,7 @@ impl WhiskyApp {
     }
 
     fn connect_save_cloud(&mut self, provider: Provider, cx: &mut Context<Self>) {
-        if self.cloud_pref_pending() || self.save_remote.busy || self.google_setup.busy() {
+        if self.offline() || self.cloud_pref_pending() || self.save_remote.busy || self.google_setup.busy() {
             return;
         }
         if provider == Provider::GoogleDrive {
@@ -202,7 +199,7 @@ impl WhiskyApp {
         google: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.cloud_pref_pending() || self.save_remote.busy || self.save_remote_in_flight.is_some() {
+        if self.offline() || self.cloud_pref_pending() || self.save_remote.busy || self.save_remote_in_flight.is_some() {
             return;
         }
         let id = uuid::Uuid::new_v4();
@@ -221,6 +218,11 @@ impl WhiskyApp {
             let (registration, remember, restored) = task.await;
             let _ = this.update(cx, |this, cx| {
                 if !this.accepts_save_login(id) { return; }
+                if this.offline() {
+                    this.cancel_cloud_sign_in();
+                    cx.notify();
+                    return;
+                }
                 use maltoria_saves::remote::cloud::persist;
                 let remember = match restored {
                     Ok(Some(session)) => {
@@ -308,13 +310,18 @@ impl WhiskyApp {
         };
         cx.notify()
     }
-    fn accept_remote_dav(&mut self, cx: &mut Context<Self>) {
+    fn accept_remote_dav(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Take the entire editor, including its undo history. An invalid URL may
         // itself contain a password, so do not retain it on validation failure.
         let Some(form) = self.save_remote.form.take() else {
             return;
         };
         let [endpoint, user, password] = form.each_ref().map(|f| f.read(cx).value().to_string());
+        // Only the dedicated username may be carried into a fresh editor.
+        // Never retain an untrusted URL, a password or either undo history.
+        let safe_user = (!user.is_empty() && user.len() <= 254
+            && user.chars().all(|c| c.is_alphanumeric() || ".@_-".contains(c)))
+            .then(|| user.clone());
         let creds = if user.is_empty() && password.is_empty() {
             None
         } else {
@@ -325,6 +332,10 @@ impl WhiskyApp {
             credentials: creds,
         };
         if dst.open(false).is_err() {
+            self.edit_remote_dav(window, cx);
+            if let Some(user) = safe_user && let Some(fields) = &self.save_remote.form {
+                fields[1].update(cx, |s, cx| s.set_value(user, window, cx));
+            }
             self.save_remote.notice = Some(Notice::Failure)
         } else {
             self.save_remote = SaveRemote {
@@ -345,20 +356,25 @@ impl WhiskyApp {
         }
     }
     fn run_remote(&mut self, job: Job, cx: &mut Context<Self>) {
-        if self.save_remote.busy || self.save_remote_in_flight.is_some() || self.google_setup.busy()
+        if self.save_restore.busy() || self.save_remote.busy || self.save_remote_in_flight.is_some() || self.google_setup.busy()
         {
             return;
         }
         let Some(dst) = self.save_remote.destination.clone() else {
             return;
         };
+        if self.offline() && !matches!(dst, Destination::Folder(_)) { return; }
         let transfer = uuid::Uuid::new_v4();
         self.save_remote_in_flight = Some(transfer);
         self.save_remote.transfer = Some(transfer);
         self.save_remote.busy = true;
         self.save_remote.notice = None;
         self.save_remote.pending = None;
-        self.save_remote.preview = None;
+        if !matches!(&job, Job::Retrieve(v, Some(_)) if self.global_saves.migration_versions.is_some()
+            && self.save_remote.preview.as_ref().is_some_and(|p| p.version == *v))
+        {
+            self.save_remote.preview = None;
+        }
         let limited = self.save_remote.limited;
         let scope = self.global_saves.migration_versions.clone();
         let root = self.global_store_root();
@@ -417,6 +433,18 @@ impl WhiskyApp {
         self.save_remote_in_flight = None;
         let r = &mut self.save_remote;
         if r.transfer != Some(transfer) {
+            let t = &s().save_remote;
+            match answer {
+                Ok(Answer::Imported(ids)) => {
+                    self.global_saves.imported_versions(ids);
+                    self.show_notice(t.imported_hint, cx);
+                }
+                Ok(Answer::Published(v)) => self.show_notice(t.published_hint(v.digest.get(..16).unwrap_or(&v.digest)), cx),
+                Err(error) if maltoria_saves::remote::cloud::GoogleAuthIssue::from_io(&error).is_some() =>
+                    self.show_notice(google_auth_hint(&error), cx),
+                Err(_) => self.show_notice(t.failed_hint, cx),
+                _ => {}
+            }
             cx.notify();
             return;
         }
@@ -473,7 +501,8 @@ impl WhiskyApp {
         let c = &s().common;
         let r = &self.save_remote;
         let transfer_active = self.save_remote_in_flight.is_some();
-        let destination_busy = r.busy || self.google_setup.busy() || transfer_active;
+        let blocked = self.save_restore.busy() || (self.offline() && !matches!(r.destination, Some(Destination::Folder(_))));
+        let destination_busy = self.save_restore.busy() || r.busy || self.google_setup.busy() || transfer_active;
 
         let privacy_banner = row()
             .gap(px(theme::SPACE_MD))
@@ -519,7 +548,7 @@ impl WhiskyApp {
                     Button::new("remote-google-drive")
                         .icon(icon("cloud-upload", theme::ICON_SM))
                         .label(t.google_drive_button)
-                        .disabled(destination_busy)
+                        .disabled(destination_busy || self.offline())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.connect_save_cloud(Provider::GoogleDrive, cx)
                         })),
@@ -529,7 +558,7 @@ impl WhiskyApp {
                     Button::new("remote-onedrive")
                         .icon(icon("cloud-upload", theme::ICON_SM))
                         .label(t.onedrive_button)
-                        .disabled(destination_busy)
+                        .disabled(destination_busy || self.offline())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.connect_save_cloud(Provider::OneDrive, cx)
                         })),
@@ -548,8 +577,28 @@ impl WhiskyApp {
                 }),
         );
 
-        if let Some(card) = self.google_setup_card(None, cx) {
+        if let Some(card) = self.google_setup_card(GoogleSurface::Saves, cx) {
             dest_body = dest_body.child(card);
+        }
+        if transfer_active && !r.busy {
+            dest_body = dest_body.child(
+                row()
+                    .gap(px(theme::SPACE_SM))
+                    .px(px(theme::SPACE_MD))
+                    .py(px(theme::SPACE_SM))
+                    .rounded(px(theme::RADIUS_SM))
+                    .bg(rgba(theme::accent_subtle_bg()))
+                    .border_1()
+                    .border_color(rgba(theme::accent_subtle_border()))
+                    .items_center()
+                    .child(Spinner::new().with_size(px(14.)))
+                    .child(
+                        div()
+                            .typ(theme::TypeRole::LabelLarge)
+                            .text_color(rgb(theme::accent_fg()))
+                            .child(c.processing),
+                    ),
+            );
         }
         if matches!(r.destination, Some(Destination::Cloud(_))) || r.sign_in.is_some() {
             dest_body = dest_body
@@ -576,7 +625,7 @@ impl WhiskyApp {
                     Button::new("remote-dav-accept")
                         .primary()
                         .label(c.apply)
-                        .on_click(cx.listener(|this, _, _, cx| this.accept_remote_dav(cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.accept_remote_dav(window, cx))),
                 ),
             );
             dest_body = dest_body.child(form_box);
@@ -625,7 +674,7 @@ impl WhiskyApp {
                         .child(
                             Switch::new("remote-limit")
                                 .checked(r.limited)
-                                .disabled(r.busy || transfer_active)
+                                .disabled(blocked || r.busy || transfer_active)
                                 .on_change(cx.listener(|this, v, _, cx| {
                                     this.save_remote.limited = *v;
                                     cx.notify()
@@ -662,7 +711,7 @@ impl WhiskyApp {
                                 .icon(icon("cloud-upload", theme::ICON_SM))
                                 .label(t.prepare_button)
                                 .disabled(
-                                    r.busy
+                                    blocked || r.busy
                                         || transfer_active
                                         || ids.is_empty()
                                         || self.global_saves.migration_versions.is_some(),
@@ -679,7 +728,7 @@ impl WhiskyApp {
                             Button::new("remote-list")
                                 .icon(icon("clock-3", theme::ICON_SM))
                                 .label(t.list_button)
-                                .disabled(r.busy || transfer_active)
+                                .disabled(blocked || r.busy || transfer_active)
                                 .on_click(
                                     cx.listener(|this, _, _, cx| this.run_remote(Job::List, cx)),
                                 ),
@@ -727,7 +776,7 @@ impl WhiskyApp {
                                 .primary()
                                 .icon(icon("cloud-upload", theme::ICON_SM))
                                 .label(t.publish_button)
-                                .disabled(r.busy || transfer_active)
+                                .disabled(blocked || r.busy || transfer_active)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.run_remote(
                                         Job::Publish(selected.clone(), batch.clone()),
@@ -787,7 +836,7 @@ impl WhiskyApp {
                             Button::new(("remote-version", i))
                                 .small()
                                 .label(c.details)
-                                .disabled(r.busy || transfer_active)
+                                .disabled(blocked || r.busy || transfer_active)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.run_remote(Job::Preview(v.clone()), cx)
                                 })),
@@ -893,7 +942,7 @@ impl WhiskyApp {
                         .child(
                             Button::new(("remote-import-one", index))
                                 .label(s().migration.get_saves)
-                                .disabled(r.busy || transfer_active)
+                                .disabled(blocked || r.busy || transfer_active)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if this.save_remote.preview.as_ref().is_some_and(|p| {
                                         p.version == version
@@ -1196,6 +1245,7 @@ mod tests {
                 "stale chooser outside the sheet"
             );
             this.preview.sheet = Some(PreviewSheet::GlobalSaves);
+            this.global_saves.open_remote_for_test();
             this.select_save_remote_directory(selected.clone(), cx);
             assert!(this.save_remote.destination.is_some());
             assert!(!this.save_remote.busy);
@@ -1208,16 +1258,23 @@ mod tests {
         win.update(cx, |this, window, cx| {
             assert!(!this.save_remote.busy);
             assert!(matches!(this.save_remote.notice, Some(Notice::Empty)));
+            this.leave_remote_panel();
+            assert!(this.save_remote.destination.is_none());
+            assert!(this.save_remote.notice.is_none());
             this.edit_remote_dav(window, cx);
             assert!(this.save_remote.destination.is_none());
-            this.accept_remote_dav(cx);
+            let old = this.save_remote.form.clone().unwrap();
+            for (input, value) in old.iter().zip(["bad://test:pass@host", "test-user", "synthetic-password"]) {
+                input.update(cx, |s, cx| s.set_value(value, window, cx));
+            }
+            this.accept_remote_dav(window, cx);
             assert!(this.save_remote.destination.is_none());
             assert!(matches!(this.save_remote.notice, Some(Notice::Failure)));
-            assert!(
-                this.save_remote.form.is_none(),
-                "invalid forms should not retain input history"
-            );
-            this.edit_remote_dav(window, cx);
+            let fields = this.save_remote.form.as_ref().unwrap();
+            assert!(fields.iter().zip(&old).all(|(new, old)| new != old));
+            assert!(fields[0].read(cx).value().is_empty());
+            assert_eq!(fields[1].read(cx).value().as_ref(), "test-user");
+            assert!(fields[2].read(cx).value().is_empty());
             for (input, value) in this.save_remote.form.as_ref().unwrap().iter().zip([
                 "https://example.invalid/chosen/",
                 "test-user",
@@ -1225,7 +1282,7 @@ mod tests {
             ]) {
                 input.update(cx, |state, cx| state.set_value(value, window, cx));
             }
-            this.accept_remote_dav(cx);
+            this.accept_remote_dav(window, cx);
             assert!(this.save_remote.destination.is_some());
             assert!(this.save_remote.form.is_none());
             this.preview_dismiss(cx);

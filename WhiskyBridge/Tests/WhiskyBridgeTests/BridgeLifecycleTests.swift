@@ -48,7 +48,7 @@ struct BridgeLifecycleTests {
 
         for record in catalogue {
             #expect(record.available == true)
-            #expect(record.path == bottle1.path || record.path == bottle2.path)
+            #expect(record.path == ApplicationWorkspace.physicalDirectory(bottle1)?.path || record.path == ApplicationWorkspace.physicalDirectory(bottle2)?.path)
         }
 
         // Verify full IPC dispatch via ApplicationService
@@ -138,7 +138,7 @@ struct BridgeLifecycleTests {
         let catalogue = try workspace.catalogue()
         #expect(catalogue.count == 2)
 
-        let existing = catalogue.first { $0.path == bottle.path }
+        let existing = catalogue.first { $0.path == ApplicationWorkspace.physicalDirectory(bottle)?.path }
         #expect(existing?.available == true)
         #expect(existing?.name == "ExistingBottle")
 

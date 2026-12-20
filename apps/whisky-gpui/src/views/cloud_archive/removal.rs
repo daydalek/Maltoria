@@ -130,7 +130,8 @@ impl RemovalFlow {
     }
 
     pub(crate) fn choose_uninstall(&mut self, id: Uuid) -> bool {
-        let Some(s) = self.action(id, RemovalStage::Choice) else {
+        let Some(s) = self.current.as_mut().filter(|s| s.id == id &&
+            (s.stage == RemovalStage::Choice || (s.stage == RemovalStage::Failed && s.recovery_path.is_none()))) else {
             return false;
         };
         s.stage = RemovalStage::BackupChoice;
@@ -691,7 +692,7 @@ fn remove_confirmed(
             let freshness = save_context
                 .ok_or_else(missing)
                 .and_then(|ctx| check_backup(&repository, snapshot, ctx, target));
-            if freshness.is_err() {
+            if save_context.is_some() && freshness.is_err() {
                 unsafe_backup.set(true);
             }
             freshness?;

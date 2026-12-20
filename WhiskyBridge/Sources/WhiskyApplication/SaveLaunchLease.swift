@@ -31,6 +31,8 @@ public final class SaveLaunchLease: Sendable {
             coordination = try ContainerSaveCoordination(container: container)
         } catch ContainerSaveCoordination.Failure.recoveryPending {
             throw BridgeFailure("recovery_pending", "Recover the interrupted save restore before launching")
+        } catch ContainerSaveCoordination.Failure.archiveRemovalPending {
+            throw BridgeFailure("archive_removal_pending", "Review the interrupted game removal before launching")
         } catch ContainerSaveCoordination.Failure.busy {
             throw BridgeFailure("container_busy", "A save restore is in progress", retryable: true)
         } catch {

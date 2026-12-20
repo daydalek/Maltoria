@@ -131,9 +131,11 @@ extension LibraryMetadataService {
         // From the already resolved provider only. Do not construct a URL
         // from the IPC request or accept one from the file Picker.
         var candidates: [URL] = []
-        if let remote = metadata.coverURL ?? metadata.thumbnailURL, remote.scheme == "https" {
+        var seenRemotes: Set<URL> = []
+        for remote in [metadata.coverURL, metadata.thumbnailURL].compactMap({ $0 }) {
+            guard remote.scheme == "https", seenRemotes.insert(remote).inserted else { continue }
             try? await store.cacheCover(from: remote, session: session)
-            if let cached = store.cachedCoverURL(for: remote) {
+            if let cached = store.cachedCoverURL(for: remote), !candidates.contains(cached) {
                 candidates.append(cached)
             }
         }

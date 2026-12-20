@@ -241,11 +241,15 @@ fn stamp(fd: &File) -> io::Result<Stamp> {
     })
 }
 fn inventory(root: &File, mount: u64) -> io::Result<Inventory> {
+    inventory_with_names(root, mount, None)
+}
+fn inventory_with_names(root: &File, mount: u64, mut names: Option<&mut std::collections::BTreeMap<String,String>>) -> io::Result<Inventory> {
     fn walk(
         dir: &File,
         mount: u64,
         prefix: &str,
         items: &mut Inventory,
+        names: &mut Option<&mut std::collections::BTreeMap<String,String>>,
         budget: &mut usize,
     ) -> io::Result<()> {
         for name in scan::names_native(dir, super::MAX_ENTRIES)? {
@@ -264,15 +268,16 @@ fn inventory(root: &File, mount: u64) -> io::Result<Inventory> {
             {
                 return Err(invalid("staged mount or name changed"));
             }
+            if let Some(map) = names { map.insert(inventory_key(&path), path.clone()); }
             if is_dir {
-                walk(&node, mount, &format!("{path}/"), items, budget)?;
+                walk(&node, mount, &format!("{path}/"), items, names, budget)?;
             }
         }
         Ok(())
     }
     let mut items = Inventory::new();
     let mut budget = super::MAX_PATH_BYTES;
-    walk(root, mount, "", &mut items, &mut budget)?;
+    walk(root, mount, "", &mut items, &mut names, &mut budget)?;
     Ok(items)
 }
 fn proof(dir: &File, id: Uuid, items: &Inventory, entry: &str) -> io::Result<String> {
@@ -290,11 +295,12 @@ fn proof(dir: &File, id: Uuid, items: &Inventory, entry: &str) -> io::Result<Str
     Ok(format!("{:x}", hash.finalize()))
 }
 fn remove_owned(dir: &File, mount: u64, owned: &Inventory) -> io::Result<()> {
-    if inventory(dir, mount)? != *owned {
+    let mut names = std::collections::BTreeMap::new();
+    if inventory_with_names(dir, mount, Some(&mut names))? != *owned {
         return Err(invalid("unknown contents in staging directory"));
     }
     for (path, expected) in owned.iter().rev() {
-        let (parent, leaf) = super::parent_of(dir, path)?;
+        let (parent, leaf) = super::parent_of(dir, &names[path])?;
         let node = scan::openat(&parent, leaf, libc::O_RDONLY)?;
         if scan::mount_id(&node)? != mount || stamp(&node)? != *expected {
             return Err(invalid("staged cleanup path changed"));

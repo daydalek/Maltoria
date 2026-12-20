@@ -38,7 +38,7 @@ impl Scope {
             container_node: a.container_node,
         })
     }
-    fn durable_key(&self) -> io::Result<String> {
+    pub(super) fn durable_key(&self) -> io::Result<String> {
         Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(self)?)))
     }
     fn still_bound(v: &ArchiveView) -> bool {
@@ -64,7 +64,7 @@ impl Scope {
                 && current.preferred_group() == b.preferred_group()
         })
     }
-    fn current(v: &ArchiveView) -> Option<Self> {
+    pub(super) fn current(v: &ArchiveView) -> Option<Self> {
         Self::capture(v, &v.durable.as_ref()?.job)
     }
 }
@@ -156,11 +156,18 @@ impl Flow {
             .is_some_and(|f| Some(&f.scope) == Scope::current(v).as_ref())
     }
 
-    pub(super) fn workspace_for_cleanup(&self, v: &ArchiveView) -> Option<Arc<Workspace>> {
-        self.followup
+    pub(super) fn workspaces_for_cleanup(&self, v: &ArchiveView) -> Vec<Arc<Workspace>> {
+        let Some(f) = self
+            .followup
             .as_ref()
             .filter(|f| Some(&f.scope) == Scope::current(v).as_ref())
-            .map(|f| f.workspace.clone())
+        else {
+            return Vec::new();
+        };
+        [Some(f.workspace.clone()), f.previous.clone()]
+            .into_iter()
+            .flatten()
+            .collect()
     }
     pub(super) fn revoke(&mut self) {
         self.intent = None;
@@ -222,7 +229,7 @@ impl WhiskyApp {
     /// Revalidate the exact cached group, then copy/re-hash off the UI thread.
     pub(super) fn start_external(&mut self, index: usize, automatic: bool, cx: &mut Context<Self>) {
         if !self.service_available("system.open")
-            || self.offline()
+            || (automatic && self.offline())
             || self.preview.sheet != Some(PreviewSheet::CloudArchive)
             || (automatic && !self.import_eligible(cx))
         {
@@ -337,7 +344,7 @@ impl WhiskyApp {
                 Ok(space)
             },
             move |this, result, cx| {
-                let visible = !this.offline()
+                let visible = (!automatic || !this.offline())
                     && this.preview.sheet == Some(PreviewSheet::CloudArchive)
                     && cx.active_window().is_some()
                     && this.service_available("system.open");
@@ -558,7 +565,7 @@ impl WhiskyApp {
         let Some(v) = self.cloud_archive_view.as_mut() else {
             return;
         };
-        let result = (|| -> io::Result<()> {
+        let result = (|| -> io::Result<PathBuf> {
             let path = path.canonicalize()?;
             let data = data_root()?;
             // No selecting another job, the shared cache, mixed input volumes or the library itself.
@@ -576,13 +583,13 @@ impl WhiskyApp {
                     return Err(io::ErrorKind::InvalidInput.into());
                 }
             }
-            Ok(())
+            Ok(path)
         })();
-        if result.is_err() {
+        let Ok(path) = result else {
             v.result = Some(Notice::Failed);
             cx.notify();
             return;
-        }
+        };
         self.prepare_archive_with_intent(Some(Folder::Chosen(path)), false, cx);
     }
     fn confirm_suggestion(&mut self, choice: Candidate, cx: &mut Context<Self>) {

@@ -11,6 +11,25 @@ struct TransferFile {
     length: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PartTransferState {
+    Queued,
+    Downloading,
+    Verifying,
+    Done,
+}
+
+impl From<archive::PartPhase> for PartTransferState {
+    fn from(phase: archive::PartPhase) -> Self {
+        match phase {
+            archive::PartPhase::Queued => Self::Queued,
+            archive::PartPhase::Downloading => Self::Downloading,
+            archive::PartPhase::Verifying => Self::Verifying,
+            archive::PartPhase::Done => Self::Done,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct PartProgressView {
     pub(super) index: usize,
@@ -18,15 +37,17 @@ pub(super) struct PartProgressView {
     pub(super) name: String,
     pub(super) done: u64,
     pub(super) total: u64,
+    pub(super) state: PartTransferState,
 }
 
-/// The worker first announces the verified prefix for the current file, then
+/// The worker first announces the verified prefix for each active file, then
 /// advances it only after an exact network range is synced and checkpointed.
 /// Time those advances, not GUI repaints or bytes discovered in the cache.
 #[derive(Default)]
 pub(super) struct AttemptProgress {
     active: Option<archive::ActiveDownload>,
     verified: u64,
+    parts: Vec<archive::PartProgress>,
     since: Option<Instant>,
     samples: VecDeque<(u64, Duration)>,
     last_sample: Option<Instant>,
@@ -39,27 +60,52 @@ impl AttemptProgress {
     }
 
     fn observe(&mut self, event: archive::DownloadProgress, now: Instant) {
-        if self.active == event.active && self.verified == event.verified {
+        if self.active == event.active && self.verified == event.verified && self.parts == event.parts {
             return; // A duplicate notification is neither new work nor a new clock.
         }
-        if let (Some(previous), Some(start)) = (self.active, self.since)
-            && let Some(bytes) = event.verified.checked_sub(self.verified).filter(|d| *d != 0)
-            && event.active.is_none_or(|p| p.index == previous.index
-                && p.verified.checked_sub(previous.verified) == Some(bytes))
+        let network_bytes = if !event.parts.is_empty() && self.parts.len() == event.parts.len() {
+            self.parts
+                .iter()
+                .zip(&event.parts)
+                .filter(|(prev, _)| prev.phase == archive::PartPhase::Downloading)
+                .map(|(prev, next)| next.verified.saturating_sub(prev.verified))
+                .sum::<u64>()
+        } else if let Some(previous) = self.active {
+            event
+                .verified
+                .checked_sub(self.verified)
+                .filter(|d| *d != 0)
+                .filter(|bytes| {
+                    event.active.is_none_or(|p| {
+                        p.index == previous.index
+                            && p.verified.checked_sub(previous.verified) == Some(*bytes)
+                    })
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        if network_bytes > 0
+            && let Some(start) = self.since
         {
             let elapsed = now.saturating_duration_since(start);
             if !elapsed.is_zero() {
                 if self.last_sample.is_some_and(|t| now.saturating_duration_since(t) >= self.expiry()) {
                     self.samples.clear();
                 }
-                if self.samples.len() == 4 { self.samples.pop_front(); }
-                self.samples.push_back((bytes, elapsed));
+                if self.samples.len() == 6 { self.samples.pop_front(); }
+                self.samples.push_back((network_bytes, elapsed));
                 self.last_sample = Some(now);
             }
         }
         self.active = event.active;
         self.verified = event.verified;
-        self.since = event.active.map(|_| now);
+        self.parts = event.parts;
+        self.since = match (event.active, self.since) {
+            (None, _) => None,
+            (Some(_), Some(start)) if network_bytes == 0 => Some(start),
+            (Some(_), _) => Some(now),
+        };
     }
 
     fn rate(&self, now: Instant) -> Option<f64> {
@@ -71,8 +117,9 @@ impl AttemptProgress {
     }
 
     pub(super) fn publish(&mut self, event: archive::DownloadProgress, aggregate: &AtomicU64) {
+        let verified = event.verified;
         self.observe(event, Instant::now());
-        aggregate.store(event.verified, Ordering::Relaxed);
+        aggregate.store(verified, Ordering::Relaxed);
     }
 }
 
@@ -107,12 +154,12 @@ impl Transfer {
         }
     }
 
-    pub(super) fn snapshot(&self) -> (u64, u64, Option<u64>, Option<PartProgressView>) {
+    pub(super) fn snapshot(&self) -> (u64, u64, Option<u64>, Option<PartProgressView>, Vec<PartProgressView>) {
         self.snapshot_at(Instant::now())
     }
 
-    fn snapshot_at(&self, now: Instant) -> (u64, u64, Option<u64>, Option<PartProgressView>) {
-        let Ok(p) = self.attempt.lock() else { return (0, 0, None, None); };
+    fn snapshot_at(&self, now: Instant) -> (u64, u64, Option<u64>, Option<PartProgressView>, Vec<PartProgressView>) {
+        let Ok(p) = self.attempt.lock() else { return (0, 0, None, None, Vec::new()); };
         let done = self.downloaded.load(Ordering::Relaxed);
         let rate = (!self.paused.load(Ordering::Acquire)).then(|| p.rate(now)).flatten();
         let remaining = self.total.saturating_sub(done);
@@ -122,15 +169,28 @@ impl Transfer {
             Some(PartProgressView {
                 index: current.index + 1, count: self.files.len(),
                 name: file.name.clone(), done: current.verified, total: file.length,
+                state: PartTransferState::Downloading,
             })
         });
-        (done, rate.unwrap_or(0.).round() as u64, eta, part)
+        let count = self.files.len();
+        let parts = p.parts.iter().filter_map(|item| {
+            let file = self.files.get(item.index)?;
+            Some(PartProgressView {
+                index: item.index + 1,
+                count,
+                name: file.name.clone(),
+                done: item.verified,
+                total: file.length,
+                state: item.phase.into(),
+            })
+        }).collect();
+        (done, rate.unwrap_or(0.).round() as u64, eta, part, parts)
     }
 
-    pub(super) fn breakdown(&self, id: impl Into<ElementId>, stopping: bool) -> Div {
-        let (_, rate, eta, part) = self.snapshot();
-        render_part_breakdown(id, part.as_ref(), rate, eta,
-            stopping || self.paused.load(Ordering::Acquire))
+    pub(super) fn breakdown(&self, id: &'static str, stopping: bool) -> Div {
+        let (_, rate, eta, part, parts) = self.snapshot();
+        render_part_breakdown(id, part.as_ref(), &parts, rate, eta,
+            stopping || self.paused.load(Ordering::Acquire), true)
     }
 }
 
@@ -147,12 +207,122 @@ impl PartProgressView {
     }
 }
 
+fn part_row(id_prefix: &'static str, item: &PartProgressView, detailed: bool, inactive: bool) -> Div {
+    let t = &s().cloud_archive;
+    let pct = (item.done.saturating_mul(100) / item.total.max(1)).min(100);
+    let status = match item.state {
+        PartTransferState::Done => t.part_status_done.to_owned(),
+        PartTransferState::Queued => t.part_status_queued.to_owned(),
+        PartTransferState::Verifying => t.part_status_verifying.to_owned(),
+        PartTransferState::Downloading => format!("{pct}%"),
+    };
+    let status_color = match item.state {
+        PartTransferState::Downloading | PartTransferState::Verifying if !inactive => theme::accent_fg(),
+        _ => theme::subtext(),
+    };
+    let mut entry = col().gap(px(3.)).child(
+        row()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-part-{}", item.index)))
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .text_xs()
+                    .tooltip(text_tip(item.name.clone()))
+                    .child(item.name.clone()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(status_color))
+                    .child(status),
+            ),
+    );
+    if matches!(item.state, PartTransferState::Downloading | PartTransferState::Verifying) {
+        let fill_color = if inactive { theme::subtext() } else { theme::accent_fg() };
+        entry = entry.child(
+            div()
+                .h(px(3.))
+                .rounded_full()
+                .overflow_hidden()
+                .bg(rgb(theme::surface_container_highest()))
+                .child(div().h_full().w(relative(pct as f32 / 100.)).bg(rgb(fill_color))),
+        );
+        if detailed {
+            entry = entry.child(muted(format!("{} / {}", bytes(item.done), bytes(item.total))));
+        }
+    }
+    entry
+}
+
 pub(super) fn render_part_breakdown(
-    id: impl Into<ElementId>, part: Option<&PartProgressView>, rate: u64, eta: Option<u64>,
+    id: &'static str,
+    part: Option<&PartProgressView>,
+    parts: &[PartProgressView],
+    rate: u64,
+    eta: Option<u64>,
     inactive: bool,
+    detailed: bool,
 ) -> Div {
     let mut panel = col().gap(px(6.));
     let t = &s().cloud_archive;
+    if parts.len() > 1 {
+        let active_count = parts
+            .iter()
+            .filter(|p| matches!(p.state, PartTransferState::Downloading | PartTransferState::Verifying))
+            .count();
+        let done_count = parts
+            .iter()
+            .filter(|p| p.state == PartTransferState::Done)
+            .count();
+        let total_count = parts.len();
+        if !inactive {
+            if active_count > 0 {
+                panel = panel.child(div().text_sm().child(t.concurrent_download_summary(
+                    &active_count.to_string(),
+                    &done_count.to_string(),
+                    &total_count.to_string(),
+                )));
+            } else if done_count < total_count {
+                panel = panel.child(muted(t.download_checking));
+            }
+        }
+        if detailed {
+            let list = col()
+                .gap(px(6.))
+                .children(parts.iter().map(|item| part_row(id, item, true, inactive)));
+            panel = panel.child(
+                div()
+                    .id(SharedString::from(format!("{id}-parts-scroll")))
+                    .max_h(px(196.))
+                    .overflow_y_scroll()
+                    .child(list),
+            );
+        } else {
+            let active_rows = parts
+                .iter()
+                .filter(|p| matches!(p.state, PartTransferState::Downloading | PartTransferState::Verifying))
+                .take(archive::PART_CONCURRENCY)
+                .map(|item| part_row(id, item, false, inactive));
+            panel = panel.child(col().gap(px(4.)).children(active_rows));
+        }
+        if active_count > 0 || !inactive {
+            let eta = eta.filter(|_| !inactive);
+            let hint = eta.map_or_else(
+                || t.download_set_eta_unknown.into(),
+                |seconds| t.download_set_eta(&format_eta_human(Some(seconds))),
+            );
+            if rate > 0 && !inactive {
+                panel = panel.child(muted(format!("{} · {}", hint, format_speed_human(rate))));
+            } else {
+                panel = panel.child(muted(hint));
+            }
+        }
+        return panel;
+    }
     if let Some(part) = part {
         if !inactive { panel = panel.child(div().text_sm().child(part.label())); }
         let pct = (part.done.saturating_mul(100) / part.total.max(1)).min(100);
@@ -206,14 +376,28 @@ impl WhiskyApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{archive, Duration, Instant, Ordering, Transfer};
+    use super::{archive, Duration, Instant, Ordering, PartTransferState, Transfer};
 
     fn event(t: &Transfer, at: Instant, verified: u64, current: Option<(usize, u64)>) {
         let mut p = t.attempt.lock().unwrap();
         p.observe(archive::DownloadProgress {
             verified, total: t.total,
             active: current.map(|(index, verified)| archive::ActiveDownload { index, verified }),
+            parts: Vec::new(),
         }, at);
+        t.downloaded.store(verified, Ordering::Relaxed);
+    }
+
+    fn multipart_event(t: &Transfer, at: Instant, parts: Vec<(u64, u64, archive::PartPhase)>) {
+        let verified: u64 = parts.iter().map(|p| p.0).sum();
+        let active = parts.iter().enumerate()
+            .find(|(_, p)| p.2 == archive::PartPhase::Downloading)
+            .map(|(index, p)| archive::ActiveDownload { index, verified: p.0 });
+        let parts = parts.into_iter().enumerate().map(|(index, (verified, total, phase))| {
+            archive::PartProgress { index, verified, total, phase }
+        }).collect();
+        let mut p = t.attempt.lock().unwrap();
+        p.observe(archive::DownloadProgress { verified, total: t.total, active, parts }, at);
         t.downloaded.store(verified, Ordering::Relaxed);
     }
 
@@ -268,5 +452,49 @@ mod tests {
         assert_eq!(t.snapshot_at(at(36)).1, 0);
         event(&t, at(38), 2000, None);
         assert_eq!(t.snapshot_at(at(38)).2, None);
+    }
+
+    #[test]
+    fn concurrent_multipart_goodput_sums_active_parts_without_counting_cache_hits() {
+        use archive::PartPhase::{Done, Downloading, Queued};
+        const M: u64 = 1024 * 1024;
+        let objects: Vec<_> = ["game.7z.001", "game.7z.002", "game.7z.003"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| archive::RemoteObject {
+                provider: archive::Provider::GoogleDrive,
+                account: "acc".into(),
+                drive: "drv".into(),
+                item: i.to_string(),
+                revision: "r1".into(),
+                name: name.into(),
+                length: 20 * M,
+                sha256: Some("a".repeat(64)),
+                quick_xor: None,
+                parent_key: Some("b".repeat(64)),
+            })
+            .collect();
+        let t = Transfer::new(60 * M, Default::default(), Default::default()).with_manifest(&objects);
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        // Part 0 and Part 1 start downloading concurrently; Part 2 is queued.
+        multipart_event(&t, at(0), vec![(0, 20 * M, Downloading), (0, 20 * M, Queued), (0, 20 * M, Queued)]);
+        multipart_event(&t, at(1), vec![(0, 20 * M, Downloading), (0, 20 * M, Downloading), (0, 20 * M, Queued)]);
+        // Part 2 is a cache hit (Queued -> Done): must not count toward network speed.
+        multipart_event(&t, at(2), vec![(0, 20 * M, Downloading), (0, 20 * M, Downloading), (20 * M, 20 * M, Done)]);
+        assert_eq!(t.snapshot_at(at(2)).1, 0);
+        // Part 0 finishes a 4 MiB chunk at t=4 (4 MiB / 4s = 1 MiB/s).
+        multipart_event(&t, at(4), vec![(4 * M, 20 * M, Downloading), (0, 20 * M, Downloading), (20 * M, 20 * M, Done)]);
+        assert_eq!(t.snapshot_at(at(4)).1, M);
+        // Part 1 finishes a 4 MiB chunk at t=8 (total 8 MiB / 8s = 1 MiB/s).
+        multipart_event(&t, at(8), vec![(4 * M, 20 * M, Downloading), (4 * M, 20 * M, Downloading), (20 * M, 20 * M, Done)]);
+        let (done, rate, eta, _, parts) = t.snapshot_at(at(8));
+        assert_eq!(done, 28 * M);
+        assert_eq!(rate, M);
+        assert_eq!(eta, Some(32));
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0].state, PartTransferState::Downloading);
+        assert_eq!(parts[1].state, PartTransferState::Downloading);
+        assert_eq!(parts[2].state, PartTransferState::Done);
     }
 }

@@ -2,6 +2,7 @@
 # keys must match en.toml exactly (build.rs enforces).
 
 [common]
+clear_selection = "Desmarcar todo"
 cancel = "Cancelar"
 close = "Cerrar"
 close_esc = "Cerrar (Esc)"
@@ -2294,6 +2295,7 @@ loading_entries = "Cargando entradas…"
 
 [maps.bridge_static]
 "archive_failed" = "Falló la exportación del contenedor"
+"archive_removal_pending" = "Revisa la eliminación de juego interrumpida antes de iniciar"
 "busy" = "Hay otra operación en curso; inténtalo más tarde"
 "cancelled" = "La operación fue cancelada"
 "candidate_changed" = "El directorio cambió; escanea de nuevo"
@@ -2516,6 +2518,7 @@ published_hint = "Copia publicada y verificada: {digest}"
 empty_hint = "No hay historial publicado en este destino."
 
 [save_restore]
+new_folder_hint = "Escribe el nombre de carpeta que espera el juego. Puede que tengas que elegirla dentro del juego."
 preparations_retained = "Preparaciones de restauración conservadas fuera del historial: {count}. No están listas para restaurar y Maltoria no las ha eliminado."
 unverified_stage = "Se ha pausado la recuperación. Maltoria conservó un archivo que no pudo verificar: {path}. Mantén el juego cerrado y la sincronización en la nube en pausa. No muevas ni borres ese archivo ni la copia de seguridad hasta revisar la interrupción."
 own_file = "Este archivo pertenece al juego: marcar para eliminar"
@@ -2535,6 +2538,7 @@ queue = "Añadir juego revisado a la lista"
 apply = "Restaurar los juegos revisados"
 
 [save_packs]
+selection_summary = "Seleccionados {total} · Fuera de esta página {hidden}"
 on_exit = "Al cerrar el juego"
 safety_copy = "Copia de seguridad previa a la restauración"
 legacy_reason = "Formato anterior: {reason}"
@@ -2569,6 +2573,9 @@ choose_target = "Instalación seleccionada"
 search_candidates = "Mostrar juegos instalados"
 
 [cloud_archive]
+retry_time = "Reintentar después de {time}"
+cover_failed = "Portada no disponible. Reinténtalo en juegos en la nube."
+fetch_cover = "Volver a obtener la portada"
 leave_preparation_title = "¿Salir de esta importación?"
 leave_preparation_detail = "Si sales, se detendrá la preparación actual. Se conservarán las descargas verificadas."
 keep_preparing = "Seguir preparando"
@@ -2606,6 +2613,10 @@ active_file_progress = "Archivo actual: {downloaded} / {total} ({percent} %)"
 download_set_eta = "Todos los archivos: {estimate}"
 download_set_eta_unknown = "Tiempo restante para todos los archivos: desconocido"
 download_checking = "Verificando los archivos comprimidos…"
+concurrent_download_summary = "{active} descargándose · {done}/{total} completados"
+part_status_done = "Listo"
+part_status_queued = "En cola"
+part_status_verifying = "Verificando…"
 shelf = "Juegos en la nube"
 work_title = "Buscar por título"
 choose_bottle = "Elige una botella para este juego"
@@ -2655,6 +2666,8 @@ source_changed = "Los archivos elegidos no coinciden. Vuelve a seleccionar todas
 auth_received = "Se recibió la respuesta de autorización. Vuelve a Maltoria."
 
 [migration]
+include_game = "Incluir archivos del juego"
+preview_invalid = "Revisa los datos de {title} antes de exportar. El formato o el tamaño no son válidos."
 title = "Migrar biblioteca de juegos"
 hint = "Por defecto solo se incluyen metadatos, referencias en la nube e ID de partidas. Guarda el paquete sin cifrar en un lugar seguro."
 games = "Elegir carpetas de juegos sin vínculo en la nube"
@@ -2734,6 +2747,7 @@ remove_pin = "Dejar de conservar"
 clear = "Borrar selección"
 
 [cloud_library]
+cleanup_pending = "Instalado · Revisar descargas"
 download_failed = "Error de descarga"
 download_no_space = "Espacio en disco insuficiente"
 download_reselect = "Volver a elegir origen"

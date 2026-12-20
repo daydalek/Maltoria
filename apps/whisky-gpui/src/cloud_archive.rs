@@ -10,7 +10,10 @@ use std::{
     ops::Range,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 use uuid::Uuid;
 
@@ -23,6 +26,7 @@ pub(crate) mod queue;
 const CHUNK: u64 = 4 * 1024 * 1024;
 const MAX_PARTS: usize = 128;
 const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024 * 1024;
+pub(crate) const PART_CONCURRENCY: usize = 3;
 
 #[derive(Debug)]
 pub(crate) struct DownloadIssue(pub(crate) queue::Phase);
@@ -332,28 +336,60 @@ fn atomic_json(path: &Path, data: &impl Serialize) -> io::Result<()> {
         .create_new(true)
         .mode(0o600)
         .open(&temp)?;
-    f.write_all(&payload)?;
-    f.sync_all()?;
-    drop(f);
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && !meta.is_file()
+    let result = (|| {
+        f.write_all(&payload)?;
+        f.sync_all()?;
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && !meta.is_file()
+        {
+            return Err(invalid("refusing to replace unexpected archive manifest"));
+        }
+        fs::rename(&temp, path)?;
+        File::open(parent)?.sync_all()
+    })();
+    if result.is_err() && let Ok(expected) = f.metadata()
+        && fs::symlink_metadata(&temp).is_ok_and(|m| same_node(&expected, &m))
     {
-        return Err(invalid("refusing to replace unexpected archive manifest"));
+        let _ = fs::remove_file(&temp);
     }
-    fs::rename(&temp, path)?;
-    File::open(parent)?.sync_all()
+    result
 }
 
 /// Only exact, locally-derived job keys can address the no-authority workspace marker.
-pub(crate) fn read_extraction(root:&Path,key:&str)->io::Result<Option<maltoria_saves::archive_install::external::Bookmark>>{
-    if !digest(key){return Err(invalid("invalid external workspace key"));}
+type ExtractionBookmark = maltoria_saves::archive_install::external::Bookmark;
+
+pub(crate) fn extraction_history(root: &Path, key: &str) -> io::Result<Vec<ExtractionBookmark>> {
+    if !digest(key) { return Err(invalid("invalid external workspace key")); }
     dir_safe(root)?;
-    read_json(&root.join(format!("extract-state-{key}.json")),128<<10)
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum History { Previous(ExtractionBookmark), All(Vec<ExtractionBookmark>) }
+    match read_json(&root.join(format!("extract-state-{key}.json")), 8 << 20)? {
+        None => Ok(Vec::new()),
+        Some(History::Previous(mark)) => Ok(vec![mark]),
+        Some(History::All(marks)) if marks.len() <= 64 => Ok(marks),
+        _ => Err(invalid("too many external workspaces")),
+    }
 }
-pub(crate) fn remember_extraction(root:&Path,key:&str,space:&maltoria_saves::archive_install::external::Workspace)->io::Result<()>{
-    if !digest(key){return Err(invalid("invalid external workspace key"));}
+pub(crate) fn read_extraction(root:&Path,key:&str)->io::Result<Option<ExtractionBookmark>> {
+    Ok(extraction_history(root,key)?.pop())
+}
+pub(crate) fn remember_extraction(root:&Path,key:&str,space:&maltoria_saves::archive_install::external::Workspace)->io::Result<()> {
+    let mut history = extraction_history(root,key)?;
+    if history.len() >= 64 { return Err(invalid("too many external workspaces")); }
+    history.push(space.bookmark()?);
+    atomic_json(&root.join(format!("extract-state-{key}.json")), &history)
+}
+
+// Remove only the exact private locator after all copies have been checked.
+// The caller holds both the job and the cache leases.
+pub(crate) fn forget_extractions(root:&Path,key:&str) -> io::Result<()> {
+    if !digest(key) { return Err(invalid("invalid external workspace key")); }
     dir_safe(root)?;
-    atomic_json(&root.join(format!("extract-state-{key}.json")),&space.bookmark()?)
+    let path = root.join(format!("extract-state-{key}.json"));
+    let _held = regular(&path)?;
+    fs::remove_file(path)?;
+    File::open(root)?.sync_all()
 }
 
 /// Durable intent, stored by Maltoria *before* publishing a game directory. A shared
@@ -994,10 +1030,23 @@ pub(crate) struct DownloadBatch {
     transfers: Metadata,
     files: Vec<PathBuf>,
     owned: Vec<OwnedPart>,
+    manifests: Vec<OwnedPart>,
     entries: ArchiveEntries,
     external_zips: BTreeSet<usize>,
     _lease: File,
 }
+// Retire only the exact private checkpoint bytes associated with a verified
+// publication. Neither neighboring files nor the cache lock belong to this set.
+fn manifest_part(path: &Path, value: &impl Serialize) -> Option<OwnedPart> {
+    let expected = serde_json::to_vec(value).ok()?;
+    let file = regular(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if metadata.len() != expected.len() as u64 || metadata.nlink() != 1 { return None; }
+    let sha256 = format!("{:x}", Sha256::digest(&expected));
+    if hash_text(&hash_file(&file).ok()?.1) != sha256 { return None; }
+    Some(OwnedPart { eligible_for_cleanup: true, path: path.into(), metadata, sha256 })
+}
+
 impl DownloadBatch {
     pub(crate) fn files(&self) -> &[PathBuf] {
         &self.files
@@ -1093,7 +1142,7 @@ impl DownloadBatch {
 
     /// Called only after successful registration and explicit choice/preference.
     /// Do not recurse or delete paths merely because they are in our cache.
-    pub(crate) fn cleanup_after_success(self) -> io::Result<()> {
+    pub(crate) fn cleanup_after_success(&self) -> io::Result<()> {
         if self.group_count() != 1 {
             return Err(invalid("archives from separate package groups are kept"));
         }
@@ -1108,6 +1157,7 @@ impl DownloadBatch {
                 continue;
             }
             let inspected = match fs::symlink_metadata(&part.path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Ok(m)
                     if m.is_file()
                         && same_node(&part.metadata, &m)
@@ -1120,10 +1170,6 @@ impl DownloadBatch {
                     continue;
                 }
             };
-            if check_small(&part.path).map_or(true, |got| got.sha256 != part.sha256) {
-                skipped = true;
-                continue;
-            }
             let held = quarantine.join(format!("part-{i}"));
             if fs::rename(&part.path, &held).is_err() {
                 skipped = true;
@@ -1132,7 +1178,10 @@ impl DownloadBatch {
             let valid = fs::symlink_metadata(&held).is_ok_and(|m| {
                 m.is_file() && same_node(&inspected, &m) && inspected.len() == m.len()
             });
-            if valid && check_small(&held).is_ok_and(|got| got.sha256 == part.sha256) {
+            let stable = fs::symlink_metadata(&held)?;
+            if valid && same_node(&inspected, &stable)
+                && check_small(&held).is_ok_and(|got| got.sha256 == part.sha256)
+                && fs::symlink_metadata(&held).is_ok_and(|now| unchanged(&stable, &now)) {
                 if fs::remove_file(&held).is_err() {
                     skipped = true;
                 }
@@ -1140,10 +1189,21 @@ impl DownloadBatch {
                 // A racing replacement is never deleted. Restore if the slot is
                 // still free; otherwise keep the quarantined bytes too.
                 skipped = true;
-                let _ = fs::hard_link(&held, &part.path);
+                let _ = publish_cache(&held, &part.path);
             }
         }
         let _ = fs::remove_dir(quarantine); // only if empty
+        if !skipped {
+            for part in &self.manifests {
+                self.check_directories()?;
+                match fs::symlink_metadata(&part.path) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Ok(meta) if unchanged(&part.metadata, &meta) && meta.nlink() == 1 => {}
+                    _ => { skipped = true; continue; }
+                }
+                retire_partial(&self.root.join("transfers"), &part.path, &part.metadata, Some(&part.sha256))?;
+            }
+        }
         if skipped {
             Err(invalid("one or more download files were retained"))
         } else {
@@ -1180,7 +1240,7 @@ fn retire_partial(
         });
         if !ours {
             // No replacement, no recursive cleanup; an ambiguous quarantined object survives.
-            let _ = fs::hard_link(&held, path);
+            let _ = publish_cache(&held, path);
             return Err(invalid("partial changed while being retired"));
         }
         fs::remove_file(held)
@@ -1256,10 +1316,7 @@ fn require_space(work: &Path, need: u64) -> io::Result<()> {
 }
 
 fn unchanged(a: &Metadata, b: &Metadata) -> bool {
-    same_node(a, b)
-        && a.len() == b.len()
-        && (a.mtime(), a.mtime_nsec(), a.ctime(), a.ctime_nsec())
-            == (b.mtime(), b.mtime_nsec(), b.ctime(), b.ctime_nsec())
+    same_node(a,b) && a.len()==b.len() && (a.mtime(),a.mtime_nsec())==(b.mtime(),b.mtime_nsec()) && (a.ctime(), a.ctime_nsec()) == (b.ctime(), b.ctime_nsec())
 }
 fn cached(
     dest: &Path,
@@ -1353,7 +1410,7 @@ fn budget_credit(object_dir: &Path, work: &Path, slot: usize, item: &RemoteObjec
         let file = regular(&work.join(format!("partial-{}", old.file)))?;
         let before = file.metadata()?;
         if before.nlink() != 1 || old.owned_node != Some((before.dev(), before.ino()))
-            || !(old.length..=item.length.min(old.length.saturating_add(CHUNK))).contains(&before.len()) {
+            || before.len() != old.length {
             return Ok(None);
         }
         let hash = ArchiveHash::read((&file).take(old.length), item)?;
@@ -1367,59 +1424,131 @@ fn next_download_range(offset:u64,length:u64)->Range<u64>{
     offset..offset.saturating_add(CHUNK).min(length)
 }
 /// A manifest index and durable bytes for the file receiving network ranges.
-#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ActiveDownload {
     pub index: usize,
     pub verified: u64,
 }
 
-#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PartPhase {
+    Queued,
+    Downloading,
+    Verifying,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PartProgress {
+    pub index: usize,
+    pub verified: u64,
+    pub total: u64,
+    pub phase: PartPhase,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct DownloadProgress {
     pub verified: u64,
     pub total: u64,
-    /// None while validating cached bytes, refreshing metadata, and publishing.
+    /// Lowest-index part actively receiving network ranges, or None while
+    /// validating cached bytes, refreshing metadata, and publishing.
     pub active: Option<ActiveDownload>,
+    /// Per-part status ordered by selected slot position.
+    pub parts: Vec<PartProgress>,
 }
 
 #[cfg(test)]
 fn download(
     cache_root: &Path, binding: &Binding, source: &dyn ArchiveSource, cancel: &AtomicBool,
-    mut progress: impl FnMut(u64,u64),
-)->io::Result<DownloadBatch>{
-    download_with_progress(cache_root,binding,source,cancel,|p|progress(p.verified,p.total))
+    mut progress: impl FnMut(u64, u64) + Send,
+) -> io::Result<DownloadBatch> {
+    download_with_progress(cache_root, binding, source, cancel, |p| progress(p.verified, p.total))
 }
 
 pub(crate) fn download_with_progress(
     cache_root: &Path, binding: &Binding, source: &dyn ArchiveSource, cancel: &AtomicBool,
-    progress: impl FnMut(DownloadProgress),
-)->io::Result<DownloadBatch>{
-    acquire_batch(cache_root,binding,None,Some(source),cancel,None,progress)
+    progress: impl FnMut(DownloadProgress) + Send,
+) -> io::Result<DownloadBatch> {
+    acquire_batch(cache_root, binding, None, Some(source), cancel, None, progress)
 }
-pub(crate) fn reopen_batch(cache_root:&Path,binding:&Binding,cancel:&AtomicBool)->io::Result<DownloadBatch>{
-    acquire_batch(cache_root,binding,None,None,cancel,None,|_|{})
+pub(crate) fn reopen_batch(cache_root: &Path, binding: &Binding, cancel: &AtomicBool) -> io::Result<DownloadBatch> {
+    acquire_batch(cache_root, binding, None, None, cancel, None, |_| {})
 }
 pub(crate) fn download_group_with_progress(
-    cache_root:&Path,binding:&Binding,entry:usize,source:&dyn ArchiveSource,cancel:&AtomicBool,
-    progress:impl FnMut(DownloadProgress),
-)->io::Result<DownloadBatch>{
-    acquire_batch(cache_root,binding,Some(entry),Some(source),cancel,None,progress)
+    cache_root: &Path, binding: &Binding, entry: usize, source: &dyn ArchiveSource, cancel: &AtomicBool,
+    progress: impl FnMut(DownloadProgress) + Send,
+) -> io::Result<DownloadBatch> {
+    acquire_batch(cache_root, binding, Some(entry), Some(source), cancel, None, progress)
 }
 pub(crate) fn download_group_reserved(
     cache_root: &Path, binding: &Binding, entry: usize, source: &dyn ArchiveSource,
     cancel: &AtomicBool, budget: &std::sync::Arc<space_budget::DiskBudget>, attempt: Uuid,
-    progress: impl FnMut(DownloadProgress),
+    progress: impl FnMut(DownloadProgress) + Send,
 ) -> io::Result<DownloadBatch> {
-    acquire_batch(cache_root,binding,Some(entry),Some(source),cancel,Some((budget, attempt)),progress)
+    acquire_batch(cache_root, binding, Some(entry), Some(source), cancel, Some((budget, attempt)), progress)
 }
-pub(crate) fn reopen_group_batch(cache_root:&Path,binding:&Binding,entry:usize,cancel:&AtomicBool)->io::Result<DownloadBatch>{
-    acquire_batch(cache_root,binding,Some(entry),None,cancel,None,|_|{})
+pub(crate) fn reopen_group_batch(cache_root: &Path, binding: &Binding, entry: usize, cancel: &AtomicBool) -> io::Result<DownloadBatch> {
+    acquire_batch(cache_root, binding, Some(entry), None, cancel, None, |_| {})
 }
-fn acquire_batch(cache_root:&Path,binding:&Binding,entry:Option<usize>,source:Option<&dyn ArchiveSource>,cancel:&AtomicBool,
-    reservation: Option<(&std::sync::Arc<space_budget::DiskBudget>, Uuid)>,
-    mut progress:impl FnMut(DownloadProgress))->io::Result<DownloadBatch>{
+pub(crate) fn reopen_for_cleanup(cache_root: &Path, binding: &Binding, group: Option<usize>, cancel: &AtomicBool) -> io::Result<DownloadBatch> {
+    let entry = binding.group_entry(group)?;
+    let root = cache_root.join(binding.id.to_string());
+    dir_safe(&root)?;
+    acquire_batch_inner(cache_root, binding, Some(entry), None, cancel, None, true, |_| {})
+}
+
+fn acquire_batch(
+    cache_root: &Path, binding: &Binding, entry: Option<usize>, source: Option<&dyn ArchiveSource>,
+    cancel: &AtomicBool, reservation: Option<(&std::sync::Arc<space_budget::DiskBudget>, Uuid)>,
+    progress: impl FnMut(DownloadProgress) + Send,
+) -> io::Result<DownloadBatch> {
+    acquire_batch_inner(cache_root, binding, entry, source, cancel, reservation, false, progress)
+}
+
+struct ProgressTracker<F> {
+    total: u64,
+    parts: Vec<PartProgress>,
+    callback: F,
+}
+
+impl<F: FnMut(DownloadProgress)> ProgressTracker<F> {
+    fn update(&mut self, position: usize, verified: u64, phase: PartPhase) {
+        if let Some(part) = self.parts.get_mut(position) {
+            part.verified = verified.min(part.total);
+            part.phase = phase;
+        }
+        let aggregate: u64 = self.parts.iter().map(|p| p.verified).sum();
+        let active = self
+            .parts
+            .iter()
+            .find(|p| p.phase == PartPhase::Downloading)
+            .map(|p| ActiveDownload {
+                index: p.index,
+                verified: p.verified,
+            });
+        (self.callback)(DownloadProgress {
+            verified: aggregate,
+            total: self.total,
+            active,
+            parts: self.parts.clone(),
+        });
+    }
+}
+
+struct SlotOutput {
+    dest: PathBuf,
+    owned: Vec<OwnedPart>,
+    manifests: Vec<OwnedPart>,
+}
+
+fn acquire_batch_inner(
+    cache_root: &Path, binding: &Binding, entry: Option<usize>, source: Option<&dyn ArchiveSource>,
+    cancel: &AtomicBool, reservation: Option<(&std::sync::Arc<space_budget::DiskBudget>, Uuid)>,
+    cleanup_only: bool, progress: impl FnMut(DownloadProgress) + Send,
+) -> io::Result<DownloadBatch> {
     binding.verify()?;
-    let slots=match entry {
-        Some(e)=>binding.selected_slots(e)?,
+    let slots = match entry {
+        Some(e) => binding.selected_slots(e)?,
         None => {
             // Legacy unscoped local recovery must not reopen volume sets
             // that an explicitly chosen group would now reject.
@@ -1465,12 +1594,13 @@ fn acquire_batch(cache_root:&Path,binding:&Binding,entry:Option<usize>,source:Op
     let work = root.join("transfers");
     owned_directory(&work)?;
     let transfers = dir_safe(&work)?;
-    let total = slots.iter().map(|&i|binding.objects[i].length).sum();
+    let total: u64 = slots.iter().map(|&i| binding.objects[i].length).sum();
     // Discount existing files for the initial estimate. Recheck the actual
     // remaining size after validating each checkpoint and before reading data.
     let mut required = 0;
     for i in slots.iter().copied() {
-        let item=&binding.objects[i];
+        if cleanup_only { break; }
+        let item = &binding.objects[i];
         if regular(&object_dir.join(&item.name)).is_ok() {
             continue;
         }
@@ -1484,7 +1614,7 @@ fn acquire_batch(cache_root:&Path,binding:&Binding,entry:Option<usize>,source:Op
             .map_or(0, |m| m.len());
         required += item.length.saturating_sub(prefix);
     }
-    if source.is_some() && reservation.is_none(){require_space(&work,required)?;}
+    if source.is_some() && reservation.is_none() { require_space(&work, required)?; }
     let budget = if let Some((budget, attempt)) = reservation {
         let mut credits = Vec::with_capacity(slots.len());
         for &i in &slots {
@@ -1497,25 +1627,76 @@ fn acquire_batch(cache_root:&Path,binding:&Binding,entry:Option<usize>,source:Op
         let permit = budget.try_reserve_with(transfers.dev(), attempt, remaining, || available_space(&directory))?;
         Some((credits, directory, permit))
     } else { None };
-    let mut done = 0;
-    let mut files = Vec::new();
-    let mut owned = Vec::new();
-    for (position,i) in slots.iter().copied().enumerate() {
-        let item=&binding.objects[i];
+    let initial_parts = slots
+        .iter()
+        .enumerate()
+        .map(|(position, &slot)| PartProgress {
+            index: position,
+            verified: 0,
+            total: binding.objects[slot].length,
+            phase: PartPhase::Queued,
+        })
+        .collect();
+    let tracker = Mutex::new(ProgressTracker {
+        total,
+        parts: initial_parts,
+        callback: progress,
+    });
+    let abort = AtomicBool::new(false);
+    let stopped = || -> io::Result<()> {
         interrupted(cancel)?;
-        if let Some(source)=source && !same_version(item,&source.refresh(item)?){
+        if abort.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "archive download aborted by sibling part",
+            ));
+        }
+        Ok(())
+    };
+    let emit = |position: usize, verified: u64, phase: PartPhase| {
+        if let Ok(mut guard) = tracker.lock() {
+            guard.update(position, verified, phase);
+        }
+    };
+    let process_slot = |position: usize, i: usize| -> io::Result<SlotOutput> {
+        let item = &binding.objects[i];
+        stopped()?;
+        if let Some(source) = source && !same_version(item, &source.refresh(item)?) {
             return Err(download_issue(queue::Phase::SourceChanged));
         }
         let dest = object_dir.join(&item.name);
         let checkpoint = work.join(format!("{i}.json"));
         let verified = work.join(format!("{i}.verified.json"));
+        let mut slot_owned = Vec::new();
+        let mut slot_manifests = Vec::new();
+        if cleanup_only && matches!(fs::symlink_metadata(&dest), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            // Missing components are only acceptable to the cleanup worker. They are
+            // never returned to an opener or installer. Still collect matching private
+            // manifests left behind by an earlier partial cleanup.
+            if let Ok(Some(record)) = read_json::<Checkpoint>(&verified, 1024)
+                && record.length == item.length
+                && record.published_node.is_some()
+                && item.sha256.as_ref().is_none_or(|s| *s == record.sha256)
+            {
+                slot_manifests.extend(manifest_part(&verified, &record));
+                if let Ok(Some(cp)) = read_json::<PartialState>(&checkpoint, 1024)
+                    && cp.file.get_version_num() == 4
+                    && cp.length == record.length
+                    && cp.sha256 == record.sha256
+                    && cp.owned_node == record.published_node
+                {
+                    slot_manifests.extend(manifest_part(&checkpoint, &cp));
+                }
+            }
+            return Ok(SlotOutput { dest, owned: slot_owned, manifests: slot_manifests });
+        }
         let (actual, metadata) = if let Some(record) = cached(&dest, &verified, &work, item, source.is_some())? {
             if let Some((credits, _, permit)) = &budget {
                 permit.consume_written(item.length - credits[position])?;
             }
             record
         } else {
-            let source=source.ok_or_else(||invalid("verified archived download unavailable"))?;
+            let source = source.ok_or_else(|| invalid("verified archived download unavailable"))?;
             let mut resume = None;
             if let Some(old) = read_json::<PartialState>(&checkpoint, 1024)?
                 && old.file.get_version_num() == 4
@@ -1537,6 +1718,19 @@ fn acquire_batch(cache_root:&Path,binding:&Binding,entry:Option<usize>,source:Op
                     }
                 }
             }
+            let mut offset = resume.as_ref().map_or(0, |(_, _, _, hash)| hash.length);
+            if let Some((credits, directory, permit)) = &budget {
+                let credit = credits[position];
+                if offset < credit {
+                    permit.expand_remaining(credit - offset, || available_space(directory))?;
+                } else {
+                    permit.consume_written(offset - credit)?;
+                }
+                permit.recheck_for_part_with(position, || available_space(directory))?;
+            } else {
+                require_space(&work, item.length - offset)?;
+            }
+            let fresh = resume.is_none();
             let (uuid, partial, mut f, mut hash) = match resume {
                 Some(resume) => resume,
                 None => {
@@ -1550,43 +1744,40 @@ fn acquire_batch(cache_root:&Path,binding:&Binding,entry:Option<usize>,source:Op
                     (id, path, f, ArchiveHash::new(item))
                 }
             };
-            let mut offset = hash.length;
-            if let Some((credits, directory, permit)) = &budget {
-                let credit = credits[position];
-                if offset < credit {
-                    return Err(invalid("credited archive checkpoint changed before resume"));
+            if let Err(error) = checkpoint_state(&f, uuid, &hash).and_then(|cp| atomic_json(&checkpoint, &cp)) {
+                if fresh && let Ok(m) = f.metadata() && m.len() == 0 && m.nlink() == 1 {
+                    let _ = retire_partial(&work, &partial, &m, None);
                 }
-                permit.consume_written(offset - credit)?;
-                permit.recheck_with(|| available_space(directory))?;
-            } else {
-                require_space(&work, item.length - offset)?;
+                return Err(error);
             }
-            atomic_json(&checkpoint, &checkpoint_state(&f, uuid, &hash)?)?;
             let mut last = f.metadata()?;
             // Announce a resumed prefix before the next range request so the
             // transfer UI can pause without fetching an extra chunk.
-            progress(DownloadProgress {
-                verified: done + offset, total,
-                active: (offset < item.length).then_some(ActiveDownload { index: position, verified: offset }),
-            });
+            emit(
+                position,
+                offset,
+                if offset < item.length { PartPhase::Downloading } else { PartPhase::Verifying },
+            );
             while offset < item.length {
-                interrupted(cancel)?;
+                stopped()?;
                 if let Some((_, directory, permit)) = &budget {
-                    permit.recheck_with(|| available_space(directory))?;
+                    permit.recheck_for_part_with(position, || available_space(directory))?;
                 }
-                let range=next_download_range(offset,item.length);
-                let end=range.end;
-                let bytes=source.read_range(item,range)?;
+                let range = next_download_range(offset, item.length);
+                let end = range.end;
+                let bytes = source.read_range(item, range)?;
                 if bytes.len() as u64 != end - offset {
                     return Err(download_issue(queue::Phase::DownloadFailed(queue::DownloadFailure::Provider)));
                 }
-                interrupted(cancel)?;
+                stopped()?;
                 if !unchanged(&last, &f.metadata()?) {
                     return Err(invalid("archive partial changed during transfer"));
                 }
-                if let Some((_, _, permit)) = &budget {
-                    permit.begin_write(bytes.len() as u64)?;
-                }
+                let write_guard = if let Some((_, _, permit)) = &budget {
+                    Some(permit.begin_part_write(position, bytes.len() as u64)?)
+                } else {
+                    None
+                };
                 f.write_all(&bytes)?;
                 f.sync_data()?;
                 last = f.metadata()?;
@@ -1596,15 +1787,16 @@ fn acquire_batch(cache_root:&Path,binding:&Binding,entry:Option<usize>,source:Op
                 hash.update(&bytes);
                 offset = end;
                 atomic_json(&checkpoint, &checkpoint_state(&f, uuid, &hash)?)?;
-                if let Some((_, _, permit)) = &budget { permit.consume_written(bytes.len() as u64)?; }
-                progress(DownloadProgress {
-                    verified: done + offset, total,
-                    // Before the full hash/publication barrier this file is being checked,
-                    // not downloading. An all-done cache gets no active file at all.
-                    active: (offset < item.length).then_some(ActiveDownload { index: position, verified: offset }),
-                });
+                if let Some(guard) = write_guard {
+                    guard.commit()?;
+                }
+                emit(
+                    position,
+                    offset,
+                    if offset < item.length { PartPhase::Downloading } else { PartPhase::Verifying },
+                );
             }
-            interrupted(cancel)?;
+            stopped()?;
             let final_hash = hash_text(&hash.sha);
             if !same_version(item, &source.refresh(item)?) {
                 return Err(download_issue(queue::Phase::SourceChanged));
@@ -1647,6 +1839,9 @@ fn acquire_batch(cache_root:&Path,binding:&Binding,entry:Option<usize>,source:Op
             return Err(invalid("archive cache entry changed"));
         }
         let eligible_for_cleanup = actual.published_node == Some((metadata.dev(), metadata.ino()));
+        if eligible_for_cleanup {
+            slot_manifests.extend(manifest_part(&verified, &actual));
+        }
         // A crash may leave the private hard-link source after publishing the archive.
         // Account for it during consented cleanup only when both aliases are positively
         // identified from our checkpoint and verified publication. Never scan/remove
@@ -1657,11 +1852,14 @@ fn acquire_batch(cache_root:&Path,binding:&Binding,entry:Option<usize>,source:Op
             && cp.length == actual.length
             && cp.sha256 == actual.sha256
         {
+            if cp.owned_node == actual.published_node {
+                slot_manifests.extend(manifest_part(&checkpoint, &cp));
+            }
             let alias = work.join(format!("partial-{}", cp.file));
             if let Ok(f) = regular(&alias) {
                 let a = f.metadata()?;
                 if same_node(&a, &metadata) {
-                    owned.push(OwnedPart {
+                    slot_owned.push(OwnedPart {
                         eligible_for_cleanup: true,
                         path: alias,
                         metadata: a,
@@ -1670,16 +1868,77 @@ fn acquire_batch(cache_root:&Path,binding:&Binding,entry:Option<usize>,source:Op
                 }
             }
         }
-        owned.push(OwnedPart {
+        slot_owned.push(OwnedPart {
             eligible_for_cleanup,
             path: dest.clone(),
             metadata,
             sha256: actual.sha256,
         });
-        files.push(dest);
-        done += item.length;
-        progress(DownloadProgress { verified: done, total, active: None });
+        emit(position, item.length, PartPhase::Done);
+        stopped()?;
+        Ok(SlotOutput { dest, owned: slot_owned, manifests: slot_manifests })
+    };
+
+    let mut outputs: Vec<Option<SlotOutput>> = (0..slots.len()).map(|_| None).collect();
+    if source.is_some() && !cleanup_only && slots.len() > 1 {
+        let worker_count = PART_CONCURRENCY.min(slots.len());
+        let next_pos = AtomicUsize::new(0);
+        let results = Mutex::new(outputs);
+        let first_error: Mutex<Option<io::Error>> = Mutex::new(None);
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| loop {
+                    if cancel.load(Ordering::Relaxed) || abort.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let position = next_pos.fetch_add(1, Ordering::Relaxed);
+                    let Some(&slot) = slots.get(position) else {
+                        break;
+                    };
+                    match process_slot(position, slot) {
+                        Ok(output) => {
+                            if let Ok(mut guard) = results.lock() {
+                                guard[position] = Some(output);
+                            }
+                        }
+                        Err(err) => {
+                            abort.store(true, Ordering::Relaxed);
+                            if let Ok(mut guard) = first_error.lock() {
+                                let replace = match guard.as_ref() {
+                                    None => true,
+                                    Some(prev) => {
+                                        prev.kind() == io::ErrorKind::Interrupted
+                                            && err.kind() != io::ErrorKind::Interrupted
+                                    }
+                                };
+                                if replace {
+                                    *guard = Some(err);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(err) = first_error.into_inner().ok().flatten() {
+            return Err(err);
+        }
         interrupted(cancel)?;
+        outputs = results.into_inner().map_err(|_| invalid("archive worker poisoned"))?;
+    } else {
+        for (position, &slot) in slots.iter().enumerate() {
+            outputs[position] = Some(process_slot(position, slot)?);
+        }
+    }
+    let mut files = Vec::with_capacity(slots.len());
+    let mut owned = Vec::with_capacity(slots.len());
+    let mut manifests = Vec::new();
+    for slot in outputs {
+        let slot = slot.ok_or_else(|| invalid("missing archive part output"))?;
+        files.push(slot.dest);
+        owned.extend(slot.owned);
+        manifests.extend(slot.manifests);
     }
     Ok(DownloadBatch {
         root,
@@ -1688,8 +1947,9 @@ fn acquire_batch(cache_root:&Path,binding:&Binding,entry:Option<usize>,source:Op
         transfers,
         files,
         owned,
+        manifests,
         _lease: lease,
-        entries: archive_entries(slots.iter().map(|&i|binding.objects[i].name.as_str()))?,
+        entries: archive_entries(slots.iter().map(|&i| binding.objects[i].name.as_str()))?,
         external_zips: BTreeSet::new(),
     })
 }
@@ -1837,19 +2097,27 @@ mod tests {
                 let cache = data.join("cache");
                 let cancel = AtomicBool::new(false);
                 let batch = download_with_progress(&cache, &binding, &Source, &cancel, |p| progress.push(p)).unwrap();
-                let starts = progress.iter()
-                    .filter_map(|event| event.active.map(|a| (a.index, a.verified, event.verified)))
-                    .collect::<Vec<_>>();
-                let mut preceding = 0;
-                let expected = binding.objects().iter().enumerate().map(|(idx, object)| {
-                    let result = (idx, 0, preceding);
-                    preceding += object.length;
-                    result
-                }).collect::<Vec<_>>();
-                assert_eq!(starts, expected);
+                for (idx, object) in binding.objects().iter().enumerate() {
+                    assert!(progress.iter().any(|event| {
+                        event.parts.get(idx).is_some_and(|p| {
+                            p.index == idx && p.phase == PartPhase::Downloading && p.verified == 0
+                        })
+                    }));
+                    assert!(progress.iter().any(|event| {
+                        event.parts.get(idx).is_some_and(|p| {
+                            p.index == idx && p.phase == PartPhase::Done && p.verified == object.length
+                        })
+                    }));
+                }
                 assert_eq!(batch.files().len(), files.len());
-                assert!(progress.iter().all(|p| p.total == total));
-                assert_eq!(progress.last(), Some(&DownloadProgress {verified: total, total, active: None}));
+                assert!(progress.iter().all(|p| p.total == total && p.parts.len() == files.len()));
+                let last = progress.last().unwrap();
+                assert_eq!(last.verified, total);
+                assert_eq!(last.total, total);
+                assert_eq!(last.active, None);
+                assert!(last.parts.iter().enumerate().all(|(idx, p)| {
+                    p.index == idx && p.phase == PartPhase::Done && p.verified == binding.objects()[idx].length
+                }));
                 drop(batch);
                 let mut cache_hit = Vec::new();
                 let _ = download_with_progress(&cache, &binding, &Source, &cancel, |p| cache_hit.push(p)).unwrap();
@@ -1960,7 +2228,9 @@ mod tests {
                 drop(other);
                 remote.reads.lock().unwrap().clear();
                 let group=download_group_with_progress(&cache,&binding,entry,&remote,&stop,|_|{}).unwrap();
-                assert_eq!(*remote.reads.lock().unwrap(),[0,2]);
+                let mut reads = remote.reads.lock().unwrap().clone();
+                reads.sort_unstable();
+                assert_eq!(reads,[0,2]);
                 assert_eq!(group.group_count(),1);
                 let names=group.files().iter().map(|f|f.file_name().unwrap().to_str().unwrap()).collect::<Vec<_>>();
                 assert!(!names.contains(&"other.zip"));
@@ -2407,11 +2677,18 @@ mod tests {
             )
             .unwrap();
             let downloaded = batch.files()[0].clone();
+            let work = downloaded.parent().unwrap().parent().unwrap().join("transfers");
             let unrelated = downloaded.with_file_name("external-extraction.exe");
             fs::write(&unrelated, b"retain").unwrap();
             batch.cleanup_after_success().unwrap();
+            batch.cleanup_after_success().unwrap();
             assert!(!downloaded.exists());
             assert_eq!(fs::read(&unrelated).unwrap(), b"retain");
+            assert!(!work.join("0.verified.json").exists());
+            assert!(!work.join("0.json").exists());
+            drop(batch);
+            let reopened = reopen_for_cleanup(&cache, &binding, Some(0), &AtomicBool::new(false)).unwrap();
+            reopened.cleanup_after_success().unwrap();
         });
     }
     #[test]
@@ -2432,6 +2709,53 @@ mod tests {
             fs::write(&downloaded, b"user-provided").unwrap();
             assert!(batch.cleanup_after_success().is_err());
             assert_eq!(fs::read(&downloaded).unwrap(), b"user-provided");
+        });
+    }
+    #[test]
+    fn partial_cleanup_before_restart_cleans_remaining_parts_and_manifests() {
+        struct SplitSource(Vec<Vec<u8>>);
+        impl ArchiveSource for SplitSource {
+            fn refresh(&self, o: &RemoteObject) -> io::Result<RemoteObject> { Ok(o.clone()) }
+            fn read_range(&self, o: &RemoteObject, r: Range<u64>) -> io::Result<Vec<u8>> {
+                let slot = o.item.parse::<usize>().unwrap();
+                Ok(self.0[slot][r.start as usize..r.end as usize].to_vec())
+            }
+        }
+        with_root(|root| {
+            let payloads = vec![b"7z\xBC\xAF'\x1Cpart-one".to_vec(), b"part-two".to_vec()];
+            let objects = ["game.7z.001", "game.7z.002"].into_iter().enumerate().map(|(i, name)| {
+                let mut obj = fixture().object;
+                obj.name = name.into();
+                obj.item = i.to_string();
+                obj.length = payloads[i].len() as u64;
+                obj.sha256 = Some(format!("{:x}", Sha256::digest(&payloads[i])));
+                obj
+            }).collect::<Vec<_>>();
+            let binding = Binding::new(objects).unwrap();
+            let cache = root.join("cache");
+            let source = SplitSource(payloads);
+            let cancel = AtomicBool::new(false);
+            let batch = download_group_with_progress(&cache, &binding, 0, &source, &cancel, |_| {}).unwrap();
+            let part0 = batch.files()[0].clone();
+            let part1 = batch.files()[1].clone();
+            let work = cache.join(binding.cache_id().to_string()).join("transfers");
+            let unrelated = part0.with_file_name("extracted-game.exe");
+            fs::write(&unrelated, b"keep").unwrap();
+            drop(batch);
+            // Simulate an earlier cleanup pass that removed part 0 before failing
+            // or restarting ahead of part 1 and manifest retirement.
+            fs::remove_file(&part0).unwrap();
+            assert!(work.join("0.verified.json").exists());
+            assert!(work.join("0.json").exists());
+            let reopened = reopen_for_cleanup(&cache, &binding, Some(0), &cancel).unwrap();
+            reopened.cleanup_after_success().unwrap();
+            assert!(!part0.exists());
+            assert!(!part1.exists());
+            assert!(!work.join("0.verified.json").exists());
+            assert!(!work.join("0.json").exists());
+            assert!(!work.join("1.verified.json").exists());
+            assert!(!work.join("1.json").exists());
+            assert_eq!(fs::read(&unrelated).unwrap(), b"keep");
         });
     }
     #[test]
@@ -2532,6 +2856,142 @@ mod tests {
                 )
                 .is_err()
             );
+        });
+    }
+    #[test]
+    fn damaged_tail_resumes_on_first_retry_without_empty_files() {
+        with_root(|root| {
+            let mut source=fixture();
+            source.data=vec![11;CHUNK as usize+7];
+            source.object.length=source.data.len() as u64;
+            source.object.sha256=Some(format!("{:x}", Sha256::digest(&source.data)));
+            let binding=Binding::new(vec![source.object.clone()]).unwrap();
+            let cache=root.join("cache");
+            let cancel=AtomicBool::new(false);
+            let budget=std::sync::Arc::new(space_budget::DiskBudget::default());
+            let run=||download_group_reserved(&cache,&binding,0,&source,&cancel,&budget,Uuid::new_v4(),|p|{if p.verified==CHUNK {cancel.store(true, Ordering::Relaxed);}});
+            assert!(matches!(run(),Err(e) if e.kind()==io::ErrorKind::Interrupted));
+            let work=cache.join(binding.id.to_string()).join("transfers");
+            let cp=read_json::<PartialState>(&work.join("0.json"),1024).unwrap().unwrap();
+            let old=work.join(format!("partial-{}",cp.file));
+            OpenOptions::new().append(true).open(&old).unwrap().write_all(b"bad").unwrap();
+            cancel.store(false,Ordering::Relaxed);
+            let retry=|| download_group_reserved(&cache,&binding,0,&source,&cancel,&budget,Uuid::new_v4(),|_|{});
+            let resumed=retry().unwrap();
+            let empty=fs::read_dir(&work).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("partial-") && e.metadata().unwrap().len()==0).count();
+            assert_eq!(empty,0);
+            assert_eq!(fs::read(&resumed.files()[0]).unwrap(),source.data);
+        });
+    }
+
+    #[test]
+    fn multipart_download_runs_parts_concurrently_and_aborts_siblings_on_error() {
+        use std::sync::Barrier;
+        struct ConcurrentSource {
+            payloads: Vec<Vec<u8>>,
+            barrier: Barrier,
+            in_flight: AtomicUsize,
+            peak: AtomicUsize,
+            fail_slot: Option<usize>,
+        }
+        impl ArchiveSource for ConcurrentSource {
+            fn refresh(&self, o: &RemoteObject) -> io::Result<RemoteObject> {
+                if self.fail_slot == o.item.parse::<usize>().ok() {
+                    let mut changed = o.clone();
+                    changed.revision = "changed".into();
+                    return Ok(changed);
+                }
+                Ok(o.clone())
+            }
+            fn read_range(&self, o: &RemoteObject, r: Range<u64>) -> io::Result<Vec<u8>> {
+                let slot = o.item.parse::<usize>().unwrap();
+                let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(now, Ordering::SeqCst);
+                if slot < PART_CONCURRENCY && self.fail_slot.is_none() {
+                    self.barrier.wait();
+                }
+                let bytes = self.payloads[slot][r.start as usize..r.end as usize].to_vec();
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                Ok(bytes)
+            }
+        }
+        let payloads: Vec<Vec<u8>> = (0..4)
+            .map(|i| {
+                let mut data = if i == 0 { b"7z\xBC\xAF'\x1C".to_vec() } else { Vec::new() };
+                data.extend(vec![(i as u8) + 1; 64]);
+                data
+            })
+            .collect();
+        let objects: Vec<RemoteObject> = (0..4)
+            .map(|i| {
+                let mut obj = fixture().object;
+                obj.name = format!("game.7z.{:03}", i + 1);
+                obj.item = i.to_string();
+                obj.length = payloads[i].len() as u64;
+                obj.sha256 = Some(format!("{:x}", Sha256::digest(&payloads[i])));
+                obj
+            })
+            .collect();
+        let binding = Binding::new(objects).unwrap();
+        with_root(|root| {
+            let source = ConcurrentSource {
+                payloads: payloads.clone(),
+                barrier: Barrier::new(PART_CONCURRENCY),
+                in_flight: AtomicUsize::new(0),
+                peak: AtomicUsize::new(0),
+                fail_slot: None,
+            };
+            let cache = root.join("cache");
+            let cancel = AtomicBool::new(false);
+            let budget = std::sync::Arc::new(space_budget::DiskBudget::default());
+            let mut max_downloading = 0usize;
+            let batch = download_group_reserved(
+                &cache,
+                &binding,
+                0,
+                &source,
+                &cancel,
+                &budget,
+                Uuid::new_v4(),
+                |p| {
+                    let active = p.parts.iter().filter(|part| part.phase == PartPhase::Downloading).count();
+                    max_downloading = max_downloading.max(active);
+                },
+            )
+            .unwrap();
+            assert_eq!(source.peak.load(Ordering::SeqCst), PART_CONCURRENCY);
+            assert!(max_downloading >= 2);
+            let names: Vec<_> = batch
+                .files()
+                .iter()
+                .map(|p| p.file_name().unwrap().to_str().unwrap())
+                .collect();
+            assert_eq!(names, ["game.7z.001", "game.7z.002", "game.7z.003", "game.7z.004"]);
+            for (i, path) in batch.files().iter().enumerate() {
+                assert_eq!(fs::read(path).unwrap(), payloads[i]);
+            }
+            drop(batch);
+
+            let failing = ConcurrentSource {
+                payloads: payloads.clone(),
+                barrier: Barrier::new(1),
+                in_flight: AtomicUsize::new(0),
+                peak: AtomicUsize::new(0),
+                fail_slot: Some(2),
+            };
+            let err = download_group_reserved(
+                &root.join("cache-fail"),
+                &binding,
+                0,
+                &failing,
+                &cancel,
+                &budget,
+                Uuid::new_v4(),
+                |_| {},
+            )
+            .err()
+            .unwrap();
+            assert_eq!(download_issue_phase(&err), Some(queue::Phase::SourceChanged));
         });
     }
 }

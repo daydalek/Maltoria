@@ -53,6 +53,12 @@ impl Phase {
 /// At this boundary an error came from a read-only provider operation, not
 /// from writing the caller's disk. Never persist provider text or credentials.
 pub(crate) fn source_failure(e: &io::Error) -> Phase {
+    if let Some(issue) = e.get_ref().and_then(|inner|
+        inner.downcast_ref::<maltoria_saves::remote::cloud::TokenUnavailable>())
+        && let Some(mapped) = super::provider_http_error(issue.status,issue.retry_after)
+        && let Some(phase) = super::download_issue_phase(&mapped) {
+        return phase;
+    }
     if let Some(phase) = super::download_issue_phase(e) {
         return phase;
     }
@@ -110,6 +116,8 @@ pub(crate) struct Job {
     pub binding: Binding,
     pub client: Option<String>,
     pub phase: Phase,
+    #[serde(default)]
+    pub cleanup_pending: bool,
     /// Changes whenever the same job transitions, including an explicit retry.
     /// Old records fall back to their stable ID until the first transition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -156,6 +164,7 @@ impl Job {
             binding,
             client,
             phase: Phase::Downloading,
+            cleanup_pending: false,
             action_epoch: None,
             group_entry:None,
         };
@@ -163,6 +172,9 @@ impl Job {
         Ok(job)
     }
 
+    pub(crate) fn needs_cleanup(&self) -> bool {
+        self.phase == Phase::Complete && self.cleanup_pending && self.cleanup != Cleanup::Keep
+    }
     fn validate(&self) -> io::Result<()> {
         self.binding.verify()?;
         if let Some(entry)=self.group_entry { self.binding.group_entry(Some(entry))?; }
@@ -305,7 +317,7 @@ pub(crate) fn pending(data: &Path) -> io::Result<Vec<Job>> {
                 .and_then(|s| s.to_str())
                 .filter(|s| digest(s))
             && let Ok(Some(job)) = load(data, key)
-            && !job.phase.is_terminal()
+            && (!job.phase.is_terminal() || job.needs_cleanup())
         {
             jobs.push(job);
         }
@@ -373,6 +385,10 @@ impl Lease {
         if let Some(mut job) = load(data, &self.key)? {
             match job.phase {
                 Phase::Installing => return Err(invalid("registration must be resolved first")),
+                Phase::Complete if job.needs_cleanup() => {
+                    job.cleanup_pending = false;
+                    self.save(&job)?;
+                }
                 Phase::Complete | Phase::Cancelled => (),
                 _ => {
                     job.transition(Phase::Cancelled)?;
@@ -494,11 +510,14 @@ mod tests {
             &AtomicBool::new(false),
             |progress| {
                 if first
-                    && progress.active
-                        == Some(ActiveDownload {
-                            index: 1,
-                            verified: CHUNK,
-                        })
+                    && progress
+                        .parts
+                        .first()
+                        .is_some_and(|p| p.phase == PartPhase::Done)
+                    && progress
+                        .parts
+                        .get(1)
+                        .is_some_and(|p| p.verified == CHUNK && p.phase == PartPhase::Downloading)
                 {
                     std::process::exit(0);
                 }
@@ -506,20 +525,23 @@ mod tests {
             },
         )
         .unwrap();
-        let active = events.iter().find(|p| p.active.is_some()).unwrap();
-        assert_eq!(
-            active.active,
-            Some(ActiveDownload {
-                index: 1,
-                verified: CHUNK
+        let resumed_part1 = events
+            .iter()
+            .find(|p| {
+                p.parts
+                    .get(1)
+                    .is_some_and(|part| part.phase == PartPhase::Downloading && part.verified == CHUNK)
             })
-        );
-        assert_eq!(active.verified, first_len + CHUNK);
-        assert_eq!(
-            *source.requests.lock().unwrap(),
-            [(1, CHUNK..CHUNK + 37), (2, 0..third_len)]
-        );
+            .unwrap();
+        assert!(resumed_part1.verified >= CHUNK);
+        let requests = source.requests.lock().unwrap();
+        assert!(requests.contains(&(1, CHUNK..CHUNK + 37)));
+        assert!(requests.iter().all(|(file, _)| *file != 0));
+        if let Some((_, range)) = requests.iter().find(|(file, _)| *file == 2) {
+            assert_eq!(*range, 0..third_len);
+        }
         assert_eq!(events.last().unwrap().active, None);
+        assert_eq!(events.last().unwrap().verified, first_len + CHUNK + 37 + third_len);
         assert_eq!(batch.opening_entries().unwrap().len(), 1);
         j.transition(Phase::AwaitingReview).unwrap();
         lease.save(&j).unwrap();
@@ -532,6 +554,26 @@ mod tests {
         owned_directory(&p).unwrap();
         p
     }
+    #[test]
+    fn completed_cleanup_survives_reopen_without_starting_a_download() {
+        let data = root();
+        let mut task = job(&data, fixture().1);
+        task.cleanup = Cleanup::Ask;
+        task.phase = Phase::Complete;
+        task.cleanup_pending = true;
+        Lease::acquire(&data, &key()).unwrap().save(&task).unwrap();
+        let rows = pending(&data).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].needs_cleanup());
+        assert!(!rows[0].can_auto_resume());
+        let lease = Lease::acquire(&data, &key()).unwrap();
+        lease.cancel_pending(&data).unwrap();
+        assert!(pending(&data).unwrap().is_empty());
+        assert_eq!(load(&data, &key()).unwrap().unwrap().phase, Phase::Complete);
+        drop(lease);
+        fs::remove_dir_all(data).unwrap();
+    }
+
     #[test]
     fn real_process_restart_reuses_checkpoint_without_installing() {
         let p = root();

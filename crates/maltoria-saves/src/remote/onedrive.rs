@@ -574,6 +574,11 @@ impl OneDrive {
         {
             return Err(bad("OneDrive upload receipt does not match the object"));
         }
+        // Invalidate the cached shard listing so immediate logical-key readback
+        // cannot observe a stale pre-upload page while approot cTag catches up.
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.pages.remove(&parent);
+        }
         // Common Remote::put performs the independent logical-key readback.
         Ok(())
     }

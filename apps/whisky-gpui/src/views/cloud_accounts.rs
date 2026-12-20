@@ -10,7 +10,7 @@ use crate::{
     i18n::s,
     state::{SettingsSection, WhiskyApp},
     theme,
-    views::google_setup::GoogleUse,
+    views::google_setup::{GoogleSurface, GoogleUse},
 };
 use gpui_kit::{
     component::{
@@ -143,15 +143,21 @@ impl WhiskyApp {
         }
         self.cloud_accounts.load = None;
         self.cloud_accounts.rows = None;
-        self.dismiss_google_setup(None);
+        self.dismiss_google_setup_settings();
     }
 
     pub(crate) fn cloud_pref_pending(&self) -> bool {
         self.cloud_accounts.pref_pending
     }
 
+    pub(crate) fn ensure_cloud_preferences(&mut self, cx: &mut Context<Self>) {
+        if self.cloud_accounts.prefs.is_none() && !self.cloud_pref_pending() {
+            self.refresh_cloud_accounts(cx);
+        }
+    }
     pub(crate) fn cloud_login_preference(&self, cx: &Context<Self>) -> AnyElement {
-        self.cloud_preference(true, cx)
+        col().child(self.cloud_preference(true, cx))
+            .when_some(self.cloud_accounts.notice, |d,message| d.child(muted(message))).into_any_element()
     }
 
     fn cloud_preference(&self, login: bool, cx: &Context<Self>) -> AnyElement {
@@ -264,11 +270,6 @@ impl WhiskyApp {
         };
         self.cloud_accounts.pref_pending = true;
         self.cloud_accounts.notice = None;
-        if login {
-            for role in ROLES {
-                self.clear_cloud_role(role, cx);
-            }
-        }
         let task = smol::unblock(move || {
             let edit = key
                 .edit()
@@ -277,8 +278,10 @@ impl WhiskyApp {
             // Enable only after legacy remembered grants are erased or
             // durably fenced. A crash on the previous OFF action cannot
             // otherwise resurrect a still-saved account.
-            fn remove_saved_grants() -> (bool, bool) {
-                ROLES.into_iter().map(persist::forget).fold(
+            fn remove_saved_grants(preserve: bool) -> (bool, bool) {
+                ROLES.into_iter().map(|role| if preserve {
+                    persist::erase_saved_only(role)
+                } else { persist::forget(role) }).fold(
                     (false, false),
                     |(pending, unfenced), result| match result {
                         Ok(()) => (pending, unfenced),
@@ -287,7 +290,7 @@ impl WhiskyApp {
                 )
             }
             let cleanup = if login && desired && !previous {
-                let (pending, unfenced) = remove_saved_grants();
+                let (pending, unfenced) = remove_saved_grants(true);
                 if unfenced {
                     return Err(s().cloud_accounts.cleanup_pending);
                 }
@@ -299,7 +302,7 @@ impl WhiskyApp {
                 .map_err(|_| s().cloud_accounts.preference_failed)?;
             // OFF is committed before attempting to remove the old copies;
             // provider restores enforce OFF even if cleanup never runs.
-            let pending = cleanup || (login && !desired && remove_saved_grants().0);
+            let pending = cleanup || (login && !desired && remove_saved_grants(false).0);
             Ok((CloudPreferences::load(), pending))
         });
         cx.spawn(async move |this, cx| {
@@ -309,6 +312,9 @@ impl WhiskyApp {
                 match result {
                     Ok((value, cleanup)) => {
                         this.cloud_accounts.prefs = Some(value);
+                        if login && !desired {
+                            for role in ROLES { this.clear_cloud_role(role, cx); }
+                        }
                         if !value.resume_downloads_on_startup {
                             this.disable_archive_startup();
                         }
@@ -387,7 +393,9 @@ impl WhiskyApp {
                 if result.is_ok() {
                     this.clear_cloud_role(role, cx);
                 }
-                let notice = result.err().map(|_| s().cloud_accounts.sign_in_failed);
+                let notice = result.err().map(|e| if matches!(role, Role::GoogleSaves | Role::GoogleArchives) {
+                    super::google_setup::google_auth_hint(&e)
+                } else { s().cloud_accounts.sign_in_failed });
                 this.finish_cloud_account(notice, cx);
             });
         })
@@ -400,6 +408,14 @@ impl WhiskyApp {
             .operation
             .as_ref()
             .is_some_and(|(_, expected, _)| *expected == id)
+    }
+
+    fn cancel_cloud_account_operation(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, _, stop)) = self.cloud_accounts.operation.take() {
+            stop.cancel();
+            self.cloud_accounts.notice = None;
+            cx.notify();
+        }
     }
 
     fn finish_cloud_account(&mut self, notice: Option<&'static str>, cx: &mut Context<Self>) {
@@ -452,9 +468,8 @@ impl WhiskyApp {
                     .child(self.cloud_login_preference(cx))
                     .child(divider_line())
                     .child(self.cloud_preference(false, cx))
-                    .when_some(self.cloud_accounts.notice, |body, notice| {
-                        body.child(muted(notice))
-                    })
+                    .child(self.google_setup_button(GoogleUse::Settings { archives: true },
+                        self.cloud_accounts.operation.is_some() || self.cloud_pref_pending(), cx))
                     .child(
                         Button::new("reload-cloud-accounts")
                             .ghost()
@@ -471,7 +486,7 @@ impl WhiskyApp {
             )
             .into_any_element(),
         ];
-        if let Some(card) = self.google_setup_card(None, cx) {
+        if let Some(card) = self.google_setup_card(GoogleSurface::Settings, cx) {
             content.push(card);
         }
         if let Some(rows) = &self.cloud_accounts.rows {
@@ -540,7 +555,16 @@ impl WhiskyApp {
                     })
                     .child(muted(status)),
             )
-            .when(pending, |body| body.child(Spinner::new()))
+            .when(pending, |body| {
+                body.child(Spinner::new()).child(
+                    Button::new(("cancel-cloud-auth", index))
+                        .ghost()
+                        .label(s().common.cancel)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_cloud_account_operation(cx)
+                        })),
+                )
+            })
             .when_some(connect, |body, text| {
                 body.child(
                     Button::new(("connect-cloud", index))

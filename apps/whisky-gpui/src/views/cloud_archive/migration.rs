@@ -75,6 +75,9 @@ impl Profile {
                 .as_deref()
                 .is_none_or(|s| crate::model::PlayStatus::from_wire(s).is_some())
             && self.tags.len() <= 32
+            && self.tags.iter().all(|tag| tag.split_whitespace().collect::<Vec<_>>().join(" ") == *tag)
+            && self.tags.iter().map(|tag| maltoria_saves::folded_path(tag))
+                .collect::<BTreeSet<_>>().len() == self.tags.len()
             && self
                 .tags
                 .iter()
@@ -157,6 +160,15 @@ impl Link {
         Ok(r)
     }
 }
+#[derive(Debug)]
+struct InvalidExportProfile(String);
+impl std::fmt::Display for InvalidExportProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid migration profile")
+    }
+}
+impl std::error::Error for InvalidExportProfile {}
+
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
@@ -347,6 +359,10 @@ fn plan(
         return Err(io::ErrorKind::Interrupted.into());
     }
     records.detached = pending;
+    if let Some(work) = records.works.iter().find(|r| !valid_title(&r.title)
+        || r.profile.as_ref().is_some_and(|p| !p.valid() || p.title != r.title)) {
+        return Err(io::Error::other(InvalidExportProfile(work.title.chars().take(100).collect())));
+    }
     records.verify()?;
     Ok(Plan {
         records,
@@ -628,7 +644,8 @@ impl WhiskyApp {
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                         Some(s().migration.exists.into())
                     }
-                    Err(_) => Some(s().migration.failed.into()),
+                    Err(e) => Some(e.get_ref().and_then(|e| e.downcast_ref::<InvalidExportProfile>())
+                        .map_or_else(|| s().migration.failed.into(), |bad| s().migration.preview_invalid(&bad.0))),
                 };
                 if merged {
                     this.refresh_cloud_cards();
@@ -846,11 +863,12 @@ impl WhiskyApp {
             return;
         };
         let Ok(approved)=view.install_approval(&root) else{return;};
-        self.archive_job(
+        let mut budget = self.download_registry.install_budget();
+        self.archive_prepare_job(
             cx,
             move |cancel| {
                 approved.check()?;
-                let stage=link.fresh()?.prepare(&link.record.key,&root,&cancel)?;
+                let stage=link.fresh()?.prepare_with_budget(&link.record.key,&root,&cancel,&mut budget)?;
                 stage.revalidate_library(&approved.library,approved.library_node)?;
                 Ok((stage,approved))
             },
@@ -864,6 +882,9 @@ impl WhiskyApp {
                         v.opening.clear();
                         v.prepared = Some(stage);
                         v.result = Some(Notice::BeforeInstall);
+                    }
+                    Err(e) if archive::space_budget::stage_waiting_for_space(&e) => {
+                        v.result = Some(Notice::VolumeBusy)
                     }
                     Err(e) if e.kind() == io::ErrorKind::StorageFull => {
                         v.result = Some(Notice::LowSpace)
@@ -1055,6 +1076,19 @@ impl WhiskyApp {
                 if let Some(note) = local_game_files_notice(p.options.games, folders.len()) {
                     body = body.child(muted(note));
                 }
+                if !plan.trees.is_empty() {
+                    let all = selected.len() == plan.trees.len();
+                    body = body.child(row().gap(px(theme::SPACE_SM))
+                        .child(muted(format!("{} / {}", selected.len(), plan.trees.len())))
+                        .child(Button::new("migration-select-all").small()
+                            .label(if all { s().common.clear_selection } else { s().common.select_all })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(Panel { state: Page::Select(plan, sel), .. }) = this.migration_panel() {
+                                    if all { sel.clear(); } else { sel.extend(plan.trees.keys().cloned()); }
+                                    cx.notify();
+                                }
+                            }))));
+                }
                 if !plan.unavailable.is_empty() {
                     body = body.child(muted(t.excluded(&plan.unavailable.join(" · "))))
                 }
@@ -1063,7 +1097,7 @@ impl WhiskyApp {
                     let mut info = col().child(muted(summary(r, tree.map_or(0, Tree::bytes))));
                     if let Some(tree) = tree {
                         let key = r.key.clone();
-                        info = info.child(muted(tree.path().display().to_string())).child(
+                        info = info.child(muted(tree.path().display().to_string())).child(muted(t.include_game)).child(
                             Switch::new(("migration-tree", i))
                                 .checked(selected.contains(&key))
                                 .on_change(cx.listener(move |this, on, _, cx| {

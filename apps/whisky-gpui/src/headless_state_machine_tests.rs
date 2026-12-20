@@ -4427,10 +4427,15 @@ fn save_management_sheet_opens_and_dismisses_for_a_library_game(cx: &mut gpui_ki
     use crate::state::PreviewSheet;
     let window = engine_window(cx);
     window.update(cx, |this, _, cx| {
-        this.entries = vec![make_test_game(
+        let game = make_test_game(
             "fixture:saves", "存档测试", None, None, 1, false, false, None, None, false,
-        )];
-        this.open_preview_sheet(PreviewSheet::Saves(0), cx);
+        );
+        let key = crate::saves::GameKey {
+            container: game.container.clone(),
+            id: game.id.clone(),
+        };
+        this.entries = vec![game];
+        this.open_preview_sheet(PreviewSheet::Saves(key), cx);
     }).unwrap();
     cx.run_until_parked();
     cx.update_window(window.into(), |_, window, cx| {
@@ -4438,7 +4443,7 @@ fn save_management_sheet_opens_and_dismisses_for_a_library_game(cx: &mut gpui_ki
     }).unwrap();
     window.update(cx, |this, _, _| {
         assert!(this.save_page.is_some());
-        assert!(matches!(this.preview.sheet, Some(PreviewSheet::Saves(0))));
+        assert!(matches!(this.preview.sheet, Some(PreviewSheet::Saves(ref k)) if k.id == "fixture:saves"));
     }).unwrap();
     cx.simulate_keystrokes(window.into(), "escape");
     window.update(cx, |this, _, _| assert!(this.preview.sheet.is_none())).unwrap();

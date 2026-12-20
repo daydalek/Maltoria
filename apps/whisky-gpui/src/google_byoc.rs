@@ -224,12 +224,12 @@ fn load_from(vault: &impl Vault) -> Result<Option<DesktopClient>, Error> {
         .read()?
         .map(|bytes| {
             if bytes.len() > MAX_INPUT as usize {
-                return Err(Error::StoreUnavailable);
+                return Err(Error::InvalidClient);
             }
             serde_json::from_slice::<DesktopClient>(&bytes)
-                .map_err(|_| Error::StoreUnavailable)?
+                .map_err(|_| Error::InvalidClient)?
                 .validate()
-                .map_err(|_| Error::StoreUnavailable)
+                .map_err(|_| Error::InvalidClient)
         })
         .transpose()
 }
@@ -258,7 +258,7 @@ fn store_client(client: &DesktopClient, vault: &impl Vault) -> Result<(), Error>
 
 #[cfg(test)]
 fn import_to(path: &Path, vault: &impl Vault) -> Result<(), Error> {
-    store_client(&read_import(path)?, vault)
+    replace_client(path, vault, || Ok(()))
 }
 
 fn invalidate_google() -> Result<(), Error> {
@@ -271,13 +271,20 @@ pub(crate) fn load() -> Result<Option<DesktopClient>, Error> {
     load_from(&System)
 }
 pub(crate) fn import_file(path: &Path) -> Result<(), Error> {
+    replace_client(path, &System, invalidate_google)
+}
+fn replace_client(path: &Path, vault: &impl Vault, invalidate: impl FnOnce() -> Result<(),Error>) -> Result<(),Error> {
     let new = read_import(path)?;
-    if !load_from(&System)?
+    let old = match load_from(vault) {
+        Err(Error::InvalidClient) => None,
+        other => other?,
+    };
+    if !old
         .is_some_and(|old| old.client_id == new.client_id && old.client_secret == new.client_secret)
     {
-        invalidate_google()?;
+        invalidate()?;
     }
-    store_client(&new, &System)
+    store_client(&new, vault)
 }
 pub(crate) fn forget() -> Result<(), Error> {
     invalidate_google()?;
@@ -307,6 +314,19 @@ mod tests {
     }
     const MOCK: &str = r#"{"installed":{"client_id":"demo-123.apps.googleusercontent.com","client_secret":"test-not-real","project_id":"unused","auth_uri":"https://ignored.invalid/"}}"#;
 
+    #[test]
+    fn corrupt_local_client_can_be_replaced_by_a_valid_import() {
+        let vault = Memory::default();
+        vault.write(b"corrupt").unwrap();
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("client.json");
+        fs::write(&path, MOCK).unwrap();
+        let mut revoked = false;
+        replace_client(&path, &vault, || { revoked=true; Ok(()) }).unwrap();
+        assert!(revoked && load_from(&vault).unwrap().is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn local_import_same_registration_distinct_authorizations_and_safe_forget() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());

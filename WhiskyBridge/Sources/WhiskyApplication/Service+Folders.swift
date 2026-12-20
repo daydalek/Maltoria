@@ -234,20 +234,45 @@ extension ApplicationService {
             let updated = try bottle.withLock("Folder Games.json.lock") { () -> FolderGameLibrary in
                 var library = try bottle.load("Folder Games.json", fallback: FolderGameLibrary())
                 func normalized(_ stored: String) -> String {
-                    let url = FolderGameLibrary.url(for: stored, bottleURL: container)
-                    return FolderGameLibrary.key(for: url.resolvingSymlinksInPath().standardizedFileURL, bottleURL: container)
+                    let url = FolderGameLibrary.url(for: stored, bottleURL: container).standardizedFileURL
+                    // Foundation can translate /private/var back to /var. Compare
+                    // both sides in the same namespace, including missing old EXEs.
+                    let resolved = ApplicationWorkspace.physicalDirectory(url) ?? url
+                    let key = FolderGameLibrary.key(for: resolved, bottleURL: container)
+                    #if os(macOS)
+                    if key.hasPrefix("/private/var/") || key.hasPrefix("/private/tmp/") {
+                        return String(key.dropFirst("/private".count))
+                    }
+                    #endif
+                    return key
                 }
-                let assigned = library.assignedFolders.first { normalized($0) == key }
-                let existing = library.executables.filter { normalized($0.key) == key }
-                guard existing.values.allSatisfy({ normalized($0) == executableKey }) else {
+                let actualEntryID = FolderGameLibrary.entryID(forKey: key, bottleURL: container)
+                if let cloud, let old = library.cloudArchiveInstalls[actualEntryID],
+                   old != cloud, old.removal == nil, old.work == cloud.work,
+                   let prior = params["cloudProvenance"]?.object?["previous"]?.object,
+                   prior["install"]?.string.flatMap(UUID.init(uuidString:)) == old.install,
+                   prior["proof"]?.string == old.proof,
+                   prior["gameNode"] == .array(old.gameNode.map(JSONValue.string)),
+                   let oldExecutable = prior["executable"]?.string {
+                    try bottle.requireAbsent(".maltoria-archive-removal-pending")
+                    try checkApprovedGame()
+                    // Only remove the mapping still owned by the exact superseded receipt.
+                    library.executables = library.executables.filter {
+                        normalized($0.key) != normalized(key) || normalized($0.value) != normalized(oldExecutable)
+                    }
+                    library.excludedFolders = library.excludedFolders.filter { normalized($0) != normalized(key) }
+                    library.cloudArchiveInstalls.removeValue(forKey: actualEntryID)
+                }
+                let assigned = library.assignedFolders.first { normalized($0) == normalized(key) }
+                let existing = library.executables.filter { normalized($0.key) == normalized(key) }
+                guard existing.values.allSatisfy({ normalized($0) == normalized(executableKey) }) else {
                     throw BridgeFailure("invalid_params", "An existing entry uses a different executable")
                 }
-                guard !library.roots.contains(where: { normalized($0) == key }),
-                      !library.excludedFolders.contains(where: { normalized($0) == key }) else {
+                guard !library.roots.contains(where: { normalized($0) == normalized(key) }),
+                      !library.excludedFolders.contains(where: { normalized($0) == normalized(key) }) else {
                     throw BridgeFailure("invalid_params", "The installed folder is already managed separately")
                 }
                 if assigned == nil { library.assignedFolders.append(key) }
-                let actualEntryID = FolderGameLibrary.entryID(forKey: key, bottleURL: container)
                 if let cloud {
                     if let existing = library.cloudArchiveInstalls[actualEntryID], existing.removal == nil, existing != cloud {
                         throw BridgeFailure("invalid_params", "An existing cloud install has a different owner")
@@ -260,13 +285,14 @@ extension ApplicationService {
                 try bottle.save(library, as: "Folder Games.json")
                 return library
             }
-            if let profile {
+            if profile != nil || cloud != nil {
                 let entry = LibraryEntry(
                     id: FolderGameLibrary.entryID(forKey: key, bottleURL: container), name: folder.lastPathComponent, iconURL: executable,
                     bottleURL: container, source: .folder, launch: .program(folder)
                 )
                 try checkApprovedGame()
-                try profile.restore(for: entry, in: bottle)
+                try profile?.restore(for: entry, in: bottle)
+                if let cloud { try? bottle.inheritCover(for: entry, from: cloud) }
             }
             // A rename cannot redirect writes. Don't acknowledge the name while
             // it no longer resolves to the original receipt directories.

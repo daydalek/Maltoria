@@ -158,6 +158,7 @@ pub(crate) struct GlobalSaves {
     last_warnings: Option<(String, BTreeMap<String, batch::WarningReview>)>,
     tab: Tab,
     outgoing: bool,
+    home_page: usize,
     incoming: Vec<String>,
     just_imported: bool,
     show_paths: bool,
@@ -165,7 +166,7 @@ pub(crate) struct GlobalSaves {
     pub(super) migration_versions: Option<(String, std::collections::BTreeSet<String>)>,
     selected_version: Option<String>,
     pub(crate) selected_batch: Option<Batch>,
-    busy: bool,
+    pub(super) busy: bool,
     cancel: Option<Arc<AtomicBool>>,
     progress: Arc<Mutex<Option<(usize, usize, Progress)>>>,
     error: Option<String>,
@@ -223,6 +224,11 @@ impl GlobalSaves {
         self.tab = Tab::Remote;
         self.migration_versions = Some((title, ids));
     }
+    #[cfg(test)]
+    pub(super) fn open_remote_for_test(&mut self) {
+        self.tab = Tab::Remote;
+    }
+
     pub(crate) fn remote_tab_active(&self) -> bool {
         self.tab == Tab::Remote
     }
@@ -252,6 +258,9 @@ impl GlobalSaves {
         self.checked.iter().cloned().collect()
     }
     pub(crate) fn selected_snapshots(&self) -> Vec<String> {
+        if matches!(self.tab, Tab::Find | Tab::Transfer) || (!self.outgoing && matches!(self.tab, Tab::Remote | Tab::Packs)) {
+            return Vec::new();
+        }
         if let Some(id) = &self.selected_version {
             return vec![id.clone()];
         }
@@ -343,12 +352,16 @@ fn short_id(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
 }
 impl WhiskyApp {
+    pub(crate) fn showing_restore(&self) -> bool {
+        self.global_saves.tab == Tab::Restore
+    }
+
     fn global_job(
         &mut self,
         cx: &mut Context<Self>,
         task: impl FnOnce() -> io::Result<ResultPage> + Send + 'static,
     ) {
-        if self.demo || self.global_saves.busy {
+        if self.demo || self.global_saves.busy || self.save_restore.busy() {
             return;
         }
         self.global_saves.busy = true;
@@ -395,7 +408,7 @@ impl WhiskyApp {
                         g.data = data;
                         g.selected_batch = Some(b);
                         g.selected_version = None;
-                        if g.tab == Tab::Library || g.tab == Tab::History {
+                        if g.tab == Tab::Library && g.selected_batch.as_ref().is_some_and(|b| b.items.len() > 1) {
                             g.tab = Tab::History;
                         }
                         g.batch_page = 0;
@@ -454,7 +467,7 @@ impl WhiskyApp {
         confirmation: Option<batch::WarningReview>,
         cx: &mut Context<Self>,
     ) {
-        if ids.is_empty() || self.global_saves.busy || self.demo {
+        if ids.is_empty() || self.global_saves.busy || self.save_restore.busy() || self.demo {
             return;
         }
         let mut contexts = BTreeMap::new();
@@ -624,7 +637,7 @@ impl WhiskyApp {
 
         let hub = &s().save_center;
         let g = &self.global_saves;
-        let busy = g.busy;
+        let busy = g.busy || self.save_restore.busy();
         let selected_version = g.selected_version.clone();
 
         let configured = g
@@ -646,6 +659,9 @@ impl WhiskyApp {
             .filter(|(_, g)| {
                 !g.is_launcher
                     && !g.hidden
+                    && !g.container.is_empty()
+                    && !g.id.is_empty()
+                    && crate::model::cloud_work_id(&g.id).is_none()
                     && !bound.contains(&(std::path::Path::new(&g.container), g.id.as_str()))
             })
             .map(|(i, _)| i)
@@ -749,7 +765,7 @@ impl WhiskyApp {
         if self.global_saves.outgoing && matches!(self.global_saves.tab, Tab::Packs | Tab::Remote) {
             body = body.child(self.copy_summary(cx));
         }
-        if self.global_saves.just_imported
+        if !self.global_saves.outgoing && self.global_saves.just_imported
             && !self.global_saves.incoming.is_empty()
             && matches!(self.global_saves.tab, Tab::Packs | Tab::Remote)
         {
@@ -780,13 +796,24 @@ impl WhiskyApp {
                 if !self.global_saves.incoming.is_empty() {
                     body = body.child(self.imported_actions(cx));
                 }
-                let field = self
-                    .global_saves
-                    .filter_input
-                    .get_or_insert_with(|| {
-                        cx.new(|cx| InputState::new(window, cx).placeholder(c.search))
+                let field = if let Some(existing) = self.global_saves.filter_input.clone() {
+                    existing
+                } else {
+                    let input = cx.new(|cx| InputState::new(window, cx).placeholder(c.search));
+                    cx.subscribe(&input, |this, input, event: &gpui_kit::component::input::InputEvent, cx| {
+                        if matches!(event, gpui_kit::component::input::InputEvent::Change) {
+                            let current = input.read(cx).value().trim().to_lowercase();
+                            if current.is_empty() && !this.global_saves.filter.is_empty() {
+                                this.global_saves.filter.clear();
+                                this.global_saves.page = 0;
+                                cx.notify();
+                            }
+                        }
                     })
-                    .clone();
+                    .detach();
+                    self.global_saves.filter_input = Some(input.clone());
+                    input
+                };
                 let field_enter = field.clone();
                 let field_click = field.clone();
 
@@ -949,7 +976,6 @@ impl WhiskyApp {
                 body = body.child(toolbar);
 
                 let f = &self.global_saves.filter;
-                let mut total = 0;
                 let mut list = col().gap(px(theme::SPACE_SM));
                 let game_indices: BTreeMap<_, _> = self
                     .games()
@@ -957,24 +983,43 @@ impl WhiskyApp {
                     .enumerate()
                     .map(|(i, g)| ((std::path::Path::new(&g.container), g.id.as_str()), i))
                     .collect();
-                let mut profiles: Vec<_> = g.data.sets.iter().filter(|_| !g.unset_only).collect();
+                let mut profiles: Vec<_> = g
+                    .data
+                    .sets
+                    .iter()
+                    .filter(|_| !g.unset_only)
+                    .filter(|(key, v)| {
+                        let g = &v.target.game;
+                        let container_label = g.container_label.as_deref().unwrap_or(t.unbound);
+                        let search_blob = format!(
+                            "{} · {} · {} · {}",
+                            g.title,
+                            container_label,
+                            g.backend,
+                            short_id(key)
+                        );
+                        search_blob.to_lowercase().contains(f.as_str())
+                    })
+                    .collect();
                 profiles.sort_by_key(|(_, v)| &v.target.game.title);
+                let filtered_unconfigured: Vec<usize> = unconfigured
+                    .into_iter()
+                    .filter(|index| {
+                        self.games()[*index]
+                            .title
+                            .to_lowercase()
+                            .contains(f.as_str())
+                    })
+                    .collect();
+                let total = profiles.len() + filtered_unconfigured.len();
+                let current_page = self.global_saves.pager(Pager::Main, total);
+                let mut cursor = 0;
                 for (key, v) in profiles {
                     let g = &v.target.game;
                     let container_label = g.container_label.as_deref().unwrap_or(t.unbound);
-                    let search_blob = format!(
-                        "{} · {} · {} · {}",
-                        g.title,
-                        container_label,
-                        g.backend,
-                        short_id(key)
-                    );
-                    if !search_blob.to_lowercase().contains(f.as_str()) {
-                        continue;
-                    }
-                    let n = total;
-                    total += 1;
-                    if n / 50 != self.global_saves.page {
+                    let n = cursor;
+                    cursor += 1;
+                    if n / 50 != current_page {
                         continue;
                     }
                     let id = key.clone();
@@ -1026,9 +1071,9 @@ impl WhiskyApp {
                                 } else {
                                     theme::subtext()
                                 }))
-                                .child(problem.map_or(hub.local, reason)),
+                                .child(problem.map_or(if v.latest_ms.is_some() { hub.local } else { s().saves.no_history }, reason)),
                         )
-                        .child(muted(stamp).typ(theme::TypeRole::LabelMedium));
+                        .when(v.latest_ms.is_some() || problem.is_some(), |d| d.child(muted(stamp).typ(theme::TypeRole::LabelMedium)));
                     for path in v.paths.iter().filter(|_| self.global_saves.show_paths) {
                         card_col = card_col.child(
                             row()
@@ -1125,14 +1170,11 @@ impl WhiskyApp {
                     );
                 }
 
-                for index in unconfigured {
+                for index in filtered_unconfigured {
                     let game = &self.games()[index];
-                    if !game.title.to_lowercase().contains(f.as_str()) {
-                        continue;
-                    }
-                    let n = total;
-                    total += 1;
-                    if n / 50 != g.page {
+                    let n = cursor;
+                    cursor += 1;
+                    if n / 50 != current_page {
                         continue;
                     }
                     let label = self
@@ -1742,7 +1784,7 @@ impl WhiskyApp {
                             .bg(rgba(theme::code_bg()))
                             .border_1()
                             .border_color(rgba(theme::card_border()));
-                        for id in ids.into_iter().skip(self.global_saves.page * 50).take(50) {
+                        for id in ids.into_iter().skip(self.global_saves.pager(Pager::Main, count) * 50).take(50) {
                             id_box = id_box.child(
                                 muted(id)
                                     .font_family("monospace")

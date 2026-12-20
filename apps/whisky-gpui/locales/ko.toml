@@ -2,6 +2,7 @@
 # keys must match en.toml exactly (build.rs enforces).
 
 [common]
+clear_selection = "선택 해제"
 cancel = "취소"
 close = "닫기"
 close_esc = "닫기 (Esc)"
@@ -2294,6 +2295,7 @@ loading_entries = "항목 불러오는 중…"
 
 [maps.bridge_static]
 "archive_failed" = "컨테이너 내보내기에 실패했습니다"
+"archive_removal_pending" = "실행하기 전에 중단된 게임 제거 기록을 먼저 확인하세요"
 "busy" = "다른 작업이 진행 중입니다. 잠시 후 다시 시도하세요"
 "cancelled" = "작업이 취소되었습니다"
 "candidate_changed" = "디렉터리가 변경되었습니다. 다시 스캔하세요"
@@ -2516,6 +2518,7 @@ published_hint = "게시 및 검증 완료: {digest}"
 empty_hint = "이 대상에는 게시된 기록이 없습니다."
 
 [save_restore]
+new_folder_hint = "게임에서 읽는 폴더 이름을 입력하세요. 복원 후 게임에서 폴더를 지정해야 할 수 있습니다."
 preparations_retained = "이전 복원 준비 기록 {count}개를 백업 기록과 별도로 보관했습니다. 이 기록으로는 복원할 수 없으며, Maltoria는 이를 삭제하지 않았습니다."
 unverified_stage = "복원 복구를 일시 중지했습니다. Maltoria는 검증할 수 없는 파일을 보관했습니다: {path}. 게임을 닫고 클라우드 동기화를 일시 중지한 상태로 두세요. 중단 원인을 확인할 때까지 이 파일과 안전 사본을 옮기거나 삭제하지 마세요."
 own_file = "이 게임 소유 파일로 확인하고 삭제 대상으로 지정"
@@ -2535,6 +2538,7 @@ queue = "확인한 게임을 복원 목록에 추가"
 apply = "확인한 게임 복원"
 
 [save_packs]
+selection_summary = "선택 {total}개 · 이 페이지 외 {hidden}개"
 on_exit = "게임 종료 시"
 safety_copy = "복원 전 안전 복사본"
 legacy_reason = "이전 형식: {reason}"
@@ -2569,6 +2573,9 @@ choose_target = "선택한 설치 항목"
 search_candidates = "설치된 게임 표시"
 
 [cloud_archive]
+retry_time = "{time} 이후 다시 시도"
+cover_failed = "표지를 가져올 수 없습니다. 클라우드 게임 관리에서 다시 시도하세요."
+fetch_cover = "표지 다시 가져오기"
 leave_preparation_title = "이 가져오기에서 나갈까요?"
 leave_preparation_detail = "나가면 현재 준비가 중단됩니다. 검증된 다운로드는 보관됩니다."
 keep_preparing = "준비 계속"
@@ -2606,6 +2613,10 @@ active_file_progress = "현재 파일: {downloaded} / {total} ({percent}%)"
 download_set_eta = "전체 파일: {estimate}"
 download_set_eta_unknown = "전체 남은 시간: 알 수 없음"
 download_checking = "압축 파일 확인 중…"
+concurrent_download_summary = "{active}개 동시 다운로드 중 · {done}/{total} 완료"
+part_status_done = "완료"
+part_status_queued = "대기 중"
+part_status_verifying = "확인 중…"
 shelf = "클라우드 작품"
 work_title = "게임 제목 검색"
 choose_bottle = "이 작품의 보틀 선택"
@@ -2655,6 +2666,8 @@ source_changed = "선택한 파일이 기존 연결과 다릅니다. 모든 분�
 auth_received = "권한 승인 응답을 받았습니다. Maltoria로 돌아오세요."
 
 [migration]
+include_game = "게임 파일 포함"
+preview_invalid = "{title} 게임 정보의 형식이나 크기를 확인한 후 내보내세요."
 title = "게임 라이브러리 이전"
 hint = "기본적으로 메타데이터, 클라우드 연결과 저장 ID만 포함합니다. 암호화되지 않으므로 안전한 곳에 저장하세요."
 games = "클라우드에 연결되지 않은 게임 폴더 선택"
@@ -2734,6 +2747,7 @@ remove_pin = "보관 해제"
 clear = "선택 해제"
 
 [cloud_library]
+cleanup_pending = "설치됨 · 다운로드 정리 확인"
 download_failed = "다운로드 실패"
 download_no_space = "디스크 공간 부족"
 download_reselect = "원본 다시 선택"

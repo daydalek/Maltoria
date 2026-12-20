@@ -2,6 +2,7 @@
 # keys must match en.toml exactly (build.rs enforces).
 
 [common]
+clear_selection = "Clear selection"
 cancel = "Cancel"
 close = "Close"
 close_esc = "Close (Esc)"
@@ -2294,6 +2295,7 @@ loading_entries = "Loading entries…"
 
 [maps.bridge_static]
 "archive_failed" = "Container export failed"
+"archive_removal_pending" = "Review the interrupted game removal before launching"
 "busy" = "Another operation is in progress; try again later"
 "cancelled" = "The operation was cancelled"
 "candidate_changed" = "The directory changed; scan again"
@@ -2516,6 +2518,7 @@ published_hint = "Published and verified: {digest}"
 empty_hint = "No published history in this destination."
 
 [save_restore]
+new_folder_hint = "Enter the folder name the game expects. You may need to select it in the game."
 preparations_retained = "Retained restore preparations: {count}. These are separate from your backup history and are not restore points."
 unverified_stage = "Restore recovery paused. Maltoria kept a file it couldn’t verify: {path}. Keep the game closed and cloud sync paused. Leave that file and the safety copy in place until you’ve reviewed the interruption."
 own_file = "This file belongs to this game: mark for removal"
@@ -2535,6 +2538,7 @@ queue = "Add reviewed game to restore list"
 apply = "Restore reviewed games"
 
 [save_packs]
+selection_summary = "Selected {total} · Off this page {hidden}"
 on_exit = "On game exit"
 safety_copy = "Pre-restore safety copy"
 legacy_reason = "Earlier format: {reason}"
@@ -2569,6 +2573,9 @@ choose_target = "Selected installation"
 search_candidates = "Show installed games"
 
 [cloud_archive]
+retry_time = "Retry after {time}"
+cover_failed = "Cover unavailable. Retry in cloud games."
+fetch_cover = "Fetch missing cover"
 leave_preparation_title = "Leave this import?"
 leave_preparation_detail = "Leaving stops the current preparation. Your verified downloads are kept."
 keep_preparing = "Keep preparing"
@@ -2606,6 +2613,10 @@ active_file_progress = "Current file: {downloaded} / {total} ({percent}%)"
 download_set_eta = "All files: {estimate}"
 download_set_eta_unknown = "Remaining time for all files: unknown"
 download_checking = "Checking archive files…"
+concurrent_download_summary = "{active} downloading · {done}/{total} done"
+part_status_done = "Done"
+part_status_queued = "Queued"
+part_status_verifying = "Verifying…"
 shelf = "Cloud works"
 work_title = "Search by game title"
 choose_bottle = "Choose a bottle for this work"
@@ -2655,6 +2666,8 @@ source_changed = "The selected files differ from the binding. Reselect every par
 auth_received = "Authorization response received. Return to Maltoria."
 
 [migration]
+include_game = "Include game files"
+preview_invalid = "Check game details before exporting. Invalid or oversized data for {title}."
 title = "Move game library"
 hint = "By default only metadata, cloud references and save IDs are included. The pack is not encrypted. Use a trusted destination."
 games = "Choose local game folders without cloud bindings"
@@ -2734,6 +2747,7 @@ remove_pin = "Stop keeping"
 clear = "Clear selection"
 
 [cloud_library]
+cleanup_pending = "Installed · Review downloads"
 download_failed = "Download failed"
 download_no_space = "Not enough free space"
 download_reselect = "Select source again"

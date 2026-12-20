@@ -21,17 +21,24 @@ require separate app registration, redirect and consent validation, and live
 account tests. OneDrive works with the Personal client configured in the build.
 
 Changing or disconnecting one account role does not revoke unrelated roles,
-unbind game packages, delete saves or remove downloaded files. If an old login
-cannot be erased from a locked vault, Maltoria blocks that remembered login
-and shows a retry to finish removal. A permission change in a provider’s portal
-can still require you to sign in again.
+unbind game packages, delete saves or remove downloaded files. Turning
+**Remember sign-ins** on clears any stale saved vault entries without revoking
+an already-active in-memory session; turning it off clears saved entries without
+interrupting in-flight downloads. If an old login cannot be erased from a locked
+vault, Maltoria blocks that remembered login and shows a retry to finish
+removal. A permission change in a provider’s portal can still require you to
+sign in again.
 
 **Continue downloads at startup** is off by default. Maltoria runs up to two
-downloads for different works at once. The download panel shows each work
-separately. Pausing waits for the current request to return and leaves the last
-verified checkpoint available for an explicit Resume. Switching offline pauses
-active downloads, and switching online does not undo that pause. Queued work
-can start when the app is online and a slot is available.
+downloads for different works at once. For a single work with a multi-part
+archive group, Maltoria downloads up to three bound parts concurrently within
+the volume's disk-space budget, maintaining independent per-part checkpoints and
+resume state. The download panel shows each work separately (with active parts
+summarised), while the archive sheet shows every bound part's status. Pausing
+waits for the active requests to return and leaves the last verified checkpoints
+available for an explicit Resume. Switching offline pauses active downloads, and
+switching online does not undo that pause. Queued work can start when the app is
+online and a slot is available.
 
 Paused, cancelled, changed-source, invalid-destination, low-space,
 sign-in-required and installation-review tasks remain available for manual
@@ -63,20 +70,24 @@ A restarted app can reopen the review for the exact remembered workspace
 without opening the archive tool again.
 
 Once a local install is registered, the offer to clean the download applies to
-Maltoria's verified temporary archive copies for this task. It does not erase
-an extracted result, an existing game folder, any save, or a cloud original.
-An external extractor may leave additional files; if Maltoria cannot prove
-which copy it owns or the copy has changed, it leaves it in place.
+Maltoria's verified temporary archive copies and recorded external extraction
+copies for this task. Pending cleanup state is persisted per task so closing the
+panel or restarting keeps the retry available without blocking other works, and
+retrying after a partial cleanup is idempotent. It does not erase an extracted
+result, an existing game folder, any save, or a cloud original; if Maltoria
+cannot prove which copy it owns or a file was replaced, it leaves it in place.
 
 ## Artwork and details while installing
 
 The cloud work keeps its selected catalogue identity and a Maltoria-owned
 copy of its artwork. Local installation uses that saved information, rather
 than searching again. Once the helper confirms the exact local library entry,
-that entry shows the same work's saved information while preserving any local
-edits or custom cover. Another game with the same title or folder name is not
-a match. Older installs without an exact receipt stay ordinary local entries;
-Maltoria does not guess which cloud work they belong to.
+registration copies the saved artwork into an independent local cover for that
+entry while preserving any local edits, custom cover, or explicit cover reset.
+If artwork was unavailable at creation time, a manual cover retry is offered
+without automatic background re-searching. Another game with the same title or
+folder name is not a match. Older installs without an exact receipt stay
+ordinary local entries; Maltoria does not guess which cloud work they belong to.
 
 ## Removing an installed cloud game
 
@@ -85,6 +96,9 @@ archives and cloud originals. Removing multiple works also only changes the
 library. A positively recognized cloud installation can offer to open its
 local folder or its existing single-game Saves page. Returning from that page
 does not remove anything; removal from the library is a separate choice.
+Reinstalling to a path whose prior cloud install directory was removed retires
+the stale ownership record only after verifying the recorded identity and live
+filesystem state.
 
 This build does not start a local uninstall. It cannot establish an
 authoritative, coordinated view of every catalogue that might reference the

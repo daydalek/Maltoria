@@ -257,10 +257,10 @@ pub(crate) enum PreviewPage {
     Processes,
     GameConfigs,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PreviewSheet {
     RunSettings(usize),
-    Saves(usize),
+    Saves(crate::saves::GameKey),
     GlobalSaves,
     CloudArchive,
     CloudArchiveShelf,
@@ -4341,6 +4341,12 @@ impl WhiskyApp {
     /// bottle, so revisiting is instant; only a bottle without a cache issues a
     /// read. The runtime is configured once per session, lazily.
     pub(crate) fn select_bottle(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        if !self.request_archive_leave(ArchiveExit::Bottle(index), cx) || !self.dismiss_for_navigation() {
+            return;
+        }
+        if self.cloud_library.editing() {
+            self.toggle_library_edit(cx);
+        }
         if self.inline_settings_active() {
             self.settings = false;
         }
@@ -4636,8 +4642,10 @@ impl WhiskyApp {
             self.select_card(index, cx);
             return;
         }
+        if !self.dismiss_for_navigation() {
+            return;
+        }
         let cloud_work = self.game(index).and_then(|game| crate::model::cloud_work_id(&game.id));
-        self.preview.sheet = None;
         if self.detail != Some(index) {
             self.detail_scroll.set_offset(point(px(0.), px(0.)));
             self.detail_character = None;
@@ -5035,7 +5043,7 @@ impl WhiskyApp {
     }
 
     pub(crate) fn command(&mut self, command: Command, cx: &mut Context<Self>) {
-        if !self.command_available(command) {
+        if !self.command_available(command.clone()) {
             self.show_notice(crate::i18n::s().state.feature_unavailable_platform, cx);
             return;
         }
@@ -5421,7 +5429,7 @@ impl WhiskyApp {
     /// Opens Preferences/Settings in an independent native window on macOS (or
     /// inline on Linux where X11 coordinate smoke tests target the main window).
     pub(crate) fn open_settings(&mut self, cx: &mut Context<Self>) {
-        if !self.request_archive_leave(ArchiveExit::Settings, cx) {
+        if !self.request_archive_leave(ArchiveExit::Settings, cx) || (cfg!(target_os = "linux") && !self.dismiss_for_navigation()) {
             return;
         }
         #[cfg(target_os = "linux")]
@@ -11537,8 +11545,27 @@ impl WhiskyApp {
             prompt.enable = enable;
         }
     }
+    fn dismiss_for_navigation(&mut self) -> bool {
+        if self.cloud_remove_running()
+            || (self.preview.sheet == Some(PreviewSheet::CloudArchive) && !self.dismiss_archive_view())
+            || !self.cancel_cloud_remove()
+        {
+            return false;
+        }
+        self.cloud_archive_shelf = None;
+        if self.preview.sheet.is_some() {
+            self.leave_remote_panel();
+            self.global_saves.home();
+            self.save_relink.cancel();
+            self.save_restore.cancel_idle();
+        }
+        self.preview.sheet = None;
+        self.preview.sheet_history.clear();
+        true
+    }
+
     pub(crate) fn navigate(&mut self, page: PreviewPage, cx: &mut Context<Self>) {
-        if !self.request_archive_leave(ArchiveExit::Page(page), cx) {
+        if !self.request_archive_leave(ArchiveExit::Page(page), cx) || !self.dismiss_for_navigation() {
             return;
         }
         if matches!(
@@ -11553,9 +11580,6 @@ impl WhiskyApp {
             }
         } else {
             self.preview.history.clear();
-        }
-        if !self.cancel_cloud_remove() {
-            return;
         }
         self.preview.page = page;
         if matches!(page, PreviewPage::Statistics | PreviewPage::Launchers) {
@@ -11604,17 +11628,24 @@ impl WhiskyApp {
         }
     }
     pub(crate) fn open_preview_sheet(&mut self, sheet: PreviewSheet, cx: &mut Context<Self>) {
-        if !self.request_archive_leave(ArchiveExit::Sheet(sheet), cx) {
+        if !self.request_archive_leave(ArchiveExit::Sheet(sheet.clone()), cx) {
+            return;
+        }
+        if let PreviewSheet::Saves(ref key) = sheet
+            && !self.demo
+            && !self.games().iter().any(|g| g.container == key.container && g.id == key.id)
+        {
+            self.show_notice(crate::i18n::s().common.unavailable, cx);
             return;
         }
         let was_sheet_open = self.preview.sheet.is_some();
         let closing_detail = self.detail_open;
-        if let Some(previous) = self.preview.sheet {
+        if let Some(previous) = self.preview.sheet.take() {
             self.preview.sheet_history.push(previous);
         } else {
             self.preview.sheet_history.clear();
         }
-        self.preview.sheet = Some(sheet);
+        self.preview.sheet = Some(sheet.clone());
         self.detail_open = false;
         self.hovered = None;
         self.preview_sheet_generation = self.preview_sheet_generation.wrapping_add(1);
@@ -11631,8 +11662,8 @@ impl WhiskyApp {
             self.preview_sheet_return_focus = None;
         }
         if sheet == PreviewSheet::GlobalSaves { self.refresh_global_saves(cx); }
-        if let PreviewSheet::Saves(index) = sheet {
-            self.load_save_page(index, cx);
+        if let PreviewSheet::Saves(ref key) = sheet {
+            self.load_save_page_by_key(key, cx);
         }
         if sheet == PreviewSheet::Scan {
             self.ensure_folders(cx);
@@ -11805,13 +11836,22 @@ impl WhiskyApp {
         if self.preview.sheet == Some(PreviewSheet::GlobalSaves) {
             self.leave_remote_panel();
             self.global_saves.home();
+            self.save_relink.cancel();
+            self.save_restore.cancel_idle();
         }
         if self.preview.sheet == Some(PreviewSheet::CloudArchiveShelf) {
             self.cloud_archive_shelf = None;
         }
         self.preview.sheet = self.preview.sheet_history.pop();
+        self.preview_sheet_generation = self.preview_sheet_generation.wrapping_add(1);
         if self.preview.sheet == Some(PreviewSheet::GlobalSaves) {
             self.refresh_global_saves(cx);
+        } else if let Some(PreviewSheet::Saves(key)) = self.preview.sheet.clone() {
+            if !self.reconcile_save_page_for_key(&key, cx) {
+                self.save_page = None;
+                self.preview.sheet = self.preview.sheet_history.pop();
+                self.show_notice(crate::i18n::s().common.unavailable, cx);
+            }
         }
         self.advance_archive_startup(cx);
         cx.notify();
@@ -11844,6 +11884,8 @@ impl WhiskyApp {
         self.create_bottle = None;
         self.leave_remote_panel();
         self.global_saves.home();
+        self.save_relink.cancel();
+        self.save_restore.cancel_idle();
         self.preview.sheet = None;
         self.preview.sheet_history.clear();
         self.preview_sheet_return_captured_gen = 0;

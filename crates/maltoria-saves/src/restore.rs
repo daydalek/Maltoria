@@ -17,7 +17,7 @@ mod transaction;
 pub(crate) use policy::check_host_target;
 pub(crate) use transaction::check_capture;
 pub use transaction::{
-    RetainedPreparations, apply, pending_transactions, recover, retained_preparations,
+    RetainedPreparations, apply, pending_binding, pending_transactions, recover, retained_preparations,
     unverified_stage,
 };
 const MARKER: &str = ".maltoria-restore-pending";
@@ -85,6 +85,19 @@ pub struct Preview {
     binding: Option<crate::identity::Installation>,
 }
 impl Preview {
+    /// Ownership edits may change Keep to Remove. Carry approvals only if the
+    /// inspected trees, source, target identities and the binding still match.
+    pub fn same_restore_inputs(&self, next: &Self) -> bool {
+        let mut previous = self.request.clone();
+        previous.exact = next.request.exact;
+        for (a, b) in previous.locations.iter_mut().zip(&next.request.locations) {
+            a.owned_files.clone_from(&b.owned_files);
+        }
+        previous == next.request && self.old == next.old && self.new == next.new
+            && self.anchors == next.anchors && self.directories == next.directories
+            && self.binding == next.binding
+    }
+
     pub fn changes(&self) -> &[Change] {
         &self.changes
     }

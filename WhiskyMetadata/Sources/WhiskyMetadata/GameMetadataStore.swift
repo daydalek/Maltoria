@@ -59,10 +59,13 @@ public actor GameMetadataStore {
         try JSONEncoder().encode(settings).write(to: coverSettingsLocation(for: identity), options: .atomic)
     }
 
+    public nonisolated static func validCover(_ data: Data) -> Bool {
+        data.count <= 30 * 1_024 * 1_024 && MetadataImage.dimensions(data) != nil
+    }
+
     /// Own the imported bytes so the user's original file can move independently.
     public func importCover(_ data: Data, for identity: String) throws -> GameCoverSettings {
-        guard data.count <= 30 * 1_024 * 1_024,
-              MetadataImage.dimensions(data) != nil
+        guard Self.validCover(data)
         else {
             throw CocoaError(.fileReadCorruptFile)
         }

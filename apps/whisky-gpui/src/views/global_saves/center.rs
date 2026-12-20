@@ -48,8 +48,12 @@ impl GlobalSaves {
     }
 
     pub(crate) fn imported_versions(&mut self, ids: Vec<String>) {
-        self.incoming = ids;
-        self.just_imported = true;
+        for id in ids {
+            if !self.incoming.contains(&id) {
+                self.incoming.push(id);
+            }
+        }
+        self.just_imported = !self.outgoing;
     }
 
     pub(crate) fn finish_imports(&mut self, applied: &std::collections::BTreeSet<String>) {
@@ -69,25 +73,35 @@ impl WhiskyApp {
         if tab != Tab::Remote {
             self.leave_remote_panel();
         }
+        if tab != Tab::Library {
+            self.save_relink.cancel();
+        }
         self.preview
             .form_scroll_handle(tab.scroll_id())
             .set_offset(point(px(0.), px(0.)));
         let g = &mut self.global_saves;
         let previous = g.tab;
-        g.page = 0;
+        if previous == Tab::Library { g.home_page = g.page; }
+        g.page = if tab == Tab::Library { g.home_page } else { 0 };
         if tab == Tab::Library {
-            g.home();
+            g.tab = Tab::Library;
+            // The home list keeps checked games, never an implicit single-version export.
+            g.selected_version = None;
+            g.selected_batch = None;
+            g.outgoing = false;
+            g.just_imported = false;
         } else {
             g.tab = tab;
             g.just_imported = false;
-            if matches!(tab, Tab::Find | Tab::Transfer) {
-                g.clear_selection();
-            }
+
             if tab == Tab::Copy {
                 g.outgoing = true;
                 self.save_packs.reset_export();
             } else if !matches!(tab, Tab::Packs | Tab::Remote) {
                 g.outgoing = false;
+            }
+            if !g.outgoing && matches!(tab, Tab::Remote | Tab::Packs) {
+                g.just_imported = !g.incoming.is_empty();
             }
             if tab == Tab::History && previous == Tab::Library {
                 g.version_page = 0;
@@ -156,7 +170,7 @@ impl WhiskyApp {
             .border_b_1()
             .border_color(rgba(theme::divider()))
             .when(!home, |r| {
-                r.child(self.route_button("save-home", h.home, "chevron-left", Tab::Library, cx))
+                r.child(self.route_button("save-home", h.home, "house", Tab::Library, cx))
             })
             .child(
                 col()
@@ -168,7 +182,9 @@ impl WhiskyApp {
                             .typ(theme::TypeRole::TitleLarge)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(theme::text()))
-                            .child(g.tab.label()),
+                            .child(if matches!(g.tab, Tab::Packs | Tab::Remote) {
+                                format!("{} · {}", g.tab.label(), if g.outgoing { h.copy } else { h.find })
+                            } else { g.tab.label().to_owned() }),
                     )
                     .when(home, |d| {
                         d.child(
@@ -177,6 +193,23 @@ impl WhiskyApp {
                         )
                     }),
             )
+            .when(matches!(g.tab, Tab::Packs | Tab::Remote), |r| {
+                let outgoing = g.outgoing;
+                r.child(Button::new("save-direction").small().label(if outgoing { h.find } else { h.copy })
+                    .disabled(g.busy || self.save_restore.busy() || self.save_remote_in_flight.is_some())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.leave_remote_panel();
+                        this.save_packs.reset_export();
+                        if outgoing {
+                            this.global_saves.outgoing = false;
+                            this.global_saves.just_imported = !this.global_saves.incoming.is_empty();
+                            cx.notify();
+                        } else {
+                            let tab = if this.global_saves.selected_snapshots().is_empty() { Tab::History } else { Tab::Copy };
+                            this.navigate_saves(tab, cx);
+                        }
+                    })))
+            })
             .when(g.data.damaged > 0, |r| {
                 r.child(pill_badge(
                     t.legacy_damaged(g.data.damaged),
@@ -228,19 +261,16 @@ impl WhiskyApp {
 
     pub(super) fn setup_button(&self, index: usize, cx: &Context<Self>) -> Button {
         let game = &self.games()[index];
-        let key = (game.container.clone(), game.id.clone());
+        let key = crate::saves::GameKey {
+            container: game.container.clone(),
+            id: game.id.clone(),
+        };
         Button::new(("save-setup", index))
             .small()
             .label(s().save_center.setup)
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                if let Some(i) = this
-                    .games()
-                    .iter()
-                    .position(|g| g.container == key.0 && g.id == key.1)
-                {
-                    this.open_preview_sheet(PreviewSheet::Saves(i), cx);
-                }
+                this.open_preview_sheet(PreviewSheet::Saves(key.clone()), cx);
             }))
     }
 
@@ -288,7 +318,8 @@ impl WhiskyApp {
     ) -> Div {
         let id = key.to_owned();
         let backup = id.clone();
-        let active = self.global_saves.busy;
+        let relink = id.clone();
+        let active = self.global_saves.busy || self.save_restore.busy();
         let copy = v.latest.clone();
         row()
             .items_center()
@@ -316,6 +347,12 @@ impl WhiskyApp {
                         this.navigate_saves(Tab::History, cx);
                     })),
             )
+             .child(Button::new(("profile-relink", n)).ghost().small()
+                .label(s().save_identity.relink)
+                .disabled(active).on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.link_imported_save(relink.clone(), cx);
+                })))
             .when(v.target.sources.is_err(), |r| {
                 r.child(
                     Button::new(("profile-copy", n))
@@ -377,6 +414,7 @@ impl WhiskyApp {
 
     pub(crate) fn link_imported_save(&mut self, set: String, cx: &mut Context<Self>) {
         self.navigate_saves(Tab::Library, cx);
+        self.global_saves.clear_selection();
         self.global_saves.checked.insert(set.clone());
         self.load_relink(set, cx);
     }

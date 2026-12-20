@@ -43,6 +43,16 @@ struct DownloadPromise {
     device: u64,
     remaining: u64,
     writing: Option<u64>,
+    part_writes: BTreeMap<usize, u64>,
+}
+
+impl DownloadPromise {
+    fn total_writing(&self) -> u64 {
+        self.part_writes
+            .values()
+            .copied()
+            .fold(self.writing.unwrap_or(0), u64::saturating_add)
+    }
 }
 
 struct StagePromise {
@@ -97,7 +107,7 @@ fn unavailable() -> io::Error {
 #[derive(Clone, Copy)]
 enum SpaceCheck {
     Admit,
-    RecheckDownload(Uuid),
+    RecheckDownload(Uuid, Option<usize>),
 }
 
 fn check(
@@ -112,8 +122,13 @@ fn check(
         .filter(|(_, download)| download.device == device)
         .try_fold(additional, |sum, (id, download)| {
             let pending = match check {
-                SpaceCheck::RecheckDownload(current) if id != &current => download.remaining
-                    .checked_sub(download.writing.unwrap_or(0)).ok_or_else(unavailable)?,
+                SpaceCheck::RecheckDownload(current, _) if id != &current => download.remaining
+                    .checked_sub(download.total_writing()).ok_or_else(unavailable)?,
+                SpaceCheck::RecheckDownload(current, Some(part)) if id == &current => {
+                    let self_writing = download.part_writes.get(&part).copied().unwrap_or(0);
+                    let peer_writing = download.total_writing().saturating_sub(self_writing);
+                    download.remaining.checked_sub(peer_writing).ok_or_else(unavailable)?
+                }
                 _ => download.remaining,
             };
             sum.checked_add(pending).ok_or_else(full)
@@ -129,7 +144,7 @@ fn check(
                 // file and filesystem metadata. Existing admitted downloads
                 // only recheck obligations that definitely have not been written;
                 // they never grant additional reservation from this estimate.
-                SpaceCheck::RecheckDownload(_) => stage.payload
+                SpaceCheck::RecheckDownload(_, _) => stage.payload
                     .checked_sub(stage.writing.unwrap_or(0)).ok_or_else(unavailable)?,
             };
             sum.checked_add(pending).ok_or_else(full)
@@ -221,7 +236,15 @@ impl DiskBudget {
                 err
             });
         }
-        state.downloads.insert(task, DownloadPromise { device, remaining, writing: None });
+        state.downloads.insert(
+            task,
+            DownloadPromise {
+                device,
+                remaining,
+                writing: None,
+                part_writes: BTreeMap::new(),
+            },
+        );
         Ok(Permit {
             budget: self.clone(),
             task,
@@ -236,6 +259,61 @@ pub(crate) struct Permit {
     budget: Arc<DiskBudget>,
     task: Uuid,
     device: u64,
+}
+
+/// RAII guard for one concurrent archive part's in-flight range write.
+/// Dropping without calling `commit` rolls back the in-flight marker so
+/// sibling parts and later retries never observe leaked write accounting.
+pub(crate) struct PartWriteGuard<'a> {
+    permit: &'a Permit,
+    part: usize,
+    bytes: u64,
+    active: bool,
+}
+
+impl PartWriteGuard<'_> {
+    pub(crate) fn commit(mut self) -> io::Result<()> {
+        let mut ledger = self
+            .permit
+            .budget
+            .ledger
+            .lock()
+            .map_err(|_| unavailable())?;
+        let download = ledger
+            .downloads
+            .get_mut(&self.permit.task)
+            .ok_or(io::ErrorKind::NotFound)?;
+        let expected = download
+            .part_writes
+            .remove(&self.part)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        self.active = false;
+        if expected != self.bytes {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        download.remaining = download
+            .remaining
+            .checked_sub(self.bytes)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(())
+    }
+}
+
+impl Drop for PartWriteGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut ledger = self
+            .permit
+            .budget
+            .ledger
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(download) = ledger.downloads.get_mut(&self.permit.task) {
+            download.part_writes.remove(&self.part);
+        }
+    }
 }
 
 /// Per-staging operation guard. All approved payload plus metadata overhead
@@ -315,6 +393,22 @@ impl Permit {
         &self,
         available: impl FnOnce() -> io::Result<u64>,
     ) -> io::Result<()> {
+        self.recheck_inner(None, available)
+    }
+
+    pub(crate) fn recheck_for_part_with(
+        &self,
+        part: usize,
+        available: impl FnOnce() -> io::Result<u64>,
+    ) -> io::Result<()> {
+        self.recheck_inner(Some(part), available)
+    }
+
+    fn recheck_inner(
+        &self,
+        part: Option<usize>,
+        available: impl FnOnce() -> io::Result<u64>,
+    ) -> io::Result<()> {
         let ledger = self
             .budget
             .ledger
@@ -323,19 +417,76 @@ impl Permit {
         let available = available()?;
         #[cfg(test)]
         let available = available.min(self.budget.available_limit.unwrap_or(u64::MAX));
-        check(&ledger, self.device, 0, available, SpaceCheck::RecheckDownload(self.task))
+        check(&ledger, self.device, 0, available, SpaceCheck::RecheckDownload(self.task, part))
     }
 
     /// Mark one checked range immediately before writing it. Other admitted
     /// downloads may discount this range during a recheck, but no new operation
     /// can reserve those bytes until the matching write is durable.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn begin_write(&self, bytes: u64) -> io::Result<()> {
         let mut ledger = self.budget.ledger.lock().map_err(|_| unavailable())?;
         let download = ledger.downloads.get_mut(&self.task).ok_or(io::ErrorKind::NotFound)?;
-        if download.writing.is_some() || bytes > download.remaining {
+        let next_writing = download.total_writing().checked_add(bytes).ok_or_else(full)?;
+        if download.writing.is_some() || next_writing > download.remaining {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         download.writing = Some(bytes);
+        Ok(())
+    }
+
+    /// Mark one checked range for a specific archive part before writing it.
+    /// Sibling parts and peer downloads may discount this in-flight write
+    /// during rechecks; dropping the returned guard without `commit` rolls it back.
+    pub(crate) fn begin_part_write(&self, part: usize, bytes: u64) -> io::Result<PartWriteGuard<'_>> {
+        let mut ledger = self.budget.ledger.lock().map_err(|_| unavailable())?;
+        let download = ledger.downloads.get_mut(&self.task).ok_or(io::ErrorKind::NotFound)?;
+        let next_writing = download.total_writing().checked_add(bytes).ok_or_else(full)?;
+        if download.part_writes.contains_key(&part) || next_writing > download.remaining {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        download.part_writes.insert(part, bytes);
+        Ok(PartWriteGuard {
+            permit: self,
+            part,
+            bytes,
+            active: true,
+        })
+    }
+
+    /// Expand an existing download permit when a resumed partial turned out to
+    /// have fewer verified bytes than initially credited.
+    pub(crate) fn expand_remaining(
+        &self,
+        additional: u64,
+        available: impl FnOnce() -> io::Result<u64>,
+    ) -> io::Result<()> {
+        if additional == 0 {
+            return Ok(());
+        }
+        let mut ledger = self.budget.ledger.lock().map_err(|_| unavailable())?;
+        let current = ledger.downloads.get(&self.task).ok_or(io::ErrorKind::NotFound)?;
+        let new_remaining = current.remaining.checked_add(additional).ok_or_else(full)?;
+        let available = available()?;
+        #[cfg(test)]
+        let available = available.min(self.budget.available_limit.unwrap_or(u64::MAX));
+        check_required(new_remaining, available)?;
+        if let Err(err) = check(&ledger, self.device, additional, available, SpaceCheck::Admit) {
+            return Err(if err.kind() == io::ErrorKind::StorageFull {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    CapacityWait {
+                        device: self.device,
+                        revision: ledger.revisions.get(&self.device).copied().unwrap_or(0),
+                    },
+                )
+            } else {
+                err
+            });
+        }
+        if let Some(download) = ledger.downloads.get_mut(&self.task) {
+            download.remaining = new_remaining;
+        }
         Ok(())
     }
 
@@ -352,7 +503,12 @@ impl Permit {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let released_unused = delta > 0 && download.writing.is_none();
-        download.remaining = download.remaining.checked_sub(delta).ok_or(io::ErrorKind::InvalidInput)?;
+        let next_remaining = download.remaining.checked_sub(delta).ok_or(io::ErrorKind::InvalidInput)?;
+        let peer_writing: u64 = download.part_writes.values().copied().sum();
+        if next_remaining < peer_writing {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        download.remaining = next_remaining;
         download.writing = None;
         // A verified cache hit or existing prefix frees some promise without
         // new writes. An ordinary range debit does not: waking on each range
@@ -605,5 +761,53 @@ mod tests {
                 .try_reserve(1, Uuid::from_u128(3), 100, MARGIN + 100)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn expand_remaining_checks_delta_and_updates_reservation() {
+        let budget = Arc::new(DiskBudget::default());
+        let id = Uuid::new_v4();
+        let permit = budget.try_reserve(1, id, 40, MARGIN + 100).unwrap();
+        assert!(permit.expand_remaining(60, || Ok(MARGIN + 100)).is_ok());
+        assert_eq!(
+            permit
+                .expand_remaining(1, || Ok(MARGIN + 100))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::StorageFull
+        );
+        // Existing reservation stays intact after failed expansion.
+        assert_eq!(
+            budget
+                .try_reserve(1, Uuid::new_v4(), 1, MARGIN + 100)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn concurrent_part_writes_on_one_permit_account_accurately_and_rollback_on_abort() {
+        let budget = Arc::new(DiskBudget::default());
+        let permit = budget.try_reserve(1, Uuid::from_u128(1), 100, MARGIN + 100).unwrap();
+        let p0 = permit.begin_part_write(0, 40).unwrap();
+        let p1 = permit.begin_part_write(1, 35).unwrap();
+        assert!(permit.begin_part_write(0, 1).is_err());
+        assert!(permit.begin_part_write(2, 26).is_err());
+        // Part 2 rechecks while parts 0 and 1 have 75 bytes in flight on disk.
+        assert!(permit.recheck_for_part_with(2, || Ok(MARGIN + 25)).is_ok());
+        assert_eq!(
+            permit.recheck_for_part_with(2, || Ok(MARGIN + 24)).unwrap_err().kind(),
+            io::ErrorKind::StorageFull
+        );
+        // Dropping p1 without commit rolls back its 35-byte in-flight marker.
+        drop(p1);
+        assert!(permit.recheck_for_part_with(2, || Ok(MARGIN + 59)).is_err());
+        assert!(permit.recheck_for_part_with(2, || Ok(MARGIN + 60)).is_ok());
+        // Committing p0 debits 40 bytes from remaining (100 -> 60).
+        p0.commit().unwrap();
+        assert!(permit.recheck(MARGIN + 60).is_ok());
+        assert!(permit.recheck(MARGIN + 59).is_err());
     }
 }

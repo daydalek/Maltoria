@@ -1155,6 +1155,19 @@ pub fn retained_preparations(repository: &Path) -> io::Result<Option<RetainedPre
     Ok(Some(report))
 }
 
+/// A hint for matching independently registered local save locations. No path
+/// from the journal is exposed as a candidate destination or write authority.
+pub fn pending_binding(repository: &Path, id: Uuid) -> io::Result<(Uuid, Vec<Uuid>)> {
+    canonical_existing(repository)?;
+    let dir = repository.join("restores").join(id.to_string());
+    canonical_existing(&dir)?;
+    let rec = read_record(&dir.join("pending.json"))?;
+    if rec.txn != id || rec.targets.is_empty() || rec.targets.len() > crate::MAX_LOCATIONS {
+        return Err(err("invalid recovery identity"));
+    }
+    Ok((rec.game, rec.targets.into_iter().map(|(id, _)| id).collect()))
+}
+
 pub fn pending_transactions(repository: &Path) -> io::Result<Vec<Uuid>> {
     let root = repository.join("restores");
     if absent(&root)? {
@@ -1455,6 +1468,7 @@ mod tests {
             RetainedPreparations::default()
         );
         assert_eq!(pending_transactions(&f.r.repository).unwrap(), [id]);
+        assert!(pending_binding(&f.r.repository, id).is_err());
         let problem = recover(&f.r, |_| Ok(())).unwrap_err();
         assert!(problem.to_string().contains("missing recovery journal"));
         assert!(dir.join(APPLY_STARTED).exists());

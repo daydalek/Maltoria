@@ -5449,7 +5449,14 @@ impl WhiskyApp {
                 )
             }
         };
-        let (max_w, max_h) = self.archive_panel_size(sheet);
+        let hide_footer = matches!(sheet, PreviewSheet::CloudRemove)
+            || (matches!(sheet, PreviewSheet::CloudArchive) && self.archive_owns_footer())
+            || (matches!(sheet, PreviewSheet::GlobalSaves) && self.showing_restore());
+        let locked = self.cloud_remove_running()
+            || (matches!(sheet, PreviewSheet::CloudArchive) && self.archive_registering());
+        let return_to_remove = matches!(sheet, PreviewSheet::Saves(_) | PreviewSheet::GlobalSaves)
+            && self.preview.sheet_history.contains(&PreviewSheet::CloudRemove);
+        let (max_w, max_h) = self.archive_panel_size(sheet.clone());
         let pw = (width - 64.).min(max_w);
         let ph = (height - 64.).min(max_h);
         dialog_frame(
@@ -5474,7 +5481,7 @@ impl WhiskyApp {
                         dialog_header(title)
                             .when(!self.preview.sheet_history.is_empty(), |d| {
                                 d.child(
-                                    Button::new("sheet-back")
+                                    Button::new("sheet-back").disabled(locked)
                                         .ghost()
                                         .small()
                                         .icon(icon("chevron-left", theme::ICON_MD))
@@ -5485,7 +5492,7 @@ impl WhiskyApp {
                                 )
                             })
                             .child(
-                                dialog_close_button("sheet-close").on_click(cx.listener(
+                                dialog_close_button("sheet-close").disabled(locked).on_click(cx.listener(
                                     |this, _, window, cx| {
                                         this.preview_dismiss(cx);
                                         if this.preview.sheet.is_none() { this.restore_preview_sheet_focus(window, cx); }
@@ -5494,7 +5501,7 @@ impl WhiskyApp {
                             ),
                     )
                     .child(div().flex_1().min_h_0().child(content))
-            .child(
+            .when(!hide_footer, |card| card.child(
                 row()
                     .flex_shrink_0()
                     .justify_end()
@@ -5602,7 +5609,7 @@ impl WhiskyApp {
                             .label({
                                 let c = &crate::i18n::s().common;
                                 let d = &crate::i18n::s().dialogs;
-                                if matches!(sheet, PreviewSheet::GameInfo(_)) {
+                                if return_to_remove { c.back.to_owned() } else if matches!(sheet, PreviewSheet::GameInfo(_)) {
                                     if self.game_info.as_ref().is_some_and(|page| page.editor.busy) {
                                         c.processing.to_owned()
                                     } else { d.save_metadata.to_owned() }
@@ -5694,7 +5701,8 @@ impl WhiskyApp {
                                         && !self.winetricks_job().is_some_and(|job| job.finished)
                                         && self.winetricks.selected.is_none()),
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if return_to_remove { this.preview_back(cx); return; }
                                 if matches!(this.preview.sheet, Some(PreviewSheet::GameInfo(_))) {
                                     this.save_metadata_editor(cx);
                                     return;
@@ -5764,7 +5772,7 @@ impl WhiskyApp {
                                 }
                             })),
                     ),
-            )
+            ))
             },
         )
         .into_any_element()

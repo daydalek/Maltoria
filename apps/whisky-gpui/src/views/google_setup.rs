@@ -30,11 +30,19 @@ pub(crate) enum GoogleUse {
     Archive { view: Uuid, fetch: bool },
     Settings { archives: bool },
 }
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum GoogleSurface {
+    Saves,
+    Settings,
+    Archive(Uuid),
+}
+
 impl GoogleUse {
-    fn surface(self) -> Option<Uuid> {
+    fn surface(self) -> GoogleSurface {
         match self {
-            Self::Saves | Self::Settings { .. } => None,
-            Self::Archive { view, .. } => Some(view),
+            Self::Saves => GoogleSurface::Saves,
+            Self::Settings { .. } => GoogleSurface::Settings,
+            Self::Archive { view, .. } => GoogleSurface::Archive(view),
         }
     }
     fn current(self, app: &WhiskyApp) -> bool {
@@ -63,6 +71,7 @@ pub(crate) struct GoogleSetup {
 struct SetupCard {
     target: GoogleUse,
     configured: Option<bool>,
+    corrupt: bool,
     error: Option<&'static str>,
     confirm_forget: bool,
 }
@@ -71,6 +80,7 @@ impl SetupCard {
         Self {
             target,
             configured: None,
+            corrupt: false,
             error: None,
             confirm_forget: false,
         }
@@ -86,21 +96,17 @@ impl GoogleSetup {
         self.operation == Some((target, id))
     }
 
-    fn dismiss(&mut self, surface: Option<Uuid>) {
-        if self
-            .card
-            .as_ref()
-            .is_some_and(|p| p.target.surface() == surface)
-        {
+    fn dismiss_matching(&mut self, pred: impl Fn(GoogleUse) -> bool) {
+        if self.card.as_ref().is_some_and(|p| pred(p.target)) {
             self.card = None;
         }
-        if !self.writing
-            && self
-                .operation
-                .is_some_and(|(target, _)| target.surface() == surface)
-        {
+        if !self.writing && self.operation.is_some_and(|(target, _)| pred(target)) {
             self.operation = None;
         }
+    }
+
+    fn dismiss(&mut self, surface: GoogleSurface) {
+        self.dismiss_matching(|target| target.surface() == surface);
     }
 }
 
@@ -127,8 +133,16 @@ pub(crate) fn google_auth_hint(error: &std::io::Error) -> &'static str {
 impl WhiskyApp {
     // The view can disappear while a native chooser or keyring call is pending.
     // Drop the card; completions may release the job but never reopen the sheet.
-    pub(crate) fn dismiss_google_setup(&mut self, surface: Option<Uuid>) {
+    pub(crate) fn dismiss_google_setup(&mut self, surface: GoogleSurface) {
         self.google_setup.dismiss(surface);
+    }
+
+    pub(crate) fn dismiss_google_setup_saves(&mut self) {
+        self.google_setup.dismiss(GoogleSurface::Saves);
+    }
+
+    pub(crate) fn dismiss_google_setup_settings(&mut self) {
+        self.google_setup.dismiss(GoogleSurface::Settings);
     }
 
     fn current_google_card(&mut self, target: GoogleUse) -> Option<&mut SetupCard> {
@@ -173,7 +187,10 @@ impl WhiskyApp {
                             if let Some(card) = this.current_google_card(target) {
                                 match result {
                                     Ok(client) => card.configured = Some(client.is_some()),
-                                    Err(e) => card.error = Some(setup_error(e)),
+                                    Err(e) => {
+                                        card.corrupt = matches!(e, Error::InvalidClient);
+                                        card.error = Some(setup_error(e));
+                                    }
                                 }
                             }
                         }
@@ -262,9 +279,9 @@ impl WhiskyApp {
 
     fn forget_google_setup(&mut self, target: GoogleUse, cx: &mut Context<Self>) {
         if self.google_setup.busy()
-            || !self
-                .current_google_card(target)
-                .is_some_and(|p| p.confirm_forget && p.configured == Some(true))
+            || !self.current_google_card(target).is_some_and(|p| {
+                p.confirm_forget && (p.configured == Some(true) || p.corrupt)
+            })
         {
             return;
         }
@@ -295,12 +312,16 @@ impl WhiskyApp {
                 if result.is_ok() {
                     this.clear_google_save_session();
                     this.clear_google_archive_session(cx);
+                    if this.cloud_accounts_open() {
+                        this.refresh_cloud_accounts(cx);
+                    }
                 }
                 if let Some(card) = this.current_google_card(target) {
                     card.confirm_forget = false;
                     match result {
                         Ok(()) => {
                             card.configured = Some(!forget);
+                            card.corrupt = false;
                             card.error = None;
                         }
                         Err(error) => card.error = Some(setup_error(error)),
@@ -329,7 +350,7 @@ impl WhiskyApp {
 
     pub(crate) fn google_setup_card(
         &self,
-        surface: Option<Uuid>,
+        surface: GoogleSurface,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let card = self.google_setup.card.as_ref()?;
@@ -372,7 +393,7 @@ impl WhiskyApp {
                         .disabled(busy)
                         .on_click(cx.listener(|_, _, _, cx| cx.open_url(DRIVE))),
                 )
-                .when(surface.is_some() || matches!(target, GoogleUse::Settings { archives: true }), |r| {
+                .when(matches!(surface, GoogleSurface::Archive(_)) || matches!(target, GoogleUse::Settings { archives: true }), |r| {
                     r.child(
                         Button::new("google-enable-picker")
                             .ghost()
@@ -444,7 +465,9 @@ impl WhiskyApp {
                                     this.connect_google_from(target, cx);
                                 })),
                         )
-                        .child(
+                    })
+                    .when(configured || card.corrupt, |r| {
+                        r.child(
                             Button::new("google-forget")
                                 .ghost()
                                 .label(t.forget)
@@ -476,8 +499,28 @@ impl WhiskyApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{GoogleSetup, GoogleUse, SetupCard};
+    use super::{GoogleSetup, GoogleSurface, GoogleUse, SetupCard};
     use uuid::Uuid;
+
+    #[test]
+    fn settings_google_setup_survives_repeated_remote_panel_cleanup() {
+        for archives in [true, false] {
+            let target = GoogleUse::Settings { archives };
+            let request = Uuid::new_v4();
+            let mut ui = GoogleSetup {
+                card: Some(SetupCard::new(target)),
+                operation: Some((target, request)),
+                writing: false,
+            };
+            for _ in 0..3 {
+                ui.dismiss(GoogleSurface::Saves);
+                ui.dismiss(GoogleSurface::Archive(Uuid::new_v4()));
+                assert!(ui.accepts(target, request) && ui.visible());
+            }
+            ui.dismiss(GoogleSurface::Settings);
+            assert!(!ui.accepts(target, request) && !ui.visible());
+        }
+    }
 
     #[test]
     fn google_setup_rejects_late_chooser_after_sheet_disappears() {
@@ -489,9 +532,9 @@ mod tests {
             operation: Some((target, request)),
             writing: false,
         };
-        ui.dismiss(None); // The unrelated save sheet does not cancel this chooser.
+        ui.dismiss(GoogleSurface::Saves); // The unrelated save sheet does not cancel this chooser.
         assert!(ui.accepts(target, request));
-        ui.dismiss(Some(view));
+        ui.dismiss(GoogleSurface::Archive(view));
         assert!(!ui.accepts(target, request));
         assert!(ui.card.is_none());
         ui.operation = Some((target, Uuid::new_v4()));
@@ -507,7 +550,7 @@ mod tests {
             operation: Some((target, request)),
             writing: true,
         };
-        ui.dismiss(None);
+        ui.dismiss(GoogleSurface::Saves);
         assert!(ui.card.is_none());
         assert!(ui.accepts(target, request));
         assert!(ui.busy()); // The other sheet cannot mutate the same credential concurrently.

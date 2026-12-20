@@ -143,16 +143,20 @@ fn warning_callout(icon_name: &str, text: impl Into<SharedString>) -> Div {
 }
 
 impl WhiskyApp {
-    pub(crate) fn load_save_page(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(crate) fn load_save_page_by_key(&mut self, key: &GameKey, cx: &mut Context<Self>) -> bool {
         self.save_page = None;
-        let Some(game) = self.game(index).filter(|_| !self.demo) else {
-            return;
+        if self.demo {
+            return false;
+        }
+        let Some(game) = self
+            .games()
+            .iter()
+            .find(|g| g.container == key.container && g.id == key.id)
+        else {
+            return false;
         };
         self.save_page = Some(SavePage {
-            key: GameKey {
-                container: game.container.clone(),
-                id: game.id.clone(),
-            },
+            key: key.clone(),
             title: game.title.clone(),
             start: game
                 .game_directory()
@@ -168,6 +172,36 @@ impl WhiskyApp {
             confirmed_empty_ids: Default::default(),
         });
         self.save_action(Action::Inspect, cx);
+        true
+    }
+
+    pub(crate) fn reconcile_save_page_for_key(
+        &mut self,
+        key: &GameKey,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.demo {
+            return false;
+        }
+        let Some(title) = self
+            .games()
+            .iter()
+            .find(|g| g.container == key.container && g.id == key.id)
+            .map(|g| g.title.clone())
+        else {
+            self.save_page = None;
+            return false;
+        };
+        if self.save_page.as_ref().is_some_and(|p| &p.key == key) {
+            if let Some(page) = &mut self.save_page {
+                page.title = title;
+            }
+            if self.save_page.as_ref().is_some_and(|p| !p.busy) {
+                self.save_action(Action::Inspect, cx);
+            }
+            return true;
+        }
+        self.load_save_page_by_key(key, cx)
     }
 
     pub(crate) fn attach_removal_save_page(&mut self, intent: Uuid, key: &GameKey) -> bool {
@@ -190,9 +224,8 @@ impl WhiskyApp {
 
     pub(crate) fn is_removal_save_page(&self, key: &GameKey, picker: &str) -> bool {
         matches!(
-            self.preview.sheet,
-            Some(PreviewSheet::Saves(index))
-                if self.game(index).is_some_and(|g| g.container == key.container && g.id == key.id)
+            &self.preview.sheet,
+            Some(PreviewSheet::Saves(sheet_key)) if sheet_key == key
         ) && self.save_page.as_ref().is_some_and(|p| {
             p.removal_intent.is_some() && &p.key == key && p.picker == picker
         })
@@ -211,10 +244,22 @@ impl WhiskyApp {
         cx: &mut Context<Self>,
     ) {
         if !paths.is_empty()
-            && matches!(self.preview.sheet, Some(PreviewSheet::Saves(_)))
-            && self.save_page.as_ref().is_some_and(|p| p.picker == purpose)
+            && let Some(PreviewSheet::Saves(sheet_key)) = &self.preview.sheet
+            && let Some(page) = self
+                .save_page
+                .as_ref()
+                .filter(|p| p.picker == purpose && &p.key == sheet_key)
         {
-            self.save_action(Action::Pin(paths.into_iter().map(Into::into).collect()), cx);
+            let folders: Vec<_> = paths.into_iter().map(Into::into).collect();
+            let action = if page.report.settings.folders.is_empty()
+                && page.setup_auto
+                && page.removal_intent.is_none()
+            {
+                Action::PinSetup(folders, true)
+            } else {
+                Action::Pin(folders)
+            };
+            self.save_action(action, cx);
         }
     }
 
@@ -235,20 +280,27 @@ impl WhiskyApp {
     }
 
     pub(crate) fn refresh_visible_save(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.preview.sheet, Some(PreviewSheet::Saves(_)))
-            || self
-                .preview
-                .sheet_history
-                .iter()
-                .any(|v| matches!(v, PreviewSheet::Saves(_)))
-        {
+        if let Some(PreviewSheet::Saves(key)) = self.preview.sheet.clone() {
+            if self.save_page.as_ref().is_some_and(|p| p.key == key) {
+                self.save_action(Action::Inspect, cx);
+            } else {
+                let _ = self.reconcile_save_page_for_key(&key, cx);
+            }
+        } else if self.preview.sheet_history.iter().any(|v| {
+            matches!(v, PreviewSheet::Saves(key) if self.save_page.as_ref().is_some_and(|p| &p.key == key))
+        }) {
             self.save_action(Action::Inspect, cx);
         }
     }
 
     fn save_action(&mut self, action: Action, cx: &mut Context<Self>) {
         let Some(page) = &self.save_page else { return };
-        if page.busy {
+        if page.busy
+            || matches!(
+                &self.preview.sheet,
+                Some(PreviewSheet::Saves(sheet_key)) if sheet_key != &page.key
+            )
+        {
             return;
         }
         let key = page.key.clone();
@@ -307,6 +359,7 @@ impl WhiskyApp {
         let manual_write = matches!(
             action,
             Action::Pin(_)
+                | Action::PinSetup(..)
                 | Action::Setup(..)
                 | Action::PinSuggestion(_)
                 | Action::Backup
@@ -417,7 +470,9 @@ impl WhiskyApp {
     pub(super) fn save_sheet(&self, cx: &Context<Self>) -> AnyElement {
         let c = &s().common;
         let t = &s().saves;
-        let Some(page) = &self.save_page else {
+        let Some(page) = self.save_page.as_ref().filter(|p| {
+            self.preview.sheet.as_ref() == Some(&PreviewSheet::Saves(p.key.clone()))
+        }) else {
             return col()
                 .size_full()
                 .items_center()
@@ -629,10 +684,7 @@ impl WhiskyApp {
             .when(!settings.folders.is_empty(), |d| d.child(folders))
             .child(actions)
             .when(setup, |d| d.child(muted(hub.scan_hint)))
-            .when(
-                !removal && (!setup || report.suggestions.as_ref().is_some_and(|s| !s.is_empty())),
-                |d| d.child(divider_line()).child(auto_row),
-            )
+            .when(!removal, |d| d.child(divider_line()).child(auto_row))
             .when(active, |d| {
                 d.child(warning_callout("triangle-alert", t.running))
             })

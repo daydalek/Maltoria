@@ -3749,14 +3749,6 @@ impl WhiskyApp {
                                                                         )
                                                                     }),
                                                             )
-                                                            .when_some(
-                                                                cloud_work.filter(|id| self.cloud_detail_bound(*id) == Some(true)),
-                                                                |column, work| column.child(detail_action_pill(
-                                                                    "detail-cloud-source", "cloud", crate::i18n::s().cloud_archive.title,
-                                                                ).on_click(cx.listener(move |this, _, _, cx| {
-                                                                    this.open_cloud_detail_source(work, cx);
-                                                                }))),
-                                                            )
                                                             .when(!self.demo && cloud_work.is_none(), |d| {
                                                                 d.child(
                                                                     row()
@@ -3778,16 +3770,22 @@ impl WhiskyApp {
                                                                                 },
                                                                             )),
                                                                         )
-                                                                        .when(!self.demo, |row| row.child(
-                                                                            detail_action_pill(
-                                                                                "detail-saves",
-                                                                                "hard-drive",
-                                                                                crate::i18n::s().saves.title,
+                                                                        .when(!self.demo, |row| {
+                                                                            let save_key = crate::saves::GameKey {
+                                                                                container: g.container.clone(),
+                                                                                id: g.id.clone(),
+                                                                            };
+                                                                            row.child(
+                                                                                detail_action_pill(
+                                                                                    "detail-saves",
+                                                                                    "hard-drive",
+                                                                                    crate::i18n::s().saves.title,
+                                                                                )
+                                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                    this.open_preview_sheet(crate::state::PreviewSheet::Saves(save_key.clone()), cx);
+                                                                                })),
                                                                             )
-                                                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                                                this.open_preview_sheet(crate::state::PreviewSheet::Saves(index), cx);
-                                                                            })),
-                                                                        ))
+                                                                        })
                                                                         .when(!self.demo && !g.is_launcher, |row| row.child(
                                                                             detail_action_pill(
                                                                                 "detail-cloud-archive",
@@ -4050,9 +4048,13 @@ impl WhiskyApp {
             Some((phase, _, _)) => crate::views::cloud_archive::download_phase_label(phase).into(),
             None => strings.common.not_installed.into(),
         };
-        pill.bg(rgba(hover_strong())).text_color(rgb(text()))
+        pill.id("detail-cloud-task").cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| this.open_cloud_detail_source(work, cx)))
+            .bg(rgba(hover_strong())).text_color(rgb(text()))
             .child(div().absolute().left_0().top_0().bottom_0().w(relative(f32::from(progress) / 100.)).bg(rgb(ACCENT)))
             .child(div().relative().text_color(rgb(if progress >= 60 { 0xffffff } else { text() })).child(label))
+            .key_focus("detail-cloud-task")
+            .when(!self.detail_open, |control| control.tab_stop(false))
             .into_any_element()
     }
 

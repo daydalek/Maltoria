@@ -21,6 +21,7 @@ import Testing
 @testable import WhiskyApplication
 import WhiskyBridgeProtocol
 import WhiskyCore
+import WhiskyMetadata
 #if os(Linux)
 import Glibc
 #elseif os(macOS)
@@ -868,4 +869,67 @@ private func archiveInstallParams(bottle: URL, game: URL, entry: URL) throws -> 
     #expect(try Data(contentsOf: recoveredGame.appendingPathComponent("Game.exe")) == Data("MZ-fixture".utf8))
     #expect(try Data(contentsOf: keep.appendingPathComponent("keep.dat")) == Data("own unrelated data".utf8))
     await service.shutdown()
+}
+
+@Test @MainActor func archiveRegistrationReinstallAndLateCoverThroughAlias() async throws {
+    let fm = FileManager.default
+    let root = try #require(ApplicationWorkspace.physicalDirectory(fm.temporaryDirectory))
+        .appendingPathComponent(UUID().uuidString)
+    defer { try? fm.removeItem(at: root) }
+    let bottle = root.appendingPathComponent("physical/Bottle")
+    let alias = root.appendingPathComponent("alias")
+    let game = root.appendingPathComponent("Library/Game")
+    let executable = game.appendingPathComponent("Start.exe")
+    for folder in [bottle, game] { try fm.createDirectory(at: folder, withIntermediateDirectories: true) }
+    try fm.createSymbolicLink(at: alias, withDestinationURL: bottle.deletingLastPathComponent())
+    try Data("MZ".utf8).write(to: executable)
+    let workspace = ApplicationWorkspace(containers: [alias.appendingPathComponent("Bottle")])
+    let service = ApplicationService(workspace: workspace)
+    let work = UUID().uuidString.lowercased(), install = UUID()
+    var params = try archiveInstallParams(bottle: bottle, game: game, entry: executable)
+    params["container"] = .string(alias.appendingPathComponent("Bottle").path)
+    #expect(try workspace.resolve(params).path == bottle.path)
+    var previous: [String: JSONValue] = [
+        "work": .string(work), "install": .string(install.uuidString.lowercased()),
+        "proof": .string(String(repeating: "a", count: 64))
+    ]
+    params["cloudProvenance"] = .object(previous)
+    let ack = try await service.call("folders.installArchive", params: params)
+    let id = try #require(ack.object?["registeredEntryID"]?.string)
+    let store = GameMetadataStore(directory: bottle.appendingPathComponent("Game Metadata"), networkAccess: {})
+    let original = try await store.importCover(pngPixel, for: "cloud:" + work)
+    let fresh = ApplicationWorkspace(containers: [bottle])
+    let entries = try await fresh.entries(in: bottle)
+    let entry = try #require(entries.first { $0.id == id })
+    let inherited = try await store.loadCoverSettings(for: entry.metadataIdentity)
+    #expect(inherited.customFileName == install.uuidString)
+    let image = try #require(store.customCoverURL(for: inherited))
+    try fm.removeItem(at: #require(store.customCoverURL(for: original)))
+    #expect(try Data(contentsOf: image) == pngPixel)
+    try await store.saveCoverSettings(GameCoverSettings(), for: entry.metadataIdentity)
+    _ = try await service.call("folders.installArchive", params: params)
+    #expect(try await store.loadCoverSettings(for: entry.metadataIdentity) == GameCoverSettings())
+
+    previous["gameNode"] = params["gameNode"]
+    previous["executable"] = .string(executable.path)
+    var library = try FolderGameLibrary.load(bottleURL: bottle)
+    library.excludedFolders.insert(game.path)
+    try library.save(bottleURL: bottle)
+    try fm.moveItem(at: game, to: root.appendingPathComponent("retired"))
+    try fm.createDirectory(at: game, withIntermediateDirectories: true)
+    let replacement = game.appendingPathComponent("New.exe")
+    try Data("MZ-new".utf8).write(to: replacement)
+    var next = try archiveInstallParams(bottle: bottle, game: game, entry: replacement)
+    var owner: [String: JSONValue] = ["work": .string(work), "install": .string(UUID().uuidString.lowercased()),
+                                      "proof": .string(String(repeating: "b", count: 64))]
+    next["cloudProvenance"] = .object(owner)
+    let denied = await service.respond(.init(id: "missing", method: "folders.installArchive", params: next))
+    #expect(denied.error != nil)
+    owner["previous"] = .object(previous)
+    next["cloudProvenance"] = .object(owner)
+    let result = try await service.call("folders.installArchive", params: next)
+    #expect(result.object?["registeredEntryID"]?.string == id)
+    let updated = try FolderGameLibrary.load(bottleURL: bottle)
+    #expect(updated.excludedFolders.isEmpty)
+    #expect(updated.executables.values.contains(FolderGameLibrary.key(for: replacement, bottleURL: bottle)))
 }

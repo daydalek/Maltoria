@@ -642,6 +642,26 @@ fn allowed_google_save_request(method: &str, url: &Url) -> bool {
     }
 }
 
+#[derive(Debug)]
+pub struct TokenUnavailable {
+    pub status: u16,
+    pub retry_after: Option<u64>,
+}
+impl std::fmt::Display for TokenUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("authorization service temporarily unavailable")
+    }
+}
+impl std::error::Error for TokenUnavailable {}
+impl TokenUnavailable {
+    fn response(status: u16, retry_after: Option<u64>) -> io::Result<()> {
+        if matches!(status, 408 | 429 | 500..=599) {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, Self {status,retry_after}));
+        }
+        Ok(())
+    }
+}
+
 fn exchange(
     reg: &Registration,
     fields: &[(&str, &str)],
@@ -666,6 +686,7 @@ fn exchange(
         None,
         before_attempt,
     )?;
+    TokenUnavailable::response(response.status, response.retry_after)?;
     if response.status != 200 {
         if reg.provider == Provider::GoogleDrive
             && let Some(issue) = GoogleAuthIssue::from_response(response.status, &response.body)
@@ -761,6 +782,7 @@ fn account_binding(
         None,
         before_attempt,
     )?;
+    TokenUnavailable::response(res.status, res.retry_after)?;
     if res.status != 200 {
         if provider == Provider::GoogleDrive
             && let Some(issue) = GoogleAuthIssue::from_response(res.status, &res.body)
@@ -835,6 +857,18 @@ impl Session {
         {
             let local = token.refresh.clone();
             self.lease.refresh(local.as_deref(), |prior| {
+                if let Some((cached, expires)) = self.lease.cached_access()?
+                    && rejected != Some(cached.as_str())
+                    && Instant::now() < expires
+                {
+                    *token = Token {
+                        bound: true,
+                        access: cached,
+                        refresh: Some(prior.to_owned()),
+                        expires,
+                    };
+                    return Ok(((), None));
+                }
                 let mut next = self.lease.take_candidate(prior)?;
                 if !next.as_ref().is_some_and(|v| Instant::now() < v.expires) {
                     let basis = next.as_ref().map_or(prior, |v| v.refresh.as_str());
@@ -871,6 +905,11 @@ impl Session {
                     Ok(_) => return Err(persist::reauthorize()),
                     Err(e) => {
                         if !persist::needs_reauthorization(&e) {
+                            let mut next = next;
+                            if e.kind()==io::ErrorKind::PermissionDenied {
+                                // Keep a rotated refresh token but never replay a rejected access token.
+                                next.expires = Instant::now();
+                            }
                             self.lease.park_candidate(prior, next)?;
                         }
                         return Err(e);
@@ -878,6 +917,7 @@ impl Session {
                 }
                 self.lease.check()?;
                 let rotated = (next.refresh != prior).then(|| next.refresh.clone());
+                self.lease.cache_access(&next.access, next.expires)?;
                 *token = Token {
                     bound: true,
                     access: next.access,
@@ -1701,6 +1741,14 @@ mod tests {
             )
             .is_none()
         );
+    }
+    #[test]
+    fn token_service_outage_is_not_lost_consent() {
+        for status in [408,429,500,502,503,504] {
+            let error = TokenUnavailable::response(status, Some(75)).unwrap_err();
+            assert!(!persist::needs_reauthorization(&error));
+            assert_eq!(error.get_ref().unwrap().downcast_ref::<TokenUnavailable>().unwrap().retry_after, Some(75));
+        }
     }
     #[test]
     fn errors_are_not_success_and_binary_body_is_bounded() {

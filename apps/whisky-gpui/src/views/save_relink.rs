@@ -31,8 +31,19 @@ pub(crate) struct RelinkState {
     folder: Option<(String, PathBuf)>,
     picker: Option<(String, String)>,
     error: Option<String>,
+    stale: bool,
     generation: u64,
     busy: bool,
+}
+
+impl RelinkState {
+    pub(crate) fn cancel(&mut self) {
+        let generation = self.generation.wrapping_add(1);
+        *self = Self {
+            generation,
+            ..Default::default()
+        };
+    }
 }
 fn work_hint(work: &Work) -> String {
     let mut details = vec![work.source.clone()];
@@ -156,7 +167,7 @@ impl WhiskyApp {
     }
     fn commit_relink(&mut self, cx: &mut Context<Self>) {
         let w = &mut self.save_relink;
-        if w.busy || self.global_saves.checked_sets() != vec![w.set.clone()] {
+        if w.busy || w.stale || self.global_saves.checked_sets() != vec![w.set.clone()] {
             return;
         }
         let Some(before) = w.original.clone() else {
@@ -215,7 +226,17 @@ impl WhiskyApp {
                         this.load_relink(next, cx);
                         this.refresh_global_saves(cx);
                     }
-                    Err(e) => this.save_relink.error = Some(crate::saves::describe_error(&e)),
+                    Err(e) => {
+                        let raw = e.to_string();
+                        if raw.contains("association changed") || raw.contains("installation changed") {
+                            this.save_relink.stale = true;
+                            this.save_relink.candidate = None;
+                            this.save_relink.folder = None;
+                            this.save_relink.picker = None;
+                            this.save_relink.list = false;
+                        }
+                        this.save_relink.error = Some(crate::saves::describe_error(&e));
+                    }
                 }
                 cx.notify();
             });
@@ -364,22 +385,39 @@ impl WhiskyApp {
             );
         }
 
+        let reload_key = key.clone();
         body = body.child(
-            row().child(
-                Button::new("relink-show")
-                    .small()
-                    .icon(icon("search", theme::ICON_SM))
-                    .label(t.search_candidates)
-                    .disabled(w.busy || !self.service_available("library.saveContext"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let w = &mut this.save_relink;
-                        w.list = !w.list;
-                        w.page = 0;
-                        w.candidate = None;
-                        w.folder = None;
-                        cx.notify()
-                    })),
-            ),
+            row()
+                .gap(px(theme::SPACE_SM))
+                .flex_wrap()
+                .child(
+                    Button::new("relink-show")
+                        .small()
+                        .icon(icon("search", theme::ICON_SM))
+                        .label(t.search_candidates)
+                        .disabled(w.busy || w.stale || !self.service_available("library.saveContext"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let w = &mut this.save_relink;
+                            w.list = !w.list;
+                            w.page = 0;
+                            w.candidate = None;
+                            w.folder = None;
+                            cx.notify()
+                        })),
+                )
+                .when(w.stale || w.error.is_some(), |r| {
+                    r.child(
+                        Button::new("relink-reload")
+                            .small()
+                            .primary()
+                            .icon(icon("refresh-cw", theme::ICON_SM))
+                            .label(c.refresh)
+                            .disabled(w.busy)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.load_relink(reload_key.clone(), cx)
+                            })),
+                    )
+                }),
         );
 
         if w.list {
@@ -599,7 +637,7 @@ impl WhiskyApp {
                             Button::new(("relink-folder", n))
                                 .small()
                                 .label(t.change_folder)
-                                .disabled(w.busy || !self.service_available("system.chooseFolders"))
+                                .disabled(w.busy || w.stale || !self.service_available("system.chooseFolders"))
                                 .on_click(cx.listener(move |this, _, _, _| {
                                     let token = format!("save-relink-{}", uuid::Uuid::new_v4());
                                     this.save_relink.picker = Some((token.clone(), loc_id.clone()));
@@ -630,7 +668,8 @@ impl WhiskyApp {
                             .typ(theme::TypeRole::LabelLarge)
                             .text_color(rgb(theme::accent_fg()))
                             .truncate()
-                            .child(format!("{} → {}", id, path.display())),
+                            .child(format!("{} → {}", set.locations.iter().find(|l| &l.id == id)
+                            .map_or(c.unknown, |l| l.logical.label.as_str()), path.display())),
                     ),
             );
         }
