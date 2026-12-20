@@ -92,7 +92,7 @@ impl Registration {
 
 #[cfg(test)]
 mod tests {
-    use super::{ArchiveExit, ArchivePreparation, OpenOutcome, Registration, Uuid, data_root};
+    use super::{ArchiveExit, ArchivePreparation, Notice, OpenOutcome, Registration, Uuid, data_root};
     use crate::state::{PreviewSheet, WhiskyApp};
     use gpui_kit::TestAppContext;
     use sha2::Digest;
@@ -118,6 +118,42 @@ mod tests {
         assert_eq!(state.active, Some(second));
         assert!(!state.timeout(second));
         assert!(state.acknowledge(second, true));
+    }
+
+    #[gpui_kit::test]
+    fn accepted_archive_preparation_retries_clear_only_stale_space_notices(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|app| {
+            gpui_kit::init(app);
+            crate::bind_shortcuts(app);
+        });
+        let (_events, rx) = smol::channel::unbounded();
+        let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
+        let w = cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false));
+        let container = data_root().unwrap().join(format!("space-retry-{}", Uuid::new_v4()));
+        fs::create_dir(&container).unwrap();
+        let key = format!("{:x}", sha2::Sha256::digest(Uuid::new_v4().as_bytes()));
+        w.update(cx, |app, _, cx| {
+            assert_eq!(app.open_archive_view_mode(
+                "Synthetic prepared game".into(), key, container.to_str().unwrap().into(),
+                None, true, false, cx,
+            ), OpenOutcome::Opened);
+        }).unwrap();
+        crate::saves::await_save_worker(cx, w, |app| app.cloud_archive_view.as_ref().unwrap().busy());
+        for notice in [Notice::VolumeBusy, Notice::LowSpace, Notice::OpenOutside] {
+            w.update(cx, |app, _, cx| {
+                app.cloud_archive_view.as_mut().unwrap().result = Some(notice);
+                app.archive_prepare_job(cx, |_| Ok(()), |_, result, _| result.unwrap());
+                let view = app.cloud_archive_view.as_ref().unwrap();
+                assert!(view.busy());
+                if matches!(notice, Notice::OpenOutside) {
+                    assert!(matches!(view.result, Some(Notice::OpenOutside)));
+                } else {
+                    assert!(view.result.is_none());
+                }
+            }).unwrap();
+            crate::saves::await_save_worker(cx, w, |app| app.cloud_archive_view.as_ref().unwrap().busy());
+        }
     }
 
     #[gpui_kit::test]
@@ -1185,6 +1221,12 @@ impl WhiskyApp {
         let Some(view) = self.cloud_archive_view.as_mut().filter(|v| !v.busy()) else {
             return;
         };
+        // A new accepted preparation supersedes its previous capacity result.
+        // Keep unrelated guidance (e.g. the external opener) and leave notices
+        // alone when the busy guard rejected the action above.
+        if preparing && matches!(view.result, Some(Notice::VolumeBusy | Notice::LowSpace)) {
+            view.result = None;
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         view.cancel = Some(cancel.clone());
         view.preparation = preparing.then(ArchivePreparation::default);
@@ -1390,23 +1432,15 @@ impl WhiskyApp {
         }
         let can_finish = explicit_install;
         let Ok(approved)=v.install_approval(&root) else{v.result=Some(Notice::Failed);cx.notify();return;};
-        let permit = match self.download_registry.prepare_install_permit(approved.library_node.0) {
-            Ok(permit) => permit,
-            Err(e) => {
-                v.result = Some(if e.kind()==io::ErrorKind::WouldBlock { Notice::VolumeBusy } else { Notice::Failed });
-                cx.notify();
-                return;
-            }
-        };
+        let mut budget = self.download_registry.install_budget();
         self.archive_prepare_job(
             cx,
             move |cancel| {
-                let _permit = permit;
                 approved.check()?;
                 let stage=if let Some(path)=extracted {
-                    path.prepare(&root,approved.library_node,&cancel)
+                    path.prepare(&root, approved.library_node, &cancel, &mut budget)
                 }else{
-                    archive_install::prepare_archives_at(&files,&root,approved.library_node,&cancel)
+                    archive_install::prepare_archives_at_with_budget(&files, &root, approved.library_node, &cancel, &mut budget)
                 }?;
                 approved.check()?;
                 Ok((stage,approved))
@@ -1428,6 +1462,9 @@ impl WhiskyApp {
                         if let Some(selected) = single {
                             this.commit_archive(selected, cx);
                         }
+                    }
+                    Err(e) if archive::space_budget::stage_waiting_for_space(&e) => {
+                        v.result = Some(Notice::VolumeBusy)
                     }
                     Err(e) if e.kind() == io::ErrorKind::StorageFull => {
                         v.result = Some(Notice::LowSpace)

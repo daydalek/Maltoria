@@ -1,6 +1,6 @@
 //! Private, per-attempt copies for a user-approved system archive opener.
 //! No GUI launch, cloud access, password, install registration or source deletion.
-use super::{Fingerprint, Manifest, Root, create_file, is_exe_name, mkdir_at, preflight, stopped};
+use super::{Fingerprint, Root, StagingBudget, StandaloneBudget, create_file, is_exe_name, mkdir_at, preflight, stopped};
 use crate::{folded_path, invalid, safe_component, scan};
 use sha2::{Digest, Sha256};
 use std::{
@@ -93,8 +93,19 @@ impl Workspace {
         app_data: &Path,
         attempt: Uuid,
         entry: String,
+        parts: Vec<Volume>,
+        cancel: &AtomicBool,
+    ) -> io::Result<Self> {
+        Self::prepare_with_budget(app_data, attempt, entry, parts, cancel, &mut StandaloneBudget)
+    }
+
+    pub fn prepare_with_budget(
+        app_data: &Path,
+        attempt: Uuid,
+        entry: String,
         mut parts: Vec<Volume>,
         cancel: &AtomicBool,
+        budget: &mut impl StagingBudget,
     ) -> io::Result<Self> {
         stopped(cancel)?;
         let data = Root::open(app_data)?;
@@ -112,7 +123,7 @@ impl Workspace {
             return Err(invalid("missing verified external archive group"));
         }
         let mut names = BTreeSet::new();
-        let mut manifest = Manifest::default();
+        let mut payload = 0u64;
         for part in &parts {
             let m = part.reader.metadata()?;
             if !safe_component(&part.name)
@@ -125,13 +136,14 @@ impl Workspace {
             {
                 return Err(invalid("invalid external volume"));
             }
-            manifest.bytes = manifest
-                .bytes
-                .checked_add(part.len)
+            payload = payload.checked_add(part.len)
                 .filter(|n| *n <= 128 << 30)
                 .ok_or_else(|| invalid("external staging size limit"))?;
         }
-        preflight(&data, &manifest)?;
+        // Reserve the app-controlled volume copies, not any future writes by
+        // the external extractor. Account for the workspace and its two dirs.
+        preflight(&data, payload, parts.len() + 3, budget)?;
+        stopped(cancel)?;
         let nonce = Uuid::new_v4();
         let name = format!("extract-{attempt}-{nonce}");
         // The existing exact-inventory stage aborts without touching foreign files.
@@ -145,6 +157,7 @@ impl Workspace {
         let mut buf = vec![0; 128 * 1024];
         for p in &mut parts {
             let before = Fingerprint::from(&p.reader.metadata()?);
+            budget.begin_file(p.len)?;
             let mut dest = create_file(&volumes, &p.name)?;
             let copied = (|| -> io::Result<()> {
                 let mut sha = Sha256::new();
@@ -170,6 +183,7 @@ impl Workspace {
             })();
             staging.track(&format!("{VOLUMES}/{}", p.name), &dest)?;
             copied?;
+            budget.finish_file()?;
             inputs.push((p.name.clone(), Fingerprint::from(&dest.metadata()?)));
         }
         stopped(cancel)?;
@@ -581,6 +595,17 @@ impl Workspace {
         node: (u64, u64),
         stop: &AtomicBool,
     ) -> io::Result<super::PreparedInstall> {
+        self.prepare_candidate_with_budget(choice, library, node, stop, &mut StandaloneBudget)
+    }
+
+    pub fn prepare_candidate_with_budget(
+        &self,
+        choice: &Candidate,
+        library: &Path,
+        node: (u64, u64),
+        stop: &AtomicBool,
+        budget: &mut impl StagingBudget,
+    ) -> io::Result<super::PreparedInstall> {
         let selected = self.confirmed_path(choice)?;
         let prepared = if choice.folder == Path::new(VOLUMES) {
             // Only this internally produced candidate may import a mixed directory.
@@ -591,9 +616,9 @@ impl Workspace {
                 .iter()
                 .map(|(name, _)| folded_path(name))
                 .collect();
-            super::prepare_directory_impl(&selected, library, Some(node), stop, Some(&inputs))?
+            super::prepare_directory_impl(&selected, library, Some(node), stop, Some(&inputs), budget)?
         } else {
-            super::prepare_directory_at(&selected, library, node, stop)?
+            super::prepare_directory_at_with_budget(&selected, library, node, stop, budget)?
         };
         self.confirmed_path(choice)?;
         Ok(prepared)

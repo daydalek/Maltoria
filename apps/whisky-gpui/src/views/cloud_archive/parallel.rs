@@ -81,7 +81,7 @@ struct DownloadTask {
     /// Separate from stable Job.id and task slot: only this worker may report completion.
     attempt: Option<Uuid>,
     foreground_install: Option<extraction::Foreground>,
-    blocked_volume: Option<u64>,
+    waiting_for_space: Option<archive::space_budget::CapacityWait>,
 }
 
 impl DownloadTask {
@@ -106,14 +106,12 @@ impl DownloadTask {
 pub(crate) struct DownloadRegistry(
     Queue<Uuid, DownloadTask>,
     Arc<archive::space_budget::DiskBudget>,
+    bool, // a single coalesced capacity watcher for this registry
 );
 
 impl DownloadRegistry {
-    pub(super) fn prepare_install_permit(
-        &self,
-        device: u64,
-    ) -> io::Result<archive::space_budget::InstallPermit> {
-        self.1.try_prepare_install(device)
+    pub(super) fn install_budget(&self) -> archive::space_budget::InstallBudget {
+        self.1.staging()
     }
     pub(super) fn has_capacity(&self) -> bool {
         self.0.has_capacity()
@@ -203,7 +201,7 @@ impl WhiskyApp {
             action: id,
             attempt: None,
             foreground_install: intent,
-            blocked_volume: None,
+            waiting_for_space: None,
         };
         if let Err(task) =
             self.download_registry
@@ -248,26 +246,46 @@ impl WhiskyApp {
         cx.notify();
     }
 
+    fn watch_parallel_capacity(&mut self, cx: &mut Context<Self>) {
+        if self.download_registry.2 {
+            return;
+        }
+        self.download_registry.2 = true;
+        let events = self.download_registry.1.capacity_events();
+        cx.spawn(async move |this, cx| {
+            while events.recv().await.is_ok() {
+                if !this.update(cx, |app, cx| {
+                    app.pump_parallel_downloads(cx);
+                    let waiting = app.download_registry.0.ordered()
+                        .any(|(_, slot)| slot.task.waiting_for_space.is_some());
+                    if !waiting {
+                        app.download_registry.2 = false;
+                    }
+                    waiting
+                }).unwrap_or(false) {
+                    break;
+                }
+            }
+        }).detach();
+    }
+
     pub(crate) fn pump_parallel_downloads(&mut self, cx: &mut Context<Self>) {
         if self.offline() {
             return;
         }
         let budget = self.download_registry.1.clone();
         while let Some(id) = self.download_registry.0.reserve_next(|t| {
-            t.durable.job.phase == Phase::Downloading
-                && !t.cancel.load(Ordering::Acquire)
-                && t.blocked_volume
-                    .is_none_or(|device| !budget.preparing_install(device))
+            t.durable.job.phase == Phase::Downloading && !t.cancel.load(Ordering::Acquire)
+                && t.waiting_for_space.is_none_or(|wait| budget.capacity_changed(wait))
         }) {
             let attempt = Uuid::new_v4();
             let slot = self.download_registry.0.get_mut(id).unwrap();
             let t = &mut slot.task;
             t.attempt = Some(attempt);
             if t.foreground_install.as_mut().is_some_and(|it|!it.begin(attempt)){t.foreground_install=None;}
-            // A queued or earlier worker's controls cannot act on this attempt,
-            // including automatic disk-budget deferral/re-dispatch.
+            // A queued or earlier worker's controls cannot act on this attempt.
             t.action = Uuid::new_v4();
-            t.blocked_volume = None;
+            t.waiting_for_space = None;
             let binding = t.durable.job.binding.clone();
             let job = t.durable.job.clone();
             // Hold the per-work record lease until all I/O has left this worker,
@@ -361,14 +379,17 @@ impl WhiskyApp {
         };
         if cur.task.durable.job.phase == Phase::Downloading
             && !cur.task.cancel.load(Ordering::Acquire)
-            && let Some(device) = result
-                .as_ref()
-                .err()
-                .and_then(archive::space_budget::install_blocked_device)
+            && let Some(wait) = result.as_ref().err().and_then(archive::space_budget::download_waiting_for_space)
         {
             cur.task.attempt = None;
-            cur.task.blocked_volume = Some(device);
+            cur.task.action = Uuid::new_v4();
+            cur.task.foreground_install = None;
+            cur.task.waiting_for_space = Some(wait);
             self.download_registry.0.release(id);
+            self.watch_parallel_capacity(cx);
+            // The reservation may have changed between the observation and
+            // this callback. The per-volume generation prevents missed wakes
+            // and retries without a capacity change.
             self.pump_parallel_downloads(cx);
             cx.notify();
             return;
@@ -582,6 +603,10 @@ impl WhiskyApp {
             slot.task.cancel.store(true, Ordering::Release);
         }
         if !pause {
+            // The user may have freed unrelated files. Unlike an automatic
+            // wake, Resume should probe this task's capacity again even if
+            // no tracked promise on the volume has changed.
+            slot.task.waiting_for_space = None;
             self.download_registry.0.await_at_back(id);
         }
         self.pump_parallel_downloads(cx);

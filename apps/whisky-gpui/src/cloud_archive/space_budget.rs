@@ -1,8 +1,9 @@
 //! In-process promises for bytes not yet written, keyed by filesystem device.
 //! This is admission control, not an OS allocation: external writes can still
 //! reduce free space between a recheck and a write.
+use maltoria_saves::archive_install::StagingBudget;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     io,
     sync::{Arc, Mutex},
 };
@@ -10,51 +11,133 @@ use uuid::Uuid;
 
 const MARGIN: u64 = 16 << 20;
 
-#[derive(Default)]
 pub(crate) struct DiskBudget {
     ledger: Mutex<Ledger>,
+    changed: smol::channel::Sender<()>,
+    events: smol::channel::Receiver<()>,
+    #[cfg(test)]
+    available_limit: Option<u64>,
+}
+
+impl Default for DiskBudget {
+    fn default() -> Self {
+        let (changed, events) = smol::channel::bounded(1);
+        Self {
+            ledger: Mutex::new(Ledger::default()),
+            changed,
+            events,
+            #[cfg(test)]
+            available_limit: None,
+        }
+    }
 }
 
 #[derive(Default)]
 struct Ledger {
-    promises: BTreeMap<Uuid, (u64, u64)>,
-    preparing_install: BTreeSet<u64>,
+    downloads: BTreeMap<Uuid, DownloadPromise>,
+    installs: BTreeMap<Uuid, StagePromise>,
+    revisions: BTreeMap<u64, u64>,
 }
 
-#[derive(Debug)]
-struct InstallBusy(u64);
-impl std::fmt::Display for InstallBusy {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("an installation is staging on this volume")
-    }
+struct DownloadPromise {
+    device: u64,
+    remaining: u64,
+    writing: Option<u64>,
 }
-impl std::error::Error for InstallBusy {}
 
-pub(crate) fn install_blocked_device(err: &io::Error) -> Option<u64> {
-    err.get_ref()?
-        .downcast_ref::<InstallBusy>()
-        .map(|busy| busy.0)
+struct StagePromise {
+    device: u64,
+    payload: u64,
+    overhead: u64,
+    writing: Option<u64>,
 }
 
 fn full() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::StorageFull,
-        "insufficient archive download space",
-    )
+    io::Error::new(io::ErrorKind::StorageFull, "insufficient archive space")
+}
+
+/// Enough raw space for this stage alone, but some of it is already promised.
+#[derive(Debug)]
+struct SpacePromised;
+
+impl std::fmt::Display for SpacePromised {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("archive staging space already promised to another operation")
+    }
+}
+impl std::error::Error for SpacePromised {}
+
+pub(crate) fn stage_waiting_for_space(err: &io::Error) -> bool {
+    err.get_ref().is_some_and(|inner| inner.is::<SpacePromised>())
+}
+
+/// This transfer fits raw space, but cannot take space already promised
+/// on its volume. The observation is scoped to that volume's revision.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CapacityWait {
+    device: u64,
+    revision: u64,
+}
+
+impl std::fmt::Display for CapacityWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("download is waiting for reserved space on this volume")
+    }
+}
+impl std::error::Error for CapacityWait {}
+
+pub(crate) fn download_waiting_for_space(err: &io::Error) -> Option<CapacityWait> {
+    err.get_ref()?.downcast_ref::<CapacityWait>().copied()
+}
+
+fn unavailable() -> io::Error {
+    io::Error::other("archive space budget unavailable")
+}
+
+#[derive(Clone, Copy)]
+enum SpaceCheck {
+    Admit,
+    RecheckDownload(Uuid),
 }
 
 fn check(
-    promises: &BTreeMap<Uuid, (u64, u64)>,
+    state: &Ledger,
     device: u64,
     additional: u64,
     available: u64,
+    check: SpaceCheck,
 ) -> io::Result<()> {
-    let committed = promises
-        .values()
-        .filter(|(dev, _)| *dev == device)
-        .try_fold(additional, |sum, (_, bytes)| {
-            sum.checked_add(*bytes).ok_or_else(full)
+    let committed = state.downloads
+        .iter()
+        .filter(|(_, download)| download.device == device)
+        .try_fold(additional, |sum, (id, download)| {
+            let pending = match check {
+                SpaceCheck::RecheckDownload(current) if id != &current => download.remaining
+                    .checked_sub(download.writing.unwrap_or(0)).ok_or_else(unavailable)?,
+                _ => download.remaining,
+            };
+            sum.checked_add(pending).ok_or_else(full)
         })?;
+    let committed = state.installs
+        .values()
+        .filter(|stage| stage.device == device)
+        .try_fold(committed, |sum, stage| {
+            let pending = match check {
+                // Always charge the full outstanding promise for NEW admissions.
+                SpaceCheck::Admit => stage.payload.checked_add(stage.overhead).ok_or_else(full)?,
+                // Raw free space already includes some or all of an in-flight
+                // file and filesystem metadata. Existing admitted downloads
+                // only recheck obligations that definitely have not been written;
+                // they never grant additional reservation from this estimate.
+                SpaceCheck::RecheckDownload(_) => stage.payload
+                    .checked_sub(stage.writing.unwrap_or(0)).ok_or_else(unavailable)?,
+            };
+            sum.checked_add(pending).ok_or_else(full)
+        })?;
+    check_required(committed, available)
+}
+
+fn check_required(committed: u64, available: u64) -> io::Result<()> {
     if committed != 0 && committed.checked_add(MARGIN).ok_or_else(full)? > available {
         return Err(full());
     }
@@ -62,33 +145,38 @@ fn check(
 }
 
 impl DiskBudget {
-    pub(crate) fn preparing_install(&self, device: u64) -> bool {
-        self.ledger
-            .lock()
-            .is_ok_and(|state| state.preparing_install.contains(&device))
+    #[cfg(test)]
+    pub(crate) fn with_available_limit(available: u64) -> Self {
+        Self { available_limit: Some(available), ..Self::default() }
     }
 
-    /// Expanded archive size is checked by the installer before writing. Until
-    /// that staging write finishes, do not admit competing same-volume bytes;
-    /// different volumes and ordinary review/registration remain independent.
-    pub(crate) fn try_prepare_install(self: &Arc<Self>, device: u64) -> io::Result<InstallPermit> {
-        let mut state = self
-            .ledger
-            .lock()
-            .map_err(|_| io::Error::other("archive space budget unavailable"))?;
-        if state.promises.values().any(|(active, _)| *active == device)
-            || !state.preparing_install.insert(device)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "the volume is busy with another transfer",
-            ));
-        }
-        Ok(InstallPermit {
-            budget: self.clone(),
-            device,
+    fn note_capacity_change(&self, state: &mut Ledger, device: u64) {
+        let generation = state.revisions.entry(device).or_default();
+        *generation = generation.wrapping_add(1);
+        // Coalesce cross-thread writes. Waiters recheck their exact volume's
+        // generation, so different volumes and stale signals cannot retry them.
+        let _ = self.changed.try_send(());
+    }
+
+    pub(crate) fn capacity_events(&self) -> smol::channel::Receiver<()> {
+        self.events.clone()
+    }
+
+    pub(crate) fn capacity_changed(&self, wait: CapacityWait) -> bool {
+        // On a poisoned ledger, let a fresh worker surface the explicit
+        // accounting error rather than leave a transfer silently parked.
+        self.ledger.lock().map_or(true, |ledger| {
+            ledger.revisions.get(&wait.device).copied().unwrap_or(0) != wait.revision
         })
     }
+
+    pub(crate) fn staging(self: &Arc<Self>) -> InstallBudget {
+        InstallBudget {
+            budget: self.clone(),
+            stage: Uuid::new_v4(),
+        }
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn try_reserve(
         self: &Arc<Self>,
@@ -112,22 +200,28 @@ impl DiskBudget {
         let mut state = self
             .ledger
             .lock()
-            .map_err(|_| io::Error::other("archive space budget unavailable"))?;
-        if state.preparing_install.contains(&device) {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                InstallBusy(device),
-            ));
-        }
-        let promises = &mut state.promises;
-        if promises.contains_key(&task) {
+            .map_err(|_| unavailable())?;
+        if state.downloads.contains_key(&task) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "archive space already reserved",
             ));
         }
-        check(promises, device, remaining, available()?)?;
-        promises.insert(task, (device, remaining));
+        let available = available()?;
+        #[cfg(test)]
+        let available = available.min(self.available_limit.unwrap_or(u64::MAX));
+        check_required(remaining, available)?;
+        if let Err(err) = check(&state, device, remaining, available, SpaceCheck::Admit) {
+            return Err(if err.kind() == io::ErrorKind::StorageFull {
+                io::Error::new(io::ErrorKind::WouldBlock, CapacityWait {
+                    device,
+                    revision: state.revisions.get(&device).copied().unwrap_or(0),
+                })
+            } else {
+                err
+            });
+        }
+        state.downloads.insert(task, DownloadPromise { device, remaining, writing: None });
         Ok(Permit {
             budget: self.clone(),
             task,
@@ -144,19 +238,70 @@ pub(crate) struct Permit {
     device: u64,
 }
 
-pub(crate) struct InstallPermit {
+/// Per-staging operation guard. All approved payload plus metadata overhead
+/// is budgeted on exactly one device, and the promise dies even on cancellation
+/// or any error. The installer creates this guard before it scans source files
+/// but it has no reservation until the validated staging plan is admitted.
+pub(crate) struct InstallBudget {
     budget: Arc<DiskBudget>,
-    device: u64,
+    stage: Uuid,
 }
 
-impl Drop for InstallPermit {
+impl StagingBudget for InstallBudget {
+    fn reserve(
+        &mut self,
+        device: u64,
+        payload: u64,
+        overhead: u64,
+        available: &mut dyn FnMut() -> io::Result<u64>,
+    ) -> io::Result<()> {
+        let mut ledger = self.budget.ledger.lock().map_err(|_| unavailable())?;
+        if ledger.installs.contains_key(&self.stage) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let additional = payload.checked_add(overhead).ok_or_else(full)?;
+        let available = available()?;
+        if additional.checked_add(MARGIN).ok_or_else(full)? > available {
+            return Err(full());
+        }
+        if let Err(err) = check(&ledger, device, additional, available, SpaceCheck::Admit) {
+            return Err(if err.kind() == io::ErrorKind::StorageFull {
+                io::Error::new(io::ErrorKind::WouldBlock, SpacePromised)
+            } else {
+                err
+            });
+        }
+        ledger.installs.insert(self.stage, StagePromise { device, payload, overhead, writing: None });
+        Ok(())
+    }
+
+    fn begin_file(&mut self, bytes: u64) -> io::Result<()> {
+        let mut ledger = self.budget.ledger.lock().map_err(|_| unavailable())?;
+        let stage = ledger.installs.get_mut(&self.stage).ok_or(io::ErrorKind::NotFound)?;
+        if stage.writing.is_some() || bytes > stage.payload {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        stage.writing = Some(bytes);
+        Ok(())
+    }
+
+    fn finish_file(&mut self) -> io::Result<()> {
+        let mut ledger = self.budget.ledger.lock().map_err(|_| unavailable())?;
+        let stage = ledger.installs.get_mut(&self.stage).ok_or(io::ErrorKind::NotFound)?;
+        let bytes = stage.writing.take().ok_or(io::ErrorKind::InvalidInput)?;
+        stage.payload = stage.payload.checked_sub(bytes).ok_or(io::ErrorKind::InvalidInput)?;
+        // A completed file exchanged reserved bytes for actual writes. It
+        // does not reopen admission; wake waiters once on stage release.
+        Ok(())
+    }
+}
+
+impl Drop for InstallBudget {
     fn drop(&mut self) {
-        self.budget
-            .ledger
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .preparing_install
-            .remove(&self.device);
+        let mut ledger = self.budget.ledger.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(stage) = ledger.installs.remove(&self.stage) {
+            self.budget.note_capacity_change(&mut ledger, stage.device);
+        }
     }
 }
 
@@ -175,42 +320,62 @@ impl Permit {
             .ledger
             .lock()
             .map_err(|_| io::Error::other("archive space budget unavailable"))?;
-        check(&ledger.promises, self.device, 0, available()?)
+        let available = available()?;
+        #[cfg(test)]
+        let available = available.min(self.budget.available_limit.unwrap_or(u64::MAX));
+        check(&ledger, self.device, 0, available, SpaceCheck::RecheckDownload(self.task))
     }
 
-    /// Debit only after the write is durable. Until then the reservation may
-    /// temporarily double-count occupied bytes; it never grants extra credit.
+    /// Mark one checked range immediately before writing it. Other admitted
+    /// downloads may discount this range during a recheck, but no new operation
+    /// can reserve those bytes until the matching write is durable.
+    pub(crate) fn begin_write(&self, bytes: u64) -> io::Result<()> {
+        let mut ledger = self.budget.ledger.lock().map_err(|_| unavailable())?;
+        let download = ledger.downloads.get_mut(&self.task).ok_or(io::ErrorKind::NotFound)?;
+        if download.writing.is_some() || bytes > download.remaining {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        download.writing = Some(bytes);
+        Ok(())
+    }
+
+    /// Debit only after a checked existing file or the matching written
+    /// range (including its checkpoint) is durable.
     pub(crate) fn consume_written(&self, delta: u64) -> io::Result<()> {
         let mut ledger = self
             .budget
             .ledger
             .lock()
             .map_err(|_| io::Error::other("archive space budget unavailable"))?;
-        let (_, bytes) = ledger
-            .promises
-            .get_mut(&self.task)
-            .ok_or(io::ErrorKind::NotFound)?;
-        *bytes = bytes
-            .checked_sub(delta)
-            .ok_or(io::ErrorKind::InvalidInput)?;
+        let download = ledger.downloads.get_mut(&self.task).ok_or(io::ErrorKind::NotFound)?;
+        if download.writing.is_some_and(|bytes| bytes != delta) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let released_unused = delta > 0 && download.writing.is_none();
+        download.remaining = download.remaining.checked_sub(delta).ok_or(io::ErrorKind::InvalidInput)?;
+        download.writing = None;
+        // A verified cache hit or existing prefix frees some promise without
+        // new writes. An ordinary range debit does not: waking on each range
+        // would repeatedly restart waiting jobs to rescan the same checkpoint.
+        if released_unused {
+            self.budget.note_capacity_change(&mut ledger, self.device);
+        }
         Ok(())
     }
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.budget
-            .ledger
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .promises
-            .remove(&self.task);
+        let mut ledger = self.budget.ledger.lock().unwrap_or_else(|p| p.into_inner());
+        if ledger.downloads.remove(&self.task).is_some() {
+            self.budget.note_capacity_change(&mut ledger, self.device);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DiskBudget, MARGIN};
+    use super::{DiskBudget, MARGIN, StagingBudget};
     use std::{
         io,
         sync::{Arc, Barrier},
@@ -219,26 +384,133 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
-    fn staging_install_and_archive_download_share_same_volume_only() {
+    fn known_install_and_download_share_one_volume_without_overcommitting() {
         let budget = Arc::new(DiskBudget::default());
-        let install = budget.try_prepare_install(7).unwrap();
-        let problem = budget
-            .try_reserve(7, Uuid::from_u128(1), 100, MARGIN + 100)
-            .err()
-            .unwrap();
-        assert_eq!(super::install_blocked_device(&problem), Some(7));
-        assert!(
-            budget
-                .try_reserve(8, Uuid::from_u128(2), 100, MARGIN + 100)
-                .is_ok()
+        let download = budget.try_reserve(7, Uuid::from_u128(1), 100, MARGIN + 200).unwrap();
+        let mut stage = budget.staging();
+        assert!(super::stage_waiting_for_space(
+            &stage.reserve(7, 90, 10, &mut || Ok(MARGIN + 199)).unwrap_err()
+        ));
+        assert_eq!(
+            stage.reserve(7, 90, 10, &mut || Ok(MARGIN + 99)).unwrap_err().kind(),
+            io::ErrorKind::StorageFull,
         );
+        assert!(download.recheck(MARGIN + 100).is_ok());
+        stage.reserve(7, 90, 10, &mut || Ok(MARGIN + 200)).unwrap();
+        assert!(stage.reserve(7, 1, 0, &mut || Ok(u64::MAX)).is_err());
+        assert!(budget.try_reserve(8, Uuid::from_u128(2), 200, MARGIN + 200).is_ok());
+        assert!(super::download_waiting_for_space(
+            &budget.try_reserve(7, Uuid::from_u128(2), 1, MARGIN + 200).err().unwrap()
+        ).is_some());
+        let mut other = budget.staging();
+        assert!(super::stage_waiting_for_space(
+            &other.reserve(7, 1, 0, &mut || Ok(MARGIN + 200)).unwrap_err()
+        ));
+        drop(stage);
+        other.reserve(7, 90, 10, &mut || Ok(MARGIN + 200)).unwrap();
+    }
+
+    #[test]
+    fn mid_file_free_space_does_not_stop_an_admitted_download_or_admit_more_promises() {
+        let budget = Arc::new(DiskBudget::default());
+        let existing = budget.try_reserve(1, Uuid::from_u128(1), 100, MARGIN + 300).unwrap();
+        let mut install = budget.staging();
+        install.reserve(1, 150, 50, &mut || Ok(MARGIN + 300)).unwrap();
+        assert!(install.finish_file().is_err());
+        assert!(install.begin_file(151).is_err());
+        install.begin_file(100).unwrap();
+        assert!(install.begin_file(1).is_err());
+        // Raw available reflects all of the in-flight file and metadata,
+        // before the installer can sync and debit it. Its future file still counts.
+        assert!(existing.recheck(MARGIN + 150).is_ok());
+        assert!(existing.recheck(MARGIN + 149).is_err());
+        assert!(budget.try_reserve(1, Uuid::from_u128(2), 1, MARGIN + 150).is_err());
+        install.finish_file().unwrap();
+        assert!(existing.recheck(MARGIN + 150).is_ok());
+        // The padded metadata envelope remains conservative until staging ends.
         drop(install);
-        let download = budget
-            .try_reserve(7, Uuid::from_u128(1), 100, MARGIN + 100)
-            .unwrap();
-        assert!(budget.try_prepare_install(7).is_err());
-        drop(download);
-        assert!(budget.try_prepare_install(7).is_ok());
+        assert!(budget.try_reserve(1, Uuid::from_u128(2), 50, MARGIN + 150).is_ok());
+    }
+
+    #[test]
+    fn stage_and_peer_writes_never_double_count_for_prior_downloads() {
+        let budget = Arc::new(DiskBudget::default());
+        let one = budget.try_reserve(1, Uuid::from_u128(1), 100, MARGIN + 300).unwrap();
+        let two = budget.try_reserve(1, Uuid::from_u128(2), 100, MARGIN + 300).unwrap();
+        let mut stage = budget.staging();
+        stage.reserve(1, 80, 20, &mut || Ok(MARGIN + 300)).unwrap();
+        stage.begin_file(60).unwrap();
+        two.begin_write(50).unwrap();
+        // Raw space reflects both in-flight writes and metadata. One's prior
+        // grant still checks 100+50+20, but a third grant must not take credit.
+        assert!(one.recheck(MARGIN + 170).is_ok());
+        assert_eq!(one.recheck(MARGIN + 169).unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert!(super::download_waiting_for_space(
+            &budget.try_reserve(1, Uuid::from_u128(3), 1, MARGIN + 170).err().unwrap()
+        ).is_some());
+        assert!(two.consume_written(49).is_err());
+        two.consume_written(50).unwrap();
+        stage.finish_file().unwrap();
+        assert!(one.recheck(MARGIN + 170).is_ok());
+        assert!(budget.try_reserve(1, Uuid::from_u128(3), 1, MARGIN + 170).is_err());
+        drop(stage);
+        assert!(budget.try_reserve(1, Uuid::from_u128(3), 20, MARGIN + 170).is_ok());
+    }
+
+    #[test]
+    fn promised_download_capacity_wakes_only_when_matching_space_is_released() {
+        let budget = Arc::new(DiskBudget::default());
+        let mut stage = budget.staging();
+        stage.reserve(1, 70, 10, &mut || Ok(MARGIN + 100)).unwrap();
+        let own = Uuid::from_u128(1);
+        let peer = budget.try_reserve(1, Uuid::from_u128(3), 10, MARGIN + 100).unwrap();
+        let physical = budget.try_reserve(1, own, 30, MARGIN + 29).err().unwrap();
+        assert_eq!(physical.kind(), io::ErrorKind::StorageFull);
+        assert!(super::download_waiting_for_space(&physical).is_none());
+        let pending = budget.try_reserve(1, own, 30, MARGIN + 100).err().unwrap();
+        let wait = super::download_waiting_for_space(&pending).unwrap();
+        assert!(!budget.capacity_changed(wait));
+        let unrelated = budget.try_reserve(2, Uuid::from_u128(2), 1, MARGIN + 100).unwrap();
+        drop(unrelated);
+        assert!(!budget.capacity_changed(wait));
+        stage.begin_file(5).unwrap();
+        assert!(!budget.capacity_changed(wait));
+        stage.finish_file().unwrap();
+        assert!(!budget.capacity_changed(wait));
+        peer.begin_write(4).unwrap();
+        peer.consume_written(4).unwrap();
+        assert!(!budget.capacity_changed(wait));
+        // Credit a pre-existing cached byte, rather than booking a new write.
+        peer.consume_written(1).unwrap();
+        assert!(budget.capacity_changed(wait));
+        let pending = budget.try_reserve(1, own, 30, MARGIN + 91).err().unwrap();
+        let wait = super::download_waiting_for_space(&pending).unwrap();
+        drop(stage);
+        assert!(budget.capacity_changed(wait));
+        assert!(budget.try_reserve(1, own, 30, MARGIN + 91).is_ok());
+    }
+
+    #[test]
+    fn racing_install_and_download_cannot_both_admit_the_same_bytes() {
+        let budget = Arc::new(DiskBudget::default());
+        let start = Barrier::new(2);
+        let checked = Barrier::new(2);
+        thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                let mut install = budget.staging();
+                start.wait();
+                let admitted = install.reserve(1, 60, 0, &mut || Ok(MARGIN + 100)).is_ok();
+                checked.wait();
+                admitted
+            });
+            let b = scope.spawn(|| {
+                start.wait();
+                let download = budget.try_reserve(1, Uuid::from_u128(1), 60, MARGIN + 100);
+                checked.wait();
+                download.is_ok()
+            });
+            assert_ne!(a.join().unwrap(), b.join().unwrap());
+        });
     }
 
     #[test]
@@ -256,7 +528,7 @@ mod tests {
                 .err()
                 .unwrap()
                 .kind(),
-            io::ErrorKind::StorageFull
+            io::ErrorKind::WouldBlock
         );
         let other = budget
             .try_reserve(2, Uuid::from_u128(3), 100, MARGIN + 100)

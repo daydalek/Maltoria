@@ -148,7 +148,7 @@ pub(crate) fn prepare(
     {
         return Err(invalid("inconsistent tree inventory"));
     }
-    extract(manifest, Root::open(root)?, cancel, |n, out| {
+    extract(manifest, Root::open(root)?, cancel, &mut super::StandaloneBudget, |n, out| {
         copy_exact(&mut (&mut input).take(n.size), out, n.size, cancel)
     })
 }

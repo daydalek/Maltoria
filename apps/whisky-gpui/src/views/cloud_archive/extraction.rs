@@ -315,18 +315,12 @@ impl WhiskyApp {
             } else {
                 batch.external_inputs(index)?
             };
-            let device = fs::metadata(&root)?.dev();
-            let permit = self.download_registry.prepare_install_permit(device)?;
-            Ok::<_, io::Error>((root, entry, parts, permit))
+            Ok::<_, io::Error>((root, entry, parts))
         })();
-        let (root, entry, parts, permit) = match result {
+        let (root, entry, parts) = match result {
             Ok(x) => x,
-            Err(e) => {
-                v.result = Some(if e.kind() == io::ErrorKind::WouldBlock {
-                    Notice::VolumeBusy
-                } else {
-                    Notice::Failed
-                });
+            Err(_) => {
+                v.result = Some(Notice::Failed);
                 cx.notify();
                 return;
             }
@@ -334,11 +328,11 @@ impl WhiskyApp {
         let Ok(bookmark_key) = scope.durable_key() else {
             return;
         };
+        let mut budget = self.download_registry.install_budget();
         self.archive_prepare_job(
             cx,
             move |stop| {
-                let _guard = permit;
-                let space = Workspace::prepare(&root, attempt, entry, parts, &stop)?;
+                let space = Workspace::prepare_with_budget(&root, attempt, entry, parts, &stop, &mut budget)?;
                 archive::remember_extraction(&root, &bookmark_key, &space)?;
                 Ok(space)
             },
@@ -352,13 +346,10 @@ impl WhiskyApp {
                 };
                 let Ok(space) = result else {
                     v.result = Some(
-                        if result
-                            .err()
-                            .is_some_and(|e| e.kind() == io::ErrorKind::StorageFull)
-                        {
-                            Notice::LowSpace
-                        } else {
-                            Notice::Failed
+                        match result.err().as_ref() {
+                            Some(e) if archive::space_budget::stage_waiting_for_space(e) => Notice::VolumeBusy,
+                            Some(e) if e.kind() == io::ErrorKind::StorageFull => Notice::LowSpace,
+                            _ => Notice::Failed,
                         },
                     );
                     return;
@@ -535,8 +526,6 @@ impl WhiskyApp {
         .detach();
     }
 }
-use std::os::unix::fs::MetadataExt;
-
 pub(super) enum Folder {
     Chosen(PathBuf),
     Suggested(Arc<Workspace>, Candidate),
@@ -556,10 +545,11 @@ impl Folder {
         root: &Path,
         node: (u64, u64),
         stop: &AtomicBool,
+        budget: &mut impl archive_install::StagingBudget,
     ) -> io::Result<PreparedInstall> {
         match self {
-            Self::Chosen(path) => archive_install::prepare_directory_at(&path, root, node, stop),
-            Self::Suggested(ws, c) => ws.prepare_candidate(&c, root, node, stop),
+            Self::Chosen(path) => archive_install::prepare_directory_at_with_budget(&path, root, node, stop, budget),
+            Self::Suggested(ws, c) => ws.prepare_candidate_with_budget(&c, root, node, stop, budget),
         }
     }
 }
@@ -858,13 +848,18 @@ mod tests {
     use gpui_kit::TestAppContext;
     use sha2::Digest;
     use std::ops::Range;
-    struct Fake(Vec<u8>, Arc<std::sync::atomic::AtomicBool>);
+    struct Fake(
+        Vec<u8>,
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<std::sync::atomic::AtomicBool>,
+    );
     impl ArchiveSource for Fake {
         fn refresh(&self, o: &archive::RemoteObject) -> io::Result<archive::RemoteObject> {
             Ok(o.clone())
         }
         fn read_range(&self, _: &archive::RemoteObject, r: Range<u64>) -> io::Result<Vec<u8>> {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            self.2.store(true, std::sync::atomic::Ordering::Release);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(9);
             while !self.1.load(std::sync::atomic::Ordering::Acquire) {
                 if std::time::Instant::now() > deadline {
                     return Err(io::ErrorKind::TimedOut.into());
@@ -916,17 +911,28 @@ mod tests {
     fn foreground_external_download_dispatches_one_private_archive_not_game_launch(
         cx: &mut TestAppContext,
     ) {
-        external_download_foreground_case(cx, false);
+        external_download_foreground_case(cx, false, false);
     }
 
     #[gpui_kit::test]
     fn returning_to_a_still_running_download_does_not_restore_automatic_opening(
         cx: &mut TestAppContext,
     ) {
-        external_download_foreground_case(cx, true);
+        external_download_foreground_case(cx, true, false);
     }
 
-    fn external_download_foreground_case(cx: &mut TestAppContext, leave_and_return: bool) {
+    #[gpui_kit::test]
+    fn completed_rar_opens_then_prepares_selected_output_during_same_volume_download(
+        cx: &mut TestAppContext,
+    ) {
+        external_download_foreground_case(cx, false, true);
+    }
+
+    fn external_download_foreground_case(
+        cx: &mut TestAppContext,
+        leave_and_return: bool,
+        other_inflight: bool,
+    ) {
         cx.executor().allow_parking();
         cx.update(|app| {
             gpui_kit::init(app);
@@ -955,6 +961,35 @@ mod tests {
         }])
         .unwrap();
         binding_store().unwrap().save(&key, &binding).unwrap();
+        let held = if other_inflight {
+            let held_key = format!("{:x}", Sha256::digest(Uuid::new_v4().as_bytes()));
+            let held_bytes = b"PK\x03\x04synthetic held transfer".to_vec();
+            let held_binding = Binding::new(vec![archive::RemoteObject {
+                item: "different-item".into(),
+                name: "held.zip".into(),
+                length: held_bytes.len() as u64,
+                sha256: Some(format!("{:x}", Sha256::digest(&held_bytes))),
+                ..binding.objects()[0].clone()
+            }]).unwrap();
+            binding_store().unwrap().save(&held_key, &held_binding).unwrap();
+            let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            w.update(cx, |app, _, cx| {
+                assert_eq!(app.open_archive_view_mode(
+                    "Held download".into(), held_key, container.to_str().unwrap().into(),
+                    None, true, false, cx,
+                ), super::OpenOutcome::Opened);
+            }).unwrap();
+            crate::saves::await_save_worker(cx, w, |a| a.cloud_archive_view.as_ref().unwrap().busy());
+            w.update(cx, |app, _, cx| {
+                app.enqueue_parallel_download(Arc::new(Fake(held_bytes, release.clone(), started.clone())), cx);
+            }).unwrap();
+            // Reaching the range proves the actual worker has taken its reservation.
+            crate::saves::await_save_worker(cx, w, |_| !started.load(std::sync::atomic::Ordering::Acquire));
+            Some(release)
+        } else {
+            None
+        };
         w.update(cx, |app, win, cx| {
             win.activate_window();
             app.bridge_status = crate::bridge::BridgeStatus::Connected {
@@ -978,8 +1013,8 @@ mod tests {
         let release = Arc::new(std::sync::atomic::AtomicBool::new(!leave_and_return));
         w.update(cx, |app, _, cx| {
             let v = app.cloud_archive_view.as_mut().unwrap();
-            v.foreground_install_intent = true;
-            app.enqueue_parallel_download(Arc::new(Fake(bytes, release.clone())), cx);
+            v.foreground_install_intent = !other_inflight;
+            app.enqueue_parallel_download(Arc::new(Fake(bytes, release.clone(), Default::default())), cx);
             if leave_and_return {
                 let id = app.cloud_archive_view.as_ref().unwrap().worker.unwrap();
                 assert!(app.has_foreground_archive_intent(id));
@@ -1034,6 +1069,17 @@ mod tests {
             .unwrap();
             return;
         }
+        if held.is_some() {
+            crate::saves::await_save_worker(cx, w, |a| {
+                let v = a.cloud_archive_view.as_ref().unwrap();
+                v.worker.is_some() || v.batch.is_none()
+            });
+            assert!(drain().is_empty());
+            w.update(cx, |a, _, cx| {
+                assert!(a.download_registry.is_active());
+                a.start_external(0, false, cx);
+            }).unwrap();
+        }
         crate::saves::await_save_worker(cx, w, |a| {
             let v = a.cloud_archive_view.as_ref().unwrap();
             v.busy() || v.external.followup.is_none()
@@ -1044,6 +1090,32 @@ mod tests {
         assert!(p.starts_with(&data));
         assert_eq!(p.file_name().unwrap(), "novel.rar");
         assert_eq!(p.parent().unwrap().file_name().unwrap(), "volumes");
+        if let Some(held) = held {
+            let got = p.parent().unwrap().join("extracted.exe");
+            fs::write(&got, b"MZsynthetic selected game").unwrap();
+            w.update(cx, |app, _, cx| {
+                assert!(app.download_registry.is_active());
+                let v = app.cloud_archive_view.as_mut().unwrap();
+                assert!(v.prepared.is_none(), "opening is not installation");
+                let target = v.install_root.as_ref().unwrap();
+                assert_eq!(archive::container_identity(target).unwrap().0, archive::container_identity(&data).unwrap().0);
+                let followup = v.external.followup.as_mut().unwrap();
+                followup.choices = followup.workspace.candidates().unwrap();
+                followup.selected = Some(0);
+                let choice = followup.choices[0].clone();
+                app.confirm_suggestion(choice, cx);
+            }).unwrap();
+            crate::saves::await_save_worker(cx, w, |a| a.cloud_archive_view.as_ref().unwrap().busy());
+            w.update(cx, |app, _, _| {
+                assert!(app.download_registry.is_active());
+                let v = app.cloud_archive_view.as_ref().unwrap();
+                assert_eq!(v.prepared.as_ref().unwrap().entrypoints(), &[std::path::PathBuf::from("extracted.exe")]);
+                assert!(got.is_file(), "the original selected output stays untouched");
+            }).unwrap();
+            held.store(true, std::sync::atomic::Ordering::Release);
+            crate::saves::await_save_worker(cx, w, |a| a.download_registry.is_active());
+            return;
+        }
         w.update(cx, |app, _, cx| {
             assert!(app.cloud_archive_view.as_ref().unwrap().prepared.is_none());
             app.start_external(0, true, cx);

@@ -132,7 +132,8 @@ fn queue_test_work(
                     action: id,
                     attempt: None,
                     foreground_install: None,
-                    blocked_volume: None,
+                    waiting_for_space: None,
+
                 }
             )
             .is_ok()
@@ -521,7 +522,8 @@ fn reattaching_two_jobs_keeps_each_approved_group_destination_and_cleanup(cx: &m
 }
 
 #[gpui_kit::test]
-fn dismissed_local_archive_staging_admits_a_waiting_same_volume_download(cx: &mut TestAppContext) {
+fn download_waits_for_same_volume_promise_then_starts_after_release(cx: &mut TestAppContext) {
+    use maltoria_saves::archive_install::StagingBudget;
     cx.executor().allow_parking();
     cx.update(|app| {
         gpui_kit::init(app);
@@ -532,80 +534,54 @@ fn dismissed_local_archive_staging_admits_a_waiting_same_volume_download(cx: &mu
     let w = cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false));
     let container = data_root()
         .unwrap()
-        .join(format!("parallel-staging-{}", Uuid::new_v4()));
+        .join(format!("parallel-reserved-{}", Uuid::new_v4()));
     fs::create_dir(&container).unwrap();
-    let key_a = format!("{:x}", Sha256::digest(Uuid::new_v4().as_bytes()));
     let source = Source::new(Default::default());
-    let (permit, slot_b) = w
-        .update(cx, |app, _, cx| {
-            let device = archive::container_identity(&container).unwrap().0;
-            let permit = app
-                .download_registry
-                .prepare_install_permit(device)
-                .unwrap();
-            assert_eq!(
-                app.open_archive_view_mode(
-                    "Synthetic staging".into(),
-                    key_a,
-                    container.to_str().unwrap().into(),
-                    None,
-                    false,
-                    false,
-                    cx
-                ),
-                OpenOutcome::Opened
-            );
-            let (_, slot_b) = queue_test_work(
-                app,
-                "Waiting fixture",
-                container.clone(),
-                source.clone(),
-                cx,
-            );
-            (permit, slot_b)
-        })
-        .unwrap();
+    let limit = (16 << 20) + SAMPLE.len() as u64;
+    let (install, key, slot) = w.update(cx, |app, _, cx| {
+        app.download_registry.1 = Arc::new(archive::space_budget::DiskBudget::with_available_limit(limit));
+        let mut install = app.download_registry.install_budget();
+        install.reserve(archive::container_identity(&container).unwrap().0, 1, 0, &mut || Ok(limit)).unwrap();
+        let (key, slot) = queue_test_work(app, "Reserved destination fixture", container.clone(), source.clone(), cx);
+        (install, key, slot)
+    }).unwrap();
     crate::saves::await_save_worker(cx, w, |app| {
-        app.cloud_archive_view.as_ref().unwrap().busy()
-            || app
-                .download_registry
-                .0
-                .get(slot_b)
-                .unwrap()
-                .task
-                .blocked_volume
-                .is_none()
+        app.download_registry.0.get(slot).unwrap().task.waiting_for_space.is_none()
+    });
+    let stale_action = w.update(cx, |app, _, cx| {
+        let before = app.download_registry.0.get(slot).unwrap().task.action;
+        assert_eq!(app.download_registry.0.get(slot).unwrap().task.durable.job.phase, queue::Phase::Downloading);
+        app.pump_parallel_downloads(cx);
+        assert_eq!(app.download_registry.0.get(slot).unwrap().task.action, before);
+        before
+    }).unwrap();
+    assert_eq!(source.started.load(Ordering::Acquire), 0);
+    w.update(cx, |app, _, cx| {
+        app.toggle_archive_task_pause(&key, stale_action, cx);
+        let paused = app.download_registry.0.get(slot).unwrap();
+        assert_eq!(paused.task.durable.job.phase, queue::Phase::Paused);
+        assert!(paused.task.waiting_for_space.is_some());
+        let resume_action = paused.task.action;
+        app.toggle_archive_task_pause(&key, resume_action, cx);
+        let resumed = app.download_registry.0.get(slot).unwrap();
+        assert!(resumed.task.waiting_for_space.is_none());
+        assert!(resumed.task.attempt.is_some() && resumed.task.foreground_install.is_none());
+    }).unwrap();
+    crate::saves::await_save_worker(cx, w, |app| {
+        app.download_registry.0.get(slot).unwrap().task.waiting_for_space.is_none()
     });
     assert_eq!(source.started.load(Ordering::Acquire), 0);
-    let (key, old_action) = w.update(cx, |app, _, _| {
-        let prior = app.download_registry.0.get(slot_b).unwrap();
-        (prior.key.clone(), prior.task.action)
-    }).unwrap();
-    w.update(cx, |app, _, cx| {
-        app.archive_job(
-            cx,
-            move |_| {
-                drop(permit);
-                Ok(())
-            },
-            |_, _, _| panic!("A dismissed job must not mutate another view"),
-        );
-        assert!(app.dismiss_archive_view());
-        assert!(app.cloud_archive_view.is_none());
-    })
-    .unwrap();
+    drop(install);
+    // The real worker wakes from the capacity event without an explicit pump.
     crate::saves::await_save_worker(cx, w, |_| source.started.load(Ordering::Acquire) == 0);
     w.update(cx, |app, _, cx| {
-        let current = app.download_registry.0.get(slot_b).unwrap().task.action;
-        assert_ne!(current, old_action);
-        app.cancel_archive_task(&key, old_action, cx);
-        assert_eq!(app.notice.as_deref(), Some(crate::i18n::s().cloud_archive.download_task_updated));
-        assert!(!app.download_registry.0.get(slot_b).unwrap().task.cancel.load(Ordering::Acquire));
+        assert_ne!(app.download_registry.0.get(slot).unwrap().task.action, stale_action);
+        app.cancel_archive_task(&key, stale_action, cx);
+        assert!(!app.download_registry.0.get(slot).unwrap().task.cancel.load(Ordering::Acquire));
     }).unwrap();
     source.release.store(true, Ordering::Release);
     crate::saves::await_save_worker(cx, w, |app| app.download_registry.is_active());
 }
-
 
 #[gpui_kit::test]
 fn terminal_archive_summary_does_not_return_or_retire_a_new_attempt(cx: &mut TestAppContext) {

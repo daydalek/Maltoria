@@ -169,12 +169,27 @@ pub fn prepare_archives(
     library_root: &Path,
     cancel: &AtomicBool,
 ) -> io::Result<PreparedInstall> {
-    prepare_archives_impl(archives,library_root,None,cancel)
+    prepare_archives_impl(archives, library_root, None, cancel, &mut StandaloneBudget)
 }
 pub fn prepare_archives_at(archives: &[PathBuf],library_root:&Path,node:(u64,u64),cancel:&AtomicBool)->io::Result<PreparedInstall>{
-    prepare_archives_impl(archives,library_root,Some(node),cancel)
+    prepare_archives_at_with_budget(archives, library_root, node, cancel, &mut StandaloneBudget)
 }
-fn prepare_archives_impl(archives: &[PathBuf],library_root:&Path,node:Option<(u64,u64)>,cancel:&AtomicBool)->io::Result<PreparedInstall>{
+pub fn prepare_archives_at_with_budget(
+    archives: &[PathBuf],
+    library_root: &Path,
+    node: (u64, u64),
+    cancel: &AtomicBool,
+    budget: &mut impl StagingBudget,
+) -> io::Result<PreparedInstall> {
+    prepare_archives_impl(archives, library_root, Some(node), cancel, budget)
+}
+fn prepare_archives_impl(
+    archives: &[PathBuf],
+    library_root: &Path,
+    node: Option<(u64, u64)>,
+    cancel: &AtomicBool,
+    budget: &mut impl StagingBudget,
+) -> io::Result<PreparedInstall> {
     stopped(cancel)?;
     let mut groups = Vec::new();
     let mut manifest = Manifest::default();
@@ -249,7 +264,7 @@ fn prepare_archives_impl(archives: &[PathBuf],library_root:&Path,node:Option<(u6
         }
         return Err(io::Error::new(io::ErrorKind::Unsupported, ExternalZipRequired));
     }
-    let install = extract(manifest, Root::open_expected(library_root,node)?, cancel, |node, out| {
+    let install = extract(manifest, Root::open_expected(library_root, node)?, cancel, budget, |node, out| {
         let Some(Origin::Zip(group, index)) = node.origin else {
             return Err(invalid("invalid ZIP source"));
         };
@@ -281,12 +296,28 @@ pub fn prepare_directory(
     library_root: &Path,
     cancel: &AtomicBool,
 ) -> io::Result<PreparedInstall> {
-    prepare_directory_impl(extracted_root,library_root,None,cancel,None)
+    prepare_directory_impl(extracted_root, library_root, None, cancel, None, &mut StandaloneBudget)
 }
 pub fn prepare_directory_at(extracted_root: &Path,library_root:&Path,node:(u64,u64),cancel:&AtomicBool)->io::Result<PreparedInstall>{
-    prepare_directory_impl(extracted_root,library_root,Some(node),cancel,None)
+    prepare_directory_at_with_budget(extracted_root, library_root, node, cancel, &mut StandaloneBudget)
 }
-fn prepare_directory_impl(extracted_root: &Path,library_root:&Path,node:Option<(u64,u64)>,cancel:&AtomicBool, exclude_root:Option<&std::collections::BTreeSet<String>>)->io::Result<PreparedInstall>{
+pub fn prepare_directory_at_with_budget(
+    extracted_root: &Path,
+    library_root: &Path,
+    node: (u64, u64),
+    cancel: &AtomicBool,
+    budget: &mut impl StagingBudget,
+) -> io::Result<PreparedInstall> {
+    prepare_directory_impl(extracted_root, library_root, Some(node), cancel, None, budget)
+}
+fn prepare_directory_impl(
+    extracted_root: &Path,
+    library_root: &Path,
+    node: Option<(u64, u64)>,
+    cancel: &AtomicBool,
+    exclude_root: Option<&std::collections::BTreeSet<String>>,
+    budget: &mut impl StagingBudget,
+) -> io::Result<PreparedInstall> {
     stopped(cancel)?;
     let root = Root::open_expected(library_root,node)?;
     if fs::symlink_metadata(extracted_root)?
@@ -301,7 +332,7 @@ fn prepare_directory_impl(extracted_root: &Path,library_root:&Path,node:Option<(
     }
     let mut manifest = Manifest::default();
     scan_directory(&source, &source.fd, "", &mut manifest, cancel,exclude_root)?;
-    let install = extract(manifest, root, cancel, |node, out| {
+    let install = extract(manifest, root, cancel, budget, |node, out| {
         let mut src = open_relative(&source.fd, &node.path)?;
         let before = src.metadata()?;
         if !before.is_file()
@@ -443,27 +474,86 @@ fn copy_exact(
     out.sync_all()
 }
 
-fn preflight(root: &Root, manifest: &Manifest) -> io::Result<()> {
+/// Receives a checked payload size from the same validated manifest used for
+/// writing, and a free-space probe on the exact, pinned destination descriptor.
+/// Implementations may hold a reservation until the staging operation returns.
+/// The probe is local and may be called while holding an admission lock.
+pub trait StagingBudget {
+    fn reserve(
+        &mut self,
+        device: u64,
+        payload: u64,
+        overhead: u64,
+        available: &mut dyn FnMut() -> io::Result<u64>,
+    ) -> io::Result<()>;
+
+    /// One bounded file may be writing while another admitted operation probes.
+    fn begin_file(&mut self, _bytes: u64) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Called only after the matching verified file is complete and synced.
+    fn finish_file(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct StandaloneBudget;
+
+fn staged_space_full() -> io::Error {
+    io::Error::new(io::ErrorKind::StorageFull, "insufficient space for staged game install")
+}
+
+impl StagingBudget for StandaloneBudget {
+    fn reserve(
+        &mut self,
+        _device: u64,
+        payload: u64,
+        overhead: u64,
+        available: &mut dyn FnMut() -> io::Result<u64>,
+    ) -> io::Result<()> {
+        let required = payload.checked_add(overhead)
+            .and_then(|n| n.checked_add(16 << 20))
+            .ok_or_else(staged_space_full)?;
+        if available()? < required {
+            return Err(staged_space_full());
+        }
+        Ok(())
+    }
+}
+
+fn stat_space(root: &Root) -> io::Result<libc::statvfs> {
     let mut data = std::mem::MaybeUninit::<libc::statvfs>::uninit();
     if unsafe { libc::fstatvfs(root.fd.as_raw_fd(), data.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    let stat = unsafe { data.assume_init() };
-    let available = u128::from(stat.f_bavail) * u128::from(stat.f_frsize);
-    let overhead = u128::from(stat.f_frsize).max(8192) * manifest.by_fold.len() as u128;
-    if available < u128::from(manifest.bytes) + overhead + (16 << 20) {
-        return Err(io::Error::new(
-            io::ErrorKind::StorageFull,
-            "insufficient space for staged game install",
-        ));
-    }
-    Ok(())
+    Ok(unsafe { data.assume_init() })
+}
+
+fn preflight(
+    root: &Root,
+    payload: u64,
+    nodes: usize,
+    budget: &mut impl StagingBudget,
+) -> io::Result<()> {
+    // Keep the existing block/metadata cushion per entry, including the stage
+    // root and any directories created by the operation itself.
+    let unit = u128::from(stat_space(root)?.f_frsize).max(8192);
+    let overhead = unit.checked_mul(nodes as u128)
+        .and_then(|v| u64::try_from(v).ok())
+        .ok_or_else(staged_space_full)?;
+    budget.reserve(root.fd.metadata()?.dev(), payload, overhead, &mut || {
+        let stat = stat_space(root)?;
+        let available = u128::from(stat.f_bavail) * u128::from(stat.f_frsize);
+        Ok(u64::try_from(available).unwrap_or(u64::MAX))
+    })
 }
 
 fn extract(
     manifest: Manifest,
     root: Root,
     cancel: &AtomicBool,
+    budget: &mut impl StagingBudget,
     mut read: impl FnMut(&Node, &mut File) -> io::Result<()>,
 ) -> io::Result<PreparedInstall> {
     stopped(cancel)?;
@@ -474,7 +564,8 @@ fn extract(
     {
         return Err(invalid("no Windows .exe entrypoint"));
     }
-    preflight(&root, &manifest)?;
+    preflight(&root, manifest.bytes, manifest.by_fold.len() + 1, budget)?;
+    stopped(cancel)?;
     let mut stage = Stage::new(root)?;
     let mut entrypoints = Vec::new();
     // Lexically sorted normalized paths place a directory before its children.
@@ -482,10 +573,12 @@ fn extract(
         stopped(cancel)?;
         let (parent, leaf) = parent_of(&stage.fd, &node.path)?;
         if node.origin.is_some() {
+            budget.begin_file(node.size)?;
             let mut file = create_file(&parent, leaf)?;
             let result = read(node, &mut file);
             stage.track(&node.path, &file)?;
             result?;
+            budget.finish_file()?;
             let path = Path::new(&node.path);
             if is_exe_name(path) && valid_entrypoint(&stage.fd, &node.path)? {
                 entrypoints.push(path.into());

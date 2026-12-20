@@ -1584,6 +1584,9 @@ fn acquire_batch(cache_root:&Path,binding:&Binding,entry:Option<usize>,source:Op
                 if !unchanged(&last, &f.metadata()?) {
                     return Err(invalid("archive partial changed during transfer"));
                 }
+                if let Some((_, _, permit)) = &budget {
+                    permit.begin_write(bytes.len() as u64)?;
+                }
                 f.write_all(&bytes)?;
                 f.sync_data()?;
                 last = f.metadata()?;
