@@ -709,6 +709,7 @@ mod tests {
         assert_eq!(c[0].folder, Path::new(VOLUMES));
         let lib = tmp.path().join("library");
         fs::create_dir(&lib).unwrap();
+        let lib = fs::canonicalize(lib).unwrap();
         let staged = w
             .prepare_candidate(
                 &c[0],
