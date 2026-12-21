@@ -534,8 +534,33 @@ fn write_shelf(
     Ok(rows)
 }
 
-pub(crate) fn archive_data_root() -> io::Result<PathBuf> {
-    data_root()
+pub(crate) fn sweep_extractions(
+    active: BTreeSet<String>,
+) -> io::Result<archive_install::external::LeftoverCleanupReport> {
+    sweep_extractions_at(&data_root()?, active)
+}
+
+fn sweep_extractions_at(
+    root: &Path,
+    mut active: BTreeSet<String>,
+) -> io::Result<archive_install::external::LeftoverCleanupReport> {
+    queue::with_idle_jobs(root, |jobs| {
+        // A closed sheet may still have an extractor running or awaiting
+        // review. Preserve all its attempts, not just the latest result.
+        for job in &jobs {
+            if let Some(key) = extraction::Scope::job_history(job)? {
+                for mark in archive::extraction_history(root, &key)? {
+                    active.insert(mark.workspace_dir_name());
+                }
+            }
+            if let Some(output) = &job.imported_output {
+                active.insert(output.workspace_dir_name());
+            }
+        }
+        archive_install::external::cleanup_leftover_extractions(
+            root, &active, jobs.is_empty() && active.is_empty(),
+        )
+    })
 }
 
 fn data_root() -> io::Result<PathBuf> {
@@ -662,7 +687,7 @@ impl WhiskyApp {
         let mut active = BTreeSet::new();
         let mut has_active = !self.cloud_library.cleaning.is_empty();
         if let Some(v) = &self.cloud_archive_view {
-            if v.busy() || v.has_active_work() || self.has_external_session(v) {
+            if v.busy() || v.has_active_work() || v.durable.is_some() || self.has_external_session(v) {
                 has_active = true;
             }
             for ws in v.external.workspaces_for_cleanup(v) {
@@ -684,15 +709,9 @@ impl WhiskyApp {
             }
         }
         for job in &self.cloud_library.saved_tasks {
-            if job.phase != Phase::Complete && job.phase != Phase::Cancelled {
-                has_active = true;
-            }
             if let Some(output) = &job.imported_output {
                 active.insert(output.workspace_dir_name());
             }
-        }
-        if !self.archive_download_rows().is_empty() {
-            has_active = true;
         }
         (active, has_active)
     }
@@ -722,7 +741,7 @@ impl WhiskyApp {
         self.open_archive_view_mode(title,key,container,cloud_work,true,false,cx);
     }
     fn open_archive_view_mode(&mut self,title:String,key:String,container:String,cloud_work:Option<Uuid>,present:bool,auto:bool,cx:&mut Context<Self>)->OpenOutcome{
-        if self.cloud_library.cleaning.contains_key(&key) {
+        if self.extraction_sweep_busy() || self.cloud_library.cleaning.contains_key(&key) {
             if present { self.show_notice(s().cloud_library.busy, cx); }
             return OpenOutcome::Deferred;
         }

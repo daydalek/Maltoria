@@ -109,10 +109,14 @@ pub struct Bookmark {
 }
 
 impl Bookmark {
+    pub fn workspace_dir_name(&self) -> String {
+        format!("extract-{}-{}", self.attempt, self.nonce)
+    }
+
     /// Explicit discard of an entire private attempt, including unfinished output.
     /// Never accept an extraction path chosen by the user or by the extractor.
     pub fn discard(self, data: &Path, names: &BTreeSet<&str>) -> io::Result<()> {
-        let name = format!("extract-{}-{}", self.attempt, self.nonce);
+        let name = self.workspace_dir_name();
         let parent = Root::open(data)?;
         let m = parent.fd.metadata()?;
         if !is_extract_workspace_dir_name(&name) || parent.path != data
