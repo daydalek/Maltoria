@@ -152,3 +152,7 @@ WhiskyKit/Sources/WhiskyKit/Discord/Local/client-id.txt
 
 # Local Wine runtime probes and deployment notes; canonical patches live in the Wine repository.
 /scripts/fullscreen/
+
+.codegraph
+.run
+.idea
