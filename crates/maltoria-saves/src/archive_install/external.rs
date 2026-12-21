@@ -68,7 +68,12 @@ fn id(m: &Metadata) -> (u64, u64) {
 
 /// A reflink has its own inode and private writes. Never hard-link the cache.
 /// Unsupported filesystems and cross-device copies use the streaming path.
-fn create_volume(parent: &File, part: &Volume) -> io::Result<(File, bool)> {
+fn create_volume(
+    staging: &mut super::Stage,
+    path: &str,
+    parent: &File,
+    part: &Volume,
+) -> io::Result<(File, bool)> {
     #[cfg(target_os = "macos")]
     {
         use std::{ffi::CString, os::fd::AsRawFd};
@@ -82,21 +87,27 @@ fn create_volume(parent: &File, part: &Volume) -> io::Result<(File, bool)> {
             && unsafe { libc::flistxattr(src, std::ptr::null_mut(), 0, 0) } == 0
             && unsafe { libc::fclonefileat(src, parent.as_raw_fd(), name.as_ptr(), 0) } == 0
         {
-            return Ok((scan::openat(parent, &part.name, libc::O_RDWR)?, true));
+            let file = staging.open_clone(path, parent, &part.name, &m, |dir, name| {
+                scan::openat(dir, name, libc::O_RDWR)
+            })?;
+            return Ok((file, true));
         }
     }
     let dest = create_file(parent, &part.name)?;
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
-        if unsafe { libc::ioctl(dest.as_raw_fd(), libc::FICLONE, part.reader.as_raw_fd()) } == 0 {
+        let cloned = unsafe { libc::ioctl(dest.as_raw_fd(), libc::FICLONE, part.reader.as_raw_fd()) } == 0;
+        // Even a failed ioctl may leave a partial tail. Record the original
+        // descriptor before any operation that can fail or resolve the name.
+        staging.track(path, &dest)?;
+        if cloned {
             let reader = scan::openat(parent, &part.name, libc::O_RDWR)?;
             if id(&reader.metadata()?) != id(&dest.metadata()?) {
                 return Err(invalid("cloned volume replaced"));
             }
             return Ok((reader, true));
         }
-        // A failed ioctl must not leave a partial tail on fallback.
         if dest.metadata()?.len() != 0 {
             dest.set_len(0)?;
         }
@@ -255,9 +266,13 @@ impl Workspace {
             let before = Fingerprint::from(&p.reader.metadata()?);
             budget.begin_file(p.len)?;
             stopped(cancel)?;
-            let (mut dest, cloned) = create_volume(&volumes, p)?;
+            let path = format!("{VOLUMES}/{}", p.name);
+            let (mut dest, cloned) = create_volume(&mut staging, &path, &volumes, p)?;
             let copied = verify_volume(p, &mut dest, cloned, &mut buf, cancel);
-            staging.track(&format!("{VOLUMES}/{}", p.name), &dest)?;
+            // Clones are already tracked and must not change during verification.
+            if !cloned {
+                staging.track(&path, &dest)?;
+            }
             let stamp = copied?;
             let source = p.reader.metadata()?;
             if source.len() != p.len || source.nlink() != 1 || before != Fingerprint::from(&source) {
@@ -780,6 +795,40 @@ mod tests {
         )
         .unwrap();
         (dir, w)
+    }
+
+    #[test]
+    fn failed_clone_open_removes_only_the_original_staged_file() {
+        for replace in [false, true] {
+            let dir = tempdir().unwrap();
+            let data = dir.path().canonicalize().unwrap();
+            let source = tempfile::NamedTempFile::new_in(&data).unwrap();
+            let mut stage = super::super::Stage::new(Root::open(&data).unwrap()).unwrap();
+            let path = data.join(stage.path_leaf()).join("game.rar");
+            let volumes = stage.fd.try_clone().unwrap();
+            let name = "game.rar";
+            let original = create_file(&volumes, name).unwrap();
+            let result = stage.open_clone(
+                name, &volumes, name, &source.as_file().metadata().unwrap(),
+                |parent, name| {
+                    if replace {
+                        fs::remove_file(&path)?;
+                        fs::write(&path, b"foreign")?;
+                        scan::openat(parent, name, libc::O_RDWR)
+                    } else {
+                        Err(io::Error::from_raw_os_error(libc::EMFILE))
+                    }
+                },
+            );
+            assert!(result.is_err());
+            drop(original);
+            drop(stage);
+            if replace {
+                assert_eq!(fs::read(path).unwrap(), b"foreign");
+            } else {
+                assert!(!path.parent().unwrap().exists());
+            }
+        }
     }
 
     #[test]
