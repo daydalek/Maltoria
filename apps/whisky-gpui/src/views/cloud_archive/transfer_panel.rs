@@ -181,11 +181,15 @@ impl WhiskyApp {
     }
 
     pub(crate) fn toggle_archive_download_details(&mut self, cx: &mut Context<Self>) {
-        if self.sidebar != SidebarMode::Hidden && !self.panel_download_rows().is_empty() {
+        if self.sidebar != SidebarMode::Hidden
+            && !self.has_library_overlay_open()
+            && !self.panel_download_rows().is_empty()
+        {
             if self.cloud_library.expanded {
                 self.collapse_archive_download_details();
                 self.advance_archive_startup(cx);
             } else {
+                self.collapse_save_backup_details();
                 self.cloud_library.expanded = true;
             }
             cx.notify();
@@ -223,6 +227,13 @@ impl WhiskyApp {
         true
     }
 
+    pub(super) fn toggle_download_card_parts(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.cloud_library.expanded_download_parts.remove(key) {
+            self.cloud_library.expanded_download_parts.insert(key.to_owned());
+        }
+        cx.notify();
+    }
+
     pub(crate) fn archive_download_widget(
         &self,
         left: f32,
@@ -239,7 +250,7 @@ impl WhiskyApp {
             return None;
         }
         let rows = self.panel_download_rows();
-        (!rows.is_empty()).then(|| download_panel(rows, left, width, list_height_cap(height), cx))
+        (!rows.is_empty()).then(|| download_panel(self, rows, left, width, list_height_cap(height), cx))
     }
 }
 
@@ -312,9 +323,11 @@ fn meter(task: &DownloadJobUi, vertical: bool) -> Option<Div> {
 /// Both the sidebar and the detailed archive sheet use the same truth gate:
 /// a journal phase names the task, but does not attest cache bytes or rate.
 pub(super) fn render_snapshot_progress(
+    app: &WhiskyApp,
     task: &DownloadJobUi,
     file_id: &'static str,
     detailed: bool,
+    cx: &Context<WhiskyApp>,
 ) -> Div {
     let mut progress = col().gap(px(5.));
     if matches!(task.stage, Stage::Activity(_) | Stage::Restoring)
@@ -340,13 +353,16 @@ pub(super) fn render_snapshot_progress(
     }
     if show_current_part(task) {
         progress = progress.child(render_part_breakdown(
+            app,
             file_id,
+            (!detailed).then_some(task.key.as_str()),
             task.part.as_ref(),
             &task.parts,
             task.rate,
             task.eta,
             !matches!(task.stage, Stage::Running),
             detailed,
+            cx,
         ));
     }
     progress
@@ -365,12 +381,18 @@ fn list_height_cap(height: f32) -> f32 {
 }
 
 fn download_panel(
+    app: &WhiskyApp,
     rows: Vec<DownloadJobUi>,
     left: f32,
     width: f32,
     list_height: f32,
     cx: &Context<WhiskyApp>,
 ) -> AnyElement {
+    let count = rows.len();
+    let list = col()
+        .gap(px(6.))
+        .pr(px(10.))
+        .children(rows.into_iter().map(|r| task_card(app, r, cx)));
     col()
         .id("download-queue-panel")
         .absolute()
@@ -397,7 +419,7 @@ fn download_panel(
                     div()
                         .flex_1()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(count_title(rows.len())),
+                        .child(count_title(count)),
                 )
                 .child("⌄")
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -406,17 +428,7 @@ fn download_panel(
                 .key_focus("cloud-download-header")
                 .tab_index(1),
         )
-        .child(
-            div()
-                .id("download-queue-scroll")
-                .max_h(px(list_height))
-                .overflow_y_scroll()
-                .child(
-                    col()
-                        .gap(px(6.))
-                        .children(rows.into_iter().map(|r| task_card(r, cx))),
-                ),
-        )
+        .child(app.bounded_scroll("download-queue-scroll", px(list_height), list, cx))
         .into_any_element()
 }
 
@@ -440,7 +452,7 @@ fn task_action(task: &DownloadJobUi) -> CardAction {
     }
 }
 
-fn task_card(task: DownloadJobUi, cx: &Context<WhiskyApp>) -> AnyElement {
+fn task_card(app: &WhiskyApp, task: DownloadJobUi, cx: &Context<WhiskyApp>) -> AnyElement {
     let t = &s().cloud_library;
     let id = task.id;
     let key = task.key.clone();
@@ -525,7 +537,7 @@ fn task_card(task: DownloadJobUi, cx: &Context<WhiskyApp>) -> AnyElement {
                         .child(stage_label(&task)),
                 )),
         );
-    body.child(render_snapshot_progress(&task, "queue-current-file", false))
+    body.child(render_snapshot_progress(app, &task, "queue-current-file", false, cx))
         .child(actions)
         .into_any_element()
 }
@@ -534,10 +546,10 @@ fn task_card(task: DownloadJobUi, cx: &Context<WhiskyApp>) -> AnyElement {
 mod tests {
     use super::{
         ArchiveActivity, CardAction, DownloadJobUi, Stage, compact_lanes, download_panel, fraction, list_height_cap,
-        render_snapshot_progress, show_current_part, stage_label, task_action, verified_bytes,
+        render_snapshot_progress, show_current_part, stage_label, task_action, test_app_window,
+        verified_bytes,
     };
     use crate::views::cloud_archive::transfer::{PartProgressView, PartTransferState};
-    use crate::{bridge::BridgeSupervisor, state::WhiskyApp};
     use uuid::Uuid;
 
     fn example(title: &str, stage: Stage, done: u64, total: u64) -> DownloadJobUi {
@@ -629,57 +641,118 @@ mod tests {
 
     #[gpui_kit::test]
     fn expanded_panel_keeps_each_running_or_paused_task_visible(cx: &mut gpui_kit::TestAppContext) {
-        cx.update(|app| {
-            gpui_kit::init(app);
-            crate::bind_shortcuts(app);
-        });
-        let (_tx, rx) = smol::channel::unbounded();
-        let win = cx.add_window(|w, cx| {
-            WhiskyApp::new_with_bridge(w, cx, BridgeSupervisor::disconnected_for_tests(), rx, false)
-        });
-        win.update(cx, |_, _, cx| {
-            let mut alpha = example("Alpha", Stage::Running, 48, 64);
-            alpha.rate = 4 * 1024 * 1024;
-            alpha.eta = Some(4);
-            alpha.parts = vec![
-                PartProgressView {
-                    index: 1,
-                    count: 4,
-                    name: "alpha.7z.001".into(),
-                    done: 16,
-                    total: 16,
-                    state: PartTransferState::Done,
-                },
-                PartProgressView {
-                    index: 2,
-                    count: 4,
-                    name: "alpha.7z.002".into(),
-                    done: 12,
-                    total: 16,
-                    state: PartTransferState::Downloading,
-                },
-                PartProgressView {
-                    index: 3,
-                    count: 4,
-                    name: "alpha.7z.003".into(),
-                    done: 8,
-                    total: 16,
-                    state: PartTransferState::Downloading,
-                },
-                PartProgressView {
-                    index: 4,
-                    count: 4,
-                    name: "alpha.7z.004".into(),
-                    done: 0,
-                    total: 16,
-                    state: PartTransferState::Queued,
-                },
-            ];
-            let beta = example("Beta", Stage::Paused, 40, 160);
+        let win = test_app_window(cx);
+        win.update(cx, |app, _, cx| {
+            let make_rows = || {
+                let mut alpha = example("Alpha", Stage::Running, 48, 64);
+                alpha.rate = 4 * 1024 * 1024;
+                alpha.eta = Some(4);
+                alpha.parts = vec![
+                    PartProgressView {
+                        index: 1,
+                        count: 4,
+                        name: "alpha.7z.001".into(),
+                        done: 16,
+                        total: 16,
+                        state: PartTransferState::Done,
+                    },
+                    PartProgressView {
+                        index: 2,
+                        count: 4,
+                        name: "alpha.7z.002".into(),
+                        done: 12,
+                        total: 16,
+                        state: PartTransferState::Downloading,
+                    },
+                    PartProgressView {
+                        index: 3,
+                        count: 4,
+                        name: "alpha.7z.003".into(),
+                        done: 8,
+                        total: 16,
+                        state: PartTransferState::Downloading,
+                    },
+                    PartProgressView {
+                        index: 4,
+                        count: 4,
+                        name: "alpha.7z.004".into(),
+                        done: 0,
+                        total: 16,
+                        state: PartTransferState::Queued,
+                    },
+                ];
+                let beta = example("Beta", Stage::Paused, 40, 160);
+                (alpha, beta)
+            };
+            let (alpha, beta) = make_rows();
             assert_ne!(alpha.id, beta.id);
             assert_ne!(stage_label(&alpha), stage_label(&beta));
-            let _detailed = render_snapshot_progress(&alpha, "sheet-task-part", true);
-            let _panel = download_panel(vec![alpha, beta], 68., 340., list_height_cap(600.), cx);
+            assert!(app.cloud_library.expanded_download_parts.is_empty());
+            let _detailed = render_snapshot_progress(app, &alpha, "sheet-task-part", true, cx);
+            let _collapsed = download_panel(app, vec![alpha, beta], 68., 340., list_height_cap(600.), cx);
+            app.toggle_download_card_parts("Alpha", cx);
+            assert!(app.cloud_library.expanded_download_parts.contains("Alpha"));
+            assert!(!app.cloud_library.expanded_download_parts.contains("Beta"));
+            let (alpha, beta) = make_rows();
+            let _expanded = download_panel(app, vec![alpha, beta], 68., 340., list_height_cap(600.), cx);
+            app.toggle_download_card_parts("Alpha", cx);
+            assert!(app.cloud_library.expanded_download_parts.is_empty());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn detached_settings_window_does_not_block_download_card_popover(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let win = test_app_window(cx);
+        win.update(cx, |app, window, cx| {
+            let obj = crate::cloud_archive::RemoteObject {
+                provider: crate::cloud_archive::Provider::GoogleDrive,
+                account: "test-user".into(),
+                drive: "drive".into(),
+                item: "item-1".into(),
+                revision: "rev-1".into(),
+                name: "sample.zip".into(),
+                length: 1024,
+                sha256: Some("b".repeat(64)),
+                quick_xor: None,
+                parent_key: Some("a".repeat(64)),
+            };
+            let binding = crate::cloud_archive::Binding::new(vec![obj]).unwrap();
+            let dir = std::env::temp_dir().join(format!(
+                "maltoria-transfer-panel-test-{}",
+                Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let dir = std::fs::canonicalize(&dir).unwrap();
+            let node = crate::cloud_archive::container_identity(&dir).unwrap();
+            let job = crate::cloud_archive::queue::Job::new(
+                "c".repeat(64),
+                "Sample Work".into(),
+                None,
+                dir.clone(),
+                node,
+                None,
+                crate::cloud_archive::queue::Cleanup::Keep,
+                binding,
+                None,
+            )
+            .unwrap();
+            app.cloud_library.saved_tasks = vec![job];
+            app.settings = true;
+            app.settings_window = crate::state::DetachedWindow::Opening;
+            assert!(!app.has_library_overlay_open());
+
+            app.toggle_download_details_from(window, cx);
+            assert!(app.cloud_library.expanded);
+            assert!(app.archive_download_widget(240., 600., 600., cx).is_some());
+
+            // Inline settings on the main window still suppresses the popover.
+            app.settings_window = crate::state::DetachedWindow::Closed;
+            assert!(app.has_library_overlay_open());
+            assert!(app.archive_download_widget(240., 600., 600., cx).is_none());
+            let _ = std::fs::remove_dir_all(&dir);
         })
         .unwrap();
     }

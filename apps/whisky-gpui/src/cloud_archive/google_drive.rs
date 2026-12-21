@@ -48,6 +48,7 @@ pub(crate) fn binding_changed(error: &io::Error) -> bool {
         || error.kind() == io::ErrorKind::NotFound
         || error.get_ref().is_some_and(|cause| cause.is::<Changed>())
 }
+#[cfg(test)]
 pub(crate) fn wrong_account(error: &io::Error) -> bool {
     GoogleAuthIssue::from_io(error) == Some(GoogleAuthIssue::WrongAccount)
 }
@@ -75,11 +76,6 @@ fn token_text(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-~+/=".contains(&b))
 }
-fn sha256_text(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-}
 fn exactly_archive_scope(s: &str) -> bool {
     s.split_ascii_whitespace().eq([SCOPE])
 }
@@ -99,6 +95,7 @@ impl GoogleArchivePicker {
         persist::client_fingerprint(&self.id)
     }
 
+    #[cfg(test)]
     pub(crate) fn start(self) -> io::Result<GoogleArchiveConsent> {
         self.start_selection(false)
     }
@@ -632,17 +629,7 @@ fn exchange(
         "POST", &Url::parse(TOKEN).unwrap(), None, None, Some(&form.finish()),
         METADATA_LIMIT, before_attempt,
     )?;
-    if matches!(response.status,408 | 429 | 500..=599)
-        && let Some(e) = super::provider_http_error(response.status, None) {
-        return Err(e);
-    }
-    if response.status != 200 {
-        return Err(
-            GoogleAuthIssue::from_response(response.status, &response.body)
-                .map(GoogleAuthIssue::error)
-                .unwrap_or_else(|| http_error(response.status)),
-        );
-    }
+    check_google_json_status(&response)?;
     let reply: Reply = serde_json::from_slice(&response.body)
         .map_err(|_| bad("invalid Google Picker authorization response"))?;
     // OAuth token responses may omit scope when unchanged. The initial code
@@ -670,6 +657,22 @@ fn exchange(
     })
 }
 
+fn check_google_json_status(response: &HttpReply) -> io::Result<()> {
+    if matches!(response.status, 408 | 429 | 500..=599)
+        && let Some(e) = super::provider_http_error(response.status, None)
+    {
+        return Err(e);
+    }
+    if response.status != 200 {
+        return Err(
+            GoogleAuthIssue::from_response(response.status, &response.body)
+                .map(GoogleAuthIssue::error)
+                .unwrap_or_else(|| http_error(response.status)),
+        );
+    }
+    Ok(())
+}
+
 fn drive_url(path: &str) -> Url {
     Url::parse(DRIVE).unwrap().join(path).unwrap()
 }
@@ -680,17 +683,7 @@ fn account_id(
     url.query_pairs_mut()
         .append_pair("fields", "user(permissionId)");
     let response = http.request_checked("GET", &url, Some(token), None, None, METADATA_LIMIT, before_attempt)?;
-    if matches!(response.status,408 | 429 | 500..=599)
-        && let Some(e) = super::provider_http_error(response.status, None) {
-        return Err(e);
-    }
-    if response.status != 200 {
-        return Err(
-            GoogleAuthIssue::from_response(response.status, &response.body)
-                .map(GoogleAuthIssue::error)
-                .unwrap_or_else(|| http_error(response.status)),
-        );
-    }
+    check_google_json_status(&response)?;
     let value: serde_json::Value = serde_json::from_slice(&response.body)
         .map_err(|_| bad("invalid Google archive account response"))?;
     value
@@ -733,7 +726,6 @@ struct Capabilities {
 
 impl GoogleArchiveSource {
     pub(crate) fn client_fingerprint(&self) -> String { self.registration.client_fingerprint() }
-    pub(crate) fn account(&self) -> &str { &self.account }
     pub(crate) fn remembered(&self) -> bool { self.lease.remembered() }
 
     fn check_group(&self, group: &PinnedGroup) -> io::Result<()> {
@@ -876,9 +868,7 @@ impl GoogleArchiveSource {
             || !data.capabilities.can_download
             || data.mime_type.is_empty()
             || data.mime_type.starts_with("application/vnd.google-apps.")
-            || data.name.is_empty()
-            || data.name.len() > 1024
-            || data.name.chars().any(char::is_control)
+            || !super::opaque(&data.name)
         {
             return Err(bad(
                 "selected Google item is not downloadable binary content",
@@ -895,7 +885,7 @@ impl GoogleArchiveSource {
             .ok_or_else(|| bad("selected Google file has no stable head revision"))?;
         let sha256 = data
             .sha256_checksum
-            .filter(|v| sha256_text(v))
+            .filter(|v| super::digest(v))
             .ok_or_else(|| bad("selected Google file does not expose a SHA-256 content digest"))?;
         let length = data
             .size
@@ -935,15 +925,9 @@ impl ArchiveSource for GoogleArchiveSource {
     }
 
     fn read_range(&self, object: &RemoteObject, range: Range<u64>) -> io::Result<Vec<u8>> {
-        if range.start >= range.end
-            || range.end > object.length
-            || range.end - range.start > RANGE_LIMIT
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid Google archive range",
-            ));
-        }
+        let cap = super::checked_range_len(&range, object.length).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid Google archive range")
+        })?;
         // download() pins current metadata before and after the stream and
         // requires the selected SHA-256 over all bytes including resumed prefixes.
         if object.provider != Provider::GoogleDrive
@@ -955,20 +939,18 @@ impl ArchiveSource for GoogleArchiveSource {
         let mut url = self.item_url(&object.item)?;
         url.query_pairs_mut().append_pair("alt", "media");
         let requested = format!("bytes={}-{}", range.start, range.end - 1);
-        let cap = (range.end - range.start) as usize;
         let response = self.get(&url, Some(&requested), cap)?;
         if !matches!(response.status, 200 | 206) {
             return Err(http_error(response.status));
         }
-        let exact = format!("bytes {}-{}/{}", range.start, range.end - 1, object.length);
-        let extent_ok = match response.status {
-            206 => response.content_range.as_deref() == Some(exact.as_str()),
-            200 => {
-                range.start == 0 && range.end == object.length && response.content_range.is_none()
-            }
-            _ => false,
-        };
-        if !extent_ok || response.body.len() != cap {
+        if !super::range_response_matches(
+            response.status,
+            response.content_range.as_deref(),
+            response.body.len(),
+            &range,
+            object.length,
+            true,
+        ) {
             return Err(bad(
                 "Google archive response does not match the requested range",
             ));

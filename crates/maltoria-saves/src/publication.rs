@@ -75,33 +75,74 @@ impl Destination {
         if !std::ptr::eq(stage.parent, &self.dir) || !stage.matches()? {
             return Err(invalid("private output stage changed"));
         }
-        let fd = self.dir.as_raw_fd();
-        #[cfg(target_os = "linux")]
-        let res = unsafe {
-            libc::syscall(
-                libc::SYS_renameat2,
-                fd,
-                stage.leaf.as_ptr(),
-                fd,
-                self.leaf.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        };
-        #[cfg(target_os = "macos")]
-        let res = unsafe {
-            libc::renameatx_np(
-                fd,
-                stage.leaf.as_ptr(),
-                fd,
-                self.leaf.as_ptr(),
-                libc::RENAME_EXCL,
-            )
-        };
-        if res != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        rename_noreplace_at(&self.dir, &stage.leaf, &self.dir, &self.leaf)
     }
+}
+
+/// Atomically rename `from` (relative to `from_dir`) to `to` (relative to
+/// `to_dir`) without replacing an existing destination leaf.
+pub(crate) fn rename_noreplace_at(
+    from_dir: &File,
+    from: &CStr,
+    to_dir: &File,
+    to: &CStr,
+) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            from_dir.as_raw_fd(),
+            from.as_ptr(),
+            to_dir.as_raw_fd(),
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let rc = unsafe {
+        libc::renameatx_np(
+            from_dir.as_raw_fd(),
+            from.as_ptr(),
+            to_dir.as_raw_fd(),
+            to.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Atomically rename `from` to `to` without replacing an existing destination leaf.
+pub fn rename_noreplace_path(from: &Path, to: &Path) -> io::Result<()> {
+    let from = name(from.as_os_str())?;
+    let to = name(to.as_os_str())?;
+    #[cfg(target_os = "linux")]
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let rc = unsafe {
+        libc::renameatx_np(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 pub(crate) struct PrivateNode<'a> {
     parent: &'a File,

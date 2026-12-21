@@ -118,6 +118,8 @@ pub(crate) struct Job {
     pub phase: Phase,
     #[serde(default)]
     pub cleanup_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_output: Option<maltoria_saves::archive_install::external::ImportedOutput>,
     /// Changes whenever the same job transitions, including an explicit retry.
     /// Old records fall back to their stable ID until the first transition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -129,6 +131,10 @@ pub(crate) struct Job {
     destination_node: Option<(u64, u64)>,
 }
 impl Job {
+    pub(crate) fn extraction_nodes(&self) -> Option<((u64, u64), (u64, u64))> {
+        Some((self.container_node, self.destination_node?))
+    }
+
     pub(crate) fn new(
         key: String,
         title: String,
@@ -165,6 +171,7 @@ impl Job {
             client,
             phase: Phase::Downloading,
             cleanup_pending: false,
+            imported_output: None,
             action_epoch: None,
             group_entry:None,
         };
@@ -212,6 +219,13 @@ impl Job {
             && self.binding.id == binding.id
             && self.binding.objects == binding.objects
             && container_identity(container).ok() == Some(self.container_node)
+    }
+
+    pub(crate) fn can_auto_clean(&self) -> bool {
+        self.needs_cleanup() && self.cleanup == Cleanup::Auto
+            && self.binding.group_entry(self.group_entry).is_ok()
+            && self.destination_valid()
+            && container_identity(&self.container).ok() == Some(self.container_node)
     }
 
     pub(crate) fn can_auto_resume(&self) -> bool {
@@ -282,6 +296,29 @@ impl Job {
             _ => false,
         }
     }
+    fn normalize_legacy_group_entry(&mut self) {
+        self.binding.normalize_legacy_group_selection();
+        let Some(entry) = self.group_entry else {
+            return;
+        };
+        let Ok(groups) = self.binding.groups() else {
+            return;
+        };
+        if groups.iter().any(|g| g.members.contains(&entry)
+            && !super::has_proven_parent(self.binding.objects(), g)) {
+            self.group_entry = None;
+            if !self.phase.is_terminal() && self.phase != Phase::Installing {
+                self.phase = Phase::IncompleteVolumes;
+            }
+            return;
+        }
+        if groups.iter().any(|g| g.entry == entry) {
+            return;
+        }
+        if let Some(group) = groups.iter().find(|g| g.members.contains(&entry)) {
+            self.group_entry = Some(group.entry);
+        }
+    }
 }
 fn directory(data: &Path) -> io::Result<PathBuf> {
     dir_safe(data)?;
@@ -298,8 +335,9 @@ pub(crate) fn load(data: &Path, key: &str) -> io::Result<Option<Job>> {
     if !digest(key) {
         return Err(invalid("invalid download work identity"));
     }
-    let value = read_json::<Job>(&directory(data)?.join(format!("{key}.json")), 1024 * 1024)?;
-    if let Some(job) = &value {
+    let mut value = read_json::<Job>(&directory(data)?.join(format!("{key}.json")), 1024 * 1024)?;
+    if let Some(job) = value.as_mut() {
+        job.normalize_legacy_group_entry();
         job.validate()?;
         if job.key != key {
             return Err(invalid("wrong download work key"));
@@ -566,6 +604,13 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert!(rows[0].needs_cleanup());
         assert!(!rows[0].can_auto_resume());
+        assert!(!rows[0].can_auto_clean());
+        let mut auto = rows[0].clone();
+        auto.cleanup = Cleanup::Auto;
+        assert!(auto.can_auto_clean());
+        assert!(!auto.can_auto_resume());
+        auto.phase = Phase::Installing;
+        assert!(!auto.can_auto_clean());
         let lease = Lease::acquire(&data, &key()).unwrap();
         lease.cancel_pending(&data).unwrap();
         assert!(pending(&data).unwrap().is_empty());
@@ -701,6 +746,69 @@ mod tests {
             assert!(cancelled.transition(stale).is_err());
         }
         assert_eq!(cancelled.phase, Phase::Cancelled);
+        drop(lock);
+        fs::remove_dir_all(p).unwrap();
+    }
+
+    #[test]
+    fn load_normalizes_legacy_split_rar_member_group_entry_for_unlink() {
+        let p = root();
+        let make_part = |name: &str, item: &str| RemoteObject {
+            provider: Provider::GoogleDrive,
+            account: "fixture-user".into(),
+            drive: "drive".into(),
+            item: item.into(),
+            revision: "one".into(),
+            name: name.into(),
+            length: 1024,
+            sha256: Some("b".repeat(64)),
+            quick_xor: None,
+            parent_key: Some("a".repeat(64)),
+        };
+        let binding = Binding::new(vec![
+            make_part("Archive_part4.rar", "item-4"),
+            make_part("Archive_part3.rar", "item-3"),
+            make_part("Archive_part2.rar", "item-2"),
+            make_part("Archive_part1.rar", "item-1"),
+        ])
+        .unwrap();
+        let mut j = job(&p, binding);
+        j.transition(Phase::Cancelled).unwrap();
+        let lock = Lease::acquire(&p, &key()).unwrap();
+        lock.save(&j).unwrap();
+
+        // Simulate a pre-fix saved job whose group_entry pointed to _part3.rar (index 1).
+        let path = p.join("download-jobs-v1").join(format!("{}.json", key()));
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        raw["group_entry"] = serde_json::json!(1);
+        raw["binding"]["preferred_group"] = serde_json::json!(1);
+        fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+
+        let loaded = load(&p, &key()).unwrap().unwrap();
+        assert_eq!(loaded.phase, Phase::Cancelled);
+        assert_eq!(loaded.group_entry, Some(3));
+        assert_eq!(loaded.binding.preferred_group, Some(3));
+
+        // Older Google Drive bindings also lack proof of a shared parent.
+        for object in raw["binding"]["objects"].as_array_mut().unwrap() {
+            object.as_object_mut().unwrap().remove("parent_key");
+        }
+        raw["binding"]["preferred_group"] = serde_json::json!(3);
+        fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let old = load(&p, &key()).unwrap().unwrap();
+        assert_eq!(old.phase, Phase::Cancelled);
+        assert_eq!(old.group_entry, None);
+        assert!(old.binding.group_entry(None).is_err());
+        let store = super::super::BindingStore::new(p.join("bindings"));
+        fs::create_dir_all(p.join("bindings")).unwrap();
+        fs::set_permissions(p.join("bindings"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(p.join("bindings").join(format!("{}.json", key())),
+            serde_json::to_vec(&raw["binding"]).unwrap()).unwrap();
+        assert_eq!(store.load(&key()).unwrap().unwrap().preferred_group(), None);
+        store.save(&key(), &loaded.binding).unwrap();
+        assert_eq!(store.load(&key()).unwrap().unwrap().preferred_group(), Some(3));
+        lock.cancel_pending(&p).unwrap();
         drop(lock);
         fs::remove_dir_all(p).unwrap();
     }

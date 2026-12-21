@@ -964,6 +964,7 @@ impl WhiskyApp {
                     .items_center()
                     .gap(px(theme::SPACE_SM))
                     .pb(px(theme::SPACE_MD))
+                    .when_some(self.save_backup_indicator(true, cx), |footer, chip| footer.child(chip))
                     .when_some(self.archive_download_indicator(true, cx), |footer, chip| footer.child(chip))
                     .child(self.bridge_dot(cx))
                     .child(
@@ -1159,6 +1160,7 @@ impl WhiskyApp {
                     .gap(px(theme::SPACE_XXS))
                     .px(px(theme::SPACE_MD))
                     .pb(px(theme::SPACE_MD))
+                    .when_some(self.save_backup_indicator(false, cx), |footer, chip| footer.child(chip))
                     .when_some(self.archive_download_indicator(false, cx), |footer, chip| footer.child(chip))
                     .child(self.bridge_pill(cx))
                     .child(

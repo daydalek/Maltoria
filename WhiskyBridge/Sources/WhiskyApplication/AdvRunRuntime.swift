@@ -16,6 +16,9 @@
 //  If not, see https://www.gnu.org/licenses/.
 //
 
+#if canImport(CryptoKit)
+import CryptoKit
+#endif
 import Foundation
 import WhiskyBridgeProtocol
 import WhiskyCore
@@ -165,21 +168,13 @@ public struct AdvRunSettings: Codable, Equatable, Sendable {
         self.cdromImage = cdromImage
     }
 
-    /// Maps `"auto"` codepage from Maltoria's shared program `locale` setting.
+    /// Returns an explicit codepage (`932`/`936`/`950`) when configured, or `"auto"`
+    /// so `adv-run` can run its built-in executable/directory codepage detection
+    /// instead of overriding Chinese-patched games with `ja_JP`'s Shift-JIS.
     public func resolvedCodepage(programLocale: String) -> String {
+        _ = programLocale
         if codepage != "auto", Self.validCodepages.contains(codepage) {
             return codepage
-        }
-        let lowered = programLocale.lowercased()
-        if lowered.hasPrefix("ja") {
-            return "932"
-        }
-        if lowered.hasPrefix("zh_cn") || lowered.hasPrefix("zh-cn") || lowered.hasPrefix("zh_hans") {
-            return "936"
-        }
-        if lowered.hasPrefix("zh_tw") || lowered.hasPrefix("zh-tw")
-            || lowered.hasPrefix("zh_hk") || lowered.hasPrefix("zh_hant") {
-            return "950"
         }
         return "auto"
     }
@@ -993,11 +988,23 @@ extension AdvRunInstaller {
 
 /// Builds a concrete `NativeEngineLaunchPlan` for launching a Windows game through `adv-run`.
 public enum AdvRunCommandBuilder {
+    private static let maxSafeDataDirComponentBytes = 96
+    private static let maxLegacyDataDirComponentBytes = 240
+
     public static func defaultDataDirectory(containerURL: URL, entryID: String) -> URL {
-        let sanitized = sanitizeComponent(entryID)
-        return containerURL
-            .appendingPathComponent("AdvRun Data", isDirectory: true)
-            .appendingPathComponent(sanitized, isDirectory: true)
+        let base = containerURL.appendingPathComponent("AdvRun Data", isDirectory: true)
+        let legacyName = sanitizeComponent(entryID)
+        if legacyName.utf8.count <= maxSafeDataDirComponentBytes {
+            return base.appendingPathComponent(legacyName, isDirectory: true)
+        }
+        if legacyName.utf8.count <= maxLegacyDataDirComponentBytes {
+            let legacyURL = base.appendingPathComponent(legacyName, isDirectory: true)
+            if FileManager.default.fileExists(atPath: legacyURL.path) {
+                return legacyURL
+            }
+        }
+        let boundedName = boundedHashedComponent(for: entryID, sanitized: legacyName)
+        return base.appendingPathComponent(boundedName, isDirectory: true)
     }
 
     public static func buildLaunchPlan(
@@ -1063,12 +1070,8 @@ public enum AdvRunCommandBuilder {
         if settings.d3d9Sm3 {
             args.append("--d3d9-sm3")
         }
-        if settings.upscaler != "off", AdvRunSettings.validUpscalers.contains(settings.upscaler) {
-            args.append(contentsOf: ["--upscaler", settings.upscaler])
-        }
-        if settings.scaling != "fit", AdvRunSettings.validScalings.contains(settings.scaling) {
-            args.append(contentsOf: ["--scaling", settings.scaling])
-        }
+        // Note: `adv-run` v0.3.x CLI does not accept `--upscaler` or `--scaling` flags;
+        // keep them persisted on `AdvRunSettings` without emitting unsupported CLI options.
         if let width = settings.windowWidth {
             args.append(contentsOf: ["--width", String(width)])
         }
@@ -1119,5 +1122,27 @@ public enum AdvRunCommandBuilder {
         }
         let result = String(cleaned).trimmingCharacters(in: CharacterSet(charactersIn: "."))
         return result.isEmpty ? "default" : result
+    }
+
+    private static func boundedHashedComponent(for rawEntryID: String, sanitized: String) -> String {
+        let prefix = String(sanitized.prefix(48)).trimmingCharacters(in: CharacterSet(charactersIn: "_."))
+        let safePrefix = prefix.isEmpty ? "entry" : prefix
+        let digestHex = shortStableHashHex(rawEntryID)
+        return "\(safePrefix)_\(digestHex)"
+    }
+
+    private static func shortStableHashHex(_ input: String) -> String {
+        #if canImport(CryptoKit)
+        let digest = SHA256.hash(data: Data(input.utf8))
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+        #else
+        // 64-bit FNV-1a fallback on platforms without CryptoKit.
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in input.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x100000001b3
+        }
+        return String(format: "%016llx", hash)
+        #endif
     }
 }

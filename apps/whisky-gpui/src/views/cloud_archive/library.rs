@@ -35,6 +35,7 @@ pub(crate) struct CloudLibrary {
     #[cfg(feature = "visual-test")]
     detail_fixture: Option<(Uuid, u8)>,
     pub(super) expanded: bool,
+    pub(super) expanded_download_parts: BTreeSet<String>,
     pub(super) download_return_focus: Option<FocusHandle>,
     #[cfg(all(test, feature = "visual-test", target_os = "linux"))]
     pub(super) capture_transfers: Option<(String, bool, bool)>,
@@ -140,9 +141,24 @@ impl CloudWork {
     }
 
     pub(super) fn display_art(&self) -> Option<PathBuf> {
-        self.presentation.as_ref()
+        if let Some(path) = self
+            .art
+            .as_ref()
+            .filter(|p| p.to_string_lossy().contains("Custom Covers") && p.is_file())
+        {
+            return Some(path.clone());
+        }
+        self.presentation
+            .as_ref()
             .and_then(|p| p.cover_path(self.id, Path::new(&self.container)))
             .or_else(|| self.art.clone())
+    }
+
+    pub(super) fn display_character_images(&self) -> BTreeMap<String, String> {
+        self.presentation
+            .as_ref()
+            .map(|p| p.character_image_paths(self.id, Path::new(&self.container)))
+            .unwrap_or_default()
     }
 
     pub(super) fn card(&self, bottle: usize) -> Game {
@@ -158,6 +174,8 @@ impl CloudWork {
             title: self.title.clone(),
             bottle,
             container: self.container.clone(),
+            hidden: self.hidden,
+            tags: self.tags.clone(),
             original_title: m.and_then(|m| m.original_title.clone()),
             studio: m.and_then(|m| m.developer.clone()),
             description: m.and_then(|m| m.summary.clone()),
@@ -169,6 +187,7 @@ impl CloudWork {
             sort_title: m.and_then(|m| m.sort_title.clone()),
             notes: m.and_then(|m| m.notes.clone()),
             characters: m.and_then(|m| m.characters.clone()).unwrap_or_default(),
+            character_images: self.display_character_images(),
             art: self.display_art(),
             ..Game::default()
         };
@@ -357,7 +376,14 @@ impl WhiskyApp {
         for game in &mut self.entries {
             if let Some(work) = library.installed_work(game).and_then(|id| library.work(id)) {
                 let cover = work.display_art();
-                presentation::overlay_installed(game, &work.title, work.metadata.as_ref(), cover);
+                let character_images = work.display_character_images();
+                presentation::overlay_installed(
+                    game,
+                    &work.title,
+                    work.metadata.as_ref(),
+                    cover,
+                    character_images,
+                );
             }
         }
     }
@@ -698,63 +724,122 @@ impl WhiskyApp {
     }
     pub(super) fn unlink_source(&mut self, cx: &mut Context<Self>) {
         let Some(v) = self.cloud_archive_view.as_mut().filter(|v| {
-            !v.busy()
-                && v.prepared.is_none()
-                && v.committed.is_none()
-                && v.recovered.is_empty()
-                && !v.published_or_unknown()
-        }) else {
+            !v.busy() && !v.has_active_work() && !v.installed()
+                && !self.cloud_library.cleaning.contains_key(&v.key)
+        }) else { return };
+        let Some(binding) = &v.binding else { return };
+        v.unlink_prompt = Some((Uuid::new_v4(), binding.cache_id()));
+        cx.notify();
+    }
+
+    pub(super) fn answer_unlink(&mut self, token: Uuid, approve: bool, cx: &mut Context<Self>) {
+        let Some(v) = self.cloud_archive_view.as_mut() else { return };
+        let Some((current, cache)) = v.unlink_prompt else { return };
+        if current != token || v.unlink_running { return; }
+        v.unlink_prompt = None;
+        cx.notify();
+        if !approve { return; }
+        let Some(binding) = v.binding.clone().filter(|b| b.cache_id() == cache) else { return };
+        if v.busy() || v.has_active_work() || v.installed() || self.cloud_library.cleaning.contains_key(&v.key) {
+            self.show_notice(s().cloud_library.busy, cx);
             return;
-        };
+        }
         let Ok(lease) = v.journal_lease() else {
-            v.result = Some(Notice::Failed);
-            cx.notify();
+            self.show_notice(s().cloud_library.busy, cx);
             return;
         };
-        if data_root().and_then(|p| lease.cancel_pending(&p)).is_err() {
-            v.result = Some(Notice::Failed);
-            cx.notify();
-            return;
-        }
-        if binding_store()
-            .and_then(|store| store.unlink(&v.key))
-            .is_err()
-        {
-            v.result = Some(Notice::Failed);
-            cx.notify();
-            return;
-        }
-        if let Some(id) = v.cloud_work.filter(|_| v.migration.is_some()) {
-            let Ok(rows) = update_shelf(|works| {
-                let link = works
-                    .iter_mut()
-                    .find(|w| w.id == id)
-                    .and_then(|w| w.migration.as_mut())
+        let key = v.key.clone();
+        let container = v.container.clone();
+        let work = v.cloud_work;
+        let migrated = work.filter(|_| v.migration.is_some());
+        v.unlink_prompt = Some((token, cache));
+        v.unlink_running = true;
+        v.foreground_install_intent = false;
+        v.external = Default::default();
+        v.batch = None;
+        v.opening.clear();
+        let task = smol::unblock(move || {
+            let result = (|| -> io::Result<Option<Vec<CloudWork>>> {
+                let root = data_root()?;
+                let stored = load_current_binding(&key, &container, work)?
                     .ok_or(io::ErrorKind::NotFound)?;
-                link.unlink();
-                Ok(())
-            }) else {
-                v.result = Some(Notice::Failed);
+                if !stored.same_id(&binding) || stored.objects() != binding.objects() {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                let mut history = None;
+                if let Some(job) = queue::load(&root, &key)? {
+                    if job.phase == Phase::Installing {
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    }
+                    if job.binding.same_id(&binding) && job.binding.objects() == binding.objects() {
+                        history = extraction::Scope::job_history(&job)?;
+                    } else if !matches!(job.phase, Phase::Cancelled | Phase::Complete) {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                }
+                archive::discard_downloads(&root, &binding, history.as_deref())?;
+                lease.cancel_pending(&root)?;
+                // Clear the migration fallback first so a busy shelf cannot
+                // hide the current binding or resurrect an older one on retry.
+                let rows = migrated.map(|id| write_shelf(true, |works| {
+                    let link = works.iter_mut()
+                        .find(|w| w.id == id)
+                        .and_then(|w| w.migration.as_mut())
+                        .ok_or(io::ErrorKind::NotFound)?;
+                    link.unlink();
+                    Ok(())
+                })).transpose()?;
+                binding_store()?.unlink(&key)?;
+                Ok(rows)
+            })();
+            (result, lease)
+        });
+        cx.spawn(async move |this, cx| {
+            let (result, lease) = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(v) = this.cloud_archive_view.as_mut()
+                    .filter(|v| v.unlink_prompt == Some((token, cache))) else { return };
+                v.unlink_running = false;
+                v.unlink_prompt = None;
+                if let Ok(rows) = result {
+                    this.finish_unlink(rows, cx);
+                } else {
+                    v.result = Some(Notice::Failed);
+                    this.show_notice(s().cloud_archive.unlink_failed, cx);
+                }
                 cx.notify();
-                return;
-            };
+            });
+            drop(lease);
+        }).detach();
+        cx.notify();
+    }
+
+    fn finish_unlink(&mut self, rows: Option<Vec<CloudWork>>, cx: &mut Context<Self>) {
+        let Some(v) = self.cloud_archive_view.as_mut() else { return };
+        if let Some(rows) = rows {
             if let Some(form) = self.cloud_archive_shelf.as_mut() {
                 form.works = rows.clone();
             }
             self.cloud_library.works = rows;
-            v.migration.as_mut().unwrap().unlink();
+            if let Some(link) = &mut v.migration { link.unlink(); }
         }
+        v.prepared_output = None;
+        v.external = Default::default();
         v.durable = None;
         v.recovered_download = false;
         v.active_client = None;
         v.active_source = None;
         v.binding = None;
+        v.chosen_archive_group = None;
+        v.chosen_archive_groups.clear();
+        v.transfer = None;
         v.tracking = false;
         v.batch = None;
         v.one = None;
         v.result = None;
         v.opening.clear();
         self.refresh_saved_downloads(cx);
+        self.show_notice(s().cloud_archive.unlink_done, cx);
         cx.notify();
     }
     pub(super) fn select_cloud_search_source(&mut self, source: String, cx: &mut Context<Self>) {
@@ -1091,13 +1176,7 @@ impl WhiskyApp {
             .as_ref()
             .filter(|v| v.cloud_work.is_some_and(|id| ids.contains(&id)));
         if selected_view.is_some_and(|view| {
-            view.busy()
-                || (view.tracking && !view.recovered_download)
-                || view.cleanup_choice
-                || view.prepared.is_some()
-                || view.committed.is_some()
-                || !view.recovered.is_empty()
-                || view.published_or_unknown()
+            view.busy() || (view.tracking && !view.recovered_download) || view.has_active_work()
         }) {
             self.show_notice(s().cloud_library.busy, cx);
             return false;
@@ -1121,12 +1200,18 @@ impl WhiskyApp {
         // Check every selected job while all leases are held, before changing
         // any. A batch containing an in-flight registration must not cancel
         // an earlier member's pending download.
-        if ids.iter().any(|id| {
-            !queue::load(&root, &cloud_work_key(*id))
-                .is_ok_and(|job| job.is_none_or(|job| job.phase != Phase::Installing))
-        }) {
-            self.show_notice(s().cloud_archive.registration_pending, cx);
-            return false;
+        for id in &ids {
+            match queue::load(&root, &cloud_work_key(*id)) {
+                Ok(Some(job)) if job.phase == Phase::Installing => {
+                    self.show_notice(s().cloud_archive.registration_pending, cx);
+                    return false;
+                }
+                Err(_) => {
+                    self.show_notice(s().cloud_archive.failed, cx);
+                    return false;
+                }
+                _ => {}
+            }
         }
         let result = update_shelf(|rows| {
             if reviewed.is_some_and(|expected| !rows.iter().any(|work| expected.matches(work))) {
@@ -1271,7 +1356,418 @@ impl WhiskyApp {
         }
         body.into_any_element()
     }
+
+    fn mutate_cloud_works(
+        &mut self,
+        edit: impl FnOnce(&mut Vec<CloudWork>) -> bool,
+    ) -> Result<bool, String> {
+        let mut changed = false;
+        let rows = update_shelf(|rows| {
+            changed = edit(rows);
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+        if changed {
+            if let Some(shelf) = self.cloud_archive_shelf.as_mut() {
+                shelf.works = rows.clone();
+            }
+            self.cloud_library.replace(rows);
+            self.rebuild_entries();
+        }
+        Ok(changed)
+    }
+
+    pub(crate) fn set_cloud_work_hidden(&mut self, id: Uuid, hidden: bool, cx: &mut Context<Self>) {
+        let _ = self.mutate_cloud_works(|rows| {
+            let Some(work) = rows.iter_mut().find(|w| w.id == id) else {
+                return false;
+            };
+            if work.hidden == hidden {
+                return false;
+            }
+            work.hidden = hidden;
+            true
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn set_cloud_work_tags(
+        &mut self,
+        id: Uuid,
+        tags: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.mutate_cloud_works(|rows| {
+            let Some(work) = rows.iter_mut().find(|w| w.id == id) else {
+                return false;
+            };
+            if work.tags == tags {
+                return false;
+            }
+            work.tags = tags;
+            true
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn rename_cloud_work_tag(&mut self, old_tag: &str, new_tag: &str) {
+        let old_key = old_tag.to_lowercase();
+        let _ = self.mutate_cloud_works(|rows| {
+            let mut changed = false;
+            for work in rows.iter_mut() {
+                if work.tags.iter().any(|t| t.to_lowercase() == old_key) {
+                    let mapped: Vec<String> = work
+                        .tags
+                        .iter()
+                        .map(|t| {
+                            if t.to_lowercase() == old_key {
+                                new_tag.to_owned()
+                            } else {
+                                t.clone()
+                            }
+                        })
+                        .collect();
+                    work.tags = crate::library_view::normalize_tags(mapped);
+                    changed = true;
+                }
+            }
+            changed
+        });
+    }
+
+    pub(crate) fn delete_cloud_work_tag(&mut self, tag: &str) {
+        let target_key = tag.to_lowercase();
+        let _ = self.mutate_cloud_works(|rows| {
+            let mut changed = false;
+            for work in rows.iter_mut() {
+                let before = work.tags.len();
+                work.tags.retain(|t| t.to_lowercase() != target_key);
+                if work.tags.len() != before {
+                    changed = true;
+                }
+            }
+            changed
+        });
+    }
+
+    pub(crate) fn cloud_work_metadata_record(&self, id: Uuid) -> Option<serde_json::Value> {
+        let work = self.cloud_library.works.iter().find(|w| w.id == id)?;
+        let default_source = self
+            .metadata_sources()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "vndb".to_owned());
+        Some(build_cloud_metadata_reply(work, &default_source))
+    }
+
+    pub(crate) fn save_cloud_work_metadata(
+        &mut self,
+        id: Uuid,
+        record: &serde_json::Value,
+        _cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let mut updated_title: Option<String> = None;
+        self.mutate_cloud_works(|rows| {
+            let Some(work) = rows.iter_mut().find(|w| w.id == id) else {
+                return false;
+            };
+            let prev_meta = work
+                .metadata
+                .clone()
+                .or_else(|| work.migration.as_ref().and_then(|m| m.metadata()));
+            let (title, meta) = apply_cloud_metadata_record(&work.title, prev_meta.as_ref(), record);
+            work.title = title.clone();
+            work.metadata = Some(meta);
+            updated_title = Some(title);
+            true
+        })?;
+        if let Some(title) = updated_title
+            && let Some(page) = self.game_info.as_mut()
+            && crate::model::cloud_work_id(&page.entry_id) == Some(id)
+        {
+            page.title = title;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear_cloud_work_metadata(
+        &mut self,
+        id: Uuid,
+        _cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.mutate_cloud_works(|rows| {
+            let Some(work) = rows.iter_mut().find(|w| w.id == id) else {
+                return false;
+            };
+            work.metadata = None;
+            work.presentation = None;
+            if work
+                .art
+                .as_ref()
+                .is_some_and(|p| !p.to_string_lossy().contains("Custom Covers"))
+            {
+                work.art = None;
+            }
+            true
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn set_cloud_work_cover(
+        &mut self,
+        id: Uuid,
+        source: &Path,
+        _cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let dest_dir = data_root()
+            .map_err(|e| e.to_string())?
+            .join("Custom Covers");
+        fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
+        let ext = source
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_else(|| "png".to_owned());
+        let dest = dest_dir.join(format!("{id}.{ext}"));
+        if source != dest {
+            fs::copy(source, &dest).map_err(|e| e.to_string())?;
+        }
+        let mut old_custom: Option<PathBuf> = None;
+        self.mutate_cloud_works(|rows| {
+            let Some(work) = rows.iter_mut().find(|w| w.id == id) else {
+                return false;
+            };
+            if let Some(prev) = work.art.as_ref()
+                && prev != &dest
+                && prev.to_string_lossy().contains("Custom Covers")
+            {
+                old_custom = Some(prev.clone());
+            }
+            work.art = Some(dest.clone());
+            true
+        })?;
+        if let Some(prev) = old_custom {
+            let _ = fs::remove_file(prev);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reset_cloud_work_cover(
+        &mut self,
+        id: Uuid,
+        _cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let mut removed: Option<PathBuf> = None;
+        self.mutate_cloud_works(|rows| {
+            let Some(work) = rows.iter_mut().find(|w| w.id == id) else {
+                return false;
+            };
+            let Some(prev) = work.art.as_ref() else {
+                return false;
+            };
+            if !prev.to_string_lossy().contains("Custom Covers") {
+                return false;
+            }
+            removed = work.art.take();
+            true
+        })?;
+        if let Some(path) = removed {
+            let _ = fs::remove_file(path);
+        }
+        Ok(())
+    }
 }
+
+fn build_cloud_metadata_reply(work: &CloudWork, fallback_source: &str) -> serde_json::Value {
+    let mut caps = serde_json::Map::new();
+    for provider in crate::metadata_editor::PROVIDERS {
+        caps.insert(
+            provider.to_owned(),
+            serde_json::json!({ "search": true, "refresh": false }),
+        );
+    }
+    let meta = work
+        .metadata
+        .clone()
+        .or_else(|| work.migration.as_ref().and_then(|m| m.metadata()));
+    if let Some(saved_record) = meta
+        .as_ref()
+        .and_then(|m| m.extra.get("cloudEditorRecord"))
+        .filter(|v| v.is_object() && v["defaultSource"].is_string())
+    {
+        return serde_json::json!({
+            "record": saved_record,
+            "capabilities": serde_json::Value::Object(caps),
+        });
+    }
+    let mut record = serde_json::Map::new();
+    let mut bindings = serde_json::Map::new();
+    let mut snapshots = serde_json::Map::new();
+    if let Some((src, src_id)) = provider_id(meta.as_ref()) {
+        record.insert("defaultSource".into(), serde_json::json!(src));
+        bindings.insert(src.into(), serde_json::json!(src_id));
+        if let Some(m) = meta.as_ref() {
+            if let Ok(snap) = serde_json::to_value(m) {
+                snapshots.insert(src.into(), snap);
+            }
+            if let Some(series) = m.series.as_deref().filter(|s| !s.is_empty()) {
+                record.insert("manualSeries".into(), serde_json::json!(series));
+            }
+            if let Some(sort) = m.sort_title.as_deref().filter(|s| !s.is_empty()) {
+                record.insert("manualSortTitle".into(), serde_json::json!(sort));
+            }
+            if let Some(notes) = m.notes.as_deref().filter(|s| !s.is_empty()) {
+                record.insert("manualNotes".into(), serde_json::json!(notes));
+            }
+        }
+    } else {
+        record.insert("defaultSource".into(), serde_json::json!(fallback_source));
+        let title = meta
+            .as_ref()
+            .and_then(|m| m.title.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(work.title.as_str());
+        if !title.is_empty() {
+            record.insert("manualTitle".into(), serde_json::json!(title));
+        }
+        if let Some(m) = meta.as_ref() {
+            if let Some(v) = m.original_title.as_deref().filter(|s| !s.is_empty()) {
+                record.insert("manualOriginalTitle".into(), serde_json::json!(v));
+            }
+            if let Some(v) = m.developer.as_deref().filter(|s| !s.is_empty()) {
+                record.insert("manualDeveloper".into(), serde_json::json!(v));
+            }
+            if let Some(v) = m.release_date.as_deref().filter(|s| !s.is_empty()) {
+                record.insert("manualReleaseDate".into(), serde_json::json!(v));
+            }
+            if let Some(v) = m.alternate_titles.as_ref().filter(|v| !v.is_empty()) {
+                record.insert("manualAlternateTitles".into(), serde_json::json!(v));
+            }
+            if let Some(v) = m.summary.as_deref().filter(|s| !s.is_empty()) {
+                record.insert("manualSummary".into(), serde_json::json!(v));
+            }
+            if let Some(v) = m.series.as_deref().filter(|s| !s.is_empty()) {
+                record.insert("manualSeries".into(), serde_json::json!(v));
+            }
+            if let Some(v) = m.sort_title.as_deref().filter(|s| !s.is_empty()) {
+                record.insert("manualSortTitle".into(), serde_json::json!(v));
+            }
+            if let Some(v) = m.notes.as_deref().filter(|s| !s.is_empty()) {
+                record.insert("manualNotes".into(), serde_json::json!(v));
+            }
+        }
+    }
+    record.insert("categorySources".into(), serde_json::json!({}));
+    record.insert("bindings".into(), serde_json::Value::Object(bindings));
+    record.insert("snapshots".into(), serde_json::Value::Object(snapshots));
+    serde_json::json!({
+        "record": serde_json::Value::Object(record),
+        "capabilities": serde_json::Value::Object(caps),
+    })
+}
+
+fn apply_cloud_metadata_record(
+    fallback_title: &str,
+    previous: Option<&MetadataDto>,
+    record: &serde_json::Value,
+) -> (String, MetadataDto) {
+    let category_snapshot = |category: &str| -> Option<&serde_json::Value> {
+        let source = record["categorySources"][category]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| record["defaultSource"].as_str().filter(|s| !s.is_empty()))?;
+        record["snapshots"].get(source)
+    };
+    let resolve_str = |manual_field: &str, category: &str, snap_field: &str| -> Option<String> {
+        if let Some(manual) = record.get(manual_field).and_then(|v| v.as_str()) {
+            let trimmed = manual.trim();
+            return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        category_snapshot(category)?
+            .get(snap_field)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    let resolve_manual_only = |manual_field: &str| -> Option<String> {
+        record
+            .get(manual_field)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    let alternate_titles = if let Some(arr) = record
+        .get("manualAlternateTitles")
+        .and_then(|v| v.as_array())
+    {
+        let items: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        (!items.is_empty()).then_some(items)
+    } else {
+        category_snapshot("basic")
+            .and_then(|s| s.get("alternateTitles"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|items| !items.is_empty())
+    };
+    let characters = category_snapshot("characters")
+        .and_then(|s| s.get("characters"))
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .or_else(|| previous.and_then(|m| m.characters.clone()));
+    let title = resolve_str("manualTitle", "basic", "title")
+        .unwrap_or_else(|| fallback_title.to_owned());
+    let mut extra = previous.map(|m| m.extra.clone()).unwrap_or_default();
+    extra.remove("source");
+    extra.remove("sourceID");
+    let default_src = record["defaultSource"].as_str().unwrap_or("");
+    if let Some(bindings) = record["bindings"].as_object() {
+        let bound = bindings
+            .get(default_src)
+            .and_then(|v| v.as_str())
+            .map(|id| (default_src, id))
+            .or_else(|| {
+                bindings
+                    .iter()
+                    .find_map(|(k, v)| v.as_str().map(|id| (k.as_str(), id)))
+            });
+        if let Some((src, src_id)) = bound {
+            extra.insert("source".into(), serde_json::json!(src));
+            extra.insert("sourceID".into(), serde_json::json!(src_id));
+        }
+    }
+    extra.insert("cloudEditorRecord".into(), record.clone());
+    let meta = MetadataDto {
+        title: Some(title.clone()),
+        original_title: resolve_str("manualOriginalTitle", "basic", "originalTitle"),
+        summary: resolve_str("manualSummary", "summary", "summary"),
+        developer: resolve_str("manualDeveloper", "basic", "developer"),
+        release_date: resolve_str("manualReleaseDate", "basic", "releaseDate"),
+        alternate_titles,
+        series: resolve_manual_only("manualSeries"),
+        sort_title: resolve_manual_only("manualSortTitle"),
+        notes: resolve_manual_only("manualNotes"),
+        characters,
+        provenance: previous.map(|m| m.provenance.clone()).unwrap_or_default(),
+        extra,
+    };
+    (title, meta)
+}
+
 fn toggle(set: &mut BTreeSet<Key>, k: Key) {
     if !set.remove(&k) {
         set.insert(k);
@@ -1282,9 +1778,9 @@ fn toggle(set: &mut BTreeSet<Key>, k: Key) {
 mod tests {
     use super::{
         Arc, ArchiveSource, AtomicU64, BTreeSet, Binding, CloudWork, Digest,
-        MetadataSearchGroupDto, Ordering, PreviewSheet, Provider, SearchMessage, Sha256, Uuid, WhiskyApp, archive,
+        MetadataSearchGroupDto, Ordering, PreviewSheet, Provider, SearchMessage, Sha256, Uuid, archive,
         binding_store, cloud_id, cloud_work_key, data_root, fs, io, key, load_archive_shelf,
-        toggle,
+        test_app_window, toggle,
     };
     use crate::model::BottleVm;
     use archive::RemoteObject;
@@ -1310,14 +1806,7 @@ mod tests {
     fn cloud_cover_opens_native_details_and_only_explicit_cta_opens_source(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        cx.update(|app| {
-            gpui_kit::init(app);
-            crate::bind_shortcuts(app)
-        });
-        let (_tx, rx) = smol::channel::unbounded();
-        let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
-        let w =
-            cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false));
+        let w = test_app_window(cx);
         w.update(cx, |app, _, cx| {
             let id = Uuid::new_v4();
             let work: CloudWork = serde_json::from_value(serde_json::json!({
@@ -1352,14 +1841,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn plain_native_catalogue_does_not_start_cloud_proof_io(cx: &mut gpui_kit::TestAppContext) {
-        cx.update(|app| {
-            gpui_kit::init(app);
-            crate::bind_shortcuts(app);
-        });
-        let (_tx, rx) = smol::channel::unbounded();
-        let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
-        let window =
-            cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false));
+        let window = test_app_window(cx);
         window.update(cx, |app, _, cx| {
             let container = "/ordinary-native-library";
             app.bottle_entries.insert(container.into(), vec![crate::model::Game {
@@ -1387,14 +1869,7 @@ mod tests {
         cx: &mut gpui_kit::TestAppContext,
     ) {
         cx.executor().allow_parking();
-        cx.update(|app| {
-            gpui_kit::init(app);
-            crate::bind_shortcuts(app);
-        });
-        let (_tx, rx) = smol::channel::unbounded();
-        let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
-        let window =
-            cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false));
+        let window = test_app_window(cx);
         let id = Uuid::new_v4();
         let data = data_root().unwrap();
         let fixture = data.join(format!("cloud-presentation-{id}"));
@@ -1511,14 +1986,7 @@ mod tests {
     fn cloud_search_download_navigation_and_unlink(cx: &mut gpui_kit::TestAppContext) {
         cx.executor().allow_parking();
         let root = data_root().unwrap();
-        cx.update(|app| {
-            gpui_kit::init(app);
-            crate::bind_shortcuts(app)
-        });
-        let (_tx, rx) = smol::channel::unbounded();
-        let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
-        let w =
-            cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false));
+        let w = test_app_window(cx);
         let container = root.join(format!("library-navigation-{}", Uuid::new_v4()))
             .to_string_lossy().into_owned();
         fs::create_dir(&container).unwrap();
@@ -1638,7 +2106,7 @@ mod tests {
         })
         .unwrap();
         crate::saves::await_save_worker(cx, w, |app| app.downloading_archive());
-        w.update(cx, |app, window, cx| {
+        let file = w.update(cx, |app, _, cx| {
             assert_eq!(source.1.load(Ordering::SeqCst), 1);
             let file = app
                 .cloud_archive_view
@@ -1658,6 +2126,22 @@ mod tests {
                     .is_some()
             );
             app.unlink_source(cx);
+            let stale = app.cloud_archive_view.as_ref().unwrap().unlink_prompt.unwrap().0;
+            app.answer_unlink(stale, false, cx);
+            app.unlink_source(cx);
+            app.answer_unlink(stale, true, cx);
+            assert_eq!(fs::read(&file).unwrap(), source.0);
+            assert!(binding_store().unwrap().load(&cloud_work_key(id)).unwrap().is_some());
+            let current = app.cloud_archive_view.as_ref().unwrap().unlink_prompt.unwrap().0;
+            app.answer_unlink(current, true, cx);
+            assert!(!app.dismiss_archive_view());
+            file
+        }).unwrap();
+        crate::saves::await_save_worker(cx, w, |app| {
+            app.cloud_archive_view.as_ref().is_some_and(|v| v.unlink_running)
+        });
+        w.update(cx, |app, window, cx| {
+            assert!(!file.exists());
             assert!(
                 binding_store()
                     .unwrap()
@@ -1685,7 +2169,7 @@ mod tests {
             app.keep_cloud_removal_files(dialog, cx);
             assert!(app.preview.sheet == Some(PreviewSheet::CloudRemove));
             assert!(load_archive_shelf().unwrap().iter().any(|row| row.id == id));
-            assert_eq!(fs::read(&file).unwrap(), source.0);
+            assert!(!file.exists());
             drop(lease);
             app.preview_back(cx);
             app.preview_dismiss(cx);
@@ -1708,11 +2192,104 @@ mod tests {
             app.keep_cloud_removal_files(dialog, cx);
             assert!(app.preview.sheet == Some(PreviewSheet::CloudArchiveShelf));
             assert!(app.entries.is_empty() && load_archive_shelf().unwrap().is_empty());
-            assert_eq!(fs::read(file).unwrap(), source.0);
+            assert!(!file.exists());
         })
         .unwrap();
         // Other GPUI fixtures still have queue records and workers under the
         // process-private root. Only this fixture's empty bottle belongs here.
         fs::remove_dir(&container).unwrap();
+    }
+
+    #[test]
+    fn cloud_work_card_reflects_hidden_tags_and_custom_cover() {
+        let id = Uuid::new_v4();
+        let temp_dir = std::env::temp_dir().join(format!("maltoria-cloud-cover-{id}"));
+        let custom_dir = temp_dir.join("Custom Covers");
+        fs::create_dir_all(&custom_dir).unwrap();
+        let custom_cover = custom_dir.join(format!("{id}.png"));
+        fs::write(&custom_cover, b"png").unwrap();
+
+        let work = CloudWork {
+            id,
+            title: "Sample Cloud Game".into(),
+            container: "/tmp/bottle-a".into(),
+            registered: false,
+            metadata: None,
+            art: Some(custom_cover.clone()),
+            presentation: None,
+            directory: None,
+            migration: None,
+            hidden: true,
+            tags: vec!["Favorite".into(), "Backlog".into()],
+        };
+        let card = work.card(1);
+        assert!(card.hidden);
+        assert_eq!(card.tags, vec!["Favorite", "Backlog"]);
+        assert_eq!(card.art.as_deref(), Some(custom_cover.as_path()));
+
+        let json = serde_json::to_string(&work).unwrap();
+        let decoded: CloudWork = serde_json::from_str(&json).unwrap();
+        assert!(decoded.hidden);
+        assert_eq!(decoded.tags, vec!["Favorite", "Backlog"]);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn cloud_metadata_record_round_trips_manual_and_bound_fields() {
+        let id = Uuid::new_v4();
+        let work = CloudWork {
+            id,
+            title: "Sample Cloud Game".into(),
+            container: "/tmp/bottle-a".into(),
+            registered: false,
+            metadata: None,
+            art: None,
+            presentation: None,
+            directory: None,
+            migration: None,
+            hidden: false,
+            tags: Vec::new(),
+        };
+        let reply = super::build_cloud_metadata_reply(&work, "vndb");
+        assert_eq!(reply["record"]["defaultSource"], "vndb");
+        assert_eq!(reply["record"]["manualTitle"], "Sample Cloud Game");
+        assert_eq!(reply["capabilities"]["vndb"]["search"], true);
+        assert_eq!(reply["capabilities"]["vndb"]["refresh"], false);
+
+        let record = serde_json::json!({
+            "defaultSource": "vndb",
+            "categorySources": {},
+            "bindings": { "vndb": "v12345" },
+            "snapshots": {
+                "vndb": {
+                    "source": "vndb",
+                    "sourceID": "v12345",
+                    "title": "Sample Cloud Game",
+                    "developer": "Sample Studio",
+                    "releaseDate": "2024-01-01",
+                    "summary": "Scraped summary text."
+                }
+            },
+            "manualSeries": "Sample Series",
+            "manualSortTitle": "Sample Sort",
+            "manualNotes": "Personal note"
+        });
+        let (title, meta) = super::apply_cloud_metadata_record(&work.title, None, &record);
+        assert_eq!(title, "Sample Cloud Game");
+        assert_eq!(meta.developer.as_deref(), Some("Sample Studio"));
+        assert_eq!(meta.release_date.as_deref(), Some("2024-01-01"));
+        assert_eq!(meta.summary.as_deref(), Some("Scraped summary text."));
+        assert_eq!(meta.series.as_deref(), Some("Sample Series"));
+        assert_eq!(meta.sort_title.as_deref(), Some("Sample Sort"));
+        assert_eq!(meta.notes.as_deref(), Some("Personal note"));
+        assert_eq!(super::provider_id(Some(&meta)), Some(("vndb", "v12345")));
+
+        let updated = CloudWork {
+            metadata: Some(meta),
+            ..work
+        };
+        let reloaded = super::build_cloud_metadata_reply(&updated, "vndb");
+        assert_eq!(reloaded["record"], record);
     }
 }

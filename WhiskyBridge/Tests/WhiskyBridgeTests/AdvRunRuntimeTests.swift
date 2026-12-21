@@ -298,6 +298,7 @@ private func populateFakeWineDist(at stagingRoot: URL, marker: String = "v1") th
     )
     #expect(!defaultPlan.arguments.contains("--upscaler"))
     #expect(!defaultPlan.arguments.contains("--scaling"))
+    #expect(!defaultPlan.arguments.contains("--codepage"))
 
     let customPlan = try AdvRunCommandBuilder.buildLaunchPlan(
         installation: installation,
@@ -309,8 +310,48 @@ private func populateFakeWineDist(at stagingRoot: URL, marker: String = "v1") th
         extraArguments: "",
         extraEnvironment: [:]
     )
-    let upscalerIdx = try #require(customPlan.arguments.firstIndex(of: "--upscaler"))
-    #expect(customPlan.arguments[upscalerIdx + 1] == "artcnn")
-    let scalingIdx = try #require(customPlan.arguments.firstIndex(of: "--scaling"))
-    #expect(customPlan.arguments[scalingIdx + 1] == "integer")
+    #expect(!customPlan.arguments.contains("--upscaler"))
+    #expect(!customPlan.arguments.contains("--scaling"))
+    #expect(!customPlan.arguments.contains("--codepage"))
+
+    let explicitCodepagePlan = try AdvRunCommandBuilder.buildLaunchPlan(
+        installation: installation,
+        settings: AdvRunSettings(codepage: "936"),
+        programLocale: "ja_JP",
+        gameDirectory: gameDir,
+        executableURL: exe,
+        defaultDataDirectory: dataDir,
+        extraArguments: "",
+        extraEnvironment: [:]
+    )
+    let codepageIdx = try #require(explicitCodepagePlan.arguments.firstIndex(of: "--codepage"))
+    #expect(explicitCodepagePlan.arguments[codepageIdx + 1] == "936")
+}
+
+@Test func defaultDataDirectoryCapsLongEntryIDsAndPreservesExistingLegacyDir() throws {
+    let fileManager = FileManager.default
+    let temp = fileManager.temporaryDirectory.appendingPathComponent(
+        "advrun-datadir-\(UUID().uuidString)",
+        isDirectory: true
+    )
+    defer { try? fileManager.removeItem(at: temp) }
+
+    let shortURL = AdvRunCommandBuilder.defaultDataDirectory(containerURL: temp, entryID: "steam_12345")
+    #expect(shortURL.lastPathComponent == "steam_12345")
+
+    let longEntryID = "folder:/Users/example/Library/Containers/com.example.App/Bottles/"
+        + "00000000-0000-0000-0000-000000000000:/Users/example/Library/Application Support/"
+        + "com.example.App/CloudArchives-v1/Library/Sample Game - Long Subtitle Path Test"
+    let boundedURL = AdvRunCommandBuilder.defaultDataDirectory(containerURL: temp, entryID: longEntryID)
+    #expect(boundedURL.lastPathComponent.utf8.count <= 96)
+    #expect(boundedURL == AdvRunCommandBuilder.defaultDataDirectory(containerURL: temp, entryID: longEntryID))
+
+    // When a legacy directory already exists on disk, keep using it so saves are preserved.
+    let legacyName = String(repeating: "a", count: 140)
+    let legacyURL = temp
+        .appendingPathComponent("AdvRun Data", isDirectory: true)
+        .appendingPathComponent(legacyName, isDirectory: true)
+    try fileManager.createDirectory(at: legacyURL, withIntermediateDirectories: true)
+    let resolvedLegacy = AdvRunCommandBuilder.defaultDataDirectory(containerURL: temp, entryID: legacyName)
+    #expect(resolvedLegacy.lastPathComponent == legacyName)
 }

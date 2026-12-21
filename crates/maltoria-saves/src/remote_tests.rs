@@ -430,7 +430,8 @@ fn corrupt_source_object_never_leaks_replacement_to_remote() {
     fs::create_dir(&dst).unwrap();
     let r = Remote::folder(&dst).unwrap();
     assert!(r.publish(&a, &id(), &[s.id]).is_err());
-    assert_eq!(fs::read_dir(dst.join(NS).join("data")).unwrap().count(), 0);
+    // Local validation finishes before the destination is initialized.
+    assert!(!dst.join(NS).try_exists().unwrap());
     assert!(r.versions().unwrap().is_empty());
 }
 
@@ -635,4 +636,45 @@ fn library_migration_selects_one_save_from_pack_or_remote_without_reading_anothe
     );
     assert_eq!(c.list_snapshots().unwrap(), [first]);
     assert!(remote.retrieve(&c, &v).is_err());
+}
+
+#[test]
+fn publish_releases_repository_lock_before_upload_and_supports_cancellation() {
+    let temp = scratch();
+    let repo = Repository::open(temp.path().join("repo")).unwrap();
+    let snap = snapshot(&repo, &game(), b"synthetic-save-payload");
+    let dev = device_id(&repo).unwrap();
+
+    // Verify repository lock is already released during the Uploading stage.
+    let dst = temp.path().join("remote-ok");
+    fs::create_dir(&dst).unwrap();
+    let remote = Remote::folder(&dst).unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut saw_uploading_unlocked = false;
+    let version = remote
+        .publish_with_progress(&repo, &dev, &[snap.id.clone()], &cancel, |p| {
+            if p.stage == PublishStage::Uploading {
+                let guard = repo.lock();
+                assert!(guard.is_ok(), "repository lock must not be held during upload");
+                saw_uploading_unlocked = true;
+            }
+        })
+        .unwrap();
+    assert!(saw_uploading_unlocked);
+    assert_eq!(remote.versions().unwrap(), vec![version]);
+
+    // Verify cancellation aborts with Interrupted and publishes no history.
+    let dst_cancel = temp.path().join("remote-cancel");
+    fs::create_dir(&dst_cancel).unwrap();
+    let remote_cancel = Remote::folder(&dst_cancel).unwrap();
+    let cancel = AtomicBool::new(false);
+    let err = remote_cancel
+        .publish_with_progress(&repo, &dev, &[snap.id], &cancel, |p| {
+            if p.stage == PublishStage::Uploading {
+                cancel.store(true, Ordering::Release);
+            }
+        })
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+    assert!(remote_cancel.versions().unwrap().is_empty());
 }

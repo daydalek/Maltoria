@@ -9,6 +9,7 @@ use std::{
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
 };
 use url::Url;
 use uuid::Uuid;
@@ -27,6 +28,33 @@ const MAX_TOTAL: u64 = 128 << 30;
 const NS: &str = "maltoria-remote-v1";
 fn bad(s: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
+}
+fn check_cancelled(cancel: &AtomicBool) -> io::Result<()> {
+    if cancel.load(Ordering::Acquire) {
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "remote backup cancelled",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublishStage {
+    Preparing,
+    Uploading,
+    Finalizing,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishProgress {
+    pub stage: PublishStage,
+    pub games_done: usize,
+    pub games_total: usize,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub current_game: Option<String>,
 }
 fn sha(b: &[u8]) -> String {
     format!("{:x}", Sha256::digest(b))
@@ -222,13 +250,47 @@ impl Remote {
         match &self.inner {
             Transport::Folder(f) => f.put(bucket, key, b)?,
             Transport::Dav(d) => d.put(bucket, key, b)?,
-            Transport::Google(d) => d.put(bucket, key, b)?,
+            // Drive verifies both its pinned ID and all logical replicas.
+            Transport::Google(d) => return d.put(bucket, key, b),
             Transport::OneDrive(d) => d.put(bucket, key, b)?,
         }
         if self.get(bucket, key, b.len())?.as_deref() != Some(b) {
             return Err(bad("remote readback mismatch"));
         }
         Ok(())
+    }
+    fn flush_chunks(
+        &self,
+        chunks: &mut Vec<(String, Vec<u8>)>,
+        cancel: &AtomicBool,
+        report: &mut impl FnMut(u64),
+    ) -> io::Result<()> {
+        check_cancelled(cancel)?;
+        if chunks.len() <= 1 {
+            if let Some((key, data)) = chunks.pop() {
+                self.put("data", &key, &data)?;
+                report(data.len() as u64);
+            }
+            return Ok(());
+        }
+        // Only the coordinator touches UI progress. Join all in-flight writes
+        // before returning an error or publishing the game's manifest.
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            for (key, data) in chunks.drain(..) {
+                let tx = tx.clone();
+                std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let result = check_cancelled(cancel).and_then(|_| self.put("data", &key, &data));
+                    let _ = tx.send(result.map(|_| data.len() as u64));
+                })?;
+            }
+            drop(tx);
+            for result in rx {
+                report(result?);
+                check_cancelled(cancel)?;
+            }
+            Ok(())
+        })
     }
     fn fetch(&self, bucket: &str, key: &str, hash: &str, cap: usize) -> io::Result<Vec<u8>> {
         let b = self
@@ -295,10 +357,19 @@ impl Remote {
         }
         Ok(())
     }
-    /// Holds the local writer lock so retention cannot remove an object in flight.
+    /// Verifies and pins local objects under a short repository lock, then
+    /// releases the lock before performing remote network I/O so an in-flight
+    /// or failed upload never blocks local save operations.
     /// Retrying the same selection from the same device yields the same receipt.
     pub fn publish(&self, repo: &Repository, device: &str, ids: &[String]) -> io::Result<Version> {
-        self.publish_selected(repo, device, ids, None)
+        self.publish_selected(
+            repo,
+            device,
+            ids,
+            None,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
     }
     pub fn publish_batch(
         &self,
@@ -306,7 +377,34 @@ impl Remote {
         device: &str,
         batch_id: &str,
     ) -> io::Result<Version> {
-        self.publish_selected(repo, device, &[], Some(batch_id))
+        self.publish_selected(
+            repo,
+            device,
+            &[],
+            Some(batch_id),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+    }
+    pub fn publish_with_progress(
+        &self,
+        repo: &Repository,
+        device: &str,
+        ids: &[String],
+        cancel: &AtomicBool,
+        mut progress: impl FnMut(PublishProgress),
+    ) -> io::Result<Version> {
+        self.publish_selected(repo, device, ids, None, cancel, &mut progress)
+    }
+    pub fn publish_batch_with_progress(
+        &self,
+        repo: &Repository,
+        device: &str,
+        batch_id: &str,
+        cancel: &AtomicBool,
+        mut progress: impl FnMut(PublishProgress),
+    ) -> io::Result<Version> {
+        self.publish_selected(repo, device, &[], Some(batch_id), cancel, &mut progress)
     }
     fn publish_selected(
         &self,
@@ -314,140 +412,321 @@ impl Remote {
         device: &str,
         ids: &[String],
         batch_id: Option<&str>,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(PublishProgress),
     ) -> io::Result<Version> {
+        enum ObjectData {
+            Bytes(Vec<u8>),
+            File(File),
+            Path(PathBuf),
+        }
+        struct PreparedObject {
+            size: u64,
+            chunks: Vec<String>,
+            data: ObjectData,
+        }
+        struct PreparedGame {
+            title: String,
+            digest: String,
+            data: Vec<u8>,
+            object_hashes: Vec<String>,
+        }
+        const INLINE_CAP: u64 = 256 * 1024;
+        const INLINE_BUDGET: u64 = 32 * 1024 * 1024;
+        const MAX_PINNED_FDS: usize = 128;
+
+        check_cancelled(cancel)?;
         self.distinct(repo)?;
         if !id_ok(device) || ids.len() > MAX_GAMES {
             return Err(bad("invalid remote selection"));
         }
-        let _guard = repo.lock()?;
-        let batch = if let Some(id) = batch_id {
-            if !id_ok(id) {
-                return Err(bad("invalid batch ID"));
-            }
-            let b: Batch =
-                batch::read_record(&repo.root().join("library").join(format!("{id}.json")))?;
-            if b.id != id || b.items.len() > MAX_GAMES {
-                return Err(bad("invalid selected batch"));
-            }
-            for i in &b.items {
-                identity_privacy(&i.game)?;
-            }
-            batch::validate(repo, &b)?;
-            Some(b)
-        } else {
-            None
-        };
-        let ids: BTreeSet<_> = match &batch {
-            Some(b) => b
-                .items
-                .iter()
-                .filter_map(|i| i.snapshot_id.as_ref())
-                .collect(),
-            None => ids.iter().collect(),
-        };
-        if ids.is_empty() {
-            return Err(bad("no backed-up games in selection"));
-        }
-        let mut games = Vec::new();
-        let mut known = BTreeMap::<String, (u64, Vec<String>)>::new();
-        let mut total = 0u64;
-        let mut references = 0usize;
-        self.init()?;
-        for id in ids {
-            let snapshot = repo.read_snapshot(id)?;
-            references = references
-                .checked_add(snapshot.entries.len())
-                .filter(|v| *v <= MAX_REFERENCES)
-                .ok_or_else(|| bad("remote selection exceeds total entry limit"))?;
-            privacy_check(&snapshot)?;
-            if snapshot.entries.len() > MAX_ITEMS || snapshot.game.title.len() > 8192 {
-                return Err(bad("game manifest exceeds remote limit"));
-            }
-            let mut objects = BTreeMap::new();
-            for e in &snapshot.entries {
-                let Some(h) = e.object.as_ref() else { continue };
-                if !hash_ok(h) || e.size > MAX_OBJECT {
-                    return Err(bad("invalid local object"));
+
+        // Phase 1: hold repository lock only while reading and verifying local snapshots/objects.
+        let (prepared_games, mut known, total, v, library_data) = {
+            let _guard = repo.lock()?;
+            let batch = if let Some(id) = batch_id {
+                if !id_ok(id) {
+                    return Err(bad("invalid batch ID"));
                 }
-                if let Some((size, chunks)) = known.get(h) {
-                    if *size != e.size {
-                        return Err(bad("inconsistent object length"));
+                let b: Batch =
+                    batch::read_record(&repo.root().join("library").join(format!("{id}.json")))?;
+                if b.id != id || b.items.len() > MAX_GAMES {
+                    return Err(bad("invalid selected batch"));
+                }
+                for i in &b.items {
+                    identity_privacy(&i.game)?;
+                }
+                batch::validate(repo, &b)?;
+                Some(b)
+            } else {
+                None
+            };
+            let ids: BTreeSet<_> = match &batch {
+                Some(b) => b
+                    .items
+                    .iter()
+                    .filter_map(|i| i.snapshot_id.as_ref())
+                    .collect(),
+                None => ids.iter().collect(),
+            };
+            if ids.is_empty() {
+                return Err(bad("no backed-up games in selection"));
+            }
+            progress(PublishProgress {
+                stage: PublishStage::Preparing,
+                games_done: 0,
+                games_total: ids.len(),
+                bytes_done: 0,
+                bytes_total: 0,
+                current_game: None,
+            });
+            let mut games = Vec::new();
+            let mut prepared_games = Vec::new();
+            let mut known = BTreeMap::<String, PreparedObject>::new();
+            let mut total = 0u64;
+            let mut references = 0usize;
+            let mut inline_used = 0u64;
+            let mut pinned_fds = 0usize;
+            for id in ids {
+                check_cancelled(cancel)?;
+                let snapshot = repo.read_snapshot(id)?;
+                references = references
+                    .checked_add(snapshot.entries.len())
+                    .filter(|v| *v <= MAX_REFERENCES)
+                    .ok_or_else(|| bad("remote selection exceeds total entry limit"))?;
+                privacy_check(&snapshot)?;
+                if snapshot.entries.len() > MAX_ITEMS || snapshot.game.title.len() > 8192 {
+                    return Err(bad("game manifest exceeds remote limit"));
+                }
+                let mut objects = BTreeMap::new();
+                let mut object_hashes = Vec::new();
+                for e in &snapshot.entries {
+                    check_cancelled(cancel)?;
+                    let Some(h) = e.object.as_ref() else { continue };
+                    if !hash_ok(h) || e.size > MAX_OBJECT {
+                        return Err(bad("invalid local object"));
                     }
-                    objects.entry(h.clone()).or_insert_with(|| chunks.clone());
+                    if let Some(existing) = known.get(h) {
+                        if existing.size != e.size {
+                            return Err(bad("inconsistent object length"));
+                        }
+                        if let std::collections::btree_map::Entry::Vacant(slot) = objects.entry(h.clone()) {
+                            slot.insert(existing.chunks.clone());
+                            object_hashes.push(h.clone());
+                        }
+                        continue;
+                    }
+                    total = total
+                        .checked_add(e.size)
+                        .filter(|x| *x <= MAX_TOTAL)
+                        .ok_or_else(|| bad("backup exceeds safety limit"))?;
+                    let obj_path = repo.object_path(h)?;
+                    let mut file = crate::scan::open_abs(&obj_path, false)?;
+                    if !file.metadata()?.is_file() {
+                        return Err(bad("invalid local object type"));
+                    }
+                    let mut hasher = Sha256::new();
+                    let mut chunks = Vec::new();
+                    let mut remaining = e.size;
+                    let keep_inline =
+                        e.size <= INLINE_CAP && inline_used.saturating_add(e.size) <= INLINE_BUDGET;
+                    let mut inline_buf = if keep_inline {
+                        Vec::with_capacity(e.size as usize)
+                    } else {
+                        Vec::new()
+                    };
+                    while remaining > 0 {
+                        check_cancelled(cancel)?;
+                        let n = remaining.min(CHUNK as u64) as usize;
+                        let mut b = vec![0; n];
+                        file.read_exact(&mut b)?;
+                        hasher.update(&b);
+                        chunks.push(sha(&b));
+                        if keep_inline {
+                            inline_buf.extend_from_slice(&b);
+                        }
+                        remaining -= n as u64;
+                    }
+                    if file.read(&mut [0])? != 0 || format!("{:x}", hasher.finalize()) != *h {
+                        return Err(bad("local object changed or corrupt"));
+                    }
+                    let data = if keep_inline {
+                        inline_used = inline_used.saturating_add(e.size);
+                        ObjectData::Bytes(inline_buf)
+                    } else if pinned_fds < MAX_PINNED_FDS {
+                        file.rewind()?;
+                        pinned_fds += 1;
+                        ObjectData::File(file)
+                    } else {
+                        ObjectData::Path(obj_path)
+                    };
+                    objects.insert(h.clone(), chunks.clone());
+                    object_hashes.push(h.clone());
+                    known.insert(
+                        h.clone(),
+                        PreparedObject {
+                            size: e.size,
+                            chunks,
+                            data,
+                        },
+                    );
+                }
+                let title = snapshot.game.title.clone();
+                let mut g = RemoteGame {
+                    digest: String::new(),
+                    title: title.clone(),
+                    snapshot_id: snapshot.id.clone(),
+                    created_ms: snapshot.created_ms,
+                };
+                let data = json(&GameRecord {
+                    version: 1,
+                    snapshot,
+                    objects,
+                })?;
+                let h = sha(&data);
+                g.digest = h.clone();
+                games.push(g);
+                prepared_games.push(PreparedGame {
+                    title,
+                    digest: h,
+                    data,
+                    object_hashes,
+                });
+            }
+            let created_ms = batch
+                .as_ref()
+                .map(|b| b.created_ms)
+                .or_else(|| games.iter().map(|g| g.created_ms).max())
+                .ok_or_else(|| bad("empty remote history"))?;
+            let library_data = json(&LibraryRecord {
+                version: 1,
+                device: device.into(),
+                games,
+                batch,
+            })?;
+            let v = Version {
+                created_ms,
+                device: device.into(),
+                digest: sha(&library_data),
+            };
+            (prepared_games, known, total, v, library_data)
+        };
+
+        // Phase 2: repository lock is released; perform remote uploads with cancellation & progress.
+        let games_total = prepared_games.len();
+        let mut games_done = 0usize;
+        let mut bytes_done = 0u64;
+        let mut uploaded_objects = BTreeSet::new();
+        let mut seen_chunks = BTreeSet::new();
+        check_cancelled(cancel)?;
+        progress(PublishProgress {
+            stage: PublishStage::Uploading,
+            games_done,
+            games_total,
+            bytes_done,
+            bytes_total: total,
+            current_game: prepared_games.first().map(|g| g.title.clone()),
+        });
+        self.init()?;
+        for game in prepared_games {
+            check_cancelled(cancel)?;
+            progress(PublishProgress {
+                stage: PublishStage::Uploading,
+                games_done,
+                games_total,
+                bytes_done,
+                bytes_total: total,
+                current_game: Some(game.title.clone()),
+            });
+            // Bound outstanding payload to three chunks. Preserve per-transfer
+            // rate limits and serial semantics on local folders.
+            let lanes = match &self.inner {
+                Transport::Google(d) if d.rate.is_none() => 3,
+                Transport::OneDrive(d) if d.rate.is_none() => 3,
+                Transport::Dav(d) if d.rate.is_none() => 3,
+                _ => 1,
+            };
+            let mut pending = Vec::with_capacity(lanes);
+            let mut report = |n: u64| {
+                bytes_done += n;
+                progress(PublishProgress {
+                    stage: PublishStage::Uploading,
+                    games_done,
+                    games_total,
+                    bytes_done,
+                    bytes_total: total,
+                    current_game: Some(game.title.clone()),
+                });
+            };
+            for obj_hash in &game.object_hashes {
+                if !uploaded_objects.insert(obj_hash.clone()) {
                     continue;
                 }
-                total = total
-                    .checked_add(e.size)
-                    .filter(|x| *x <= MAX_TOTAL)
-                    .ok_or_else(|| bad("backup exceeds safety limit"))?;
-                let mut file = crate::scan::open_abs(&repo.object_path(h)?, false)?;
-                if !file.metadata()?.is_file() {
-                    return Err(bad("invalid local object type"));
-                }
-                let mut hasher = Sha256::new();
-                let mut chunks = Vec::new();
-                let mut remaining = e.size;
-                while remaining > 0 {
-                    let n = remaining.min(CHUNK as u64) as usize;
-                    let mut b = vec![0; n];
-                    file.read_exact(&mut b)?;
-                    hasher.update(&b);
-                    chunks.push(sha(&b));
-                    remaining -= n as u64;
-                }
-                if file.read(&mut [0])? != 0 || format!("{:x}", hasher.finalize()) != *h {
-                    return Err(bad("local object changed or corrupt"));
-                }
-                // Only send bytes known to belong to the requested object, even if a local
-                // object was corrupted/replaced between capture and export.
-                file.rewind()?;
-                let mut remaining = e.size;
-                for key in &chunks {
-                    let n = remaining.min(CHUNK as u64) as usize;
-                    let mut b = vec![0; n];
-                    file.read_exact(&mut b)?;
-                    if sha(&b) != *key {
+                let obj = known.get_mut(obj_hash).ok_or_else(|| bad("missing prepared object"))?;
+                let mut reopened;
+                let input: &mut dyn Read = match &mut obj.data {
+                    ObjectData::Bytes(all) => &mut all.as_slice(),
+                    ObjectData::File(file) => {
+                        file.rewind()?;
+                        file
+                    }
+                    ObjectData::Path(path) => {
+                        reopened = crate::scan::open_abs(path, false)?;
+                        &mut reopened
+                    }
+                };
+                let mut remaining = obj.size;
+                for key in &obj.chunks {
+                    check_cancelled(cancel)?;
+                    let n = remaining.min(CHUNK as u64);
+                    let mut bytes = vec![0; n as usize];
+                    input.read_exact(&mut bytes)?;
+                    if sha(&bytes) != *key {
                         return Err(bad("local object changed during upload"));
                     }
-                    self.put("data", key, &b)?;
-                    remaining -= n as u64;
+                    remaining -= n;
+                    if !seen_chunks.insert(key.clone()) {
+                        // A repeated chunk must be confirmed before counting it.
+                        self.flush_chunks(&mut pending, cancel, &mut report)?;
+                        report(n);
+                        continue;
+                    }
+                    // OneDrive caches listings per two-digit shard. Keep
+                    // writes to the same listing ordered across invalidation.
+                    if matches!(self.inner, Transport::OneDrive(_))
+                        && pending.iter().any(|(k, _)| k[..2] == key[..2])
+                    {
+                        self.flush_chunks(&mut pending, cancel, &mut report)?;
+                    }
+                    pending.push((key.clone(), bytes));
+                    if pending.len() == lanes {
+                        self.flush_chunks(&mut pending, cancel, &mut report)?;
+                    }
                 }
-                objects.insert(h.clone(), chunks.clone());
-                known.insert(h.clone(), (e.size, chunks));
             }
-            let mut g = RemoteGame {
-                digest: String::new(),
-                title: snapshot.game.title.clone(),
-                snapshot_id: snapshot.id.clone(),
-                created_ms: snapshot.created_ms,
-            };
-            let data = json(&GameRecord {
-                version: 1,
-                snapshot,
-                objects,
-            })?;
-            let h = sha(&data);
-            self.put("data", &h, &data)?;
-            g.digest = h;
-            games.push(g);
+            self.flush_chunks(&mut pending, cancel, &mut report)?;
+            check_cancelled(cancel)?;
+            self.put("data", &game.digest, &game.data)?;
+            games_done += 1;
+            progress(PublishProgress {
+                stage: PublishStage::Uploading,
+                games_done,
+                games_total,
+                bytes_done,
+                bytes_total: total,
+                current_game: Some(game.title),
+            });
         }
-        let created_ms = batch
-            .as_ref()
-            .map(|b| b.created_ms)
-            .or_else(|| games.iter().map(|g| g.created_ms).max())
-            .ok_or_else(|| bad("empty remote history"))?;
-        let data = json(&LibraryRecord {
-            version: 1,
-            device: device.into(),
-            games,
-            batch,
-        })?;
-        let v = Version {
-            created_ms,
-            device: device.into(),
-            digest: sha(&data),
-        };
-        self.put("history", &v.name()?, &data)?;
+        check_cancelled(cancel)?;
+        progress(PublishProgress {
+            stage: PublishStage::Finalizing,
+            games_done,
+            games_total,
+            bytes_done: total,
+            bytes_total: total,
+            current_game: None,
+        });
+        self.put("history", &v.name()?, &library_data)?;
         Ok(v)
     }
     fn history(&self, v: &Version) -> io::Result<LibraryRecord> {

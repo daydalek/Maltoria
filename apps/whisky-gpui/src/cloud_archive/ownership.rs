@@ -249,12 +249,6 @@ pub(crate) fn pending(data: &Path) -> io::Result<Vec<(InstallOwnership, PendingR
     Ok(result)
 }
 
-pub(crate) fn recoverable(data: &Path) -> io::Result<Vec<(uuid::Uuid, PathBuf)>> {
-    Ok(pending(data)?.into_iter().filter_map(|(owner, state)| match state {
-        PendingRemoval::Staged { path, .. } => Some((owner.work(), path)),
-        PendingRemoval::Unmoved { .. } => None,
-    }).collect())
-}
 
 /// Completed recovery is a read-only path hint, independent of current card
 /// visibility, current ownership, and pending launch coordination.

@@ -26,7 +26,9 @@ use crate::{
         google_drive::GoogleArchivePicker,
         onedrive::{OneDriveArchive, OneDriveArchivePicker, OneDriveEntry},
     },
-    controls::{col, icon, muted, row, section_card},
+    controls::{
+        TypeExt, col, divider_line, icon, muted, pill_badge, row, section_card,
+    },
     i18n::s,
     state::{PreviewSheet, WhiskyApp},
     theme,
@@ -44,7 +46,6 @@ use gpui_kit::{
 pub(crate) use library::{CloudLibrary, cloud_id, key};
 use maltoria_saves::archive_install::{self, CommittedInstall, PreparedInstall};
 use sha2::{Digest, Sha256};
-use std::os::unix::fs::OpenOptionsExt;
 use std::{
     collections::BTreeSet,
     fs, io,
@@ -91,9 +92,23 @@ impl Registration {
 }
 
 #[cfg(test)]
+pub(super) fn test_app_window(cx: &mut gpui_kit::TestAppContext) -> gpui_kit::WindowHandle<WhiskyApp> {
+    cx.update(|app| {
+        gpui_kit::init(app);
+        crate::bind_shortcuts(app);
+    });
+    let (_tx, rx) = smol::channel::unbounded();
+    let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
+    cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false))
+}
+
+#[cfg(test)]
 mod tests {
-    use super::{ArchiveExit, ArchivePreparation, Notice, OpenOutcome, Registration, Uuid, data_root};
-    use crate::state::{PreviewSheet, WhiskyApp};
+    use super::{
+        ArchiveExit, ArchivePreparation, Notice, OpenOutcome, Registration, Uuid, data_root,
+        test_app_window,
+    };
+    use crate::state::PreviewSheet;
     use gpui_kit::TestAppContext;
     use sha2::Digest;
     use std::{fs, sync::{Arc, atomic::{AtomicBool, Ordering}}};
@@ -123,13 +138,7 @@ mod tests {
     #[gpui_kit::test]
     fn accepted_archive_preparation_retries_clear_only_stale_space_notices(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
-        cx.update(|app| {
-            gpui_kit::init(app);
-            crate::bind_shortcuts(app);
-        });
-        let (_events, rx) = smol::channel::unbounded();
-        let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
-        let w = cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false));
+        let w = test_app_window(cx);
         let container = data_root().unwrap().join(format!("space-retry-{}", Uuid::new_v4()));
         fs::create_dir(&container).unwrap();
         let key = format!("{:x}", sha2::Sha256::digest(Uuid::new_v4().as_bytes()));
@@ -159,13 +168,7 @@ mod tests {
     #[gpui_kit::test]
     fn leaving_local_archive_preparation_requires_confirmation(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
-        cx.update(|app| {
-            gpui_kit::init(app);
-            crate::bind_shortcuts(app);
-        });
-        let (_events, rx) = smol::channel::unbounded();
-        let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
-        let w = cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false));
+        let w = test_app_window(cx);
         let container = data_root().unwrap().join(format!("leave-preparation-{}", Uuid::new_v4()));
         fs::create_dir(&container).unwrap();
         let key = format!("{:x}", sha2::Sha256::digest(Uuid::new_v4().as_bytes()));
@@ -271,10 +274,13 @@ pub(crate) struct ArchiveView {
     migration: Option<migration::Link>,
     container: String,
     binding: Option<Binding>,
+    unlink_prompt: Option<(Uuid, Uuid)>,
+    unlink_running: bool,
     one_available: bool,
     review_binding: Option<(Binding, Arc<dyn ArchiveSource>, String)>,
     review_groups: GroupReview,
     chosen_archive_group: Option<usize>,
+    chosen_archive_groups: Vec<usize>,
     authorizing: Option<Provider>,
     activity: Option<ArchiveActivity>,
     remembered: Option<bool>,
@@ -292,6 +298,7 @@ pub(crate) struct ArchiveView {
     batch: Option<DownloadBatch>,
     opening: Vec<PathBuf>,
     prepared: Option<PreparedInstall>,
+    prepared_output: Option<(Uuid, archive_install::external::ImportedOutput)>,
     prepared_approval:Option<archive::InstallApproval>,
     committed: Option<CommittedInstall>,
     recovered: Vec<CommittedInstall>,
@@ -309,6 +316,7 @@ pub(crate) struct ArchiveView {
     result: Option<Notice>,
     cleanup_choice: bool,
     cleanup_pref: Cleanup,
+    show_source_options: bool,
     one: Option<OneDriveSelection>,
 }
 #[derive(Clone, Copy)]
@@ -323,7 +331,6 @@ enum Notice {
     RegistrationPending,
     Cleaned,
     CleanupFailed,
-    Unavailable,
     SignInFailed,
     GoogleAuth(&'static str),
     DestinationExists,
@@ -333,17 +340,32 @@ enum Notice {
 }
 #[derive(Default)]
 struct GroupReview {
-    selected: Option<usize>,
+    selected: Vec<usize>,
+    primary: Option<usize>,
     unavailable: Vec<String>,
 }
 
 impl ArchiveView {
     fn offer_archive_binding(&mut self, preview:archive::BindingPreview, source:Arc<dyn ArchiveSource>, client:String) {
-        self.review_groups=GroupReview{selected:preview.binding.group_entry(None).ok(),unavailable:preview.unavailable};
+        let only = preview.binding.group_entry(None).ok();
+        self.review_groups = GroupReview {
+            selected: only.into_iter().collect(),
+            primary: only,
+            unavailable: preview.unavailable,
+        };
         self.review_binding=Some((preview.binding,source,client));
     }
     fn bound_group(&self)->Option<usize>{
         self.binding.as_ref()?.group_entry(self.chosen_archive_group).ok()
+    }
+    fn bound_groups(&self)->Vec<usize>{
+        if !self.chosen_archive_groups.is_empty() {
+            self.chosen_archive_groups.clone()
+        } else if let Some(b) = &self.binding {
+            b.selected_groups()
+        } else {
+            Vec::new()
+        }
     }
     fn batch_group(&self)->Option<usize>{
         let batch=self.batch.as_ref()?;
@@ -414,6 +436,10 @@ struct CloudWork {
     directory: Option<PathBuf>,
     #[serde(default)]
     migration: Option<migration::Link>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    hidden: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
 }
 fn cloud_work_key(id: Uuid) -> String {
     format!(
@@ -425,23 +451,8 @@ fn valid_title(title: &str) -> bool {
     !title.trim().is_empty() && title.len() <= 240 && !title.chars().any(char::is_control)
 }
 fn load_archive_shelf() -> io::Result<Vec<CloudWork>> {
-    use std::io::Read;
-    let path = data_root()?.join("works-v1.json");
-    let mut reader = match fs::File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
-        Ok(file) if file.metadata()?.is_file() && file.metadata()?.len() <= 64 << 20 => {
-            file.take(64 << 20)
-        }
-        Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e),
-    };
-    let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes)?;
-    let mut rows: Vec<CloudWork> = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    let data = data_root()?;
+    let mut rows: Vec<CloudWork> = archive::read_json(&data.join("works-v1.json"), 64 << 20)?.unwrap_or_default();
     let mut ids = BTreeSet::new();
     if rows.len() > 4096
         || rows.iter().any(|r| {
@@ -454,7 +465,6 @@ fn load_archive_shelf() -> io::Result<Vec<CloudWork>> {
     {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let data = data_root()?;
     for row in &mut rows {
         if row.registered && let Some(folder) = &row.directory
             && fs::symlink_metadata(folder).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
@@ -466,27 +476,23 @@ fn load_archive_shelf() -> io::Result<Vec<CloudWork>> {
     Ok(rows)
 }
 fn save_archive_shelf(rows: &[CloudWork]) -> io::Result<()> {
-    use std::io::Write;
-    let root = data_root()?;
-    let tmp = root.join(format!(".works-{}", Uuid::new_v4()));
-    let mut f = fs::OpenOptions::new()
-        .create_new(true)
-        .mode(0o600)
-        .write(true)
-        .open(&tmp)?;
-    let data = serde_json::to_vec(rows)?;
-    if data.len() > 64 << 20 || rows.len() > 4096 {
-        let _ = fs::remove_file(tmp);
+    if rows.len() > 4096 || serde_json::to_vec(rows)?.len() > 64 << 20 {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let result = f
-        .write_all(&data)
-        .and_then(|_| f.sync_all())
-        .and_then(|_| fs::rename(&tmp, root.join("works-v1.json")));
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
+    archive::atomic_json(&data_root()?.join("works-v1.json"), rows)
+}
+
+fn load_current_binding(key: &str, container: &str, cloud_work: Option<Uuid>) -> io::Result<Option<Binding>> {
+    let mut current = binding_store()?.load(key)?;
+    if current.is_none()
+        && let Some(work) = cloud_work
+    {
+        current = load_archive_shelf()?
+            .into_iter()
+            .find(|item| item.id == work && item.container == container && !item.registered)
+            .and_then(|item| item.migration.and_then(|link| link.binding()));
     }
-    result
+    Ok(current)
 }
 
 fn update_shelf(
@@ -526,6 +532,10 @@ fn write_shelf(
     save_archive_shelf(&rows)?;
     fs::File::open(root)?.sync_all()?;
     Ok(rows)
+}
+
+pub(crate) fn archive_data_root() -> io::Result<PathBuf> {
+    data_root()
 }
 
 fn data_root() -> io::Result<PathBuf> {
@@ -615,10 +625,22 @@ fn destination_leaf(title: &str) -> String {
 }
 impl ArchiveView {
     fn local_busy(&self) -> bool {
-        self.cancel.is_some() || self.registration.active.is_some() || self.picker_pending
+        self.unlink_running || self.cancel.is_some() || self.registration.active.is_some() || self.picker_pending
     }
     fn busy(&self) -> bool {
         self.local_busy() || self.worker.is_some()
+    }
+    fn has_active_work(&self) -> bool {
+        self.cleanup_choice
+            || self.committed.is_some()
+            || self.prepared.is_some()
+            || !self.recovered.is_empty()
+            || self.published_or_unknown()
+    }
+    fn blocks_coordinator_switch(&self) -> bool {
+        self.local_busy()
+            || self.has_active_work()
+            || (self.tracking && self.worker.is_none() && !self.recovered_download)
     }
     fn installed(&self) -> bool {
         matches!(
@@ -636,6 +658,45 @@ enum OpenOutcome {
 }
 
 impl WhiskyApp {
+    pub(crate) fn active_extraction_workspaces(&self) -> (BTreeSet<String>, bool) {
+        let mut active = BTreeSet::new();
+        let mut has_active = !self.cloud_library.cleaning.is_empty();
+        if let Some(v) = &self.cloud_archive_view {
+            if v.busy() || v.has_active_work() || self.has_external_session(v) {
+                has_active = true;
+            }
+            for ws in v.external.workspaces_for_cleanup(v) {
+                if let Ok(path) = ws.workspace_path()
+                    && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                {
+                    active.insert(name.to_owned());
+                }
+            }
+            if let Some((_, output)) = &v.prepared_output {
+                active.insert(output.workspace_dir_name());
+            }
+            if let Some(output) = v
+                .durable
+                .as_ref()
+                .and_then(|d| d.job.imported_output.as_ref())
+            {
+                active.insert(output.workspace_dir_name());
+            }
+        }
+        for job in &self.cloud_library.saved_tasks {
+            if job.phase != Phase::Complete && job.phase != Phase::Cancelled {
+                has_active = true;
+            }
+            if let Some(output) = &job.imported_output {
+                active.insert(output.workspace_dir_name());
+            }
+        }
+        if !self.archive_download_rows().is_empty() {
+            has_active = true;
+        }
+        (active, has_active)
+    }
+
     pub(crate) fn open_cloud_archive(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.demo || self.open_cloud_card(index, cx) {
             return;
@@ -673,8 +734,7 @@ impl WhiskyApp {
                 }
                 return OpenOutcome::Deferred;
             }
-            if v.local_busy() || v.cleanup_choice || v.committed.is_some() || v.prepared.is_some() || !v.recovered.is_empty() ||
-                v.published_or_unknown() || (v.tracking && v.worker.is_none() && !v.recovered_download) {
+            if v.blocks_coordinator_switch() {
                 if present {
                     self.show_notice(s().cloud_library.busy, cx);
                 }
@@ -701,10 +761,13 @@ impl WhiskyApp {
             container,
             cloud_work,
             binding: None,
+            unlink_prompt: None,
+            unlink_running: false,
             one_available: OneDriveArchivePicker::configured().is_ok(),
             review_binding: None,
             review_groups:Default::default(),
             chosen_archive_group:None,
+            chosen_archive_groups:Vec::new(),
             authorizing: None,
             activity: None,
             remembered: None,
@@ -720,6 +783,7 @@ impl WhiskyApp {
             batch: None,
             opening: vec![],
             prepared: None,
+            prepared_output: None,
             prepared_approval:None,
             committed: None,
             recovered: vec![],
@@ -736,7 +800,8 @@ impl WhiskyApp {
             container_node,
             result: None,
             cleanup_choice: false,
-            cleanup_pref: Cleanup::Ask,
+            cleanup_pref: Cleanup::Auto,
+            show_source_options: false,
             one: None,
         };
         match binding_store().and_then(|store| store.load(&view.key)) {
@@ -744,6 +809,7 @@ impl WhiskyApp {
                 view.binding =
                     binding.or_else(|| view.migration.as_ref().and_then(migration::Link::binding));
                 view.chosen_archive_group = view.binding.as_ref().and_then(Binding::preferred_group);
+                view.chosen_archive_groups = view.binding.as_ref().map(Binding::selected_groups).unwrap_or_default();
             }
             Err(_) => view.result = Some(Notice::Failed),
         }
@@ -765,7 +831,7 @@ impl WhiskyApp {
             view.result = Some(Notice::Failed);
             view.recovery_warning = true;
         }
-        if auto && view.durable.as_ref().is_none_or(|d| !d.job.can_auto_resume()) {
+        if auto && view.durable.as_ref().is_none_or(|d| !d.job.can_auto_resume() && !d.job.can_auto_clean()) {
             return OpenOutcome::Invalid;
         }
         self.cloud_archive_view = Some(view);
@@ -852,8 +918,7 @@ impl WhiskyApp {
         // Adding a metadata-only work must not acquire, replace, or block on
         // another game's transfer or install approval.
         let coordinator_busy = self.cloud_archive_view.as_ref().is_some_and(|v| {
-            v.busy() || v.tracking || v.cleanup_choice || v.committed.is_some()
-                || v.prepared.is_some() || !v.recovered.is_empty() || v.published_or_unknown()
+            v.busy() || v.tracking || v.has_active_work()
         });
         let Some(shelf) = self.cloud_archive_shelf.as_mut().filter(|s| !s.failed) else {
             return;
@@ -933,6 +998,8 @@ impl WhiskyApp {
                 presentation,
                 migration: None,
                 directory: None,
+                hidden: false,
+                tags: Vec::new(),
             });
             Ok(())
         }) else {
@@ -1150,17 +1217,24 @@ impl WhiskyApp {
     /// discard an installed result or stop a background network transfer.
     pub(crate) fn archive_owns_footer(&self) -> bool {
         self.cloud_archive_view.as_ref().is_some_and(|v| {
-            v.cleanup_choice || v.review_binding.is_some() || v.prepared.is_some() || v.preparation.is_some() || v.registration.active.is_some()
+            v.unlink_prompt.is_some() || v.cleanup_choice || v.review_binding.is_some() || v.prepared.is_some() || v.preparation.is_some() || v.registration.active.is_some()
         })
     }
 
     pub(crate) fn archive_registering(&self) -> bool {
-        self.cloud_archive_view.as_ref().is_some_and(|v| v.registration.active.is_some())
+        self.cloud_archive_view.as_ref().is_some_and(|v| v.unlink_running || v.registration.active.is_some())
     }
 
     pub(crate) fn request_archive_leave(&mut self, route: ArchiveExit, cx: &mut Context<Self>) -> bool {
         if self.preview.sheet != Some(PreviewSheet::CloudArchive) {
             return true;
+        }
+        if let Some(v) = self.cloud_archive_view.as_mut() {
+            if v.unlink_running { return false; }
+            if v.unlink_prompt.take().is_some() {
+                cx.notify();
+                return false;
+            }
         }
         // A finished staging area is still disposable until the entry is committed.
         // Give the leave dialog its own token to reject stale button callbacks.
@@ -1254,6 +1328,10 @@ impl WhiskyApp {
     }
 
     pub(crate) fn dismiss_archive_view(&mut self) -> bool {
+        if let Some(v) = self.cloud_archive_view.as_mut() {
+            if v.unlink_running { return false; }
+            v.unlink_prompt = None;
+        }
         self.revoke_foreground_install_intent();
         if self.cloud_archive_view.as_ref().is_some_and(|v| v.worker.is_some() || (self.has_external_session(v) && !v.busy() && !v.installed())) {
             self.cloud_library.expanded = false;
@@ -1462,24 +1540,29 @@ impl WhiskyApp {
         cx.notify();
     }
 
-    fn select_bound_group(&mut self,entry:usize,cx:&mut Context<Self>){
+    fn select_bound_groups(&mut self,entries:Vec<usize>,primary:usize,cx:&mut Context<Self>){
         let Some(v)=self.cloud_archive_view.as_mut().filter(|v|!v.busy() && !v.installed()
             && !v.published_or_unknown() && v.prepared.is_none() && v.committed.is_none() && v.recovered.is_empty())else{return;};
-        if !v.binding.as_ref().is_some_and(|b|b.group_entry(Some(entry)).is_ok()) || v.bound_group()==Some(entry){return;}
-        let expected = v.binding.as_ref().unwrap();
+        let Some(expected) = v.binding.as_ref() else {return;};
+        let mut deduped = Vec::new();
+        for e in entries {
+            if expected.group_entry(Some(e)).is_ok() && !deduped.contains(&e) {
+                deduped.push(e);
+            }
+        }
+        if deduped.is_empty() || !deduped.contains(&primary) {
+            return;
+        }
+        if v.bound_group() == Some(primary) && v.bound_groups() == deduped {
+            return;
+        }
         let selected = (|| {
             let _lease = v.journal_lease()?;
-            let store = binding_store()?;
-            let mut current = store.load(&v.key)?;
-            if current.is_none() && let Some(work) = v.cloud_work {
-                current = load_archive_shelf()?.into_iter().find(|item| {
-                    item.id == work && item.container == v.container && !item.registered
-                }).and_then(|item| item.migration.and_then(|link| link.binding()));
-            }
+            let current = load_current_binding(&v.key, &v.container, v.cloud_work)?;
             let next = current.filter(|binding| {
                 binding.same_id(expected) && binding.objects() == expected.objects()
-            }).ok_or(io::ErrorKind::InvalidInput)?.with_preferred_group(entry)?;
-            store.save(&v.key, &next)?;
+            }).ok_or(io::ErrorKind::InvalidInput)?.with_selected_groups(deduped.clone(), primary)?;
+            binding_store()?.save(&v.key, &next)?;
             Ok::<_, io::Error>((next, _lease))
         })();
         let Ok((selected, _selection_lease)) = selected else {
@@ -1487,16 +1570,19 @@ impl WhiskyApp {
             cx.notify();
             return;
         };
-        let keep_legacy=v.batch.as_ref().is_some_and(|b|b.group_count()>1);
+        let keep_legacy=v.batch.as_ref().is_some_and(|b|b.group_count()>1) && selected.selected_groups().len() <= 1;
         if let Some(d)=v.durable.as_mut() && d.update(|j|{
-            j.group_entry=Some(entry);
+            j.binding = selected.clone();
+            j.group_entry=Some(primary);
             if !keep_legacy && j.phase!=Phase::Cancelled { j.transition(Phase::Paused)?; }
             Ok(())
         }).is_err(){
             v.result=Some(Notice::Failed);cx.notify();return;
         }
+        let next_groups = selected.selected_groups();
         v.binding = Some(selected);
-        v.chosen_archive_group=Some(entry);
+        v.chosen_archive_group=Some(primary);
+        v.chosen_archive_groups=next_groups;
         if keep_legacy {
             v.result=v.batch_group().and_then(|i|v.batch.as_ref()?.group_requires_external(i))
                 .filter(|outside|*outside).map(|_|Notice::OpenOutside);
@@ -1551,18 +1637,23 @@ impl WhiskyApp {
             cx,
             move |cancel| {
                 approved.check()?;
-                let stage=if let Some(path)=extracted {
+                let output = extracted.as_ref().map(|p| p.output()).transpose()?.flatten();
+                let stage=if let Some(path)=&extracted {
                     path.prepare(&root, approved.library_node, &cancel, &mut budget)
                 }else{
                     archive_install::prepare_archives_at_with_budget(&files, &root, approved.library_node, &cancel, &mut budget)
                 }?;
                 approved.check()?;
-                Ok((stage,approved))
+                if output != extracted.as_ref().map(|p| p.output()).transpose()?.flatten() {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                Ok((stage,approved,output))
             },
             move |this, result, cx| {
                 let v = this.cloud_archive_view.as_mut().unwrap();
                 match result {
-                    Ok((prepared,approved)) => {
+                    Ok((prepared,approved,output)) => {
+                        v.prepared_output = output.map(|o| (prepared.transaction_id(), o));
                         v.prepared_approval=Some(approved);
                         let allow_finish = can_finish && this.import_eligible(cx);
                         let v = this.cloud_archive_view.as_mut().unwrap();
@@ -1618,7 +1709,18 @@ impl WhiskyApp {
             && a.container==Path::new(&v.container) && a.check().is_ok()) else{v.result=Some(Notice::Failed);cx.notify();return;};
         let (key,library)=(v.key.clone(),approved.library.clone());
         let work = v.cloud_work;
-        if !v.mark_job(Phase::Installing){v.prepared=Some(prepared);cx.notify();return;}
+        let output = v.prepared_output.as_ref()
+            .filter(|(tx, _)| *tx == prepared.transaction_id()).map(|(_, o)| o.clone());
+        if v.durable.as_mut().is_some_and(|d| d.update(|job| {
+            job.imported_output = output;
+            job.cleanup = Cleanup::Auto;
+            job.transition(Phase::Installing)
+        }).is_err()) {
+            v.prepared = Some(prepared);
+            v.result = Some(Notice::Failed);
+            cx.notify();
+            return;
+        }
         // Don't allow cancel/closing once commit is in progress. A lost result
         // remains in the install journal; it never authorizes cache deletion.
         v.registration.active = Some(v.id);
@@ -1879,8 +1981,7 @@ impl WhiskyApp {
         let Some(committed) = v.committed.clone() else {
             return;
         };
-        let pending = v.durable.as_ref().is_some_and(|d| d.job.cleanup != Cleanup::Keep
-            && d.job.binding.group_entry(d.job.group_entry).is_ok());
+        let pending = v.durable.as_ref().is_some_and(|d| d.job.binding.group_entry(d.job.group_entry).is_ok());
         let durable=v.durable.as_ref().map(|d|(d.job.clone(),d.lease.clone()));
         let cloud_work = v.cloud_work;
         let container = v.container.clone();
@@ -1919,6 +2020,7 @@ impl WhiskyApp {
                 // removal. A failed shelf write remains explicitly retryable after restart.
                 if let Some((mut j,lease))=durable {
                     j.phase=Phase::Complete;
+                    j.cleanup = Cleanup::Auto;
                     j.cleanup_pending = pending;
                     lease.save(&j)?;
                 }
@@ -1934,15 +2036,14 @@ impl WhiskyApp {
                     let directory = v.committed.take().map(|c| c.directory().to_owned());
                     let terminal = v.durable.as_mut().map(|durable| {
                         durable.job.phase = Phase::Complete;
+                        durable.job.cleanup = Cleanup::Auto;
                         durable.job.cleanup_pending = pending;
                         durable.job.clone()
                     });
                     v.result = Some(Notice::Installed);
-                    let cleanup = v.durable.as_ref().map_or(v.cleanup_pref, |d| d.job.cleanup);
                     v.tracking = false;
                     v.recovered_download = false;
-                    v.cleanup_choice = pending || (v.batch.as_ref().is_some_and(|b|b.group_count()==1)
-                        && cleanup != Cleanup::Keep);
+                    v.cleanup_choice = pending || v.batch.as_ref().is_some_and(|b|b.group_count()==1);
                     if let (Some(id), Some(shelf)) =
                         (v.cloud_work, this.cloud_archive_shelf.as_mut())
                     {
@@ -1951,7 +2052,6 @@ impl WhiskyApp {
                             work.registered = true;
                         }
                     }
-                    let auto = cleanup == Cleanup::Auto;
                     if let Some(job) = terminal {
                         this.apply_parallel_summary(job);
                     }
@@ -1963,7 +2063,7 @@ impl WhiskyApp {
                     // presentation state are ready, not before the ACK is durable.
                     this.refresh_library(cx);
                     this.refresh_cloud_remove_hints(cx);
-                    if auto { this.clean_archive_download(cx); }
+                    this.clean_archive_download(cx);
                     if this.preview.sheet != Some(PreviewSheet::CloudArchive) {
                         this.cloud_archive_view = None;
                     }
@@ -2006,7 +2106,6 @@ impl WhiskyApp {
         });
         v.result = Some(Notice::Installed);
         let (progress, updates) = smol::channel::unbounded();
-        let workspaces = v.external.workspaces_for_cleanup(v);
         let history = extraction::Scope::current(v).map(|scope|scope.durable_key());
         let durable = v.durable.as_ref().map(|d| (d.job.clone(), d.lease.clone()));
         let job_id = durable.as_ref().map(|(job, _)| job.id);
@@ -2038,13 +2137,20 @@ impl WhiskyApp {
                         archive::forget_extractions(&root,&history)?;
                     }
                 }
-                if !workspaces.is_empty() {
-                    let _ = progress.try_send(ArchiveActivity::RemovingCopies);
-                }
-                for ws in workspaces { ws.cleanup_verified_copies_after_success()?; }
                 let _ = progress.try_send(ArchiveActivity::RemovingDownloads);
+                // Every dispatched attempt was journaled before opening. The
+                // bookmark pass may already have pruned volumes or result.
+                // Rechecking the live handles here would abort cache cleanup.
+                let output_err = durable
+                    .as_ref()
+                    .and_then(|(job, _)| job.imported_output.as_ref())
+                    .and_then(|output| output.cleanup_after_registration(&root).err());
                 b.cleanup_after_success()?;
+                if let Some(err) = output_err {
+                    return Err(err);
+                }
                 if let Some((mut job, lease)) = durable {
+                    job.imported_output = None;
                     job.cleanup_pending = false;
                     lease.save(&job)?;
                 }
@@ -2074,7 +2180,7 @@ impl WhiskyApp {
                 }
                 if let Some(v) = this.cloud_archive_view.as_mut().filter(|v|v.id == id) {
                     if result.is_ok() {
-                        if let Some(d) = &mut v.durable { d.job.cleanup_pending = false; }
+                        if let Some(d) = &mut v.durable { d.job.imported_output = None; d.job.cleanup_pending = false; }
                         v.result = Some(Notice::Cleaned);
                     } else {
                         v.result = Some(Notice::CleanupFailed);
@@ -2101,14 +2207,26 @@ impl WhiskyApp {
             return;
         };
         let Ok(lease)=v.journal_lease() else{v.result=Some(Notice::Failed);return;};
-        if v.committed.is_some() || !v.recovered.is_empty() || v.published_or_unknown() ||
-            data_root().and_then(|r|lease.cancel_pending(&r)).is_err(){v.result=Some(Notice::RegistrationPending);return;}
+        if v.committed.is_some() || !v.recovered.is_empty() || v.published_or_unknown() {
+            v.result = Some(Notice::RegistrationPending);
+            return;
+        }
+        if data_root().and_then(|r| lease.cancel_pending(&r)).is_err() {
+            v.result = Some(Notice::Failed);
+            return;
+        }
         if binding_store()
             .and_then(|store| store.save(&v.key, &binding))
             .is_ok()
         {
-            v.durable=None;v.recovered_download=false;v.recovery_warning=false;
+            v.durable = None;
+            v.tracking = false;
+            v.recovered_download = false;
+            v.recovery_warning = false;
+            v.prepared_output = None;
+            v.external = Default::default();
             v.chosen_archive_group = binding.preferred_group();
+            v.chosen_archive_groups = binding.selected_groups();
             v.binding = Some(binding);
             v.active_source = Some(source);
             v.review_binding = None;
@@ -2117,6 +2235,7 @@ impl WhiskyApp {
             v.prepared = None;
             v.prepared_approval=None;
             v.local_files.clear();
+            v.show_source_options = false;
             v.one = None;
             v.result = None;
         } else {
@@ -2200,53 +2319,135 @@ impl WhiskyApp {
         );
     }
 
-    fn prefer_archive_cleanup(&mut self, choice: Cleanup, cx: &mut Context<Self>) {
-        if let Some(v) = self
-            .cloud_archive_view
-            .as_mut()
-            .filter(|v| !v.busy() && v.binding.is_some())
-        {
-            // This picker applies to this import only. Never mutate defaults
-            // for other games or apply an unrecorded choice after an I/O failure.
-            if v.durable.as_mut().is_none_or(|d| d.update(|j| {
-                j.cleanup = choice;
-                Ok(())
-            }).is_ok()) {
-                v.cleanup_pref = choice;
-            } else {
-                v.result = Some(Notice::Failed);
+    fn toggle_bound_group(&mut self, entry: usize, cx: &mut Context<Self>) {
+        let Some((mut current, current_primary)) = self.cloud_archive_view.as_ref().map(|v| {
+            (v.bound_groups(), v.bound_group())
+        }) else {
+            return;
+        };
+        if let Some(pos) = current.iter().position(|&e| e == entry) {
+            if current.len() <= 1 {
+                return;
             }
-            cx.notify();
+            current.remove(pos);
+            let next_primary = current_primary
+                .filter(|p| current.contains(p))
+                .unwrap_or(current[0]);
+            self.select_bound_groups(current, next_primary, cx);
+        } else {
+            current.push(entry);
+            let next_primary = current_primary.unwrap_or(entry);
+            self.select_bound_groups(current, next_primary, cx);
         }
     }
-
-    fn archive_group_rows(&self,binding:&Binding,selected:Option<usize>,preview:bool,busy:bool,cx:&Context<Self>)->Div{
+    fn set_bound_group_primary(&mut self, entry: usize, cx: &mut Context<Self>) {
+        let Some(mut current) = self.cloud_archive_view.as_ref().map(|v| v.bound_groups()) else {
+            return;
+        };
+        if !current.contains(&entry) {
+            current.push(entry);
+        }
+        self.select_bound_groups(current, entry, cx);
+    }
+    fn archive_group_rows(&self,binding:&Binding,selected:&[usize],primary:Option<usize>,preview:bool,busy:bool,cx:&Context<Self>)->Div{
         let t=&s().cloud_archive;
         let Ok(groups)=binding.groups() else{return col().child(muted(t.incomplete_volumes));};
         let multi=groups.len()>1;
+        let valid_entries: Vec<usize> = groups.iter().map(|g| g.entry).filter(|&e| binding.group_entry(Some(e)).is_ok()).collect();
         let mut list=col().gap(px(theme::SPACE_SM));
-        if multi {list=list.child(muted(t.choose_archive_group));}
+        if multi {
+            let all_selected = !valid_entries.is_empty() && valid_entries.iter().all(|e| selected.contains(e));
+            let valid_for_all = valid_entries.clone();
+            let mut header = row().justify_between().items_center().gap(px(theme::SPACE_SM))
+                .child(muted(t.choose_archive_group));
+            if valid_entries.len() > 1 {
+                header = header.child(
+                    Button::new(if preview { "review-archive-group-all" } else { "choose-archive-group-all" })
+                        .ghost()
+                        .label(if all_selected { t.group_first_only } else { t.group_select_all })
+                        .disabled(busy)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let next = if all_selected {
+                                valid_for_all.first().copied().into_iter().collect::<Vec<_>>()
+                            } else {
+                                valid_for_all.clone()
+                            };
+                            let Some(&next_primary) = next.first() else { return; };
+                            if preview {
+                                if let Some(v) = this.cloud_archive_view.as_mut().filter(|v| !v.busy()) {
+                                    v.review_groups.selected = next;
+                                    v.review_groups.primary = Some(next_primary);
+                                }
+                                cx.notify();
+                            } else {
+                                this.select_bound_groups(next, next_primary, cx);
+                            }
+                        })),
+                );
+            }
+            list = list.child(header);
+        }
         if groups.iter().any(|g|binding.group_entry(Some(g.entry)).is_err()){
             list=list.child(muted(t.incomplete_volumes));
         }
         for group in groups{
             let index=group.entry;
             let main=&binding.objects()[index].name;
+            let is_selected = selected.contains(&index);
+            let is_primary = primary == Some(index);
+            let invalid_group = binding.group_entry(Some(index)).is_err();
             let mut item=col().gap(px(theme::SPACE_XS)).child(
                 if multi {
-                    Button::new((if preview{"review-archive-group"}else{"choose-archive-group"},index))
-                        .label(main.clone())
-                        .icon(icon(if selected==Some(index){"check"}else{"file"},theme::ICON_SM))
-                        .disabled(busy || selected==Some(index) || binding.group_entry(Some(index)).is_err())
-                        .on_click(cx.listener(move|this,_,_,cx|{
-                            if preview{
-                                if let Some(v)=this.cloud_archive_view.as_mut().filter(|v|!v.busy())
-                                    && v.review_binding.as_ref().is_some_and(|(b,_,_)|b.group_entry(Some(index)).is_ok()){
-                                    v.review_groups.selected=Some(index);
-                                }
-                                cx.notify();
-                            }else{this.select_bound_group(index,cx);}
-                        })).into_any_element()
+                    let mut r = row().items_center().gap(px(theme::SPACE_SM)).child(
+                        Button::new((if preview{"review-archive-group"}else{"choose-archive-group"},index))
+                            .label(main.clone())
+                            .icon(icon(if is_selected{"check"}else{"file"},theme::ICON_SM))
+                            .disabled(busy || invalid_group || (!preview && is_selected && selected.len() <= 1))
+                            .on_click(cx.listener(move|this,_,_,cx|{
+                                if preview{
+                                    if let Some(v)=this.cloud_archive_view.as_mut().filter(|v|!v.busy())
+                                        && v.review_binding.as_ref().is_some_and(|(b,_,_)|b.group_entry(Some(index)).is_ok()){
+                                        if let Some(pos) = v.review_groups.selected.iter().position(|&e| e == index) {
+                                            v.review_groups.selected.remove(pos);
+                                            if v.review_groups.primary == Some(index) {
+                                                v.review_groups.primary = v.review_groups.selected.first().copied();
+                                            }
+                                        } else {
+                                            v.review_groups.selected.push(index);
+                                            if v.review_groups.primary.is_none() {
+                                                v.review_groups.primary = Some(index);
+                                            }
+                                        }
+                                    }
+                                    cx.notify();
+                                }else{this.toggle_bound_group(index,cx);}
+                            }))
+                    );
+                    if selected.len() > 1 && is_selected {
+                        if is_primary {
+                            r = r.child(muted(t.group_primary_label));
+                        } else {
+                            r = r.child(
+                                Button::new((if preview { "review-archive-primary" } else { "choose-archive-primary" }, index))
+                                    .ghost()
+                                    .label(t.group_set_primary)
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if preview {
+                                            if let Some(v) = this.cloud_archive_view.as_mut().filter(|v| !v.busy()) {
+                                                if v.review_groups.selected.contains(&index) {
+                                                    v.review_groups.primary = Some(index);
+                                                }
+                                            }
+                                            cx.notify();
+                                        } else {
+                                            this.set_bound_group_primary(index, cx);
+                                        }
+                                    })),
+                            );
+                        }
+                    }
+                    r.into_any_element()
                 } else {
                     div().font_weight(FontWeight::SEMIBOLD).child(main.clone()).into_any_element()
                 }
@@ -2261,11 +2462,362 @@ impl WhiskyApp {
         }
         list
     }
+    fn archive_step_bar(active_step: usize, installed: bool) -> Div {
+        let t = &s().cloud_archive;
+        let steps = [
+            (1usize, t.step_source),
+            (2usize, t.step_extract),
+            (3usize, t.step_install),
+        ];
+        let mut strip = row()
+            .w_full()
+            .items_center()
+            .gap(px(theme::SPACE_SM))
+            .px(px(theme::SPACE_XL))
+            .py(px(theme::SPACE_MD))
+            .rounded(px(theme::RADIUS_MD))
+            .bg(rgb(theme::surface_container()))
+            .border_1()
+            .border_color(rgba(theme::card_border()));
+        for (idx, (num, label)) in steps.into_iter().enumerate() {
+            let done = installed || num < active_step;
+            let current = !installed && num == active_step;
+            let dot = if done {
+                row()
+                    .justify_center()
+                    .size(px(20.))
+                    .rounded_full()
+                    .bg(rgba(theme::installed_bg()))
+                    .child(icon("check", theme::ICON_XS).text_color(rgb(theme::installed_fg())))
+            } else if current {
+                row()
+                    .justify_center()
+                    .size(px(20.))
+                    .rounded_full()
+                    .bg(rgb(theme::accent_fg()))
+                    .child(
+                        div()
+                            .typ(theme::TypeRole::LabelMedium)
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(theme::pill_selected_text()))
+                            .child(num.to_string()),
+                    )
+            } else {
+                row()
+                    .justify_center()
+                    .size(px(20.))
+                    .rounded_full()
+                    .bg(rgba(theme::badge_bg()))
+                    .child(
+                        div()
+                            .typ(theme::TypeRole::LabelMedium)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme::muted_color()))
+                            .child(num.to_string()),
+                    )
+            };
+            let text_color = if current {
+                theme::text()
+            } else if done {
+                theme::installed_fg()
+            } else {
+                theme::muted_color()
+            };
+            strip = strip.child(
+                row()
+                    .gap(px(theme::SPACE_SM))
+                    .items_center()
+                    .child(dot)
+                    .child(
+                        div()
+                            .typ(theme::TypeRole::LabelLarge)
+                            .font_weight(if current {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(rgb(text_color))
+                            .child(label),
+                    ),
+            );
+            if idx + 1 < 3 {
+                strip = strip.child(
+                    div()
+                        .flex_1()
+                        .h(px(1.))
+                        .bg(rgba(if done {
+                            theme::installed_bg()
+                        } else {
+                            theme::divider()
+                        })),
+                );
+            }
+        }
+        strip
+    }
+
+    fn archive_subcard() -> Div {
+        col()
+            .p(px(theme::SPACE_2XL))
+            .gap(px(theme::SPACE_MD))
+            .rounded(px(theme::RADIUS_MD))
+            .bg(rgb(theme::surface_container_low()))
+            .border_1()
+            .border_color(rgba(theme::card_border()))
+    }
+
+    fn archive_source_picker_panel(
+        &self,
+        v: &ArchiveView,
+        busy: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let t = &s().cloud_archive;
+        let mut panel = col().gap(px(theme::SPACE_MD));
+        let mut providers = row()
+            .flex_wrap()
+            .gap(px(theme::SPACE_SM))
+            .child(
+                Button::new("archive-bind-google")
+                    .large()
+                    .when(v.binding.is_none() && v.local_files.is_empty(), |b| b.primary())
+                    .icon(icon("cloud", theme::ICON_SM))
+                    .label(s().save_remote.google_drive_button)
+                    .disabled(busy || self.offline())
+                    .on_click(cx.listener(|this, _, _, cx| this.google_archive(false, cx))),
+            );
+        if v.one_available {
+            providers = providers.child(
+                Button::new("archive-bind-one")
+                    .large()
+                    .icon(icon("cloud", theme::ICON_SM))
+                    .label(s().save_remote.onedrive_button)
+                    .disabled(busy || self.offline())
+                    .on_click(cx.listener(|this, _, _, cx| this.onedrive_archive(false, cx))),
+            );
+        }
+        providers = providers.child(
+            Button::new("archive-local")
+                .large()
+                .icon(icon("folder", theme::ICON_SM))
+                .label(t.local_archives)
+                .disabled(busy)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.archive_picker(Picker::LocalArchives, cx)
+                })),
+        );
+        panel = panel.child(providers);
+        panel = panel.child(
+            row()
+                .justify_between()
+                .items_center()
+                .flex_wrap()
+                .gap(px(theme::SPACE_SM))
+                .child(self.cloud_login_preference(cx))
+                .child(
+                    self.google_setup_button(
+                        GoogleUse::Archive {
+                            view: v.id,
+                            fetch: false,
+                        },
+                        busy,
+                        cx,
+                    )
+                    .small(),
+                ),
+        );
+        if let Some(remembered) = v.remembered {
+            let labels = &s().cloud_accounts;
+            panel = panel.child(muted(if remembered {
+                labels.remembered
+            } else {
+                labels.session_only
+            }));
+        }
+        if let Some(card) = self.google_setup_card(GoogleSurface::Archive(v.id), cx) {
+            panel = panel.child(card);
+        }
+        if v.one_available && v.one.is_some() {
+            panel = panel.child(muted(t.onedrive_scope));
+        }
+        if let Some(one) = &v.one {
+            let mut list = col().gap(px(theme::SPACE_XS));
+            let mut parent = one.folders.clone();
+            if parent.pop().is_some() {
+                list = list.child(
+                    row()
+                        .gap(px(theme::SPACE_SM))
+                        .child(
+                            Button::new("one-parent")
+                                .label(t.parent)
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.one_folder(parent.clone(), cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("one-entire-folder")
+                                .label(t.bind_folder)
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.bind_onedrive_selection(true, cx)
+                                })),
+                        ),
+                );
+            }
+            for (i, entry) in one
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.folder || archive::archive_candidate(&e.name))
+            {
+                let id = entry.id.clone();
+                let mut folders = one.folders.clone();
+                if entry.folder {
+                    folders.push(id.clone());
+                }
+                let folder = entry.folder;
+                list = list.child(
+                    Button::new(("one-entry", i))
+                        .icon(icon(
+                            if folder {
+                                "folder"
+                            } else if one.selected.contains(&id) {
+                                "check"
+                            } else {
+                                "file"
+                            },
+                            theme::ICON_SM,
+                        ))
+                        .label(entry.name.clone())
+                        .disabled(busy)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if folder {
+                                this.one_folder(folders.clone(), cx);
+                            } else if let Some(one) = this
+                                .cloud_archive_view
+                                .as_mut()
+                                .and_then(|v| v.one.as_mut())
+                            {
+                                if !one.selected.remove(&id) {
+                                    one.selected.insert(id.clone());
+                                }
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            list = list.child(
+                Button::new("one-bind")
+                    .primary()
+                    .label(t.bind_selected)
+                    .disabled(busy || one.selected.is_empty())
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.bind_onedrive_selection(false, cx)),
+                    ),
+            );
+            panel = panel.child(section_card(t.choose_files, None, list));
+        }
+        panel
+    }
+
+    fn archive_destination_row(
+        &self,
+        v: &ArchiveView,
+        busy: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let t = &s().cloud_archive;
+        let mut content = col().gap(px(theme::SPACE_XS)).child(
+            row()
+                .justify_between()
+                .items_center()
+                .gap(px(theme::SPACE_SM))
+                .child(
+                    row()
+                        .gap(px(theme::SPACE_SM))
+                        .items_center()
+                        .child(icon("folder", theme::ICON_SM).text_color(rgb(theme::muted_color())))
+                        .child(
+                            div()
+                                .typ(theme::TypeRole::LabelLarge)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::text()))
+                                .child(s().library.install_location),
+                        ),
+                )
+                .child(
+                    row()
+                        .gap(px(theme::SPACE_XS))
+                        .child(
+                            Button::new("archive-destination")
+                                .small()
+                                .ghost()
+                                .label(if v.install_root.is_some() {
+                                    s().settings.change_ellipsis
+                                } else {
+                                    t.destination
+                                })
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.archive_picker(Picker::LibraryFolder, cx)
+                                })),
+                        )
+                        .when_some(v.install_root.as_ref(), |r, path| {
+                            let container = v.container.clone();
+                            let open_path = path.to_string_lossy().into_owned();
+                            r.child(
+                                Button::new("archive-open-destination")
+                                    .small()
+                                    .ghost()
+                                    .icon(icon("folder", theme::ICON_SM))
+                                    .label(crate::platform::reveal_label())
+                                    .disabled(!self.service_available("system.open"))
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        this.bridge.open(&container, &open_path);
+                                    })),
+                            )
+                        }),
+                ),
+        );
+        if let Some(path) = &v.install_root {
+            content = content.child(
+                div()
+                    .typ(theme::TypeRole::BodySmall)
+                    .text_color(rgb(theme::muted_color()))
+                    .child(path.display().to_string()),
+            );
+        }
+        content
+    }
+
     pub(crate) fn cloud_archive_sheet(&self, cx: &Context<Self>) -> AnyElement {
         let Some(v) = self.cloud_archive_view.as_ref() else {
             return col().into_any_element();
         };
         let t = &s().cloud_archive;
+        if let Some((token, _)) = v.unlink_prompt {
+            let mut content = col().gap(px(theme::SPACE_MD))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(v.title.clone()))
+                .child(div().p(px(theme::SPACE_MD)).rounded(px(theme::RADIUS_SM))
+                    .bg(rgba(theme::warning_bg())).text_color(rgb(theme::warning_fg()))
+                    .child(t.unlink_warning));
+            if let Some(binding) = &v.binding {
+                for item in binding.objects() {
+                    content = content.child(muted(item.name.clone()));
+                }
+            }
+            content = if v.unlink_running {
+                content.child(muted(t.unlink_busy))
+            } else {
+                content.child(row().gap(px(theme::SPACE_SM))
+                    .child(Button::new("archive-unlink-cancel").label(s().common.cancel)
+                        .on_click(cx.listener(move |this, _, _, cx| this.answer_unlink(token, false, cx))))
+                    .child(Button::new("archive-unlink-confirm").danger().label(t.unlink_confirm)
+                        .on_click(cx.listener(move |this, _, _, cx| this.answer_unlink(token, true, cx)))))
+            };
+            return self.form("archive-unlink", vec![section_card(t.unlink_title, None, content).into_any_element()], cx);
+        }
         if v.preparation.as_ref().is_some_and(|prep| prep.exit.is_some())
             && let Some(stop) = v.cancel.as_ref()
         {
@@ -2303,11 +2855,65 @@ impl WhiskyApp {
         let cleaning = self.cloud_library.cleaning.get(&v.key);
         let busy = v.busy() || self.google_setup.busy() || cleaning.is_some();
         let installed = v.installed();
-        let mut body = col()
-            .gap(px(theme::SPACE_MD))
+        let active_step: usize = if installed
+            || v.prepared.is_some()
+            || v.committed.is_some()
+            || !v.recovered.is_empty()
+        {
+            3
+        } else if v.review_binding.is_some()
+            || v.one.is_some()
+            || (v.binding.is_none() && v.local_files.is_empty())
+        {
+            1
+        } else {
+            2
+        };
+
+        let status_badge = if installed {
+            Some(pill_badge(
+                t.installed,
+                theme::installed_bg(),
+                theme::installed_fg(),
+                None,
+            ))
+        } else if v.prepared.is_some() {
+            Some(pill_badge(
+                t.step_install,
+                theme::accent_subtle_bg(),
+                theme::accent_fg(),
+                Some(theme::accent_subtle_border()),
+            ))
+        } else if v.batch.is_some() || !v.local_files.is_empty() {
+            Some(pill_badge(
+                s().cloud_library.download_review,
+                theme::accent_subtle_bg(),
+                theme::accent_fg(),
+                Some(theme::accent_subtle_border()),
+            ))
+        } else if v.worker.is_some() || v.transfer.is_some() {
+            Some(pill_badge(
+                t.step_extract,
+                theme::accent_subtle_bg(),
+                theme::accent_fg(),
+                Some(theme::accent_subtle_border()),
+            ))
+        } else if v.recovery_warning || !v.recovered.is_empty() {
+            Some(pill_badge(
+                s().cloud_library.download_attention,
+                theme::warning_bg(),
+                theme::warning_fg(),
+                Some(theme::warning_border()),
+            ))
+        } else {
+            None
+        };
+
+        let header = col()
+            .gap(px(theme::SPACE_LG))
             .child(
                 row()
-                    .gap(px(12.))
+                    .gap(px(theme::SPACE_XL))
                     .items_center()
                     .when_some(
                         v.cloud_work
@@ -2315,71 +2921,103 @@ impl WhiskyApp {
                         |r, path| {
                             r.child(
                                 img(path)
-                                    .w(px(46.))
-                                    .h(px(60.))
-                                    .rounded(px(5.))
+                                    .w(px(44.))
+                                    .h(px(58.))
+                                    .rounded(px(theme::RADIUS_SM))
                                     .object_fit(ObjectFit::Cover),
                             )
                         },
                     )
                     .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::BOLD)
-                            .child(v.title.clone()),
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(theme::SPACE_XS))
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(px(theme::SPACE_SM))
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .typ(theme::TypeRole::TitleLarge)
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(theme::text()))
+                                            .child(v.title.clone()),
+                                    )
+                                    .when_some(status_badge, |r, badge| r.child(badge)),
+                            )
+                            .child(muted(
+                                if v.binding.is_none() && v.cloud_work.is_some() && !installed {
+                                    s().cloud_library.source
+                                } else {
+                                    t.help
+                                },
+                            )),
                     ),
             )
-            .child(muted(
-                if v.binding.is_none() && v.cloud_work.is_some() && !installed {
-                    s().cloud_library.source
-                } else {
-                    t.help
-                },
-            ));
-        if let Some(activity) = cleaning.map(|task| task.activity).or(v.activity) {
-            body = body.child(row().gap(px(theme::SPACE_SM)).items_center()
-                .child(Spinner::new().with_size(px(14.)))
-                .child(muted(activity.label())));
-        }
-        if cleaning.is_some() {
-            return self.form("archive-cleanup", vec![section_card(t.title, None, body).into_any_element()], cx);
-        }
-        if let Some(d)=&v.durable && !busy && !installed {
-            body=body.child(muted(durable::phase_label(d.job.phase)));
-            if d.job.phase==Phase::Installing && v.committed.is_none() && v.recovered.is_empty() && !v.recovery_warning {
-                body=body.child(Button::new("archive-check-interrupted-install").label(t.review)
-                    .on_click(cx.listener(|this,_,_,cx|this.review_interrupted_install(cx))));
-            }
-            if d.job.phase.cancellable_download() {
-                let key = d.job.key.clone();
-                let epoch = d.job.action_epoch();
-                body = body.child(Button::new("archive-cancel-saved").label(s().common.cancel)
-                    .on_click(cx.listener(move |this, _, _, cx| this.cancel_archive_task(&key, epoch, cx))));
-            }
-        }
+            .child(Self::archive_step_bar(active_step, installed));
+
         if v.cleanup_choice && v.recovered.is_empty() && !v.recovery_warning {
-            let prompt = if matches!(v.result,Some(Notice::CleanupFailed)) { t.cleanup_failed } else { t.cleanup_prompt };
-            let controls = col().gap(px(theme::SPACE_LG)).child(muted(prompt))
-                .child(row().gap(px(theme::SPACE_SM))
-                    .child(Button::new("archive-keep").label(t.keep).disabled(busy)
-                        .on_click(cx.listener(|this,_,_,cx|this.keep_archive_download(cx))))
-                    .child(Button::new("archive-clean").label(t.clean).disabled(busy)
-                        .on_click(cx.listener(|this,_,_,cx|this.clean_archive_download(cx)))));
-            return self.form("archive-cleanup", vec![section_card(t.title,None,controls).into_any_element()],cx);
+            let prompt = if matches!(v.result, Some(Notice::CleanupFailed)) {
+                t.cleanup_failed
+            } else {
+                t.cleanup_prompt
+            };
+            let controls = Self::archive_subcard()
+                .child(muted(prompt))
+                .child(
+                    row()
+                        .gap(px(theme::SPACE_SM))
+                        .child(
+                            Button::new("archive-clean")
+                                .primary()
+                                .label(t.clean)
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clean_archive_download(cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("archive-keep")
+                                .label(t.keep)
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.keep_archive_download(cx)
+                                })),
+                        ),
+                );
+            return self.form(
+                "archive-cleanup",
+                vec![col().gap(px(theme::SPACE_LG)).child(header).child(controls).into_any_element()],
+                cx,
+            );
         }
+
         if let Some((binding, _, _)) = &v.review_binding {
-            let selected=binding.group_entry(v.review_groups.selected).ok();
-            let reviewed_binding_id=binding.cache_id();
-            let mut review = col()
-                .gap(px(theme::SPACE_SM))
-                .child(muted(t.review_binding));
+            let selected_list: Vec<usize> = v
+                .review_groups
+                .selected
+                .iter()
+                .copied()
+                .filter(|&i| binding.group_entry(Some(i)).is_ok())
+                .collect();
+            let primary = v
+                .review_groups
+                .primary
+                .filter(|p| selected_list.contains(p))
+                .or_else(|| selected_list.first().copied());
+            let reviewed_binding_id = binding.cache_id();
+            let mut review = Self::archive_subcard().child(muted(t.review_binding));
             if binding.objects().iter().any(|f| f.sha256.is_none()) {
                 review = review.child(muted(t.quick_xor_notice));
             }
-            review=review.child(self.archive_group_rows(binding,selected,true,busy,cx));
-            if !v.review_groups.unavailable.is_empty(){
-                review=review.child(muted(t.incomplete_volumes));
-                for rejected in &v.review_groups.unavailable{review=review.child(muted(rejected.clone()));}
+            review = review.child(self.archive_group_rows(binding, &selected_list, primary, true, busy, cx));
+            if !v.review_groups.unavailable.is_empty() {
+                review = review.child(muted(t.incomplete_volumes));
+                for rejected in &v.review_groups.unavailable {
+                    review = review.child(muted(rejected.clone()));
+                }
             }
             review = review.child(
                 row()
@@ -2388,24 +3026,45 @@ impl WhiskyApp {
                         Button::new("archive-confirm-binding")
                             .primary()
                             .label(t.confirm_binding)
-                            .disabled(busy || selected.is_none())
+                            .disabled(busy || primary.is_none())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some((binding, source, client)) = this
                                     .cloud_archive_view
                                     .as_ref()
                                     .and_then(|v| v.review_binding.clone())
                                 {
-                                    let Some(selected)=selected.filter(|&i|binding.cache_id()==reviewed_binding_id
-                                        && binding.group_entry(Some(i)).is_ok()
-                                        && this.cloud_archive_view.as_ref().is_some_and(|v|
-                                            binding.group_entry(v.review_groups.selected).ok()==Some(i))) else{return;};
-                                    let Ok(binding) = binding.with_preferred_group(selected) else { return; };
+                                    let Some((current_selected, current_primary)) = this.cloud_archive_view.as_ref().and_then(|v| {
+                                        let list: Vec<usize> = v.review_groups.selected.iter().copied()
+                                            .filter(|&i| binding.group_entry(Some(i)).is_ok())
+                                            .collect();
+                                        let p = v.review_groups.primary
+                                            .filter(|p| list.contains(p))
+                                            .or_else(|| list.first().copied())?;
+                                        Some((list, p))
+                                    }) else {
+                                        return;
+                                    };
+                                    if binding.cache_id() != reviewed_binding_id || current_selected != selected_list || Some(current_primary) != primary {
+                                        return;
+                                    }
+                                    let Ok(binding) = binding.with_selected_groups(current_selected, current_primary) else {
+                                        return;
+                                    };
+                                    // Do not orphan an earlier download on direct replacement.
+                                    // Keep the reviewed selection until the old source is unlinked.
+                                    if this.cloud_archive_view.as_ref().and_then(|v| v.binding.as_ref())
+                                        .is_some_and(|old| !old.same_id(&binding))
+                                    {
+                                        this.unlink_source(cx);
+                                        return;
+                                    }
                                     this.archive_save_binding(binding, source);
                                     if let Some(v) = this.cloud_archive_view.as_mut()
-                                        && v.review_binding.is_none() && v.result.is_none()
+                                        && v.review_binding.is_none()
+                                        && v.result.is_none()
                                     {
                                         v.active_client = Some(client);
-                                        v.chosen_archive_group=Some(selected);
+                                        v.chosen_archive_group = Some(current_primary);
                                     }
                                     cx.notify();
                                 }
@@ -2426,23 +3085,37 @@ impl WhiskyApp {
             );
             return self.form(
                 "archive-binding-review",
-                vec![section_card(t.title, None, review).into_any_element()],
+                vec![col().gap(px(theme::SPACE_LG)).child(header).child(review).into_any_element()],
                 cx,
             );
         }
+
+        let mut root = col().gap(px(theme::SPACE_LG)).child(header);
+
         if v.recovery_warning {
-            body = body.child(muted(t.recovery_warning));
+            root = root.child(
+                div()
+                    .px(px(theme::SPACE_XL))
+                    .py(px(theme::SPACE_MD))
+                    .rounded(px(theme::RADIUS_SM))
+                    .bg(rgba(theme::warning_bg()))
+                    .border_1()
+                    .border_color(rgba(theme::warning_border()))
+                    .typ(theme::TypeRole::BodyMedium)
+                    .text_color(rgb(theme::warning_fg()))
+                    .child(t.recovery_warning),
+            );
         }
+
         if !v.recovered.is_empty() {
-            // Never recover a shared library's other installs. Require an explicit retry, with
-            // the candidate path visible, even when only one proven match exists.
-            body = body.child(muted(t.registration_pending));
+            let mut rec_card = Self::archive_subcard().child(muted(t.registration_pending));
             for (i, install) in v.recovered.iter().enumerate() {
                 let transaction = install.transaction_id();
-                body = body
+                rec_card = rec_card
                     .child(muted(install.entrypoint().display().to_string()))
                     .child(
                         Button::new(("archive-recover", i))
+                            .primary()
                             .label(t.retry_registration)
                             .disabled(busy || !self.service_available("folders.installArchive"))
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -2464,209 +3137,272 @@ impl WhiskyApp {
                             })),
                     );
             }
+            root = root.child(rec_card);
         }
+
         if !installed && v.committed.is_none() && v.prepared.is_none() && v.recovered.is_empty() {
-            body = body.child(self.cloud_login_preference(cx));
-            if let Some(remembered) = v.remembered {
-                let labels = &s().cloud_accounts;
-                body = body.child(muted(if remembered { labels.remembered } else { labels.session_only }));
-            }
-            body = body.child(
-                row()
-                    .flex_wrap()
-                    .gap(px(theme::SPACE_SM))
-                    .child(
-                        Button::new("archive-bind-google")
-                            .large()
-                            .icon(icon("cloud", theme::ICON_SM))
-                            .label(s().save_remote.google_drive_button)
-                            .disabled(busy || self.offline())
-                            .on_click(cx.listener(|this, _, _, cx| this.google_archive(false, cx))),
-                    )
-                    .child(
-                        Button::new("archive-bind-one")
-                            .large()
-                            .icon(icon("cloud", theme::ICON_SM))
-                            .label(s().save_remote.onedrive_button)
-                            .disabled(busy || self.offline() || !v.one_available)
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.onedrive_archive(false, cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("archive-local")
-                            .large()
-                            .label(t.local_archives)
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.archive_picker(Picker::LocalArchives, cx)
-                            })),
-                    ),
-            );
-            body = body.child(
-                row().child(
-                    self.google_setup_button(
-                        GoogleUse::Archive {
-                            view: v.id,
-                            fetch: false,
-                        },
-                        busy,
-                        cx,
-                    )
-                    .small(),
-                ),
-            );
-            if let Some(card) = self.google_setup_card(GoogleSurface::Archive(v.id), cx) {
-                body = body.child(card);
-            }
-            if !v.one_available {
-                body = body.child(muted(
-                    t.provider_not_in_build(platform_name(Provider::OneDrive)),
-                ));
-            }
-            if v.one_available && v.one.is_some() {
-                body = body.child(muted(t.onedrive_scope));
-            }
-            if let Some(one) = &v.one {
-                let mut list = col().gap(px(theme::SPACE_XS));
-                let mut parent = one.folders.clone();
-                if parent.pop().is_some() {
-                    list = list.child(
-                        row()
-                            .gap(px(theme::SPACE_SM))
-                            .child(
-                                Button::new("one-parent")
-                                    .label(t.parent)
-                                    .disabled(busy)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.one_folder(parent.clone(), cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("one-entire-folder")
-                                    .label(t.bind_folder)
-                                    .disabled(busy)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.bind_onedrive_selection(true, cx)
-                                    })),
-                            ),
-                    );
-                }
-                for (i, entry) in one
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| e.folder || archive::archive_candidate(&e.name))
+            if active_step == 1 {
+                let mut step1_card = Self::archive_subcard()
+                    .child(self.archive_source_picker_panel(v, busy, cx));
+                if let Some(link) = &v.migration
+                    && link.has_game()
                 {
-                    let id = entry.id.clone();
-                    let mut folders = one.folders.clone();
-                    if entry.folder {
-                        folders.push(id.clone());
-                    }
-                    let folder = entry.folder;
-                    list = list.child(
-                        Button::new(("one-entry", i))
-                            .icon(icon(
-                                if folder {
-                                    "folder"
-                                } else if one.selected.contains(&id) {
-                                    "check"
-                                } else {
-                                    "file"
-                                },
-                                theme::ICON_SM,
-                            ))
-                            .label(entry.name.clone())
-                            .disabled(busy)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if folder {
-                                    this.one_folder(folders.clone(), cx);
-                                } else if let Some(one) = this
-                                    .cloud_archive_view
-                                    .as_mut()
-                                    .and_then(|v| v.one.as_mut())
-                                {
-                                    if !one.selected.remove(&id) {
-                                        one.selected.insert(id.clone());
-                                    }
-                                    cx.notify();
-                                }
-                            })),
+                    step1_card = step1_card.child(divider_line()).child(
+                        Button::new("migration-install")
+                            .primary()
+                            .label(s().migration.install)
+                            .disabled(busy || v.install_root.is_none())
+                            .on_click(cx.listener(|this, _, _, cx| this.install_migration_game(cx))),
                     );
                 }
-                list = list.child(
-                    Button::new("one-bind")
-                        .primary()
-                        .label(t.bind_selected)
-                        .disabled(busy || one.selected.is_empty())
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.bind_onedrive_selection(false, cx)),
-                        ),
-                );
-                body = body.child(section_card(t.choose_files, None, list));
-            }
-            if v.cloud_work.is_some()
-                && v.binding.is_none()
-                && v.local_files.is_empty()
-                && v.migration.is_none()
-                && v.result.is_none()
-            {
-                return self.form("work-source", vec![body.into_any_element()], cx);
-            }
-            body =
-                body.child(
-                    Button::new("archive-destination")
-                        .label(t.destination)
-                        .disabled(busy)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.archive_picker(Picker::LibraryFolder, cx)
-                        })),
-                );
-            if let Some(link) = &v.migration
-                && link.has_game()
-            {
-                body = body.child(
-                    Button::new("migration-install")
-                        .primary()
-                        .label(s().migration.install)
-                        .disabled(busy || v.install_root.is_none())
-                        .on_click(cx.listener(|this, _, _, cx| this.install_migration_game(cx))),
-                );
-            }
-            if let Some(path) = &v.install_root {
-                body = body.child(muted(path.display().to_string()));
-            }
-            if let Some(binding) = &v.binding {
-                if let Some(first) = binding.objects().first() {
-                    body = body.child(
+                root = root.child(step1_card);
+                if !(v.cloud_work.is_some()
+                    && v.binding.is_none()
+                    && v.local_files.is_empty()
+                    && v.migration.is_none()
+                    && v.result.is_none())
+                {
+                    root = root.child(
+                        Self::archive_subcard().child(self.archive_destination_row(v, busy, cx)),
+                    );
+                }
+            } else {
+                // Step 2: Bound or local archives ready for download / extraction.
+                let mut source_card = Self::archive_subcard();
+                if let Some(binding) = &v.binding {
+                    if let Some(first) = binding.objects().first() {
+                        let expanded = v.show_source_options;
+                        source_card = source_card.child(
+                            row()
+                                .justify_between()
+                                .items_center()
+                                .gap(px(theme::SPACE_SM))
+                                .child(
+                                    row()
+                                        .gap(px(theme::SPACE_SM))
+                                        .items_center()
+                                        .child(icon("cloud", theme::ICON_SM).text_color(rgb(theme::accent_fg())))
+                                        .child(
+                                            div()
+                                                .typ(theme::TypeRole::LabelLarge)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(theme::text()))
+                                                .child(platform_name(first.provider)),
+                                        ),
+                                )
+                                .child(
+                                    row()
+                                        .gap(px(theme::SPACE_XS))
+                                        .child(
+                                            Button::new("archive-toggle-source-options")
+                                                .ghost()
+                                                .small()
+                                                .disabled(busy)
+                                                .label(if expanded {
+                                                    s().common.collapse
+                                                } else {
+                                                    t.change_source
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(v) = this.cloud_archive_view.as_mut() {
+                                                        v.show_source_options ^= true;
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("unlink-archive")
+                                                .ghost()
+                                                .small()
+                                                .disabled(busy)
+                                                .label(s().cloud_library.unlink)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.unlink_source(cx)
+                                                })),
+                                        ),
+                                ),
+                        );
+                        if binding.objects().iter().any(|f| f.sha256.is_none()) {
+                            source_card = source_card.child(muted(t.quick_xor_notice));
+                        }
+                        let bound_groups = v.bound_groups();
+                        source_card = source_card.child(self.archive_group_rows(
+                            binding,
+                            &bound_groups,
+                            v.bound_group(),
+                            false,
+                            busy,
+                            cx,
+                        ));
+                        if expanded {
+                            source_card = source_card
+                                .child(divider_line())
+                                .child(self.archive_source_picker_panel(v, busy, cx));
+                        }
+                    }
+                } else if !v.local_files.is_empty() {
+                    let expanded = v.show_source_options;
+                    source_card = source_card.child(
                         row()
                             .justify_between()
                             .items_center()
-                            .child(muted(platform_name(first.provider)))
                             .child(
-                                Button::new("unlink-archive")
+                                row()
+                                    .gap(px(theme::SPACE_SM))
+                                    .items_center()
+                                    .child(icon("folder", theme::ICON_SM).text_color(rgb(theme::accent_fg())))
+                                    .child(
+                                        div()
+                                            .typ(theme::TypeRole::LabelLarge)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme::text()))
+                                            .child(t.local_archives),
+                                    ),
+                            )
+                            .child(
+                                Button::new("archive-toggle-source-options")
                                     .ghost()
                                     .small()
                                     .disabled(busy)
-                                    .label(s().cloud_library.unlink)
-                                    .on_click(cx.listener(|this, _, _, cx| this.unlink_source(cx))),
+                                    .label(if expanded {
+                                        s().common.collapse
+                                    } else {
+                                        t.change_source
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(v) = this.cloud_archive_view.as_mut() {
+                                            v.show_source_options ^= true;
+                                        }
+                                        cx.notify();
+                                    })),
                             ),
                     );
-                    if binding.objects().iter().any(|f| f.sha256.is_none()) {
-                        body = body.child(muted(t.quick_xor_notice));
+                    for path in &v.local_files {
+                        if let Some(name) = path.file_name() {
+                            source_card = source_card.child(
+                                div()
+                                    .typ(theme::TypeRole::BodyMedium)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme::text()))
+                                    .child(name.to_string_lossy().into_owned()),
+                            );
+                        }
                     }
-                    body=body.child(self.archive_group_rows(binding,v.bound_group(),false,busy,cx));
+                    if expanded {
+                        source_card = source_card
+                            .child(divider_line())
+                            .child(self.archive_source_picker_panel(v, busy, cx));
+                    }
+                }
+                root = root.child(source_card);
+
+                // Primary action card for Step 2 (Download OR Extract — never both competing).
+                let mut action_card = Self::archive_subcard();
+                let downloaded_ready = !v.local_files.is_empty() || v.batch.is_some();
+                let is_downloading = v.transfer.is_some() || v.worker.is_some();
+
+                if let Some(d) = &v.durable
+                    && !busy
+                    && !installed
+                    && !downloaded_ready
+                {
+                    action_card = action_card.child(muted(durable::phase_label(d.job.phase)));
+                    if d.job.phase == Phase::Installing
+                        && v.committed.is_none()
+                        && v.recovered.is_empty()
+                        && !v.recovery_warning
+                    {
+                        action_card = action_card.child(
+                            Button::new("archive-check-interrupted-install")
+                                .primary()
+                                .label(t.review)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.review_interrupted_install(cx)
+                                })),
+                        );
+                    }
+                }
+
+                if downloaded_ready {
+                    let group = v.batch_group();
+                    let outside = group
+                        .is_some_and(|i| v.uses_external_extraction(i) || self.has_external_session(v));
+                    action_card = action_card.child(
+                        div()
+                            .typ(theme::TypeRole::BodyMedium)
+                            .text_color(rgb(theme::subtext()))
+                            .child(if outside { t.open_hint } else { t.review_download }),
+                    );
+                    if !outside && (group.is_some() || v.batch.is_none()) {
+                        action_card = action_card.child(
+                            Button::new("archive-prepare")
+                                .primary()
+                                .large()
+                                .w_full()
+                                .label(t.inspect_zip)
+                                .disabled(busy || v.install_root.is_none())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.prepare_archive(None, cx)
+                                })),
+                        );
+                    }
+                    if let Some(index) = group.filter(|_| outside) {
+                        let mut btn_col = col().gap(px(theme::SPACE_SM));
+                        if let Some(name) = v.opening.get(index).and_then(|path| path.file_name()) {
+                            btn_col = btn_col.child(
+                                Button::new(("archive-open-volume", index))
+                                    .primary()
+                                    .large()
+                                    .w_full()
+                                    .label(t.open_external(&name.to_string_lossy()))
+                                    .disabled(busy || !self.service_available("system.open"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_archive_volume(index, cx)
+                                    })),
+                            );
+                        }
+                        if self.has_external_session(v) {
+                            btn_col = btn_col.child(self.external_controls(v, busy, cx));
+                        } else {
+                            btn_col = btn_col.child(
+                                Button::new("archive-extracted")
+                                    .w_full()
+                                    .label(t.extracted_folder)
+                                    .disabled(busy || v.install_root.is_none())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.archive_picker(Picker::ExtractedFolder, cx)
+                                    })),
+                            );
+                        }
+                        action_card = action_card.child(btn_col);
+                    }
+                } else if !is_downloading
+                    && let Some(binding) = &v.binding
+                    && let Some(first) = binding.objects().first()
+                {
                     let provider = first.provider;
                     let phase = v.durable.as_ref().map(|d| d.job.phase);
-                    let needs_reselection = matches!(phase, Some(Phase::SourceChanged | Phase::IncompleteVolumes
-                        | Phase::DownloadFailed(queue::DownloadFailure::Integrity)));
-                    if let Some(Phase::DownloadFailed(queue::DownloadFailure::RateLimited { retry_after })) = phase
+                    let needs_reselection = matches!(
+                        phase,
+                        Some(
+                            Phase::SourceChanged
+                                | Phase::IncompleteVolumes
+                                | Phase::DownloadFailed(queue::DownloadFailure::Integrity)
+                        )
+                    );
+                    if let Some(Phase::DownloadFailed(queue::DownloadFailure::RateLimited {
+                        retry_after,
+                    })) = phase
                         && retry_after > queue::unix_now()
                         && let Ok(seconds) = i64::try_from(retry_after)
                         && let Some(time) = chrono::DateTime::from_timestamp(seconds, 0)
                     {
-                        body = body.child(muted(t.retry_time(&time.with_timezone(&chrono::Local)
-                            .format("%Y-%m-%d %H:%M:%S").to_string())));
+                        action_card = action_card.child(muted(t.retry_time(
+                            &time
+                                .with_timezone(&chrono::Local)
+                                .format("%Y-%m-%d %H:%M:%S")
+                                .to_string(),
+                        )));
                     }
                     let label = if phase.is_some_and(Phase::explicit_retry) {
                         t.retry_download
@@ -2675,201 +3411,400 @@ impl WhiskyApp {
                     } else {
                         t.download_install
                     };
-                    if !needs_reselection { body = body.child(
-                        Button::new("archive-download-install")
-                            .primary()
-                            .label(label)
-                            .disabled(
-                                busy || self.offline() || !self.archive_retry_allowed() || v.install_root.is_none() || v.bound_group().is_none()
-                                    || !v.local_files.is_empty()
-                                    || v.batch.is_some() || v.published_or_unknown() || v.recovery_warning
-                                    || v.durable.as_ref().is_some_and(|d|d.job.phase==Phase::AwaitingReview),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.archive_retry_allowed() {
-                                    this.show_notice(s().cloud_archive.download_rate_limited, cx);
-                                    return;
-                                }
-                                let Some(v)=this.cloud_archive_view.as_mut().filter(|v|v.bound_group().is_some()) else {return;};
-                                // A restarted/paused download never prepares an
-                                // install. Only this explicit foreground action can.
-                                v.foreground_install_intent=!v.recovered_download && v.install_root.is_some();
-                                if let Some(source) = this
-                                    .cloud_archive_view
-                                    .as_ref()
-                                    .and_then(|v| v.active_source.clone())
-                                {
-                                    this.fetch_selected_archive(source, cx);
-                                } else {
-                                    match provider {
-                                        Provider::GoogleDrive => this.google_archive(true, cx),
-                                        Provider::OneDrive => this.onedrive_archive(true, cx),
-                                    }
-                                }
-                            })),
-                    ); }
-                }
-                if self.preview.sheet == Some(PreviewSheet::CloudArchive)
-                    && cx.active_window().is_some()
-                    && (v.foreground_install_intent
-                        || v.worker.is_some_and(|id| self.has_foreground_archive_intent(id))
-                        || self.import_eligible(cx))
-                {
-                    body = body.child(muted(t.extraction_start_hint));
-                }
-                body = body.child(muted(t.cleanup_setting)).child(
-                    row().flex_wrap().gap(px(theme::SPACE_SM)).children(
-                        [
-                            (Cleanup::Ask, t.ask),
-                            (Cleanup::Keep, t.keep),
-                            (Cleanup::Auto, t.auto_clean),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(idx, (pref, label))| {
-                            Button::new(("archive-pref", idx))
+                    let mut actions = row().gap(px(theme::SPACE_SM)).items_center();
+                    if !needs_reselection {
+                        actions = actions.child(
+                            Button::new("archive-download-install")
+                                .primary()
+                                .large()
                                 .label(label)
-                                .disabled(busy || v.cleanup_pref == pref)
+                                .disabled(
+                                    busy
+                                        || self.offline()
+                                        || !self.archive_retry_allowed()
+                                        || v.install_root.is_none()
+                                        || v.bound_group().is_none()
+                                        || !v.local_files.is_empty()
+                                        || v.batch.is_some()
+                                        || v.published_or_unknown()
+                                        || v.recovery_warning
+                                        || v.durable
+                                            .as_ref()
+                                            .is_some_and(|d| d.job.phase == Phase::AwaitingReview),
+                                )
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.prefer_archive_cleanup(pref, cx)
-                                }))
-                        }),
-                    ),
-                );
-            }
-            if !v.local_files.is_empty() || v.batch.is_some() {
-                for path in &v.local_files {
-                    if let Some(name) = path.file_name() {
-                        body = body.child(muted(name.to_string_lossy().into_owned()));
+                                    if !this.archive_retry_allowed() {
+                                        this.show_notice(
+                                            s().cloud_archive.download_rate_limited,
+                                            cx,
+                                        );
+                                        return;
+                                    }
+                                    let Some(v) = this
+                                        .cloud_archive_view
+                                        .as_mut()
+                                        .filter(|v| v.bound_group().is_some())
+                                    else {
+                                        return;
+                                    };
+                                    v.foreground_install_intent =
+                                        !v.recovered_download && v.install_root.is_some();
+                                    if let Some(source) = this
+                                        .cloud_archive_view
+                                        .as_ref()
+                                        .and_then(|v| v.active_source.clone())
+                                    {
+                                        this.fetch_selected_archive(source, cx);
+                                    } else {
+                                        match provider {
+                                            Provider::GoogleDrive => this.google_archive(true, cx),
+                                            Provider::OneDrive => this.onedrive_archive(true, cx),
+                                        }
+                                    }
+                                })),
+                        );
+                    }
+                    if let Some(d) = &v.durable
+                        && !busy
+                        && d.job.phase.cancellable_download()
+                    {
+                        let key = d.job.key.clone();
+                        let epoch = d.job.action_epoch();
+                        actions = actions.child(
+                            Button::new("archive-cancel-saved")
+                                .ghost()
+                                .label(s().common.cancel)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cancel_archive_task(&key, epoch, cx)
+                                })),
+                        );
+                    }
+                    action_card = action_card.child(actions);
+                    if self.preview.sheet == Some(PreviewSheet::CloudArchive)
+                        && cx.active_window().is_some()
+                        && (v.foreground_install_intent
+                            || v.worker
+                                .is_some_and(|id| self.has_foreground_archive_intent(id))
+                            || self.import_eligible(cx))
+                    {
+                        action_card = action_card.child(muted(t.extraction_start_hint));
                     }
                 }
-                let group=v.batch_group();
-                let outside=group.is_some_and(|i|v.uses_external_extraction(i) || self.has_external_session(v));
-                if !outside && (group.is_some() || v.batch.is_none()){
-                    body=body.child(Button::new("archive-prepare").label(t.inspect_zip)
-                        .disabled(busy || v.install_root.is_none())
-                        .on_click(cx.listener(|this,_,_,cx|this.prepare_archive(None,cx))));
+
+                if let Some(transfer) = &v.transfer {
+                    let current = transfer.downloaded.load(Ordering::Relaxed);
+                    let percent = (current.saturating_mul(100) / transfer.total.max(1)).min(100);
+                    let stopping = v
+                        .cancel
+                        .as_ref()
+                        .is_some_and(|cancel| cancel.load(Ordering::Relaxed));
+                    action_card = action_card
+                        .child(muted(t.download_progress(&percent.to_string())))
+                        .child(transfer.breakdown(
+                            self,
+                            "sheet-current-download-file",
+                            stopping,
+                            cx,
+                        ));
                 }
-                if let Some(index)=group.filter(|_|outside){
-                    if let Some(name)=v.opening.get(index).and_then(|path|path.file_name()){
-                        body=body.child(Button::new(("archive-open-volume",index)).label(t.open_external(&name.to_string_lossy()))
-                            .disabled(busy || !self.service_available("system.open"))
-                            .on_click(cx.listener(move|this,_,_,cx|this.open_archive_volume(index,cx))));
-                    }
-                    if self.has_external_session(v) { body=body.child(self.external_controls(v,busy,cx)); } else { body=body.child(Button::new("archive-extracted").label(t.extracted_folder)
-                        .disabled(busy || v.install_root.is_none())
-                        .on_click(cx.listener(|this,_,_,cx|this.archive_picker(Picker::ExtractedFolder,cx)))); }
+                if v.worker.is_some()
+                    && let Some(queued) = self
+                        .archive_download_rows()
+                        .into_iter()
+                        .find(|task| task.key == v.key)
+                {
+                    let key = queued.key.clone();
+                    let action = queued.id;
+                    action_card = action_card
+                        .child(muted(transfer_panel::stage_label(&queued)))
+                        .child(transfer_panel::render_snapshot_progress(
+                            self,
+                            &queued,
+                            "sheet-task-part",
+                            true,
+                            cx,
+                        ))
+                        .child(
+                            row()
+                                .gap(px(theme::SPACE_SM))
+                                .child(
+                                    Button::new("pause-this-archive")
+                                        .disabled(!queued.can_pause)
+                                        .label(if queued.stage == DownloadStage::Paused {
+                                            s().cloud_library.resume
+                                        } else {
+                                            s().cloud_library.pause
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_archive_task_pause(&key, action, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("cancel-this-archive")
+                                        .ghost()
+                                        .disabled(!queued.can_cancel)
+                                        .label(s().common.cancel)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.cancel_archive_task(&queued.key, action, cx)
+                                        })),
+                                ),
+                        );
                 }
+                root = root.child(action_card);
+
+                // Compact settings footer card: install directory + cleanup policy.
+                let mut prefs_card = Self::archive_subcard()
+                    .child(self.archive_destination_row(v, busy, cx));
+                if v.binding.is_some() {
+                    prefs_card = prefs_card
+                        .child(divider_line())
+                        .child(muted(t.cleanup_setting));
+                }
+                root = root.child(prefs_card);
             }
         }
+
         if let Some(prepared) = &v.prepared {
+            let mut pick_card = Self::archive_subcard();
             if let Some(leaf) = &v.alternate_leaf {
-                if let Some(root) = &v.install_root {
-                    body = body.child(muted(root.join(leaf).display().to_string()));
+                pick_card = pick_card.child(
+                    row()
+                        .justify_between()
+                        .items_center()
+                        .gap(px(theme::SPACE_SM))
+                        .when_some(v.install_root.as_ref(), |r, root_dir| {
+                            r.child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .typ(theme::TypeRole::BodySmall)
+                                    .text_color(rgb(theme::muted_color()))
+                                    .child(root_dir.join(leaf).display().to_string()),
+                            )
+                        })
+                        .child(
+                            Button::new("archive-rechoose-destination")
+                                .small()
+                                .ghost()
+                                .label(t.destination)
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.archive_picker(Picker::LibraryFolder, cx)
+                                })),
+                        ),
+                );
+            }
+            pick_card = pick_card.child(
+                div()
+                    .typ(theme::TypeRole::BodyMedium)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme::text()))
+                    .child(t.pick_executable),
+            );
+            let mut exe_list = col().gap(px(theme::SPACE_SM));
+            for (i, path) in prepared.entrypoints().iter().enumerate() {
+                let path_clone = path.clone();
+                let file_name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                let parent_dir = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| p.display().to_string());
+                let is_top = i == 0;
+                let can_install = !busy && self.service_available("folders.installArchive");
+                let mut item_row = row()
+                    .id(("archive-install-exe", i))
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(px(theme::SPACE_MD))
+                    .px(px(theme::SPACE_XL))
+                    .py(px(theme::SPACE_LG))
+                    .rounded(px(theme::RADIUS_SM))
+                    .bg(rgba(if is_top {
+                        theme::accent_subtle_bg()
+                    } else {
+                        theme::card_bg()
+                    }))
+                    .border_1()
+                    .border_color(rgba(if is_top {
+                        theme::accent_subtle_border()
+                    } else {
+                        theme::card_border()
+                    }))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(theme::SPACE_XXS))
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(px(theme::SPACE_SM))
+                                    .child(
+                                        div()
+                                            .typ(theme::TypeRole::BodyLarge)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme::text()))
+                                            .child(file_name),
+                                    )
+                                    .when(is_top, |r| {
+                                        r.child(pill_badge(
+                                            s().translation.recommended_badge,
+                                            theme::accent_subtle_bg(),
+                                            theme::accent_fg(),
+                                            Some(theme::accent_subtle_border()),
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .typ(theme::TypeRole::BodySmall)
+                                    .text_color(rgb(theme::muted_color()))
+                                    .child(parent_dir.unwrap_or_else(|| t.root_dir_badge.into())),
+                            ),
+                    )
+                    .child(
+                        icon("play", theme::ICON_SM).text_color(rgb(if is_top {
+                            theme::accent_fg()
+                        } else {
+                            theme::muted_color()
+                        })),
+                    );
+                if can_install {
+                    item_row = item_row
+                        .cursor_pointer()
+                        .hover(|st| st.bg(rgba(theme::hover_strong())))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.commit_archive(path_clone.clone(), cx)
+                        }));
+                } else {
+                    item_row = item_row.opacity(0.5);
                 }
-                body = body.child(
-                    Button::new("archive-rechoose-destination")
-                        .label(t.destination)
-                        .disabled(busy)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.archive_picker(Picker::LibraryFolder, cx)
+                exe_list = exe_list.child(item_row);
+            }
+            pick_card = pick_card.child(exe_list);
+            root = root.child(pick_card);
+        }
+
+        if v.committed.is_some() && !busy {
+            root = root.child(
+                Self::archive_subcard().child(
+                    Button::new("archive-repeat-registration")
+                        .primary()
+                        .label(t.retry_registration)
+                        .on_click(cx.listener(|this, _, _, cx| this.register_archive(cx))),
+                ),
+            );
+        }
+
+        if v.local_busy() {
+            let mut busy_bar = row()
+                .justify_between()
+                .items_center()
+                .px(px(theme::SPACE_XL))
+                .py(px(theme::SPACE_MD))
+                .rounded(px(theme::RADIUS_SM))
+                .bg(rgb(theme::surface_container()))
+                .border_1()
+                .border_color(rgba(theme::card_border()))
+                .child(
+                    row()
+                        .gap(px(theme::SPACE_SM))
+                        .items_center()
+                        .child(Spinner::new().with_size(px(14.)))
+                        .child(muted(s().common.processing)),
+                );
+            if let Some(cancel) = v.cancel.clone() {
+                busy_bar = busy_bar.child(
+                    Button::new("archive-cancel")
+                        .ghost()
+                        .small()
+                        .label(s().common.cancel)
+                        .disabled(cancel.load(Ordering::Relaxed))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.cancel_archive_job(&cancel, cx);
+                            cx.notify();
                         })),
                 );
             }
-            body = body.child(muted(t.pick_executable));
-            for (i, path) in prepared.entrypoints().iter().enumerate() {
-                let path = path.clone();
-                body =
-                    body.child(
-                        Button::new(("archive-install-exe", i))
-                            .label(path.display().to_string())
-                            .disabled(busy || !self.service_available("folders.installArchive"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.commit_archive(path.clone(), cx)
+            root = root.child(busy_bar);
+        }
+
+        if let Some(notice) = v.result {
+            let (label, is_error, is_ok) = match notice {
+                Notice::Failed => (t.failed, true, false),
+                Notice::SignInAgain => (t.sign_in_again, true, false),
+                Notice::ClientChanged => (t.client_changed, true, false),
+                Notice::LowSpace => (s().global_saves.low_space, true, false),
+                Notice::BeforeInstall => (t.review, false, false),
+                Notice::OpenOutside => (t.open_hint, false, false),
+                Notice::Installed => (t.installed, false, true),
+                Notice::RegistrationPending => (t.registration_pending, true, false),
+                Notice::Cleaned => (t.cleaned, false, true),
+                Notice::CleanupFailed => (t.cleanup_failed, true, false),
+                Notice::SignInFailed => (t.sign_in_start_failed, true, false),
+                Notice::GoogleAuth(message) => (message, true, false),
+                Notice::DestinationExists => (t.destination_in_use, true, false),
+                Notice::SourceChanged => (t.source_changed, true, false),
+                Notice::IncompleteVolumes => (t.incomplete_volumes, true, false),
+                Notice::VolumeBusy => (t.volume_busy, true, false),
+            };
+            // Avoid duplicating `open_hint` when Step 2's action card already shows it.
+            let skip_dup = matches!(notice, Notice::OpenOutside)
+                && active_step == 2
+                && (v.batch.is_some() || !v.local_files.is_empty());
+            if !skip_dup {
+                let mut notice_row = row()
+                    .justify_between()
+                    .items_center()
+                    .gap(px(theme::SPACE_SM))
+                    .px(px(theme::SPACE_XL))
+                    .py(px(theme::SPACE_MD))
+                    .rounded(px(theme::RADIUS_SM))
+                    .bg(rgba(if is_error {
+                        theme::danger_bg()
+                    } else if is_ok {
+                        theme::installed_bg()
+                    } else {
+                        theme::card_bg()
+                    }))
+                    .border_1()
+                    .border_color(rgba(if is_error {
+                        theme::danger_border()
+                    } else {
+                        theme::card_border()
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .typ(theme::TypeRole::BodyMedium)
+                            .text_color(rgb(if is_error {
+                                theme::danger_fg()
+                            } else if is_ok {
+                                theme::installed_fg()
+                            } else {
+                                theme::subtext()
+                            }))
+                            .child(label),
+                    );
+                if matches!(notice, Notice::CleanupFailed) && !busy && v.batch.is_some() {
+                    notice_row = notice_row.child(
+                        Button::new("archive-retry-clean")
+                            .small()
+                            .label(t.clean)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.clean_archive_download(cx)
                             })),
                     );
+                }
+                root = root.child(notice_row);
             }
         }
-        if v.committed.is_some() && !busy {
-            body = body.child(
-                Button::new("archive-repeat-registration")
-                    .label(t.retry_registration)
-                    .on_click(cx.listener(|this, _, _, cx| this.register_archive(cx))),
-            );
-        }
-        if let Some(transfer) = &v.transfer {
-            let current = transfer.downloaded.load(Ordering::Relaxed);
-            let percent = (current.saturating_mul(100) / transfer.total.max(1)).min(100);
-            let stopping = v.cancel.as_ref().is_some_and(|cancel|cancel.load(Ordering::Relaxed));
-            body = body.child(muted(t.download_progress(&percent.to_string())))
-                .child(transfer.breakdown("sheet-current-download-file", stopping));
-        }
-        if v.worker.is_some() && let Some(queued) = self.archive_download_rows().into_iter().find(|task| task.key == v.key) {
-            let key = queued.key.clone();
-            let action = queued.id;
-            body = body.child(muted(transfer_panel::stage_label(&queued)))
-                .child(transfer_panel::render_snapshot_progress(&queued, "sheet-task-part", true))
-                .child(row().gap(px(6.))
-                    .child(Button::new("pause-this-archive").disabled(!queued.can_pause)
-                        .label(if queued.stage == DownloadStage::Paused { s().cloud_library.resume } else { s().cloud_library.pause })
-                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_archive_task_pause(&key, action, cx))))
-                    .child(Button::new("cancel-this-archive").disabled(!queued.can_cancel).label(s().common.cancel)
-                        .on_click(cx.listener(move |this, _, _, cx| this.cancel_archive_task(&queued.key, action, cx)))));
-        }
-        if v.local_busy() {
-            if v.activity.is_none() {
-                let status = if v.authorizing.is_some() && v.durable.is_some() {
-                    s().cloud_library.download_restoring
-                } else {
-                    s().common.processing
-                };
-                body = body.child(row().gap(px(theme::SPACE_SM)).items_center()
-                    .child(Spinner::new().with_size(px(14.)))
-                    .child(muted(status)));
-            }
-            if let Some(cancel) = v.cancel.clone() {
-                body = body.child(
-                    Button::new("archive-cancel")
-                        .label(s().common.cancel)
-                        .disabled(cancel.load(Ordering::Relaxed))
-                        .on_click(cx.listener(move|this,_,_,cx|{this.cancel_archive_job(&cancel,cx);cx.notify();})),
-                );
-            }
-        }
-        if let Some(notice) = v.result && v.activity.is_none() {
-            let label = match notice {
-                Notice::Failed => t.failed,
-                Notice::SignInAgain => t.sign_in_again,
-                Notice::ClientChanged => t.client_changed,
-                Notice::LowSpace => s().global_saves.low_space,
-                Notice::BeforeInstall => t.review,
-                Notice::OpenOutside => t.open_hint,
-                Notice::Installed => t.installed,
-                Notice::RegistrationPending => t.registration_pending,
-                Notice::Cleaned => t.cleaned,
-                Notice::CleanupFailed => t.cleanup_failed,
-                Notice::Unavailable => t.unavailable,
-                Notice::SignInFailed => t.sign_in_start_failed,
-                Notice::GoogleAuth(message) => message,
-                Notice::DestinationExists => t.destination_in_use,
-                Notice::SourceChanged => t.source_changed,
-                Notice::IncompleteVolumes=>t.incomplete_volumes,
-                Notice::VolumeBusy=>t.volume_busy,
-            };
-            body = body.child(muted(label));
-            if matches!(notice, Notice::CleanupFailed) && !busy && v.batch.is_some() {
-                body = body.child(
-                    Button::new("archive-retry-clean")
-                        .label(t.clean)
-                        .on_click(cx.listener(|this, _, _, cx| this.clean_archive_download(cx))),
-                );
-            }
-        }
-        self.form(
-            "cloud-archive-scroll",
-            vec![section_card(t.title, None, body).into_any_element()],
-            cx,
-        )
+
+        self.form("cloud-archive-scroll", vec![root.into_any_element()], cx)
     }
 }
 

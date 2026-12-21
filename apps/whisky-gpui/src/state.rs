@@ -1294,6 +1294,7 @@ pub(crate) struct WhiskyApp {
     pub(crate) save_remote: crate::views::save_remote::SaveRemote,
     pub(crate) google_setup: crate::views::google_setup::GoogleSetup,
     pub(crate) save_remote_in_flight: Option<uuid::Uuid>,
+    pub(crate) save_backup: crate::views::save_remote::SaveBackupPanel,
     pub(crate) save_restore: crate::views::save_restore::SaveRestore,
     pub(crate) save_sessions: crate::saves::Sessions,
     /// Per-entry launch state, keyed by bridge entry id.
@@ -1421,7 +1422,7 @@ impl WhiskyApp {
         bridge.set_active(window.is_window_active());
         let activation = cx.observe_window_activation(window, |this, window, _| {
             this.bridge.set_active(window.is_window_active());
-            if !window.is_window_active(){ this.revoke_foreground_install_intent(); }
+            if !window.is_window_active(){ this.revoke_window_focus_intent(); }
         });
         let appearance = crate::ui_state::load_appearance();
         cx.set_window_appearance(appearance.window_override());
@@ -1683,6 +1684,7 @@ impl WhiskyApp {
             save_remote: Default::default(),
             google_setup: Default::default(),
             save_remote_in_flight: None,
+            save_backup: Default::default(),
             save_restore: Default::default(),
             save_sessions: Default::default(),
             runtime: RuntimeTable::default(),
@@ -3786,12 +3788,34 @@ impl WhiskyApp {
                             }),
                         ) => {
                             if let Some(path) = path {
-                                if let Some(page) = self.game_info.as_mut() {
-                                    page.applying = true;
-                                    page.error = None;
+                                if let Some(work_id) = crate::model::cloud_work_id(&entry_id) {
+                                    if let Err(err) = self.set_cloud_work_cover(
+                                        work_id,
+                                        std::path::Path::new(&path),
+                                        cx,
+                                    ) {
+                                        if let Some(page) = self.game_info.as_mut() {
+                                            page.applying = false;
+                                            page.error = Some(err);
+                                        }
+                                    } else if let Some(page) = self.game_info.as_mut() {
+                                        page.applying = false;
+                                        page.error = None;
+                                    }
+                                    cx.notify();
+                                } else {
+                                    if let Some(page) = self.game_info.as_mut() {
+                                        page.applying = true;
+                                        page.error = None;
+                                    }
+                                    self.bridge
+                                        .import_metadata_cover(&container, &entry_id, &path);
                                 }
-                                self.bridge
-                                    .import_metadata_cover(&container, &entry_id, &path);
+                            } else if crate::model::cloud_work_id(&entry_id).is_some() {
+                                if let Some(page) = self.game_info.as_mut() {
+                                    page.applying = false;
+                                }
+                                cx.notify();
                             }
                         }
                         ("app-icon", Some(PathAction::AppIcon)) => {
@@ -8456,10 +8480,13 @@ impl WhiskyApp {
             config_error: None,
             selected_character: None,
         });
-        self.bridge.match_game_config(&container, &entry_id);
+        let is_cloud = crate::model::cloud_work_id(&entry_id).is_some();
+        if !is_cloud {
+            self.bridge.match_game_config(&container, &entry_id);
+        }
         self.load_metadata_editor(cx);
         self.open_preview_sheet(PreviewSheet::GameInfo(index), cx);
-        let needs_characters = self.entries.iter()
+        let needs_characters = !is_cloud && self.entries.iter()
             .find(|game| game.container == container && game.id == entry_id)
             .and_then(|game| game.metadata.as_ref())
             .is_some_and(|metadata| metadata.characters.is_none()
@@ -8585,9 +8612,20 @@ impl WhiskyApp {
         let Some(page) = self.game_info.as_mut() else {
             return;
         };
+        let (container, entry_id) = (page.container.clone(), page.entry_id.clone());
+        if let Some(work_id) = crate::model::cloud_work_id(&entry_id) {
+            if let Err(err) = self.clear_cloud_work_metadata(work_id, cx) {
+                if let Some(page) = self.game_info.as_mut() {
+                    page.error = Some(err);
+                }
+            } else {
+                self.load_metadata_editor(cx);
+            }
+            cx.notify();
+            return;
+        }
         page.applying = true;
         page.error = None;
-        let (container, entry_id) = (page.container.clone(), page.entry_id.clone());
         self.bridge.clear_metadata(&container, &entry_id);
         cx.notify();
     }
@@ -8636,9 +8674,20 @@ impl WhiskyApp {
         let Some(page) = self.game_info.as_mut() else {
             return;
         };
+        let (container, entry_id) = (page.container.clone(), page.entry_id.clone());
+        if let Some(work_id) = crate::model::cloud_work_id(&entry_id) {
+            if let Err(err) = self.reset_cloud_work_cover(work_id, cx) {
+                if let Some(page) = self.game_info.as_mut() {
+                    page.error = Some(err);
+                }
+            } else if let Some(page) = self.game_info.as_mut() {
+                page.error = None;
+            }
+            cx.notify();
+            return;
+        }
         page.applying = true;
         page.error = None;
-        let (container, entry_id) = (page.container.clone(), page.entry_id.clone());
         self.bridge.reset_metadata_cover(&container, &entry_id);
         cx.notify();
     }
@@ -11309,6 +11358,10 @@ impl WhiskyApp {
             return;
         }
         let next = !previous;
+        if let Some(work_id) = crate::model::cloud_work_id(&entry_id) {
+            self.set_cloud_work_hidden(work_id, next, cx);
+            return;
+        }
         self.hidden_edits
             .begin(&entry_key(&container, &entry_id), previous);
         self.update_entry(&container, &entry_id, |game| game.hidden = next);
@@ -12074,7 +12127,7 @@ impl WhiskyApp {
     pub(crate) fn has_library_overlay_open(&self) -> bool {
         self.detail_open
             || self.preview.sheet.is_some()
-            || self.settings
+            || self.inline_settings_active()
             || self.bridge_dialog
             || self.bottle_dialog.is_some()
             || self.engine_dialog.is_some()
@@ -12085,11 +12138,11 @@ impl WhiskyApp {
             || self.legacy_fullscreen_prompt.is_some()
             || self.native_d3dx9_prompt.is_some()
             || self.direct_draw_gdi_prompt.is_some()
-            || self.setup_dialog
+            || (self.setup_dialog && !self.settings_window.is_active())
             || self.about
-            || self.onboarding.is_some()
+            || (self.onboarding.is_some() && !self.settings_window.is_active())
             || self.guided_install.as_ref().is_some_and(|s| s.is_modal_visible())
-            || self.capture.panel_open
+            || self.inline_capture_active()
     }
 
     pub(crate) fn filter_bar_target_fraction(&self) -> f32 {
@@ -12409,6 +12462,10 @@ impl WhiskyApp {
             return;
         }
         let normalized = library_view::normalize_tags(tags);
+        if let Some(work_id) = crate::model::cloud_work_id(&game.id) {
+            self.set_cloud_work_tags(work_id, normalized, cx);
+            return;
+        }
         let key = entry_key(&game.container, &game.id);
         self.tag_edits.begin(&key, game.tags);
         self.update_entry(&game.container, &game.id, |entry| {
@@ -12575,6 +12632,7 @@ impl WhiskyApp {
             return;
         };
         self.tag_manager_rename_target = None;
+        self.rename_cloud_work_tag(&old_clean, &new_clean);
         self.apply_local_tag_rename(&old_clean, &new_clean);
         if self.bottle_entries.is_empty() {
             self.invalidate_view();
@@ -12600,6 +12658,7 @@ impl WhiskyApp {
         {
             self.tag_manager_rename_target = None;
         }
+        self.delete_cloud_work_tag(&clean);
         self.apply_local_tag_delete(&clean);
         if self.bottle_entries.is_empty() {
             self.invalidate_view();

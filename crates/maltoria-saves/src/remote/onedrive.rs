@@ -21,7 +21,7 @@ pub(super) struct OneDrive {
     anchor: Anchor,
     has_generation: bool,
     cache: Mutex<Cache>,
-    rate: Option<u64>,
+    pub(super) rate: Option<u64>,
 }
 
 #[derive(Default)]

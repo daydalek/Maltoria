@@ -1,4 +1,4 @@
-//! Restart does not extract, install, open or clean cached archives.
+//! Restore interrupted downloads and already-approved post-registration cleanup.
 use super::*;
 
 pub(super) struct Durable {
@@ -99,6 +99,7 @@ impl ArchiveView {
             .filter(|p| local_install_path(p) && job.destination_valid());
         self.picked_target=self.install_root.as_deref().and_then(|root|job.approved_install(root).ok());
         self.chosen_archive_group=job.group_entry;
+        self.chosen_archive_groups=job.binding.selected_groups();
         self.cleanup_pref = job.cleanup;
     }
     pub(super) fn restore_journal(&mut self) -> io::Result<()> {
@@ -141,15 +142,7 @@ impl ArchiveView {
     pub(super) fn begin_download(&mut self, binding: &Binding) -> io::Result<()> {
         let entry=binding.group_entry(self.chosen_archive_group)?;
         let lease = self.journal_lease()?;
-        let mut current = binding_store()?.load(&self.key)?;
-        if current.is_none()
-            && let Some(work) = self.cloud_work
-        {
-            current = load_archive_shelf()?
-                .into_iter()
-                .find(|w| w.id == work && w.container == self.container && !w.registered)
-                .and_then(|w| w.migration.and_then(|m| m.binding()));
-        }
+        let current = load_current_binding(&self.key, &self.container, self.cloud_work)?;
         if !current.is_some_and(|b| b.same_id(binding) && b.objects() == binding.objects()) {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -203,6 +196,7 @@ impl ArchiveView {
         }
         d.update(|j| {
             j.start_download()?;
+            j.binding = binding.clone();
             j.group_entry=Some(entry);
             j.client = self.active_client.clone();
             j.cleanup = self.cleanup_pref;
@@ -255,32 +249,6 @@ impl WhiskyApp {
             v.result = Some(Notice::SignInAgain);
         }
     }
-    pub(super) fn pause_archive_job(&mut self, flag: &Arc<AtomicBool>) {
-        let Some(v) = self.cloud_archive_view.as_mut().filter(|v| {
-            v.transfer
-                .as_ref()
-                .is_some_and(|t| Arc::ptr_eq(&t.paused, flag))
-                && v.cancel
-                    .as_ref()
-                    .is_some_and(|f| !f.load(Ordering::Relaxed))
-                && v.durable
-                    .as_ref()
-                    .is_some_and(|d| matches!(d.job.phase, Phase::Downloading | Phase::Paused))
-        }) else {
-            return;
-        };
-        let paused = !flag.load(Ordering::Relaxed);
-        if v.mark_job(if paused {
-            Phase::Paused
-        } else {
-            Phase::Downloading
-        }) {
-            flag.store(paused, Ordering::Relaxed);
-            if let Some(transfer) = v.transfer.as_mut() {
-                transfer.reset_speed();
-            }
-        }
-    }
     pub(super) fn cancel_archive_job(&mut self, flag: &Arc<AtomicBool>, cx: &mut Context<Self>) {
         let Some(v) = self.cloud_archive_view.as_mut().filter(|v| {
             v.cancel.as_ref().is_some_and(|f| Arc::ptr_eq(f, flag))
@@ -330,7 +298,7 @@ impl WhiskyApp {
         if library.startup_enabled && library.startup_needs_rows && library.saved_tasks_scanned {
             library.startup_needs_rows = false;
             library.startup_queue = library.saved_tasks.iter()
-                .filter(|row| row.can_auto_resume())
+                .filter(|row| row.can_auto_resume() || row.can_auto_clean())
                 .cloned().collect();
         }
     }
@@ -424,14 +392,7 @@ impl WhiskyApp {
             || self.preview.sheet.is_some()
             || self.cloud_library.expanded
             || self.cloud_archive_view.as_ref().is_some_and(|v| {
-                v.local_busy()
-                    || v.cleanup_choice
-                    || v.committed.is_some()
-                    || v.prepared.is_some()
-                    || !v.recovered.is_empty()
-                    || v.published_or_unknown()
-                    || v.recovery_warning
-                    || (v.tracking && v.worker.is_none() && !v.recovered_download)
+                v.blocks_coordinator_switch() || v.recovery_warning
             })
         {
             return;
@@ -525,6 +486,9 @@ impl WhiskyApp {
             return;
         };
         match d.job.phase {
+            Phase::Complete if d.job.can_auto_clean() => {
+                self.clean_archive_download(cx);
+            }
             Phase::Downloading if auto && d.job.can_auto_resume() && !self.offline() => {
                 match d.job.binding.provider() {
                     Provider::GoogleDrive => self.resume_google_download(cx),

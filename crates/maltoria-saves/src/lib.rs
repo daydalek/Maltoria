@@ -4,6 +4,7 @@ mod model;
 mod publication;
 mod repository;
 mod scan;
+pub use publication::rename_noreplace_path;
 pub use scan::discovery;
 pub use model::*;
 pub use repository::*;

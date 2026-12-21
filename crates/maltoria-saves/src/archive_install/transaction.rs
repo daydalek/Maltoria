@@ -230,7 +230,7 @@ pub(super) fn unlink(parent: &File, name: &str, flags: libc::c_int) -> io::Resul
 }
 // Capture identities from the descriptors created by extraction. Never infer
 // ownership from the list of children found at cleanup time.
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct Stamp {
     identity: Identity,
     file: Option<(u64, i64, i64, i64, i64)>,
@@ -323,6 +323,37 @@ fn proof(dir: &File, id: Uuid, items: &Inventory, entry: &str) -> io::Result<Str
     }
     Ok(format!("{:x}", hash.finalize()))
 }
+fn is_finder_metadata(path: &str) -> bool {
+    path == ".DS_Store" || path.ends_with("/.DS_Store")
+}
+
+// The filtered flat output shares its directory with archive inputs.
+// Those inputs are retired separately before the final inventory check.
+pub(super) fn output_snapshot(dir: &File, mount: u64, exclude: &[&str]) -> io::Result<[u8; 32]> {
+    let mut items = inventory(dir, mount)?;
+    for name in exclude {
+        items.remove(&inventory_key(name));
+    }
+    items.retain(|path, _| !is_finder_metadata(path));
+    Ok(Sha256::digest(serde_json::to_vec(&items)?).into())
+}
+
+pub(super) fn remove_output(dir: &File, mount: u64, expected: [u8; 32]) -> io::Result<()> {
+    let items = inventory(dir, mount)?;
+    if items.is_empty() {
+        return Ok(());
+    }
+    let mut filtered = items.clone();
+    filtered.retain(|path, _| !is_finder_metadata(path));
+    if !filtered.is_empty() {
+        let digest: [u8; 32] = Sha256::digest(serde_json::to_vec(&filtered)?).into();
+        if digest != expected {
+            return Err(invalid("preserving changed extraction output"));
+        }
+    }
+    remove_owned(dir, mount, &items)
+}
+
 fn remove_owned(dir: &File, mount: u64, owned: &Inventory) -> io::Result<()> {
     let mut names = std::collections::BTreeMap::new();
     if inventory_with_names(dir, mount, Some(&mut names))? != *owned {
@@ -444,26 +475,7 @@ fn invalid_json(_: serde_json::Error) -> io::Error {
 pub(super) fn rename_exclusive(parent: &File, from: &str, to: &str) -> io::Result<()> {
     let from = CString::new(from).map_err(|_| invalid("invalid rename source"))?;
     let to = CString::new(to).map_err(|_| invalid("invalid rename target"))?;
-    let fd = parent.as_raw_fd();
-    #[cfg(target_os = "linux")]
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            fd,
-            from.as_ptr(),
-            fd,
-            to.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    #[cfg(target_os = "macos")]
-    let result =
-        unsafe { libc::renameatx_np(fd, from.as_ptr(), fd, to.as_ptr(), libc::RENAME_EXCL) };
-    if result != 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    crate::publication::rename_noreplace_at(parent, &from, parent, &to)
 }
 
 /// Physical identities obtained from the inventory whose receipt proof was

@@ -671,6 +671,18 @@ impl WhiskyApp {
             RemoveSelection::Shelf(reviewed) => Some(reviewed),
             RemoveSelection::Cards(_) => None,
         };
+        let cloud_only = match &prompt.selection {
+            RemoveSelection::Shelf(reviewed) => !reviewed.registered,
+            RemoveSelection::Cards(keys) => {
+                !keys.is_empty()
+                    && keys.iter().all(|selected| {
+                        self.games()
+                            .iter()
+                            .find(|g| &key(g) == selected)
+                            .is_some_and(|g| cloud_id(g).is_some())
+                    })
+            }
+        };
         let title = prompt
             .title
             .clone()
@@ -679,6 +691,7 @@ impl WhiskyApp {
             RemovalStage::Choice if shelf.is_some_and(|reviewed| reviewed.registered) => {
                 t.shelf_link_detail
             }
+            RemovalStage::Choice if cloud_only => t.cloud_only_detail,
             RemovalStage::Choice => t.keep_detail,
             RemovalStage::BackupChoice => t.backup_detail,
             RemovalStage::BackingUp => t.backup_banner,
@@ -786,6 +799,8 @@ impl WhiskyApp {
                         .when(stage == RemovalStage::Choice, |button| button.primary())
                         .label(if shelf.is_some_and(|reviewed| reviewed.registered) {
                             s().cloud_library.unlink
+                        } else if cloud_only {
+                            t.cloud_only_action
                         } else {
                             t.keep_action
                         })
@@ -844,22 +859,11 @@ impl WhiskyApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        App, BTreeSet, Game, GameIdentity, GameKey, Path, PreviewSheet, RecoveryCard, RemovalStage,
-        RemovalTarget, Uuid, WhiskyApp, key, same_reviewed_card,
+        BTreeSet, Game, GameIdentity, GameKey, Path, PreviewSheet, RecoveryCard, RemovalStage,
+        RemovalTarget, Uuid, key, same_reviewed_card, test_app_window,
     };
-    use crate::{bridge::BridgeSupervisor, saves::RemovalBackupReceipt};
-    use gpui_kit::{TestAppContext, WindowHandle};
-
-    fn window(cx: &mut TestAppContext) -> WindowHandle<WhiskyApp> {
-        cx.update(|app: &mut App| {
-            gpui_kit::init(app);
-            crate::bind_shortcuts(app);
-        });
-        let (_tx, rx) = smol::channel::unbounded();
-        cx.add_window(|w, cx| {
-            WhiskyApp::new_with_bridge(w, cx, BridgeSupervisor::disconnected_for_tests(), rx, false)
-        })
-    }
+    use crate::saves::RemovalBackupReceipt;
+    use gpui_kit::TestAppContext;
 
     fn target() -> (Game, RemovalTarget) {
         let container = "/test/cloud-remove/bottle".to_owned();
@@ -944,7 +948,7 @@ mod tests {
     fn clean_keep_files_route_has_no_backup_continuation_and_exact_menu_scope(
         cx: &mut TestAppContext,
     ) {
-        let window = window(cx);
+        let window = test_app_window(cx);
         window
             .update(cx, |app, _, cx| {
                 let (g, target) = target();
@@ -982,7 +986,7 @@ mod tests {
     fn accepts_only_the_active_save_page_then_requires_a_separate_confirmation(
         cx: &mut TestAppContext,
     ) {
-        let window = window(cx);
+        let window = test_app_window(cx);
         window
             .update(cx, |app, _, cx| {
                 let (g, target) = target();

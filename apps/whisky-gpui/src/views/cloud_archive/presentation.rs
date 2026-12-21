@@ -3,6 +3,7 @@
 use crate::bridge::dto::MetadataDto;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -10,6 +11,7 @@ use uuid::Uuid;
 
 const MAX_SNAPSHOT: usize = 512 * 1024;
 const MAX_COVER: u64 = 30 * 1024 * 1024;
+const MAX_CHARACTER_IMAGES: usize = 256;
 pub(super) const OPERATION: &str = "cloud-details";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -69,6 +71,8 @@ pub(super) struct Presentation {
     selection: SelectedSource,
     #[serde(default)]
     cover: Option<OwnedCover>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    character_images: BTreeMap<String, String>,
     #[serde(default)]
     hydrated: bool,
 }
@@ -97,6 +101,37 @@ impl OwnedCover {
     }
 }
 
+fn cached_character_image_path(bottle: &Path, leaf: &str) -> Option<PathBuf> {
+    if !bottle.is_absolute() || !maltoria_saves::is_hash(leaf) {
+        return None;
+    }
+    let metadata = bottle.join("Game Metadata");
+    let covers = metadata.join("Covers");
+    for dir in [bottle, metadata.as_path(), covers.as_path()] {
+        if !fs::symlink_metadata(dir).ok()?.file_type().is_dir() {
+            return None;
+        }
+    }
+    let file = covers.join(leaf);
+    let meta = fs::symlink_metadata(&file).ok()?;
+    (meta.is_file() && (1..=MAX_COVER).contains(&meta.len())).then_some(file)
+}
+
+fn validated_character_images(
+    bottle: &Path,
+    raw: BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    raw.into_iter()
+        .filter(|(id, leaf)| {
+            !id.is_empty()
+                && id.len() <= 128
+                && !id.chars().any(char::is_control)
+                && cached_character_image_path(bottle, leaf).is_some()
+        })
+        .take(MAX_CHARACTER_IMAGES)
+        .collect()
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(super) struct Hydrated {
@@ -106,6 +141,8 @@ pub(super) struct Hydrated {
     metadata: MetadataDto,
     #[serde(rename = "coverID")]
     cover_id: Option<OwnedCover>,
+    #[serde(default)]
+    character_images: BTreeMap<String, String>,
 }
 
 impl Presentation {
@@ -114,6 +151,7 @@ impl Presentation {
             work,
             selection,
             cover: None,
+            character_images: BTreeMap::new(),
             hydrated: false,
         }
     }
@@ -127,6 +165,23 @@ impl Presentation {
             .then_some(self.cover)
             .flatten()?
             .path(bottle)
+    }
+
+    pub(super) fn character_image_paths(
+        &self,
+        work: Uuid,
+        bottle: &Path,
+    ) -> BTreeMap<String, String> {
+        if work != self.work {
+            return BTreeMap::new();
+        }
+        self.character_images
+            .iter()
+            .filter_map(|(id, leaf)| {
+                let path = cached_character_image_path(bottle, leaf)?;
+                Some((id.clone(), path.to_string_lossy().into_owned()))
+            })
+            .collect()
     }
 
     /// One already-selected provider's details fill missing values. Existing
@@ -151,11 +206,24 @@ impl Presentation {
         {
             return None;
         }
+        let images = validated_character_images(bottle, reply.character_images);
         if self.hydrated {
-            if self.cover_path(work, bottle).is_some() { return None; }
-            let cover = reply.cover_id.filter(|c| c.path(bottle).is_some())?;
+            let new_cover = self
+                .cover_path(work, bottle)
+                .is_none()
+                .then(|| reply.cover_id.filter(|c| c.path(bottle).is_some()))
+                .flatten();
+            let fill_images = self.character_images.is_empty() && !images.is_empty();
+            if new_cover.is_none() && !fill_images {
+                return None;
+            }
             let metadata = existing?.clone();
-            self.cover = Some(cover);
+            if let Some(cover) = new_cover {
+                self.cover = Some(cover);
+            }
+            if fill_images {
+                self.character_images = images;
+            }
             return Some(metadata);
         }
         clean_discovered(&mut reply.metadata);
@@ -170,6 +238,9 @@ impl Presentation {
         self.cover = self
             .cover
             .or(reply.cover_id.filter(|cover| cover.path(bottle).is_some()));
+        if self.character_images.is_empty() && !images.is_empty() {
+            self.character_images = images;
+        }
         self.hydrated = true;
         Some(merged)
     }
@@ -236,6 +307,7 @@ pub(super) fn overlay_installed(
     title: &str,
     metadata: Option<&MetadataDto>,
     cover: Option<PathBuf>,
+    character_images: BTreeMap<String, String>,
 ) {
     let manual = |key: &str| game.metadata.as_ref().is_some_and(|snapshot| {
         snapshot.provenance.get(key).is_some_and(|origin| origin.manual)
@@ -254,6 +326,9 @@ pub(super) fn overlay_installed(
     }
     if !local_cover && let Some(cover) = cover {
         game.art = Some(cover);
+    }
+    for (id, path) in character_images {
+        game.character_images.entry(id).or_insert(path);
     }
     let Some(discovered) = metadata else { return };
     let merged = merge_missing(game.metadata.take().unwrap_or_default(), discovered.clone());
@@ -392,7 +467,7 @@ mod tests {
         };
         let cloud_meta = MetadataDto { summary: Some("Catalogue synopsis".into()), ..Default::default() };
         for _ in 0..2 {
-            overlay_installed(&mut game, "Original title", Some(&cloud_meta), Some(cloud.clone()));
+            overlay_installed(&mut game, "Original title", Some(&cloud_meta), Some(cloud.clone()), BTreeMap::new());
         }
         assert_eq!(game.id, "folder:fixture-real-id");
         assert_eq!(game.identity, "fixture-local-identity");
@@ -438,5 +513,34 @@ mod tests {
         assert_eq!(merged.title, text.title);
         assert_eq!(presentation.cover_path(work, &bottle.0), Some(file));
         assert!(presentation.cover_path(Uuid::new_v4(), &bottle.0).is_none());
+    }
+
+    #[test]
+    fn character_images_resolve_only_regular_hashed_files_under_covers_cache() {
+        use std::os::unix::fs::symlink;
+        let work = Uuid::new_v4();
+        let root = std::env::temp_dir().join(format!("maltoria-char-img-fixture-{}", Uuid::new_v4()));
+        let covers = root.join("Game Metadata/Covers");
+        fs::create_dir_all(&covers).unwrap();
+        let valid_leaf = "a".repeat(64);
+        let symlink_leaf = "b".repeat(64);
+        let valid_file = covers.join(&valid_leaf);
+        let target = root.join("outside.png");
+        fs::write(&valid_file, b"portrait bytes").unwrap();
+        fs::write(&target, b"outside bytes").unwrap();
+        symlink(&target, covers.join(&symlink_leaf)).unwrap();
+
+        let mut reply = details(work, "123", "en");
+        reply.character_images.insert("char-1".into(), valid_leaf.clone());
+        reply.character_images.insert("char-sym".into(), symlink_leaf);
+        reply.character_images.insert("char-bad".into(), "../escape.png".into());
+
+        let mut presentation = Presentation::new(work, source("123"));
+        presentation.accept(work, &root, None, reply).unwrap();
+        let resolved = presentation.character_image_paths(work, &root);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved.get("char-1").map(String::as_str), valid_file.to_str());
+        assert!(presentation.character_image_paths(Uuid::new_v4(), &root).is_empty());
+        fs::remove_dir_all(root).unwrap();
     }
 }

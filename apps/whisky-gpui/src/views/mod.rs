@@ -427,10 +427,10 @@ impl WhiskyApp {
             let Some(app) = view.upgrade() else {
                 return menu;
             };
-            let (items, library_tags, entry_tags, cloud_remove) = {
+            let (items, library_tags, entry_tags, cloud_remove, tags_after_idx) = {
                 let this = app.read(cx);
                 let game = this.game(index);
-                if let Some(game) = game.filter(|g| this.cloud_library.editing() || cloud_archive::cloud_id(g).is_some()) {
+                if let Some(game) = game.filter(|_| this.cloud_library.editing()) {
                     let id = cloud_archive::key(game);
                     let view = view.clone();
                     let label = crate::i18n::s().cloud_remove.title;
@@ -439,6 +439,7 @@ impl WhiskyApp {
                             let _ = view.update(cx, |this, cx| this.remove_cards([id.clone()].into(), cx));
                         }));
                 }
+                let is_cloud = game.is_some_and(|g| cloud_archive::cloud_id(g).is_some());
                 let hidden = game.is_some_and(|game| game.hidden);
                 let is_folder = game.is_some_and(|game| game.is_folder);
                 let multi_exe = game.is_some_and(|game| game.multi_executable);
@@ -459,77 +460,103 @@ impl WhiskyApp {
                     checked: false,
                     view: view.clone(),
                 };
-                let mut items = vec![
-                    item(strings.common.run.into(), Command::Runtime(index)),
-                    MenuEntry::separator(view.clone()),
-                    item(
-                        (if hidden { l.unhide_game } else { l.hide_game }).into(),
-                        Command::Hide(index),
-                    ),
-                    item(l.game_details.into(), Command::Details(index)),
-                ];
-                if let Some(studio) = game.and_then(|game| game.studio_name()) {
+                let (items, tags_after_idx, cloud_remove) = if is_cloud {
+                    let mut items = vec![
+                        item(
+                            (if hidden { l.unhide_game } else { l.hide_game }).into(),
+                            Command::Hide(index),
+                        ),
+                        item(l.game_details.into(), Command::Details(index)),
+                    ];
+                    let tags_after = Some(items.len() - 1);
+                    if let Some(studio) = game.and_then(|game| game.studio_name()) {
+                        items.push(item(
+                            crate::i18n::s().library.filter_same_studio(&studio).into(),
+                            Command::FilterStudio(index),
+                        ));
+                    }
                     items.push(item(
-                        crate::i18n::s().library.filter_same_studio(&studio).into(),
-                        Command::FilterStudio(index),
+                        l.game_info_cover_ellipsis.into(),
+                        Command::GameInfo(index),
                     ));
-                }
-                items.extend([
-                    item(l.game_info_cover_ellipsis.into(), Command::GameInfo(index)),
-                    item(
-                        l.run_settings_ellipsis.into(),
-                        Command::Sheet(PreviewSheet::RunSettings(index)),
-                    ),
-                    item(
-                        l.game_translation_ellipsis.into(),
-                        Command::Translation(index),
-                    ),
-                ]);
-                if !this.demo
-                    && let Some(g) = game
-                    && !g.is_launcher
-                {
-                    items.push(item(
-                        strings.saves.title.into(),
-                        Command::Sheet(PreviewSheet::Saves(crate::saves::GameKey {
-                            container: g.container.clone(),
-                            id: g.id.clone(),
-                        })),
-                    ));
-                }
-                if game.is_some_and(|game| game.game_directory().is_some()) {
-                    items.push(item(
-                        l.open_game_dir.into(),
-                        Command::OpenGameDirectory(index),
-                    ));
-                }
-                items.extend([
-                    MenuEntry::separator(view.clone()),
-                    item(l.configure_bottle.into(), Command::Configure(index)),
-                ]);
-                if has_path
-                    && this.service_available("entry.move")
-                    && !game.is_some_and(|game| game.id.starts_with("steam:"))
-                {
-                    items.push(item(
-                        l.move_to_bottle_ellipsis.into(),
-                        Command::Move(index),
-                    ));
-                }
-                if is_folder || multi_exe {
-                    items.push(MenuEntry::separator(view.clone()));
-                    items.push(item(
-                        (if multi_exe {
-                            l.manage_launch_entries_ellipsis
-                        } else {
-                            l.select_launch_exe_ellipsis
-                        })
-                        .into(),
-                        Command::Executable(index),
-                    ));
-                }
-                let cloud_remove = game.filter(|g| this.has_cloud_remove_menu(g)).map(cloud_archive::key);
-                (items, library_tags, entry_tags, cloud_remove)
+                    (items, tags_after, game.map(cloud_archive::key))
+                } else {
+                    let mut items = vec![
+                        item(strings.common.run.into(), Command::Runtime(index)),
+                        MenuEntry::separator(view.clone()),
+                        item(
+                            (if hidden { l.unhide_game } else { l.hide_game }).into(),
+                            Command::Hide(index),
+                        ),
+                        item(l.game_details.into(), Command::Details(index)),
+                    ];
+                    let tags_after = Some(items.len() - 1);
+                    if let Some(studio) = game.and_then(|game| game.studio_name()) {
+                        items.push(item(
+                            crate::i18n::s().library.filter_same_studio(&studio).into(),
+                            Command::FilterStudio(index),
+                        ));
+                    }
+                    items.extend([
+                        item(l.game_info_cover_ellipsis.into(), Command::GameInfo(index)),
+                        item(
+                            l.run_settings_ellipsis.into(),
+                            Command::Sheet(PreviewSheet::RunSettings(index)),
+                        ),
+                        item(
+                            l.game_translation_ellipsis.into(),
+                            Command::Translation(index),
+                        ),
+                    ]);
+                    if !this.demo
+                        && let Some(g) = game
+                        && !g.is_launcher
+                    {
+                        items.push(item(
+                            strings.saves.title.into(),
+                            Command::Sheet(PreviewSheet::Saves(crate::saves::GameKey {
+                                container: g.container.clone(),
+                                id: g.id.clone(),
+                            })),
+                        ));
+                    }
+                    if game.is_some_and(|game| game.game_directory().is_some()) {
+                        items.push(item(
+                            l.open_game_dir.into(),
+                            Command::OpenGameDirectory(index),
+                        ));
+                    }
+                    items.extend([
+                        MenuEntry::separator(view.clone()),
+                        item(l.configure_bottle.into(), Command::Configure(index)),
+                    ]);
+                    if has_path
+                        && this.service_available("entry.move")
+                        && !game.is_some_and(|game| game.id.starts_with("steam:"))
+                    {
+                        items.push(item(
+                            l.move_to_bottle_ellipsis.into(),
+                            Command::Move(index),
+                        ));
+                    }
+                    if is_folder || multi_exe {
+                        items.push(MenuEntry::separator(view.clone()));
+                        items.push(item(
+                            (if multi_exe {
+                                l.manage_launch_entries_ellipsis
+                            } else {
+                                l.select_launch_exe_ellipsis
+                            })
+                            .into(),
+                            Command::Executable(index),
+                        ));
+                    }
+                    let cloud_remove = game
+                        .filter(|g| this.has_cloud_remove_menu(g))
+                        .map(cloud_archive::key);
+                    (items, tags_after, cloud_remove)
+                };
+                (items, library_tags, entry_tags, cloud_remove, tags_after_idx)
             };
             let l = &crate::i18n::s().library;
             let tags_label = l.tab_tags;
@@ -537,7 +564,7 @@ impl WhiskyApp {
             let mut inserted_tags = false;
             for (idx, item) in items.iter().enumerate() {
                 menu = menu.item(item.build());
-                if idx == 3 && !inserted_tags {
+                if tags_after_idx == Some(idx) && !inserted_tags {
                     inserted_tags = true;
                     let library_tags = library_tags.clone();
                     let entry_tags = entry_tags.clone();

@@ -1,6 +1,6 @@
 use super::super::{
     ArchiveSource, Binding, Durable, OpenOutcome, PathBuf, Provider, Transfer, Uuid, archive,
-    binding_store, data_root, queue,
+    binding_store, data_root, queue, test_app_window,
 };
 use super::{DownloadStage, DownloadTask};
 use crate::state::WhiskyApp;
@@ -148,13 +148,7 @@ fn two_archive_ranges_overlap_and_pause_acknowledgement_admits_the_next_job(
 ) {
     // This integration fixture deliberately runs real blocking I/O workers.
     cx.executor().allow_parking();
-    cx.update(|app| {
-        gpui_kit::init(app);
-        crate::bind_shortcuts(app);
-    });
-    let (events, rx) = smol::channel::unbounded();
-    let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
-    let w = cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false));
+    let w = test_app_window(cx);
     let container = data_root()
         .unwrap()
         .join(format!("parallel-test-{}", Uuid::new_v4()));
@@ -279,7 +273,6 @@ fn two_archive_ranges_overlap_and_pause_acknowledgement_admits_the_next_job(
         queue::Phase::Cancelled
     );
     assert_eq!(shared.peak.load(Ordering::SeqCst), 2);
-    drop(events);
 }
 
 // Exercise the production queue -> checkpoint -> sidebar model path. No UI timer
@@ -287,11 +280,7 @@ fn two_archive_ranges_overlap_and_pause_acknowledgement_admits_the_next_job(
 #[gpui_kit::test]
 fn two_live_task_cards_report_speed_and_group_eta_after_one_checkpoint(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
-    cx.update(|app| { gpui_kit::init(app); crate::bind_shortcuts(app); });
-    let (_events, rx) = smol::channel::unbounded();
-    let w = cx.add_window(|window, cx| WhiskyApp::new_with_bridge(
-        window, cx, crate::bridge::BridgeSupervisor::disconnected_for_tests(), rx, false,
-    ));
+    let w = test_app_window(cx);
     let container = data_root().unwrap().join(format!("goodput-{}", Uuid::new_v4()));
     fs::create_dir(&container).unwrap();
     let shared = Arc::new(Concurrency::default());
@@ -327,11 +316,7 @@ fn two_live_task_cards_report_speed_and_group_eta_after_one_checkpoint(cx: &mut 
 #[gpui_kit::test]
 fn actual_failed_worker_keeps_checkpoint_and_requires_user_retry(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
-    cx.update(|app| { gpui_kit::init(app); crate::bind_shortcuts(app); });
-    let (_events, rx) = smol::channel::unbounded();
-    let w = cx.add_window(|window, cx| WhiskyApp::new_with_bridge(
-        window, cx, crate::bridge::BridgeSupervisor::disconnected_for_tests(), rx, false,
-    ));
+    let w = test_app_window(cx);
     let data = data_root().unwrap();
     let container = data.join(format!("failure-{}", Uuid::new_v4()));
     fs::create_dir(&container).unwrap();
@@ -365,7 +350,8 @@ fn actual_failed_worker_keeps_checkpoint_and_requires_user_retry(cx: &mut TestAp
     source.fail_tail.store(false, Ordering::Release);
     archive::download_with_progress(&data.join("downloads"), &job.binding, source.as_ref(),
         &AtomicBool::new(false), |_| {}).unwrap();
-    assert_eq!(source.started.load(Ordering::Acquire), 3);
+    // 1st chunk (1) + failed tail initial attempt (1) + 3 backoff retries (3) + manual resume (1).
+    assert_eq!(source.started.load(Ordering::Acquire), 6);
     assert_eq!(source.last_requested.load(Ordering::Acquire), chunk as u64);
 }
 
@@ -380,13 +366,7 @@ fn archive_stage(app: &WhiskyApp, key: &str) -> DownloadStage {
 #[gpui_kit::test]
 fn offline_parks_existing_workers_without_starting_another_range(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
-    cx.update(|app| {
-        gpui_kit::init(app);
-        crate::bind_shortcuts(app);
-    });
-    let (_events, rx) = smol::channel::unbounded();
-    let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
-    let w = cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false));
+    let w = test_app_window(cx);
     let container = data_root()
         .unwrap()
         .join(format!("parallel-offline-{}", Uuid::new_v4()));
@@ -441,13 +421,7 @@ fn offline_parks_existing_workers_without_starting_another_range(cx: &mut TestAp
 #[gpui_kit::test]
 fn reattaching_two_jobs_keeps_each_approved_group_destination_and_cleanup(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
-    cx.update(|app| {
-        gpui_kit::init(app);
-        crate::bind_shortcuts(app);
-    });
-    let (_events, rx) = smol::channel::unbounded();
-    let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
-    let w = cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false));
+    let w = test_app_window(cx);
     let container = data_root()
         .unwrap()
         .join(format!("parallel-reattach-{}", Uuid::new_v4()));
@@ -525,13 +499,7 @@ fn reattaching_two_jobs_keeps_each_approved_group_destination_and_cleanup(cx: &m
 fn download_waits_for_same_volume_promise_then_starts_after_release(cx: &mut TestAppContext) {
     use maltoria_saves::archive_install::StagingBudget;
     cx.executor().allow_parking();
-    cx.update(|app| {
-        gpui_kit::init(app);
-        crate::bind_shortcuts(app);
-    });
-    let (_events, rx) = smol::channel::unbounded();
-    let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
-    let w = cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false));
+    let w = test_app_window(cx);
     let container = data_root()
         .unwrap()
         .join(format!("parallel-reserved-{}", Uuid::new_v4()));
@@ -585,13 +553,7 @@ fn download_waits_for_same_volume_promise_then_starts_after_release(cx: &mut Tes
 
 #[gpui_kit::test]
 fn terminal_archive_summary_does_not_return_or_retire_a_new_attempt(cx: &mut TestAppContext) {
-    cx.update(|app| {
-        gpui_kit::init(app);
-        crate::bind_shortcuts(app);
-    });
-    let (_events, rx) = smol::channel::unbounded();
-    let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
-    let w = cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false));
+    let w = test_app_window(cx);
     let container = data_root()
         .unwrap()
         .join(format!("terminal-summary-{}", Uuid::new_v4()));

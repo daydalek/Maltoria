@@ -1,8 +1,9 @@
 //! Device-only cloud preferences. Grants and client credentials never belong here.
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use crate::cloud_archive::{atomic_json, read_json};
+use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
-    io::{self, Read, Write},
+    io,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
@@ -52,9 +53,9 @@ impl CloudPreference {
     }
 
     fn read(self, root: &Path, legacy: CloudPreferences) -> bool {
-        match read_json(&root.join(self.leaf())) {
-            Ok(value) => value,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => match self {
+        match read_json::<bool>(&root.join(self.leaf()), 4096) {
+            Ok(Some(value)) => value,
+            Ok(None) => match self {
                 Self::RememberLogin => legacy.remember_login,
                 Self::ResumeDownloads => legacy.resume_downloads_on_startup,
             },
@@ -121,52 +122,16 @@ impl CloudPreferences {
 }
 
 fn legacy(dir: &Path) -> CloudPreferences {
-    read_json(&dir.join("CloudDevicePreferences-v1.json")).unwrap_or_default()
-}
-
-fn read_json<T: DeserializeOwned>(file: &Path) -> io::Result<T> {
-    let f = File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(file)?;
-    let m = f.metadata()?;
-    if !m.is_file() || m.len() > 4096 {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    let mut bytes = Vec::new();
-    f.take(4097).read_to_end(&mut bytes)?;
-    if bytes.len() > 4096 {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    serde_json::from_slice(&bytes).map_err(io::Error::other)
+    read_json(&dir.join("CloudDevicePreferences-v1.json"), 4096)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 fn write_json(file: &Path, value: &impl Serialize) -> io::Result<()> {
     let parent = file.parent().ok_or(io::ErrorKind::InvalidInput)?;
     fs::create_dir_all(parent)?;
-    let metadata = fs::symlink_metadata(file);
-    match metadata {
-        Ok(m) if !m.is_file() => return Err(io::ErrorKind::InvalidData.into()),
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => (),
-    }
-    let staged = parent.join(format!(".cloud-prefs-{}.tmp", uuid::Uuid::new_v4()));
-    let mut f = File::options()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&staged)?;
-    let result = (|| {
-        let bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-        fs::rename(&staged, file)?;
-        File::open(parent)?.sync_all()
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(staged);
-    }
-    result
+    atomic_json(file, value)
 }
 
 #[cfg(test)]

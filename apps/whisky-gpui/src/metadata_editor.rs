@@ -611,7 +611,13 @@ impl WhiskyApp {
     }
 
     pub(crate) fn save_metadata_editor(&mut self, cx: &mut Context<Self>) {
-        if !self.service_available("metadata.configuration.save") { return; }
+        let is_cloud = self
+            .game_info
+            .as_ref()
+            .and_then(|page| crate::model::cloud_work_id(&page.entry_id));
+        if is_cloud.is_none() && !self.service_available("metadata.configuration.save") {
+            return;
+        }
         let sources = if self.flag("offline") { Vec::new() } else { self.metadata_sources() };
         let Some(page) = self.game_info.as_mut() else { return; };
         if !page.editor.loaded || page.editor.busy { return; }
@@ -633,6 +639,20 @@ impl WhiskyApp {
         for (field, value) in area_values {
             page.editor.sync_field_input(field, &value);
         }
+        if let Some(work_id) = is_cloud {
+            let record = page.editor.record.clone();
+            if let Err(err) = self.save_cloud_work_metadata(work_id, &record, cx) {
+                if let Some(page) = self.game_info.as_mut() {
+                    page.error = Some(err);
+                }
+            } else if let Some(page) = self.game_info.as_mut() {
+                page.editor.saved = page.editor.record.clone();
+                page.editor.message = Some(crate::i18n::s().metadata.msg_saved.into());
+                page.error = None;
+            }
+            cx.notify();
+            return;
+        }
         page.editor.busy = true;
         page.error = None;
         self.bridge.metadata_record(&page.container, &page.entry_id,
@@ -641,6 +661,37 @@ impl WhiskyApp {
     }
 
     pub(crate) fn load_metadata_editor(&mut self, cx: &mut Context<Self>) {
+        if let Some(work_id) = self
+            .game_info
+            .as_ref()
+            .and_then(|page| crate::model::cloud_work_id(&page.entry_id))
+        {
+            let allowed = self.metadata_sources();
+            let reply = self.cloud_work_metadata_record(work_id);
+            if let Some(page) = self.game_info.as_mut() {
+                match reply {
+                    Some(reply) => {
+                        if let Err(err) = page.editor.accept_reply(&reply) {
+                            page.error = Some(err);
+                        } else {
+                            let preferred = page.editor.source("default").to_owned();
+                            if allowed.contains(&preferred) {
+                                page.editor.search_source = preferred;
+                            } else if let Some(first) = allowed.first() {
+                                page.editor.search_source = first.clone();
+                            }
+                            page.error = None;
+                        }
+                    }
+                    None => {
+                        page.error = Some(crate::i18n::s().metadata.err_invalid_reply.into());
+                    }
+                }
+                page.editor.busy = false;
+            }
+            cx.notify();
+            return;
+        }
         let available = self.service_available("metadata.configuration.get");
         let Some(page) = self.game_info.as_mut() else { return; };
         if !available {

@@ -61,6 +61,7 @@ impl DisplayLinks {
         *self = Self::from_hints(hints.into_iter().collect());
     }
 
+    #[cfg(test)]
     pub(super) fn entry(&self, work: Uuid) -> Option<(&str, &str)> {
         let (container, entry) = self.by_work.get(&work)?;
         Some((container, entry))

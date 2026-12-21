@@ -44,7 +44,7 @@ impl Http for Session {
 
 pub(super) struct GoogleDrive {
     http: Box<dyn Http>,
-    rate: Option<u64>,
+    pub(super) rate: Option<u64>,
     // Drive's search index can lag a verified creation. Only retain the last
     // read-back ID for this account/session, never a durable name-to-ID cache.
     recent: Mutex<Option<(String, String)>>,
@@ -462,8 +462,22 @@ impl GoogleDrive {
             // create already committed. Verify the object before succeeding;
             // if retrying a positively absent object, reuse only this ID.
             if let Some(row) = self.row_by_id(&id)? {
-                if self.media(&row, &name, &digest, bytes.len())? != bytes {
-                    return Err(bad("Google Drive object readback mismatch"));
+                // Verify this exact ID even when search indexing lags. Check
+                // every other replica too, without downloading this ID twice.
+                let rows = self.list(
+                    &format!("trashed = false and name = '{name}'"),
+                    MAX_REPLICAS,
+                )?;
+                let mut seen = BTreeSet::new();
+                for candidate in std::iter::once(row).chain(rows) {
+                    if !seen.insert(candidate.id.clone()) {
+                        continue;
+                    }
+                    if seen.len() > MAX_REPLICAS
+                        || self.media(&candidate, &name, &digest, bytes.len())? != bytes
+                    {
+                        return Err(bad("Google Drive object readback mismatch"));
+                    }
                 }
                 *self
                     .recent
@@ -668,6 +682,7 @@ mod tests {
                 "/drive/v3/files/first",
                 row("first", &name, bytes.len()),
             ),
+            Step::json("GET", FILES, json!({"files":[]})),
             Step::reply("GET", "/drive/v3/files/first", 200, bytes.to_vec())
                 .expecting("alt", "media"),
             Step::json("GET", FILES, json!({"files":[]})).expecting("spaces", SPACE),
@@ -705,6 +720,7 @@ mod tests {
                 .expecting("upload_id", "fixture")
                 .with_content(BINARY),
             Step::json("GET", "/drive/v3/files/first", row("first",&name,bytes.len())),
+            Step::json("GET", FILES, json!({"files":[row("first",&name,bytes.len())]})),
             Step::reply("GET", "/drive/v3/files/first", 200, bytes.clone()).expecting("alt","media"),
         ]);
         api.put("data", &key, &bytes).unwrap();
@@ -756,6 +772,7 @@ mod tests {
         next: usize,
         files: std::collections::BTreeMap<String, (String, Vec<u8>)>,
         publication_order: Vec<String>,
+        media_reads: usize,
     }
     #[derive(Clone, Default)]
     struct MemoryDrive(Arc<Mutex<DriveState>>);
@@ -808,6 +825,9 @@ mod tests {
                 }
                 ("GET", path) if path.starts_with("/drive/v3/files/") => {
                     let id = path.strip_prefix("/drive/v3/files/").unwrap();
+                    if query.get("alt").is_some_and(|v| v == "media") {
+                        s.media_reads += 1;
+                    }
                     match s.files.get(id) {
                         Some((_, bytes)) if query.get("alt").is_some_and(|v| v == "media") => {
                             (200, bytes.clone())
@@ -885,7 +905,7 @@ mod tests {
             relative: String::new(),
             label: "Fixture".into(),
         };
-        let snapshot = Snapshot {
+        let mut snapshot = Snapshot {
             version: 1,
             id: id(),
             created_ms: 42,
@@ -919,6 +939,16 @@ mod tests {
             guard
                 .put_object(&body[..], &object, body.len() as u64)
                 .unwrap();
+            for (path, bytes) in [("slot2.sav", b"second"), ("slot3.sav", b"third!")] {
+                let key = sha(bytes);
+                guard.put_object(&bytes[..], &key, bytes.len() as u64).unwrap();
+                snapshot.entries.push(Entry {
+                    location_id: snapshot.locations[0].id.clone(),
+                    path: path.into(),
+                    object: Some(key),
+                    size: bytes.len() as u64,
+                });
+            }
             guard.publish_snapshot(&snapshot).unwrap();
         }
         let drive = MemoryDrive::default();
@@ -926,17 +956,22 @@ mod tests {
             inner: Transport::Google(GoogleDrive::with_http(drive.clone(), None).unwrap()),
         };
         let device = id();
+        let mut progress = Vec::new();
         let receipt = remote
-            .publish(&sender, &device, std::slice::from_ref(&snapshot.id))
+            .publish_with_progress(&sender, &device, std::slice::from_ref(&snapshot.id),
+                &Default::default(), |p| progress.push(p.bytes_done))
             .unwrap();
+        assert!(progress.windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!(progress.last().copied(), Some(body.len() as u64 + 12));
         let first_order = drive.0.lock().unwrap().publication_order.clone();
-        assert_eq!(first_order.len(), 3);
+        assert_eq!(first_order.len(), 5);
+        assert_eq!(drive.0.lock().unwrap().media_reads, 5);
         assert!(
-            first_order[..2]
+            first_order[..4]
                 .iter()
                 .all(|n| n.starts_with(&format!("{NS}--data--")))
         );
-        assert!(first_order[2].starts_with(&format!("{NS}--history--")));
+        assert!(first_order[4].starts_with(&format!("{NS}--history--")));
         assert_eq!(
             remote
                 .publish(&sender, &device, std::slice::from_ref(&snapshot.id))

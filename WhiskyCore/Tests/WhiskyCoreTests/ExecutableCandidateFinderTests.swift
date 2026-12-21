@@ -43,12 +43,34 @@ struct ExecutableCandidateFinderTests {
         try write("Data/GameData/Sub/OTHER.EXE", in: root)
 
         let found = ExecutableCandidateFinder.candidates(in: root)
-        #expect(found.map(\.lastPathComponent) == ["launcher.exe", "OTHER.EXE", "top.exe"])
+        #expect(found.map(\.lastPathComponent) == ["top.exe", "launcher.exe", "OTHER.EXE"])
         let names = Set(found.map { $0.lastPathComponent.lowercased() })
         #expect(!names.contains("start.bat"))
         #expect(!names.contains("install.cmd"))
         #expect(!names.contains("setup.msi"))
         #expect(!names.contains("shortcut.lnk"))
+    }
+
+    @Test func rootGameExecutablesRankAboveBackupSubfoldersAndUtilities() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try write("sample_game_chs.exe", in: root)
+        try write("sample_game.exe", in: root)
+        try write("unins000.exe", in: root)
+        try write("delfile.exe", in: root)
+        try write("汉化补丁备份/全年龄版/sample_game_chs.exe", in: root)
+        try write("官方修正补丁备份/ver1.0.1/sample_game_アップデート_1.0.1.exe", in: root)
+
+        let found = ExecutableCandidateFinder.candidates(in: root)
+        let relative = found.map { url -> String in
+            url.standardizedFileURL.path.replacingOccurrences(of: root.standardizedFileURL.path + "/", with: "")
+        }
+        #expect(Set(relative.prefix(2)) == Set(["sample_game.exe", "sample_game_chs.exe"]))
+        #expect(Set(relative.dropFirst(2).prefix(2)) == Set(["unins000.exe", "delfile.exe"]))
+        #expect(relative.suffix(2) == [
+            "汉化补丁备份/全年龄版/sample_game_chs.exe",
+            "官方修正补丁备份/ver1.0.1/sample_game_アップデート_1.0.1.exe"
+        ])
     }
 
     @Test func aSymlinkedDirectoryIsNeverWalked() throws {

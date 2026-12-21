@@ -56,7 +56,8 @@ public enum ExecutableCandidateFinder {
         url.pathExtension.lowercased() == "exe"
     }
 
-    /// `.exe` files under `folder`, deepest directory first.
+    /// `.exe` files under `folder`, ranked with shallow/root-level game
+    /// executables first and backup/patch subdirectories or utility tools last.
     ///
     /// Symlinks are skipped so a link back to an ancestor cannot loop, and a
     /// bundle is not descended into because its executables are not the game.
@@ -98,7 +99,64 @@ public enum ExecutableCandidateFinder {
             }
             directories.append(contentsOf: deeper.map { ($0, directory.depth + 1) })
         }
-        return found.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+        let rootComponents = folder.standardizedFileURL.pathComponents
+        return found.sorted { lhs, rhs in
+            let left = sortKey(for: lhs, rootComponents: rootComponents)
+            let right = sortKey(for: rhs, rootComponents: rootComponents)
+            if left.auxiliaryDir != right.auxiliaryDir {
+                return left.auxiliaryDir < right.auxiliaryDir
+            }
+            if left.auxiliaryName != right.auxiliaryName {
+                return left.auxiliaryName < right.auxiliaryName
+            }
+            if left.depth != right.depth {
+                return left.depth < right.depth
+            }
+            return left.relativePath.localizedStandardCompare(right.relativePath) == .orderedAscending
+        }
+    }
+
+    private static let auxiliaryDirectoryKeywords: [String] = [
+        "备份", "补丁", "修正", "升级", "更新", "特典", "攻略", "原版",
+        "バックアップ", "パッチ", "アップデート",
+        "backup", "patch", "update", "crack", "original", "extras", "bonus",
+        "redist", "directx", "vcredist", "support", "tools", "manual", "soundtrack", "ost"
+    ]
+
+    private static let auxiliaryExecutablePrefixes: [String] = [
+        "unins", "uninstall", "setup", "install", "delfile", "delete",
+        "config", "crash", "report", "update", "patch", "vcredist",
+        "dxsetup", "dotnet", "register", "activate", "readme", "manual"
+    ]
+
+    private static let auxiliaryExecutableKeywords: [String] = [
+        "アップデート", "パッチ", "アンインストール", "卸载", "补丁", "更新", "修复"
+    ]
+
+    private static func sortKey(
+        for url: URL,
+        rootComponents: [String]
+    ) -> (auxiliaryDir: Int, auxiliaryName: Int, depth: Int, relativePath: String) {
+        let components = url.standardizedFileURL.pathComponents
+        let relative: [String] = if components.starts(with: rootComponents) {
+            Array(components.dropFirst(rootComponents.count))
+        } else {
+            [url.lastPathComponent]
+        }
+        let parentDirs = relative.dropLast()
+        let hasAuxDir = parentDirs.contains { segment in
+            let lowered = segment.lowercased()
+            return auxiliaryDirectoryKeywords.contains { lowered.contains($0) }
+        }
+        let stem = url.deletingPathExtension().lastPathComponent.lowercased()
+        let hasAuxName = auxiliaryExecutablePrefixes.contains { stem.hasPrefix($0) }
+            || auxiliaryExecutableKeywords.contains { stem.contains($0) }
+        return (
+            auxiliaryDir: hasAuxDir ? 1 : 0,
+            auxiliaryName: hasAuxName ? 1 : 0,
+            depth: parentDirs.count,
+            relativePath: relative.joined(separator: "/")
+        )
     }
 }
 

@@ -478,6 +478,12 @@ impl Opened {
                 registered: false,
                 directory: None,
                 migration: Some(link),
+                hidden: r.profile.as_ref().is_some_and(|p| p.hidden),
+                tags: r
+                    .profile
+                    .as_ref()
+                    .map(|p| p.tags.clone())
+                    .unwrap_or_default(),
             });
             added += 1;
         }

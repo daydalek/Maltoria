@@ -60,25 +60,29 @@ impl WhiskyApp {
 
     pub(crate) fn clear_cloud_role(&mut self, role: Role, cx: &mut Context<Self>) {
         // A pending BYOC lookup must not mint a new authorization ticket after logout.
-        if role == Role::GoogleSaves {
-            self.dismiss_google_setup_saves();
-        }
-        if role == Role::GoogleArchives
-            && let Some(id) = self.cloud_archive_view.as_ref().map(|v| v.id)
-        {
-            self.dismiss_google_setup(GoogleSurface::Archive(id));
-        }
         match role {
-            Role::GoogleSaves => self.clear_save_cloud_for(SaveProvider::GoogleDrive),
+            Role::GoogleSaves => {
+                self.dismiss_google_setup_saves();
+                self.clear_save_cloud_for(SaveProvider::GoogleDrive);
+            }
             Role::OneDriveSaves => self.clear_save_cloud_for(SaveProvider::OneDrive),
-            Role::GoogleArchives => { self.clear_archive_role(Provider::GoogleDrive); self.stop_parallel_for_provider(Provider::GoogleDrive, cx); },
-            Role::OneDriveArchives => { self.clear_archive_role(Provider::OneDrive); self.stop_parallel_for_provider(Provider::OneDrive, cx); },
+            Role::GoogleArchives => {
+                if let Some(id) = self.cloud_archive_view.as_ref().map(|v| v.id) {
+                    self.dismiss_google_setup(GoogleSurface::Archive(id));
+                }
+                self.clear_provider_archive_session(Provider::GoogleDrive, cx);
+            }
+            Role::OneDriveArchives => self.clear_provider_archive_session(Provider::OneDrive, cx),
         }
     }
 
     pub(crate) fn clear_google_archive_session(&mut self, cx: &mut Context<Self>) {
-        self.clear_archive_role(Provider::GoogleDrive);
-        self.stop_parallel_for_provider(Provider::GoogleDrive, cx);
+        self.clear_provider_archive_session(Provider::GoogleDrive, cx);
+    }
+
+    fn clear_provider_archive_session(&mut self, provider: Provider, cx: &mut Context<Self>) {
+        self.clear_archive_role(provider);
+        self.stop_parallel_for_provider(provider, cx);
     }
 
     fn clear_archive_role(&mut self, provider: Provider) {
@@ -231,11 +235,29 @@ impl WhiskyApp {
             .is_some_and(|b| b.same_id(expected) && b.objects() == expected.objects())
     }
 
-    pub(super) fn google_archive(&mut self, fetch: bool, cx: &mut Context<Self>) {
-        if self.offline() || (fetch && !self.archive_retry_allowed()) { return; }
-        if self.cloud_pref_pending() {
-            return;
+    fn can_start_auth(&self, fetch: bool) -> bool {
+        !self.offline() && (!fetch || self.archive_retry_allowed()) && !self.cloud_pref_pending()
+    }
+
+    fn finish_lookup_stop(
+        &mut self,
+        notice: Option<Notice>,
+        error: Option<&io::Error>,
+        provider: Provider,
+        fetch: bool,
+        silent: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(e) = error {
+            self.archive_auth_error(e, provider, fetch, cx);
+        } else if let Some(reason) = notice {
+            self.archive_auth_attention(reason);
         }
+        self.release_silent_startup_view(silent);
+    }
+
+    pub(super) fn google_archive(&mut self, fetch: bool, cx: &mut Context<Self>) {
+        if !self.can_start_auth(fetch) { return; }
         if let Some(v) = self
             .cloud_archive_view
             .as_ref()
@@ -265,10 +287,7 @@ impl WhiskyApp {
         silent: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.offline() || (fetch && !self.archive_retry_allowed()) { return; }
-        if self.cloud_pref_pending() {
-            return;
-        }
+        if !self.can_start_auth(fetch) { return; }
         let provider = Provider::GoogleDrive;
         let selection = if fetch {
             let Some(binding) = self.checked_binding(provider) else {
@@ -422,19 +441,10 @@ impl WhiskyApp {
                             },
                         );
                     }
-                    Ok((_, Lookup::Skipped)) => this.release_silent_startup_view(silent),
-                    Ok((_, Lookup::ClientChanged)) => {
-                        this.archive_auth_attention(Notice::ClientChanged);
-                        this.release_silent_startup_view(silent);
-                    }
-                    Ok(_) => {
-                        this.archive_auth_attention(Notice::SignInAgain);
-                        this.release_silent_startup_view(silent);
-                    }
-                    Err(e) => {
-                        this.archive_auth_error(&e, provider, fetch, cx);
-                        this.release_silent_startup_view(silent);
-                    }
+                    Ok((_, Lookup::Skipped)) => this.finish_lookup_stop(None, None, provider, fetch, silent, cx),
+                    Ok((_, Lookup::ClientChanged)) => this.finish_lookup_stop(Some(Notice::ClientChanged), None, provider, fetch, silent, cx),
+                    Ok(_) => this.finish_lookup_stop(Some(Notice::SignInAgain), None, provider, fetch, silent, cx),
+                    Err(e) => this.finish_lookup_stop(None, Some(&e), provider, fetch, silent, cx),
                 }
             },
         );
@@ -448,10 +458,7 @@ impl WhiskyApp {
     }
 
     fn lookup_onedrive_archive(&mut self, fetch: bool, silent: bool, cx: &mut Context<Self>) {
-        if self.offline() || (fetch && !self.archive_retry_allowed()) { return; }
-        if self.cloud_pref_pending() {
-            return;
-        }
+        if !self.can_start_auth(fetch) { return; }
         let provider = Provider::OneDrive;
         let binding = if fetch {
             self.checked_binding(provider)
@@ -532,19 +539,10 @@ impl WhiskyApp {
                             },
                         );
                     }
-                    Ok(Lookup::Skipped) => this.release_silent_startup_view(silent),
-                    Ok(Lookup::ClientChanged) => {
-                        this.archive_auth_attention(Notice::ClientChanged);
-                        this.release_silent_startup_view(silent);
-                    }
-                    Ok(_) => {
-                        this.archive_auth_attention(Notice::SignInAgain);
-                        this.release_silent_startup_view(silent);
-                    }
-                    Err(e) => {
-                        this.archive_auth_error(&e, provider, fetch, cx);
-                        this.release_silent_startup_view(silent);
-                    }
+                    Ok(Lookup::Skipped) => this.finish_lookup_stop(None, None, provider, fetch, silent, cx),
+                    Ok(Lookup::ClientChanged) => this.finish_lookup_stop(Some(Notice::ClientChanged), None, provider, fetch, silent, cx),
+                    Ok(_) => this.finish_lookup_stop(Some(Notice::SignInAgain), None, provider, fetch, silent, cx),
+                    Err(e) => this.finish_lookup_stop(None, Some(&e), provider, fetch, silent, cx),
                 }
             },
         );
@@ -604,24 +602,11 @@ mod tests {
     fn archive_disconnect_ignores_a_late_completion_without_clearing_binding(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        use super::{Binding, Notice, Provider, Role, WhiskyApp, archive};
+        use super::{Binding, Notice, Provider, Role, archive, test_app_window};
         use sha2::{Digest, Sha256};
         use std::sync::atomic::Ordering;
         use uuid::Uuid;
-        cx.update(|app| {
-            gpui_kit::init(app);
-            crate::bind_shortcuts(app);
-        });
-        let (_tx, rx) = smol::channel::unbounded();
-        let win = cx.add_window(|w, cx| {
-            WhiskyApp::new_with_bridge(
-                w,
-                cx,
-                crate::bridge::BridgeSupervisor::disconnected_for_tests(),
-                rx,
-                false,
-            )
-        });
+        let win = test_app_window(cx);
         let key = format!("{:x}", Sha256::digest(Uuid::new_v4().as_bytes()));
         win.update(cx, |app, _, cx| {
             app.open_archive_work("fixture".into(), key, "/tmp/fixture".into(), None, cx);

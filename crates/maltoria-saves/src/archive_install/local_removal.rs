@@ -267,18 +267,7 @@ fn read<T: serde::de::DeserializeOwned>(dir: &File, name: &str, mount: u64) -> i
 fn exclusive_move(from: &File, source: &str, to: &File, target: &str) -> io::Result<()> {
     let source = name(source)?;
     let target = name(target)?;
-    #[cfg(target_os = "linux")]
-    let status = unsafe {
-        libc::syscall(libc::SYS_renameat2, from.as_raw_fd(), source.as_ptr(),
-            to.as_raw_fd(), target.as_ptr(), libc::RENAME_NOREPLACE)
-    };
-    #[cfg(target_os = "macos")]
-    let status = unsafe {
-        libc::renameatx_np(from.as_raw_fd(), source.as_ptr(), to.as_raw_fd(),
-            target.as_ptr(), libc::RENAME_EXCL)
-    };
-    if status != 0 { return Err(io::Error::last_os_error()); }
-    Ok(())
+    crate::publication::rename_noreplace_at(from, &source, to, &target)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

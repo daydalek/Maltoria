@@ -4663,6 +4663,7 @@ impl WhiskyApp {
         let Some(page) = self.game_info.as_ref() else {
             return div().into_any_element();
         };
+        let is_cloud = crate::model::cloud_work_id(&page.entry_id).is_some();
         let editable = page.editor.loaded && !page.editor.busy;
         let loaded = page.editor.loaded;
         let applying = page.applying;
@@ -4881,7 +4882,8 @@ impl WhiskyApp {
             }
         }
 
-        // 4. Local GameDB Recommended Config
+        // 4. Local GameDB Recommended Config (local games only)
+        if !is_cloud {
         let mut config_rows: Vec<AnyElement> = Vec::new();
         match matches {
             None if config_error.is_some() => {
@@ -5021,6 +5023,7 @@ impl WhiskyApp {
             config_rows,
             cx,
         ));
+        }
 
         self.form("game-info-organize-scroll", sections, cx)
     }
@@ -5531,7 +5534,8 @@ impl WhiskyApp {
                         let busy = self.game_info.as_ref().is_some_and(|page| page.editor.busy);
                         let allowed = self.metadata_sources();
                         let can_refresh = self.game_info.as_ref().is_some_and(|page|
-                            page.editor.loaded && !page.editor.busy
+                            crate::model::cloud_work_id(&page.entry_id).is_none()
+                                && page.editor.loaded && !page.editor.busy
                                 && page.editor.record["bindings"].as_object().is_some_and(|bindings|
                                     bindings.keys().any(|source| allowed.contains(source)
                                         && page.editor.capabilities[source]["refresh"].as_bool() == Some(true))));
@@ -5680,7 +5684,8 @@ impl WhiskyApp {
                             .disabled(
                                 (matches!(sheet, PreviewSheet::GameInfo(_))
                                     && (!self.game_info.as_ref().is_some_and(|page| page.editor.loaded && !page.editor.busy)
-                                        || !self.service_available("metadata.configuration.save")))
+                                        || (!self.game_info.as_ref().is_some_and(|page| crate::model::cloud_work_id(&page.entry_id).is_some())
+                                            && !self.service_available("metadata.configuration.save"))))
                                     || (matches!(sheet, PreviewSheet::Executable)
                                         && self.executable_picker.as_ref().is_some_and(|p| p.multi_select && (p.loading || p.selected.is_empty())))
                                     || (matches!(sheet, PreviewSheet::CreateBottle)

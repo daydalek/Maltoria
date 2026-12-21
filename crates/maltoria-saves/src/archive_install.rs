@@ -2,6 +2,7 @@
 //! This module never launches a game, updates the app's library, or removes inputs.
 pub mod external;
 mod input;
+mod reflink;
 pub mod local_removal;
 pub mod portable;
 mod transaction;
@@ -332,7 +333,7 @@ fn prepare_directory_impl(
     }
     let mut manifest = Manifest::default();
     scan_directory(&source, &source.fd, "", &mut manifest, cancel,exclude_root)?;
-    let install = extract(manifest, root, cancel, budget, |node, out| {
+    let install = stage_entries(manifest, root, cancel, budget, true, |node, stage, parent, leaf, clone_only| {
         let mut src = open_relative(&source.fd, &node.path)?;
         let before = src.metadata()?;
         if !before.is_file()
@@ -342,7 +343,19 @@ fn prepare_directory_impl(
         {
             return Err(invalid("extracted source changed"));
         }
-        copy_exact(&mut src, out, node.size, cancel)?;
+        let (mut out, cloned) = reflink::create(&src, parent, leaf)?;
+        let result = if cloned {
+            out.sync_all()
+        } else if clone_only && node.size != 0 {
+            Err(staged_space_full())
+        } else {
+            copy_exact(&mut src, &mut out, node.size, cancel)
+        };
+        stage.track(&node.path, &out)?;
+        result?;
+        if out.metadata()?.len() != node.size {
+            return Err(invalid("staged file size changed"));
+        }
         if Fingerprint::from(&before) != Fingerprint::from(&src.metadata()?) {
             return Err(invalid("extracted source changed"));
         }
@@ -425,12 +438,16 @@ pub(crate) fn mkdir_at(parent: &File, name: &str) -> io::Result<File> {
     scan::openat(parent, name, libc::O_DIRECTORY)
 }
 pub(crate) fn create_file(parent: &File, name: &str) -> io::Result<File> {
+    create_new_file(parent, name, libc::O_WRONLY)
+}
+
+fn create_new_file(parent: &File, name: &str, access: i32) -> io::Result<File> {
     let name = CString::new(name).map_err(|_| invalid("NUL in archive path"))?;
     let fd = unsafe {
         libc::openat(
             parent.as_raw_fd(),
             name.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            access | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             0o600,
         )
     };
@@ -535,18 +552,30 @@ fn preflight(
     payload: u64,
     nodes: usize,
     budget: &mut impl StagingBudget,
-) -> io::Result<()> {
+    can_clone: bool,
+) -> io::Result<bool> {
     // Keep the existing block/metadata cushion per entry, including the stage
     // root and any directories created by the operation itself.
     let unit = u128::from(stat_space(root)?.f_frsize).max(8192);
     let overhead = unit.checked_mul(nodes as u128)
         .and_then(|v| u64::try_from(v).ok())
         .ok_or_else(staged_space_full)?;
-    budget.reserve(root.fd.metadata()?.dev(), payload, overhead, &mut || {
+    let device = root.fd.metadata()?.dev();
+    let mut available_bytes = || {
         let stat = stat_space(root)?;
         let available = u128::from(stat.f_bavail) * u128::from(stat.f_frsize);
         Ok(u64::try_from(available).unwrap_or(u64::MAX))
-    })
+    };
+    match budget.reserve(device, payload, overhead, &mut available_bytes) {
+        Ok(()) => Ok(false),
+        // The metadata reservation must still fit beside concurrent transfers.
+        // No streaming fallback is allowed under this reduced reservation.
+        Err(e) if can_clone && payload != 0 && e.kind() == io::ErrorKind::StorageFull => {
+            budget.reserve(device, 0, overhead, &mut available_bytes)?;
+            Ok(true)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn extract(
@@ -556,6 +585,22 @@ fn extract(
     budget: &mut impl StagingBudget,
     mut read: impl FnMut(&Node, &mut File) -> io::Result<()>,
 ) -> io::Result<PreparedInstall> {
+    stage_entries(manifest, root, cancel, budget, false, |node, stage, parent, leaf, _| {
+        let mut file = create_file(parent, leaf)?;
+        let result = read(node, &mut file);
+        stage.track(&node.path, &file)?;
+        result
+    })
+}
+
+fn stage_entries(
+    manifest: Manifest,
+    root: Root,
+    cancel: &AtomicBool,
+    budget: &mut impl StagingBudget,
+    can_clone: bool,
+    mut write_entry: impl FnMut(&Node, &mut Stage, &File, &str, bool) -> io::Result<()>,
+) -> io::Result<PreparedInstall> {
     stopped(cancel)?;
     if !manifest
         .by_fold
@@ -564,7 +609,7 @@ fn extract(
     {
         return Err(invalid("no Windows .exe entrypoint"));
     }
-    preflight(&root, manifest.bytes, manifest.by_fold.len() + 1, budget)?;
+    let clone_only = preflight(&root, manifest.bytes, manifest.by_fold.len() + 1, budget, can_clone)?;
     stopped(cancel)?;
     let mut stage = Stage::new(root)?;
     let mut entrypoints = Vec::new();
@@ -573,11 +618,8 @@ fn extract(
         stopped(cancel)?;
         let (parent, leaf) = parent_of(&stage.fd, &node.path)?;
         if node.origin.is_some() {
-            budget.begin_file(node.size)?;
-            let mut file = create_file(&parent, leaf)?;
-            let result = read(node, &mut file);
-            stage.track(&node.path, &file)?;
-            result?;
+            budget.begin_file(if clone_only { 0 } else { node.size })?;
+            write_entry(node, &mut stage, &parent, leaf, clone_only)?;
             budget.finish_file()?;
             let path = Path::new(&node.path);
             if is_exe_name(path) && valid_entrypoint(&stage.fd, &node.path)? {
@@ -602,7 +644,54 @@ fn extract(
     if entrypoints.is_empty() {
         return Err(invalid("no usable Windows .exe entrypoint"));
     }
+    entrypoints.sort_by_key(|p: &PathBuf| entrypoint_sort_key(p.as_path()));
     Ok(PreparedInstall { stage, entrypoints })
+}
+
+fn entrypoint_sort_key(path: &Path) -> (u8, u8, usize, String) {
+    const AUX_DIR_KEYWORDS: &[&str] = &[
+        "备份", "补丁", "修正", "升级", "更新", "特典", "攻略", "原版",
+        "バックアップ", "パッチ", "アップデート",
+        "backup", "patch", "update", "crack", "original", "extras", "bonus",
+        "redist", "directx", "vcredist", "support", "tools", "manual", "soundtrack", "ost",
+    ];
+    const AUX_EXE_PREFIXES: &[&str] = &[
+        "unins", "uninstall", "setup", "install", "delfile", "delete",
+        "config", "crash", "report", "update", "patch", "vcredist",
+        "dxsetup", "dotnet", "register", "activate", "readme", "manual",
+    ];
+    const AUX_EXE_KEYWORDS: &[&str] = &[
+        "アップデート", "パッチ", "アンインストール", "卸载", "补丁", "更新", "修复",
+    ];
+
+    let parent_components: Vec<String> = path
+        .parent()
+        .map(|p| {
+            p.components()
+                .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+                .filter(|s| !s.is_empty() && s != ".")
+                .collect()
+        })
+        .unwrap_or_default();
+    let aux_dir = u8::from(
+        parent_components
+            .iter()
+            .any(|seg| AUX_DIR_KEYWORDS.iter().any(|kw| seg.contains(kw))),
+    );
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let aux_name = u8::from(
+        AUX_EXE_PREFIXES.iter().any(|p| stem.starts_with(p))
+            || AUX_EXE_KEYWORDS.iter().any(|kw| stem.contains(kw)),
+    );
+    (
+        aux_dir,
+        aux_name,
+        parent_components.len(),
+        path.to_string_lossy().to_lowercase(),
+    )
 }
 
 fn is_exe_name(p: &Path) -> bool {
@@ -686,3 +775,32 @@ impl PreparedInstall {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod sort_tests {
+    use super::entrypoint_sort_key;
+    use std::path::PathBuf;
+
+    #[test]
+    fn root_game_exe_ranks_above_backup_subfolders_and_utilities() {
+        let mut paths = vec![
+            PathBuf::from("官方修正补丁备份/ver1.0.1/sample_game_アップデート_1.0.1.exe"),
+            PathBuf::from("汉化补丁备份/全年龄版/sample_game_chs.exe"),
+            PathBuf::from("unins000.exe"),
+            PathBuf::from("delfile.exe"),
+            PathBuf::from("sample_game_chs.exe"),
+            PathBuf::from("sample_game.exe"),
+        ];
+        paths.sort_by_key(|p| entrypoint_sort_key(p.as_path()));
+        let ordered: Vec<&str> = paths.iter().map(|p| p.to_str().unwrap()).collect();
+        assert_eq!(ordered[0], "sample_game.exe");
+        assert_eq!(ordered[1], "sample_game_chs.exe");
+        assert_eq!(ordered[2], "delfile.exe");
+        assert_eq!(ordered[3], "unins000.exe");
+        assert_eq!(ordered[4], "汉化补丁备份/全年龄版/sample_game_chs.exe");
+        assert_eq!(
+            ordered[5],
+            "官方修正补丁备份/ver1.0.1/sample_game_アップデート_1.0.1.exe"
+        );
+    }
+}

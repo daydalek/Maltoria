@@ -30,6 +30,72 @@ pub struct Volume {
     pub sha256: String,
 }
 
+fn copy_verified(
+    input: &mut File,
+    output: &mut impl Write,
+    mut remaining: u64,
+    expected: &str,
+    buf: &mut [u8],
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    let mut sha = Sha256::new();
+    while remaining > 0 {
+        stopped(stop)?;
+        let n = remaining.min(buf.len() as u64) as usize;
+        input.read_exact(&mut buf[..n])?;
+        sha.update(&buf[..n]);
+        output.write_all(&buf[..n])?;
+        remaining -= n as u64;
+    }
+    if input.read(&mut buf[..1])? != 0 || format!("{:x}", sha.finalize()) != expected {
+        return Err(invalid("external volume no longer matches verified download"));
+    }
+    Ok(())
+}
+
+fn verify_volumes(
+    dir: &File,
+    mount: u64,
+    parts: &[Volume],
+    indices: &[usize],
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let worker = || -> io::Result<()> {
+        let mut buf = vec![0; 256 * 1024];
+        while let Some(&index) = indices.get(next.fetch_add(1, Ordering::Relaxed)) {
+            stopped(stop)?;
+            let p = &parts[index];
+            let mut file = scan::openat(dir, &p.name, libc::O_RDONLY)?;
+            let m = file.metadata()?;
+            if !m.is_file() || m.nlink() != 1 || m.len() != p.len || scan::mount_id(&file)? != mount {
+                return Err(invalid("external volume changed"));
+            }
+            copy_verified(&mut file, &mut io::sink(), p.len, &p.sha256, &mut buf, stop)?;
+            if Fingerprint::from(&m) != Fingerprint::from(&file.metadata()?) {
+                return Err(invalid("external volume changed during verification"));
+            }
+        }
+        Ok(())
+    };
+    if indices.is_empty() {
+        return Ok(());
+    }
+    // One caller plus at most two helpers. All finish before stage publication.
+    std::thread::scope(|scope| {
+        let mut helpers = Vec::new();
+        for _ in 1..indices.len().min(3) {
+            helpers.push(std::thread::Builder::new().spawn_scoped(scope, &worker)?);
+        }
+        worker()?;
+        for helper in helpers {
+            helper.join().map_err(|_| io::Error::other("volume verification failed"))??;
+        }
+        Ok(())
+    })
+}
+
 /// Persisted locally under an exact job/group/target key. It is a locator, never
 /// a launch grant. Only UUID-derived private paths may be reopened.
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -40,6 +106,234 @@ pub struct Bookmark {
     nodes: [(u64, u64); 3],
     entry: String,
     inputs: Vec<(String, Fingerprint)>,
+}
+
+impl Bookmark {
+    /// Explicit discard of an entire private attempt, including unfinished output.
+    /// Never accept an extraction path chosen by the user or by the extractor.
+    pub fn discard(self, data: &Path, names: &BTreeSet<&str>) -> io::Result<()> {
+        let name = format!("extract-{}-{}", self.attempt, self.nonce);
+        let parent = Root::open(data)?;
+        let m = parent.fd.metadata()?;
+        if !is_extract_workspace_dir_name(&name) || parent.path != data
+            || m.mode() & 0o077 != 0 || m.uid() != unsafe { libc::geteuid() }
+            || remote_component(data) || !names.contains(self.entry.as_str())
+            || self.inputs.is_empty() || self.inputs.iter().any(|(n, _)| !names.contains(n.as_str()))
+        {
+            return Err(invalid("invalid workspace for discard"));
+        }
+        let path = data.join(&name);
+        let root = match Root::open_expected(&path, Some(self.nodes[0])) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            other => other?,
+        };
+        if root.mount != parent.mount {
+            return Err(invalid("workspace mount changed"));
+        }
+        let mut dirs = Vec::new();
+        for (sub, expected) in [(VOLUMES, self.nodes[1]), (OUTPUT, self.nodes[2])] {
+            let dir = match scan::openat(&root.fd, sub, libc::O_DIRECTORY) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                other => other?,
+            };
+            if id(&dir.metadata()?) != expected || scan::mount_id(&dir)? != root.mount {
+                return Err(invalid("workspace directory changed"));
+            }
+            dirs.push((sub, dir));
+        }
+        for (sub, dir) in dirs {
+            let snapshot = super::transaction::output_snapshot(&dir, root.mount, &[])?;
+            root.verify()?;
+            let live = scan::openat(&root.fd, sub, libc::O_DIRECTORY)?;
+            if id(&dir.metadata()?) != id(&live.metadata()?) {
+                return Err(invalid("workspace directory changed"));
+            }
+            super::transaction::remove_output(&dir, root.mount, snapshot)?;
+        }
+        root.verify()?;
+        try_prune_empty_workspace(data, &name, &root);
+        if path.try_exists()? {
+            return Err(invalid("workspace still in use"));
+        }
+        Ok(())
+    }
+}
+
+/// Only issued for an imported subtree of a private extraction attempt.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ImportedOutput {
+    attempt: Uuid,
+    nonce: Uuid,
+    workspace: (u64, u64),
+    relative: String,
+    node: (u64, u64),
+    snapshot: [u8; 32],
+}
+
+impl ImportedOutput {
+    pub fn workspace_dir_name(&self) -> String {
+        format!("extract-{}-{}", self.attempt, self.nonce)
+    }
+
+    pub fn cleanup_after_registration(&self, data: &Path) -> io::Result<()> {
+        let workspace_name = self.workspace_dir_name();
+        let path = data.join(&workspace_name);
+        let root = match Root::open_expected(&path, Some(self.workspace)) {
+            Ok(root) => root,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let relative = Path::new(&self.relative);
+        if !(relative.starts_with(OUTPUT) || relative.starts_with(VOLUMES)) {
+            return Err(invalid("invalid extraction output"));
+        }
+        match super::open_relative(&root.fd, &self.relative) {
+            Ok(dir) => {
+                if id(&dir.metadata()?) != self.node || scan::mount_id(&dir)? != root.mount {
+                    return Err(invalid("extraction directory changed"));
+                }
+                super::transaction::remove_output(&dir, root.mount, self.snapshot)?;
+                drop(dir);
+                if relative != Path::new(OUTPUT) && relative != Path::new(VOLUMES) {
+                    if let Ok((parent, leaf)) = super::parent_of(&root.fd, &self.relative) {
+                        let _ = super::transaction::unlink(&parent, leaf, libc::AT_REMOVEDIR);
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        try_prune_empty_workspace(data, &workspace_name, &root);
+        Ok(())
+    }
+}
+
+fn try_prune_empty_workspace(data: &Path, workspace_name: &str, root: &Root) {
+    // Remove stray .DS_Store files inside otherwise empty volumes/result shells.
+    for sub in [VOLUMES, OUTPUT] {
+        if let Ok(sub_fd) = scan::openat(&root.fd, sub, libc::O_DIRECTORY) {
+            if let Ok(names) = scan::names_native(&sub_fd, 4) {
+                if names.len() == 1 && names[0] == ".DS_Store" {
+                    let _ = super::transaction::unlink(&sub_fd, ".DS_Store", 0);
+                }
+            }
+            drop(sub_fd);
+            let _ = super::transaction::unlink(&root.fd, sub, libc::AT_REMOVEDIR);
+        }
+    }
+    if let Ok(names) = scan::names_native(&root.fd, 4) {
+        if names.len() == 1 && names[0] == ".DS_Store" {
+            let _ = super::transaction::unlink(&root.fd, ".DS_Store", 0);
+        }
+    }
+    if let Ok(data_root) = Root::open(data) {
+        let _ = super::transaction::unlink(&data_root.fd, workspace_name, libc::AT_REMOVEDIR);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LeftoverCleanupReport {
+    pub removed_dirs: usize,
+    pub removed_files: usize,
+    pub freed_bytes: u64,
+}
+
+fn is_extract_workspace_dir_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("extract-") else {
+        return false;
+    };
+    if rest.len() != 73 || rest.as_bytes()[36] != b'-' {
+        return false;
+    }
+    let Ok(a) = Uuid::parse_str(&rest[..36]) else {
+        return false;
+    };
+    let Ok(b) = Uuid::parse_str(&rest[37..]) else {
+        return false;
+    };
+    a.get_version_num() == 4 && b.get_version_num() == 4
+}
+
+fn dir_bytes_on_mount(path: &Path, dev: u64) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || meta.dev() != dev {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(p);
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+/// Remove orphaned/failed `extract-<uuid>-<uuid>` directories (and stale
+/// `extract-state-*.json` bookmarks when no active extractions exist) under
+/// private local `app_data`.
+pub fn cleanup_leftover_extractions(
+    app_data: &Path,
+    active_workspaces: &BTreeSet<String>,
+    clean_state_files: bool,
+) -> io::Result<LeftoverCleanupReport> {
+    let data = Root::open(app_data)?;
+    let dm = data.fd.metadata()?;
+    if data.path != app_data
+        || dm.uid() != unsafe { libc::geteuid() }
+        || dm.mode() & 0o077 != 0
+        || remote_component(app_data)
+    {
+        return Err(invalid(
+            "external extraction cleanup requires private local application data",
+        ));
+    }
+    let dev = dm.dev();
+    let mut report = LeftoverCleanupReport::default();
+    for entry in std::fs::read_dir(&data.path)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || meta.dev() != dev {
+            continue;
+        }
+        if meta.is_dir() && is_extract_workspace_dir_name(&name) {
+            if active_workspaces.contains(&name) {
+                continue;
+            }
+            let bytes = dir_bytes_on_mount(&path, dev);
+            if std::fs::remove_dir_all(&path).is_ok() {
+                report.removed_dirs += 1;
+                report.freed_bytes = report.freed_bytes.saturating_add(bytes);
+            }
+        } else if clean_state_files
+            && meta.is_file()
+            && name.starts_with("extract-state-")
+            && name.ends_with(".json")
+        {
+            let bytes = meta.len();
+            if std::fs::remove_file(&path).is_ok() {
+                report.removed_files += 1;
+                report.freed_bytes = report.freed_bytes.saturating_add(bytes);
+            }
+        }
+    }
+    Ok(report)
 }
 
 pub struct Workspace {
@@ -249,7 +543,7 @@ impl Workspace {
         }
         // Reserve the app-controlled volume copies, not any future writes by
         // the external extractor. Account for the workspace and its two dirs.
-        preflight(&data, payload, parts.len() + 3, budget)?;
+        let clone_only = preflight(&data, payload, parts.len() + 3, budget, true)?;
         stopped(cancel)?;
         let nonce = Uuid::new_v4();
         let name = format!("extract-{attempt}-{nonce}");
@@ -261,13 +555,15 @@ impl Workspace {
         let output = mkdir_at(&staging.fd, OUTPUT)?;
         staging.track(OUTPUT, &output)?;
         let mut inputs = Vec::new();
-        let mut buf = vec![0; 128 * 1024];
-        for p in &mut parts {
+        let mut buf = vec![0; 256 * 1024];
+        for p in parts.iter_mut() {
+            stopped(cancel)?;
             let before = Fingerprint::from(&p.reader.metadata()?);
-            budget.begin_file(p.len)?;
+            budget.begin_file(if clone_only { 0 } else { p.len })?;
             stopped(cancel)?;
             let path = format!("{VOLUMES}/{}", p.name);
             let (mut dest, cloned) = create_volume(&mut staging, &path, &volumes, p)?;
+            if clone_only && !cloned { return Err(super::staged_space_full()); }
             let copied = verify_volume(p, &mut dest, cloned, &mut buf, cancel);
             // Clones are already tracked and must not change during verification.
             if !cloned {
@@ -342,7 +638,18 @@ impl Workspace {
     /// A cleanup retry may have removed some volumes already. Reuse the exact
     /// locator checks, never granting permission to dispatch a partial set.
     pub fn cleanup_bookmark(app_data: &Path, mark: Bookmark, entry: &str, parts: &[Volume]) -> io::Result<()> {
-        Self::open_bookmark(app_data, mark, entry, parts)?.cleanup_verified_copies_after_success()
+        let name = format!("extract-{}-{}", mark.attempt, mark.nonce);
+        let ws = match Self::open_bookmark(app_data, mark, entry, parts) {
+            Ok(ws) => ws,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        ws.cleanup_verified_copies_after_success()?;
+        let root = ws.root;
+        drop(ws.volumes);
+        drop(ws.output);
+        try_prune_empty_workspace(app_data, &name, &root);
+        Ok(())
     }
 
     fn open_bookmark(app_data: &Path, mark: Bookmark, entry: &str, parts: &[Volume]) -> io::Result<Self> {
@@ -393,38 +700,10 @@ impl Workspace {
     }
 
     fn verify_recovered(&self, parts: &[Volume], stop: &AtomicBool) -> io::Result<()> {
-        let w = self;
-        let mut buf = vec![0; 128 * 1024];
-        for (p, (recorded, _)) in parts.iter().zip(&w.inputs) {
-            stopped(stop)?;
-            if !safe_component(&p.name) || &p.name != recorded {
-                return Err(invalid("external group changed"));
-            }
-            let mut f = scan::openat(&w.volumes, &p.name, libc::O_RDONLY)?;
-            let m = f.metadata()?;
-            if !m.is_file()
-                || m.nlink() != 1
-                || m.len() != p.len
-                || scan::mount_id(&f)? != w.root.mount
-            {
-                return Err(invalid("external volume changed"));
-            }
-            let mut remaining = p.len;
-            let mut sha = Sha256::new();
-            while remaining != 0 {
-                stopped(stop)?;
-                let n = buf.len().min(remaining as usize);
-                f.read_exact(&mut buf[..n])?;
-                sha.update(&buf[..n]);
-                remaining -= n as u64;
-            }
-            if format!("{:x}", sha.finalize()) != p.sha256 {
-                return Err(invalid(
-                    "external volume no longer matches verified download",
-                ));
-            }
-        }
-        w.opener_path()?;
+        // open_bookmark has already checked the exact names and order.
+        let indices = (0..parts.len()).collect::<Vec<_>>();
+        verify_volumes(&self.volumes, self.root.mount, parts, &indices, stop)?;
+        self.opener_path()?;
         Ok(())
     }
 
@@ -496,7 +775,34 @@ impl Workspace {
         Ok(candidate)
     }
 
-    /// Only after registration and the user's existing cache-cleanup approval.
+    pub fn capture_output(&self, path: &Path) -> io::Result<ImportedOutput> {
+        self.check()?;
+        let folder = path.strip_prefix(&self.root.path)
+            .map_err(|_| invalid("output outside private workspace"))?;
+        if !(folder.starts_with(OUTPUT) || folder.starts_with(VOLUMES)) {
+            return Err(invalid("invalid extraction folder"));
+        }
+        let relative = folder.to_str().ok_or_else(|| invalid("invalid extraction path"))?;
+        let dir = super::open_relative(&self.root.fd, relative)?;
+        if scan::mount_id(&dir)? != self.root.mount {
+            return Err(invalid("output mount changed"));
+        }
+        let exclude = if folder == Path::new(VOLUMES) {
+            self.inputs.iter().map(|(name, _)| name.as_str()).collect()
+        } else {
+            Vec::new()
+        };
+        Ok(ImportedOutput {
+            attempt: self.attempt,
+            nonce: self.nonce,
+            workspace: id(&self.root.fd.metadata()?),
+            relative: relative.into(),
+            node: id(&dir.metadata()?),
+            snapshot: super::transaction::output_snapshot(&dir, self.root.mount, &exclude)?,
+        })
+    }
+
+    /// Retire only verified archive inputs. Output has a separate receipt.
     /// Never remove the result directory, anything produced by the archive app,
     /// or original user/provider files. Preserve a changed/replaced input too.
     pub fn cleanup_verified_copies_after_success(&self) -> io::Result<()> {
@@ -1094,6 +1400,35 @@ mod tests {
         assert!(!path.exists());
     }
     #[test]
+    fn imported_output_cleanup_is_scoped_retryable_and_preserves_changes() {
+        for flat in [false, true] {
+            let (_tmp, w) = fixture();
+            let data = w.root.path.parent().unwrap();
+            let folder = if flat {
+                w.opener_path().unwrap().parent().unwrap().to_owned()
+            } else {
+                let folder = w.output_path().unwrap().join("Game");
+                fs::create_dir(&folder).unwrap();
+                folder
+            };
+            let other = w.output_path().unwrap().join("unrelated");
+            fs::write(&other, b"keep").unwrap();
+            let game = folder.join("game.exe");
+            fs::write(&game, b"MZgame").unwrap();
+            let old = w.capture_output(&folder).unwrap();
+            fs::write(&game, b"MZedit").unwrap();
+            let receipt = w.capture_output(&folder).unwrap();
+            w.cleanup_verified_copies_after_success().unwrap();
+            assert!(old.cleanup_after_registration(data).is_err());
+            assert_eq!(fs::read(&game).unwrap(), b"MZedit");
+            receipt.cleanup_after_registration(data).unwrap();
+            receipt.cleanup_after_registration(data).unwrap();
+            assert!(!game.exists());
+            assert!(other.exists());
+        }
+    }
+
+    #[test]
     fn cleanup_is_idempotent() {
         let (_d, w) = fixture();
         w.cleanup_verified_copies_after_success().unwrap();
@@ -1116,5 +1451,79 @@ mod tests {
         fs::write(&p, b"changed by user").unwrap();
         assert!(w.cleanup_verified_copies_after_success().is_err());
         assert_eq!(fs::read(p).unwrap(), b"changed by user");
+    }
+
+    #[test]
+    fn explicit_discard_is_scoped_to_the_bookmarked_attempt() {
+        let (_tmp, w) = fixture();
+        let path = w.workspace_path().unwrap();
+        let data = path.parent().unwrap();
+        let folder = w.output_path().unwrap().join("Game");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("game.exe"), b"MZgame").unwrap();
+        let names = w.inputs.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(w.bookmark().unwrap().discard(data, &BTreeSet::new()).is_err());
+        assert!(folder.exists());
+        let retry = w.bookmark().unwrap();
+        w.bookmark().unwrap().discard(data, &names).unwrap();
+        assert!(!path.exists());
+        retry.discard(data, &names).unwrap();
+    }
+
+    #[test]
+    fn imported_output_cleanup_ignores_ds_store_and_prunes_empty_workspace() {
+        let (_tmp, w) = fixture();
+        let ws_path = w.workspace_path().unwrap();
+        let data = ws_path.parent().unwrap().to_owned();
+        let folder = w.output_path().unwrap().join("Game");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("game.exe"), b"MZgame").unwrap();
+        let receipt = w.capture_output(&folder).unwrap();
+        // Simulate Finder creating .DS_Store inside the extracted folder after capture.
+        fs::write(folder.join(".DS_Store"), b"finder-meta").unwrap();
+        w.cleanup_verified_copies_after_success().unwrap();
+        drop(w);
+        receipt.cleanup_after_registration(&data).unwrap();
+        assert!(!folder.exists());
+        assert!(!ws_path.exists());
+        // Retry remains idempotent even after the outer workspace shell was pruned.
+        receipt.cleanup_after_registration(&data).unwrap();
+    }
+
+    #[test]
+    fn cleanup_leftover_extractions_skips_active_and_removes_orphans() {
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("CloudArchives-v1");
+        fs::create_dir(&data).unwrap();
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+        let data = data.canonicalize().unwrap();
+
+        let active_name = format!("extract-{}-{}", Uuid::new_v4(), Uuid::new_v4());
+        let orphan_name = format!("extract-{}-{}", Uuid::new_v4(), Uuid::new_v4());
+        fs::create_dir_all(data.join(&active_name).join("result")).unwrap();
+        fs::write(data.join(&active_name).join("result/a.bin"), vec![1u8; 64]).unwrap();
+        fs::create_dir_all(data.join(&orphan_name).join("volumes")).unwrap();
+        fs::write(data.join(&orphan_name).join("volumes/b.bin"), vec![2u8; 128]).unwrap();
+        fs::create_dir_all(data.join("Library")).unwrap();
+        fs::write(data.join("extract-state-deadbeef.json"), b"{}").unwrap();
+
+        let mut active = BTreeSet::new();
+        active.insert(active_name.clone());
+        let first = cleanup_leftover_extractions(&data, &active, false).unwrap();
+        assert_eq!(first.removed_dirs, 1);
+        assert_eq!(first.removed_files, 0);
+        assert_eq!(first.freed_bytes, 128);
+        assert!(!data.join(&orphan_name).exists());
+        assert!(data.join(&active_name).exists());
+        assert!(data.join("Library").exists());
+        assert!(data.join("extract-state-deadbeef.json").exists());
+
+        let second = cleanup_leftover_extractions(&data, &BTreeSet::new(), true).unwrap();
+        assert_eq!(second.removed_dirs, 1);
+        assert_eq!(second.removed_files, 1);
+        assert_eq!(second.freed_bytes, 66);
+        assert!(!data.join(&active_name).exists());
+        assert!(!data.join("extract-state-deadbeef.json").exists());
+        assert!(data.join("Library").exists());
     }
 }

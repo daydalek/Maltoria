@@ -1,10 +1,14 @@
 //! Selecting a cloud account restores the destination, not an operation.
 use super::google_setup::{GoogleSurface, GoogleUse, google_auth_hint};
 use crate::{
-    controls::{TypeExt, col, divider_line, icon, muted, pill_badge, row, section_card},
+    controls::{
+        FocusableExt, TypeExt, col, divider_line, icon, muted, pill_badge, round_button, row,
+        section_card, text_tip,
+    },
     i18n::s,
-    state::{PreviewSheet, WhiskyApp},
+    state::{PreviewSheet, SidebarMode, WhiskyApp},
     theme,
+    translation::format_bytes_human,
 };
 use gpui_kit::component::{
     Disableable, Sizable,
@@ -15,11 +19,20 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::*, *};
 use maltoria_saves::remote::{
-    Remote, RemoteGame, Version,
+    PublishProgress, PublishStage, Remote, RemoteGame, Version,
     cloud::{CancelAuthorization, Provider, Registration, Session},
     device_id,
 };
-use std::{io, ops::Range, path::PathBuf};
+use std::{
+    io,
+    ops::Range,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 const IMPORT_REVIEW_PAGE_SIZE: usize = 20;
 
@@ -77,6 +90,32 @@ pub(crate) struct SaveRemote {
     page: usize,
     preview: Option<ImportReview>,
     pending: Option<(Vec<String>, Option<String>)>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum BackupJobState {
+    Running {
+        progress: Arc<Mutex<PublishProgress>>,
+        cancel: Arc<AtomicBool>,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct BackupTaskUi {
+    pub(crate) id: uuid::Uuid,
+    pub(crate) destination: String,
+    pub(crate) state: BackupJobState,
+}
+
+#[derive(Default)]
+pub(crate) struct SaveBackupPanel {
+    pub(crate) task: Option<BackupTaskUi>,
+    pub(crate) expanded: bool,
+    return_focus: Option<FocusHandle>,
+    poll_task: Option<Task<()>>,
 }
 struct SaveSignIn {
     id: uuid::Uuid,
@@ -375,6 +414,52 @@ impl WhiskyApp {
         {
             self.save_remote.preview = None;
         }
+        let is_publish = matches!(&job, Job::Publish(_, _));
+        let publish_handles = if let Job::Publish(ids, _) = &job {
+            let games_total = ids.len();
+            let progress = Arc::new(Mutex::new(PublishProgress {
+                stage: PublishStage::Preparing,
+                games_done: 0,
+                games_total,
+                bytes_done: 0,
+                bytes_total: 0,
+                current_game: None,
+            }));
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.save_backup.task = Some(BackupTaskUi {
+                id: transfer,
+                destination: dst.label(),
+                state: BackupJobState::Running {
+                    progress: progress.clone(),
+                    cancel: cancel.clone(),
+                },
+            });
+            self.save_backup.poll_task = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    let keep = this
+                        .update(cx, |this, cx| {
+                            let active = matches!(
+                                &this.save_backup.task,
+                                Some(t) if t.id == transfer && matches!(t.state, BackupJobState::Running { .. })
+                            );
+                            if active {
+                                cx.notify();
+                            }
+                            active
+                        })
+                        .unwrap_or(false);
+                    if !keep {
+                        break;
+                    }
+                }
+            }));
+            Some((progress, cancel))
+        } else {
+            None
+        };
         let limited = self.save_remote.limited;
         let scope = self.global_saves.migration_versions.clone();
         let root = self.global_store_root();
@@ -384,9 +469,27 @@ impl WhiskyApp {
                 Job::Publish(ids, batch) => {
                     let repo = maltoria_saves::Repository::open(root?)?;
                     let device = device_id(&repo)?;
+                    let (progress, cancel) = publish_handles.unwrap();
+                    let mut on_progress = |p: PublishProgress| {
+                        if let Ok(mut guard) = progress.lock() {
+                            *guard = p;
+                        }
+                    };
                     Answer::Published(match batch {
-                        Some(b) => remote.publish_batch(&repo, &device, &b)?,
-                        None => remote.publish(&repo, &device, &ids)?,
+                        Some(b) => remote.publish_batch_with_progress(
+                            &repo,
+                            &device,
+                            &b,
+                            &cancel,
+                            &mut on_progress,
+                        )?,
+                        None => remote.publish_with_progress(
+                            &repo,
+                            &device,
+                            &ids,
+                            &cancel,
+                            &mut on_progress,
+                        )?,
                     })
                 }
                 Job::List => Answer::History(remote.versions()?),
@@ -410,14 +513,26 @@ impl WhiskyApp {
         });
         cx.spawn(async move |this, cx| {
             let answer = task.await;
-            let _ = this.update(cx, |this, cx| this.finish_remote(transfer, answer, cx));
+            let _ = this.update(cx, |this, cx| {
+                this.finish_remote_with_kind(transfer, is_publish, answer, cx)
+            });
         })
         .detach();
         cx.notify()
     }
+    #[cfg(test)]
     fn finish_remote(
         &mut self,
         transfer: uuid::Uuid,
+        answer: io::Result<Answer>,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_remote_with_kind(transfer, false, answer, cx);
+    }
+    fn finish_remote_with_kind(
+        &mut self,
+        transfer: uuid::Uuid,
+        is_publish: bool,
         answer: io::Result<Answer>,
         cx: &mut Context<Self>,
     ) {
@@ -425,6 +540,30 @@ impl WhiskyApp {
         // of whether the old UI destination/credentials still exist.
         if self.save_remote_in_flight != Some(transfer) {
             return;
+        }
+        if is_publish {
+            self.save_backup.poll_task = None;
+            match &answer {
+                Ok(Answer::Published(_)) => {
+                    self.save_backup.task = None;
+                    self.save_backup.expanded = false;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    self.save_backup.task = None;
+                    self.save_backup.expanded = false;
+                }
+                Err(error) => {
+                    let message = if maltoria_saves::remote::cloud::GoogleAuthIssue::from_io(error).is_some() {
+                        google_auth_hint(error).to_owned()
+                    } else {
+                        s().save_remote.failed_hint.to_owned()
+                    };
+                    if let Some(task) = self.save_backup.task.as_mut().filter(|t| t.id == transfer) {
+                        task.state = BackupJobState::Failed { message };
+                    }
+                }
+                _ => {}
+            }
         }
         if matches!(&answer, Ok(Answer::Imported(_))) {
             self.refresh_visible_save(cx);
@@ -440,6 +579,7 @@ impl WhiskyApp {
                     self.show_notice(t.imported_hint, cx);
                 }
                 Ok(Answer::Published(v)) => self.show_notice(t.published_hint(v.digest.get(..16).unwrap_or(&v.digest)), cx),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if maltoria_saves::remote::cloud::GoogleAuthIssue::from_io(&error).is_some() =>
                     self.show_notice(google_auth_hint(&error), cx),
                 Err(_) => self.show_notice(t.failed_hint, cx),
@@ -451,6 +591,7 @@ impl WhiskyApp {
         r.transfer = None;
         r.busy = false;
         match answer {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => {
                 if matches!(r.destination, Some(Destination::Cloud(_)))
                     && maltoria_saves::remote::cloud::persist::needs_reauthorization(&error)
@@ -1047,7 +1188,25 @@ impl WhiskyApp {
                                     cx.notify();
                                 })),
                         )
-                    }),
+                    })
+                    .when(
+                        r.sign_in.is_none()
+                            && matches!(
+                                self.save_backup.task.as_ref().map(|t| &t.state),
+                                Some(BackupJobState::Running { .. })
+                            ),
+                        |bar| {
+                            bar.child(div().flex_1()).child(
+                                Button::new("remote-backup-cancel")
+                                    .small()
+                                    .ghost()
+                                    .label(c.cancel)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_remote_backup(cx);
+                                    })),
+                            )
+                        },
+                    ),
             );
         }
         if let Some(n) = &r.notice {
@@ -1125,6 +1284,387 @@ impl WhiskyApp {
         }
 
         root.into_any_element()
+    }
+
+    pub(crate) fn cancel_remote_backup(&mut self, cx: &mut Context<Self>) {
+        let Some(task) = self.save_backup.task.take() else {
+            return;
+        };
+        if let BackupJobState::Running { cancel, .. } = task.state {
+            cancel.store(true, Ordering::Release);
+        }
+        self.save_backup.poll_task = None;
+        self.save_backup.expanded = false;
+        self.save_backup.return_focus = None;
+        if self.save_remote_in_flight == Some(task.id) {
+            self.save_remote_in_flight = None;
+        }
+        if self.save_remote.transfer == Some(task.id) {
+            self.save_remote.transfer = None;
+            self.save_remote.busy = false;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_failed_remote_backup(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.save_backup.task.as_ref().map(|t| &t.state),
+            Some(BackupJobState::Failed { .. })
+        ) {
+            self.save_backup.task = None;
+            self.save_backup.expanded = false;
+            self.save_backup.return_focus = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn collapse_save_backup_details(&mut self) {
+        self.save_backup.expanded = false;
+        self.save_backup.return_focus = None;
+    }
+
+    pub(crate) fn toggle_save_backup_details(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar != SidebarMode::Hidden
+            && !self.has_library_overlay_open()
+            && self.save_backup.task.is_some()
+        {
+            if self.save_backup.expanded {
+                self.collapse_save_backup_details();
+            } else {
+                self.collapse_archive_download_details();
+                self.save_backup.expanded = true;
+            }
+            cx.notify();
+        }
+    }
+
+    fn toggle_save_backup_details_from(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.dismiss_save_backup_details(window, cx) {
+            self.toggle_save_backup_details(cx);
+            if self.save_backup.expanded {
+                self.save_backup.return_focus = window.focused(cx);
+            }
+        }
+    }
+
+    pub(crate) fn dismiss_save_backup_details(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.sidebar == SidebarMode::Hidden
+            || !self.save_backup.expanded
+            || self.has_library_overlay_open()
+            || self.save_backup.task.is_none()
+        {
+            return false;
+        }
+        let restore = self.save_backup.return_focus.take();
+        self.collapse_save_backup_details();
+        if let Some(handle) = restore {
+            window.focus(&handle, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn save_backup_indicator(
+        &self,
+        rail: bool,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let task = self.save_backup.task.as_ref()?;
+        let t = &s().save_remote;
+        let (stage_text, fraction, is_failed) = backup_task_summary(task);
+        let title = format!("{} · 1", t.backup_tasks);
+        let tip = format!("{} · {}", task.destination, stage_text);
+        let tone = if is_failed {
+            theme::warning_fg()
+        } else {
+            theme::accent_fg()
+        };
+        if rail {
+            return Some(
+                row()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(
+                        round_button("backup-rail-chip", "cloud-upload")
+                            .size(px(28.))
+                            .tooltip(text_tip(tip))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_save_backup_details_from(window, cx)
+                            }))
+                            .key_focus("sidebar-rail-save-backup")
+                            .tab_index(1),
+                    )
+                    .when_some(fraction, |r, p| {
+                        r.child(
+                            col()
+                                .rounded_full()
+                                .overflow_hidden()
+                                .bg(rgb(theme::surface_container_highest()))
+                                .w(px(2.5))
+                                .h(px(22.))
+                                .justify_end()
+                                .child(div().rounded_full().bg(rgb(tone)).w_full().h(relative(p))),
+                        )
+                    })
+                    .into_any_element(),
+            );
+        }
+        Some(
+            col()
+                .id("backup-sidebar-chip")
+                .cursor_pointer()
+                .w_full()
+                .gap(px(4.))
+                .px(px(7.))
+                .py(px(5.))
+                .rounded(px(6.))
+                .bg(rgba(theme::card_bg_subtle()))
+                .hover(|d| d.bg(rgba(theme::accent_subtle_bg())))
+                .tooltip(text_tip(tip))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_save_backup_details_from(window, cx)
+                }))
+                .child(
+                    row()
+                        .gap(px(5.))
+                        .child(icon("cloud-upload", theme::ICON_SM).text_color(rgb(tone)))
+                        .child(div().min_w_0().flex_1().truncate().text_xs().child(title))
+                        .child(if self.save_backup.expanded {
+                            "⌄"
+                        } else {
+                            "⌃"
+                        }),
+                )
+                .when_some(fraction, |c, p| {
+                    c.child(
+                        col()
+                            .w_full()
+                            .h(px(3.))
+                            .rounded_full()
+                            .overflow_hidden()
+                            .bg(rgb(theme::surface_container_highest()))
+                            .child(div().rounded_full().bg(rgb(tone)).h_full().w(relative(p))),
+                    )
+                })
+                .key_focus("sidebar-expanded-save-backup")
+                .tab_index(1)
+                .into_any_element(),
+        )
+    }
+
+    pub(crate) fn save_backup_widget(
+        &self,
+        left: f32,
+        width: f32,
+        height: f32,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.sidebar == SidebarMode::Hidden
+            || !self.save_backup.expanded
+            || self.has_library_overlay_open()
+            || width < 220.
+            || height < 220.
+        {
+            return None;
+        }
+        let task = self.save_backup.task.as_ref()?;
+        let t = &s().save_remote;
+        let c = &s().common;
+        let (stage_text, fraction, is_failed) = backup_task_summary(task);
+        let tone = if is_failed {
+            theme::warning_fg()
+        } else {
+            theme::accent_fg()
+        };
+
+        let mut detail = col().gap(px(5.));
+        match &task.state {
+            BackupJobState::Running { progress, .. } => {
+                if let Ok(p) = progress.lock() {
+                    if let Some(frac) = fraction {
+                        detail = detail.child(
+                            col()
+                                .w_full()
+                                .h(px(3.))
+                                .rounded_full()
+                                .overflow_hidden()
+                                .bg(rgb(theme::surface_container_highest()))
+                                .child(
+                                    div()
+                                        .rounded_full()
+                                        .bg(rgb(tone))
+                                        .h_full()
+                                        .w(relative(frac)),
+                                ),
+                        );
+                    }
+                    if p.bytes_total > 0 {
+                        detail = detail.child(muted(format!(
+                            "{} / {}",
+                            format_bytes_human(p.bytes_done.min(p.bytes_total)),
+                            format_bytes_human(p.bytes_total),
+                        )));
+                    }
+                    if p.games_total > 0 {
+                        detail = detail.child(muted(t.backup_games_progress(
+                            &p.games_done.to_string(),
+                            &p.games_total.to_string(),
+                        )));
+                    }
+                    if let Some(name) = &p.current_game {
+                        detail = detail.child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgb(theme::subtext()))
+                                .child(name.clone()),
+                        );
+                    }
+                }
+            }
+            BackupJobState::Failed { message } => {
+                detail = detail.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::danger_fg()))
+                        .child(message.clone()),
+                );
+            }
+        }
+
+        let mut actions = row().gap(px(6.)).flex_wrap();
+        actions = actions.child(
+            Button::new("backup-panel-open")
+                .small()
+                .primary()
+                .label(t.backup_open_saves)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.dismiss_save_backup_details(window, cx);
+                    this.open_preview_sheet(PreviewSheet::GlobalSaves, cx);
+                })),
+        );
+        if is_failed {
+            actions = actions.child(
+                Button::new("backup-panel-dismiss")
+                    .small()
+                    .ghost()
+                    .label(t.backup_dismiss)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.dismiss_failed_remote_backup(cx);
+                    })),
+            );
+        } else {
+            actions = actions.child(
+                Button::new("backup-panel-cancel")
+                    .small()
+                    .ghost()
+                    .label(c.cancel)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.cancel_remote_backup(cx);
+                    })),
+            );
+        }
+
+        let card = col()
+            .id("save-backup-card")
+            .gap(px(5.))
+            .p(px(8.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgba(theme::card_border()))
+            .bg(rgba(theme::card_bg_subtle()))
+            .child(
+                row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(task.destination.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(tone))
+                            .child(stage_text),
+                    ),
+            )
+            .child(detail)
+            .child(actions);
+
+        Some(
+            col()
+                .id("save-backup-panel")
+                .absolute()
+                .bottom(px(78.))
+                .left(px(left))
+                .w(px(width.min(360.)))
+                .occlude()
+                .p(px(10.))
+                .gap(px(8.))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(rgba(theme::toast_border()))
+                .shadow_lg()
+                .bg(rgb(theme::toast_bg()))
+                .text_color(rgb(theme::text()))
+                .child(
+                    row()
+                        .id("save-backup-header")
+                        .gap(px(8.))
+                        .cursor_pointer()
+                        .px(px(3.))
+                        .child(icon("cloud-upload", theme::ICON_MD).text_color(rgb(tone)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("{} · 1", t.backup_tasks)),
+                        )
+                        .child("⌄")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.dismiss_save_backup_details(window, cx);
+                        }))
+                        .key_focus("save-backup-header")
+                        .tab_index(1),
+                )
+                .child(card)
+                .into_any_element(),
+        )
+    }
+}
+
+fn backup_task_summary(task: &BackupTaskUi) -> (String, Option<f32>, bool) {
+    let t = &s().save_remote;
+    match &task.state {
+        BackupJobState::Failed { .. } => (t.failed_hint.to_owned(), None, true),
+        BackupJobState::Running { progress, .. } => {
+            let Ok(p) = progress.lock() else {
+                return (t.backup_preparing.to_owned(), None, false);
+            };
+            match p.stage {
+                PublishStage::Preparing => (t.backup_preparing.to_owned(), None, false),
+                PublishStage::Finalizing => (t.backup_finalizing.to_owned(), Some(1.0), false),
+                PublishStage::Uploading => {
+                    let frac = if p.bytes_total > 0 {
+                        (p.bytes_done.min(p.bytes_total) as f64 / p.bytes_total as f64) as f32
+                    } else if p.games_total > 0 {
+                        (p.games_done.min(p.games_total) as f64 / p.games_total as f64) as f32
+                    } else {
+                        0.0
+                    };
+                    let pct = (frac * 100.0).round().clamp(0.0, 100.0) as u8;
+                    (format!("{} · {pct}%", t.backup_uploading), Some(frac), false)
+                }
+            }
+        }
     }
 }
 
@@ -1292,5 +1832,63 @@ mod tests {
         .unwrap();
         // remove_dir, not remove_dir_all: fails if "browse" created even a namespace.
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn backup_sidebar_chip_popover_and_cancel_unblocks_next_backup(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|app| {
+            gpui_kit::init(app);
+            crate::bind_shortcuts(app);
+        });
+        let (_tx, rx) = smol::channel::unbounded();
+        let win = cx.add_window(|window, cx| {
+            WhiskyApp::new_with_bridge(
+                window,
+                cx,
+                crate::bridge::BridgeSupervisor::disconnected_for_tests(),
+                rx,
+                false,
+            )
+        });
+        win.update(cx, |app, window, cx| {
+            let id = uuid::Uuid::new_v4();
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let progress = std::sync::Arc::new(std::sync::Mutex::new(
+                maltoria_saves::remote::PublishProgress {
+                    stage: maltoria_saves::remote::PublishStage::Uploading,
+                    games_done: 1,
+                    games_total: 3,
+                    bytes_done: 512,
+                    bytes_total: 1024,
+                    current_game: Some("Synthetic Work".into()),
+                },
+            ));
+            app.save_remote_in_flight = Some(id);
+            app.save_remote.transfer = Some(id);
+            app.save_remote.busy = true;
+            app.save_backup.task = Some(super::BackupTaskUi {
+                id,
+                destination: "Google Drive".into(),
+                state: super::BackupJobState::Running {
+                    progress,
+                    cancel: cancel.clone(),
+                },
+            });
+            assert!(app.save_backup_indicator(true, cx).is_some());
+            assert!(app.save_backup_indicator(false, cx).is_some());
+            app.toggle_save_backup_details_from(window, cx);
+            assert!(app.save_backup.expanded);
+            assert!(app.save_backup_widget(240., 600., 600., cx).is_some());
+
+            app.cancel_remote_backup(cx);
+            assert!(cancel.load(std::sync::atomic::Ordering::Acquire));
+            assert!(app.save_remote_in_flight.is_none());
+            assert!(!app.save_remote.busy);
+            assert!(app.save_backup.task.is_none());
+            assert!(!app.save_backup.expanded);
+        })
+        .unwrap();
     }
 }

@@ -121,6 +121,7 @@ impl DownloadRegistry {
     pub(super) fn has_capacity(&self) -> bool {
         self.0.has_capacity()
     }
+    #[cfg(test)]
     pub(crate) fn is_active(&self) -> bool {
         self.0.ordered().next().is_some()
     }
@@ -493,6 +494,19 @@ impl WhiskyApp {
         if let Some(view) = self.cloud_archive_view.as_mut() {
             view.foreground_install_intent = false;
             view.external.revoke();
+            if let Some(worker) = view
+                .worker
+                .and_then(|id| self.download_registry.0.get_mut(id))
+            {
+                worker.task.foreground_install = None;
+            }
+        }
+    }
+
+    pub(crate) fn revoke_window_focus_intent(&mut self) {
+        if let Some(view) = self.cloud_archive_view.as_mut() {
+            view.foreground_install_intent = false;
+            view.external.revoke_auto();
             if let Some(worker) = view
                 .worker
                 .and_then(|id| self.download_registry.0.get_mut(id))

@@ -187,10 +187,26 @@ impl Transfer {
         (done, rate.unwrap_or(0.).round() as u64, eta, part, parts)
     }
 
-    pub(super) fn breakdown(&self, id: &'static str, stopping: bool) -> Div {
+    pub(super) fn breakdown(
+        &self,
+        app: &WhiskyApp,
+        id: &'static str,
+        stopping: bool,
+        cx: &Context<WhiskyApp>,
+    ) -> Div {
         let (_, rate, eta, part, parts) = self.snapshot();
-        render_part_breakdown(id, part.as_ref(), &parts, rate, eta,
-            stopping || self.paused.load(Ordering::Acquire), true)
+        render_part_breakdown(
+            app,
+            id,
+            None,
+            part.as_ref(),
+            &parts,
+            rate,
+            eta,
+            stopping || self.paused.load(Ordering::Acquire),
+            true,
+            cx,
+        )
     }
 }
 
@@ -207,7 +223,7 @@ impl PartProgressView {
     }
 }
 
-fn part_row(id_prefix: &'static str, item: &PartProgressView, detailed: bool, inactive: bool) -> Div {
+fn part_row(id_prefix: &str, item: &PartProgressView, detailed: bool, inactive: bool) -> Div {
     let t = &s().cloud_archive;
     let pct = (item.done.saturating_mul(100) / item.total.max(1)).min(100);
     let status = match item.state {
@@ -259,13 +275,16 @@ fn part_row(id_prefix: &'static str, item: &PartProgressView, detailed: bool, in
 }
 
 pub(super) fn render_part_breakdown(
+    app: &WhiskyApp,
     id: &'static str,
+    toggle_key: Option<&str>,
     part: Option<&PartProgressView>,
     parts: &[PartProgressView],
     rate: u64,
     eta: Option<u64>,
     inactive: bool,
     detailed: bool,
+    cx: &Context<WhiskyApp>,
 ) -> Div {
     let mut panel = col().gap(px(6.));
     let t = &s().cloud_archive;
@@ -279,35 +298,64 @@ pub(super) fn render_part_breakdown(
             .filter(|p| p.state == PartTransferState::Done)
             .count();
         let total_count = parts.len();
-        if !inactive {
-            if active_count > 0 {
-                panel = panel.child(div().text_sm().child(t.concurrent_download_summary(
+        if detailed {
+            if !inactive {
+                if active_count > 0 {
+                    panel = panel.child(div().text_sm().child(t.concurrent_download_summary(
+                        &active_count.to_string(),
+                        &done_count.to_string(),
+                        &total_count.to_string(),
+                    )));
+                } else if done_count < total_count {
+                    panel = panel.child(muted(t.download_checking));
+                }
+            }
+            let list = col()
+                .gap(px(6.))
+                .pr(px(10.))
+                .children(parts.iter().map(|item| part_row(id, item, true, inactive)));
+            panel = panel.child(app.bounded_scroll(id, px(220.), list, cx));
+        } else {
+            let expanded = toggle_key
+                .is_some_and(|key| app.cloud_library.expanded_download_parts.contains(key));
+            let summary_text = if !inactive && active_count > 0 {
+                t.concurrent_download_summary(
                     &active_count.to_string(),
                     &done_count.to_string(),
                     &total_count.to_string(),
-                )));
-            } else if done_count < total_count {
-                panel = panel.child(muted(t.download_checking));
-            }
-        }
-        if detailed {
-            let list = col()
+                )
+            } else if !inactive && done_count < total_count {
+                t.download_checking.to_owned()
+            } else {
+                t.archive_group_files(&total_count.to_string())
+            };
+            let toggle_id = SharedString::from(format!("{id}-toggle-{}", toggle_key.unwrap_or("")));
+            let mut header = row()
+                .id(toggle_id)
+                .items_center()
                 .gap(px(6.))
-                .children(parts.iter().map(|item| part_row(id, item, true, inactive)));
-            panel = panel.child(
-                div()
-                    .id(SharedString::from(format!("{id}-parts-scroll")))
-                    .max_h(px(196.))
-                    .overflow_y_scroll()
-                    .child(list),
-            );
-        } else {
-            let active_rows = parts
-                .iter()
-                .filter(|p| matches!(p.state, PartTransferState::Downloading | PartTransferState::Verifying))
-                .take(archive::PART_CONCURRENCY)
-                .map(|item| part_row(id, item, false, inactive));
-            panel = panel.child(col().gap(px(4.)).children(active_rows));
+                .px(px(2.))
+                .py(px(2.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(|d| d.bg(rgba(theme::accent_subtle_bg())))
+                .child(div().min_w_0().flex_1().truncate().text_xs().text_color(rgb(theme::subtext())).child(summary_text))
+                .child(div().text_xs().text_color(rgb(theme::subtext())).child(if expanded { "⌄" } else { "›" }));
+            if let Some(key) = toggle_key.map(str::to_owned) {
+                header = header.on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_download_card_parts(&key, cx);
+                }));
+            }
+            panel = panel.child(header);
+            if expanded {
+                let row_prefix = toggle_key.map_or_else(|| id.to_owned(), |k| format!("{id}-{k}"));
+                panel = panel.child(
+                    col()
+                        .gap(px(4.))
+                        .pl(px(6.))
+                        .children(parts.iter().map(|item| part_row(&row_prefix, item, false, inactive))),
+                );
+            }
         }
         if active_count > 0 || !inactive {
             let eta = eta.filter(|_| !inactive);
@@ -346,22 +394,70 @@ pub(super) fn render_part_breakdown(
     panel
 }
 
+const MAX_TRANSIENT_RETRIES: u32 = 3;
+const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
+const CANCEL_POLL_STEP: Duration = Duration::from_millis(50);
+
+fn sleep_cancellable(total: Duration, cancel: &AtomicBool) -> bool {
+    let deadline = Instant::now() + total;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return true;
+        };
+        if remaining.is_zero() {
+            return true;
+        }
+        std::thread::sleep(remaining.min(CANCEL_POLL_STEP));
+    }
+}
+
+fn retry_source_op<T>(
+    cancel: &AtomicBool,
+    base_delay: Duration,
+    mut op: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let mut attempt = 0u32;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(err) => {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let phase = queue::source_failure(&err);
+                let retryable = matches!(
+                    phase,
+                    queue::Phase::DownloadFailed(queue::DownloadFailure::Connection)
+                );
+                if !retryable || attempt >= MAX_TRANSIENT_RETRIES {
+                    return Err(archive::download_issue(phase));
+                }
+                let wait = base_delay.saturating_mul(1u32 << attempt);
+                attempt += 1;
+                if !sleep_cancellable(wait, cancel) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+            }
+        }
+    }
+}
+
 pub(super) struct CancellableSource<'a> {
     pub(super) source: &'a dyn ArchiveSource,
     pub(super) cancel: &'a AtomicBool,
 }
 impl ArchiveSource for CancellableSource<'_> {
     fn refresh(&self, object: &archive::RemoteObject) -> io::Result<archive::RemoteObject> {
-        if self.cancel.load(Ordering::Acquire) {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        self.source.refresh(object).map_err(|e| archive::download_issue(queue::source_failure(&e)))
+        retry_source_op(self.cancel, RETRY_BASE_DELAY, || self.source.refresh(object))
     }
     fn read_range(&self, object: &archive::RemoteObject, range: std::ops::Range<u64>) -> io::Result<Vec<u8>> {
-        if self.cancel.load(Ordering::Acquire) {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        self.source.read_range(object, range).map_err(|e| archive::download_issue(queue::source_failure(&e)))
+        retry_source_op(self.cancel, RETRY_BASE_DELAY, || self.source.read_range(object, range.clone()))
     }
 }
 impl WhiskyApp {
@@ -496,5 +592,63 @@ mod tests {
         assert_eq!(parts[0].state, PartTransferState::Downloading);
         assert_eq!(parts[1].state, PartTransferState::Downloading);
         assert_eq!(parts[2].state, PartTransferState::Done);
+    }
+
+    #[test]
+    fn transient_disconnect_retries_up_to_three_times_with_backoff() {
+        use super::{AtomicBool, io, queue, retry_source_op};
+        let cancel = AtomicBool::new(false);
+        let mut attempts = 0u32;
+        let ok = retry_source_op(&cancel, Duration::from_millis(1), || {
+            attempts += 1;
+            if attempts < 4 {
+                Err(io::Error::from(io::ErrorKind::ConnectionReset))
+            } else {
+                Ok(42usize)
+            }
+        })
+        .unwrap();
+        assert_eq!(ok, 42);
+        assert_eq!(attempts, 4);
+
+        let mut persistent_attempts = 0u32;
+        let err = retry_source_op(&cancel, Duration::from_millis(1), || -> io::Result<()> {
+            persistent_attempts += 1;
+            Err(io::Error::from(io::ErrorKind::TimedOut))
+        })
+        .unwrap_err();
+        assert_eq!(persistent_attempts, 4);
+        assert_eq!(
+            archive::download_issue_phase(&err),
+            Some(queue::Phase::DownloadFailed(queue::DownloadFailure::Connection))
+        );
+
+        let mut auth_attempts = 0u32;
+        let auth_err = retry_source_op(&cancel, Duration::from_millis(1), || -> io::Result<()> {
+            auth_attempts += 1;
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        })
+        .unwrap_err();
+        assert_eq!(auth_attempts, 1);
+        assert_eq!(archive::download_issue_phase(&auth_err), Some(queue::Phase::NeedsLogin));
+    }
+
+    #[test]
+    fn backoff_retry_exits_immediately_when_cancelled() {
+        use super::{AtomicBool, Arc, io, retry_source_op};
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stopper = cancel.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            stopper.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let err = retry_source_op(&cancel, Duration::from_secs(5), || -> io::Result<()> {
+            Err(io::Error::from(io::ErrorKind::ConnectionAborted))
+        })
+        .unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

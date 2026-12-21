@@ -308,6 +308,7 @@ pub(crate) fn same_capture_identity(a: &GameIdentity, b: &GameIdentity) -> bool 
 }
 
 struct RemovalScope {
+    #[cfg(test)]
     context: CatalogEntry,
     game: GameIdentity,
     sources: Vec<maltoria_saves::Source>,
@@ -343,8 +344,9 @@ fn checked_removal_scope(
     {
         return Err(mismatch());
     }
+    #[cfg(test)]
     let mut context = raw.clone();
-    if context.account.is_none()
+    if raw.account.is_none()
         && let Some(account) = expected.account.as_ref()
     {
         // A selected set alone is not account evidence. Every registered
@@ -356,12 +358,16 @@ fn checked_removal_scope(
         {
             return Err(mismatch());
         }
-        context.account = Some(account.clone());
+        #[cfg(test)]
+        {
+            context.account = Some(account.clone());
+        }
     }
     let sources = set.sources_for_app(raw.work.launch_steam_app_id.as_deref())?;
-    Ok(RemovalScope { context, game, sources })
+    Ok(RemovalScope { #[cfg(test)] context, game, sources })
 }
 
+#[cfg(test)]
 pub(crate) fn scope_for_removal(
     root: &Path,
     raw: &CatalogEntry,

@@ -441,6 +441,7 @@ const GRANTS: &str = "com.daydalek.Maltoria.cloud-grant";
 struct GrantVault {
     _writer: File,
 }
+#[cfg(not(test))]
 fn store_error() -> std::io::Error {
     std::io::Error::other("local credential store unavailable")
 }
@@ -478,6 +479,7 @@ fn local_account_home() -> std::io::Result<std::path::PathBuf> {
 
 // Persist only empty fixed-name fences. The location follows the actual OS
 // account, not environment overrides or a portable/synchronized library.
+#[cfg(not(test))]
 fn private_dir(home: &Path, name: &str, uid: u32) -> std::io::Result<std::path::PathBuf> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     let dir = home.join(name);
@@ -492,6 +494,7 @@ fn private_dir(home: &Path, name: &str, uid: u32) -> std::io::Result<std::path::
     }
     Ok(dir)
 }
+#[cfg(not(test))]
 fn marker_check(p: &Path, uid: u32) -> std::io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     match std::fs::symlink_metadata(p) {
@@ -508,6 +511,7 @@ fn marker_check(p: &Path, uid: u32) -> std::io::Result<bool> {
         _ => Err(store_error()),
     }
 }
+#[cfg(not(test))]
 fn mark(dir: &Path, p: &Path, uid: u32) -> std::io::Result<()> {
     match File::options()
         .write(true)
@@ -522,12 +526,14 @@ fn mark(dir: &Path, p: &Path, uid: u32) -> std::io::Result<()> {
     }
     File::open(dir)?.sync_all()
 }
+#[cfg(not(test))]
 fn unmark(dir: &Path, p: &Path, uid: u32) -> std::io::Result<()> {
     if marker_check(p, uid)? {
         std::fs::remove_file(p)?;
     }
     File::open(dir)?.sync_all()
 }
+#[cfg(not(test))]
 fn writer_lock(at: &Path, uid: u32) -> std::io::Result<File> {
     use std::os::unix::fs::MetadataExt;
     let dir = private_dir(at, &format!("maltoria-oauth-{uid}"), uid)?;

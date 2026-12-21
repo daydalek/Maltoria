@@ -301,3 +301,45 @@ fn cleanup_rechecks_for_publication_under_library_lock() {
     assert!(recover_transaction(&root, id).unwrap().is_some());
     install.finish_registration().unwrap();
 }
+
+#[test]
+fn metadata_only_reservation_requires_a_real_clone() {
+    struct TightBudget;
+    impl StagingBudget for TightBudget {
+        fn reserve(&mut self, _: u64, payload: u64, overhead: u64,
+                   _: &mut dyn FnMut() -> io::Result<u64>) -> io::Result<()> {
+            assert!(overhead > 0);
+            if payload == 0 { Ok(()) } else { Err(staged_space_full()) }
+        }
+        fn begin_file(&mut self, bytes: u64) -> io::Result<()> {
+            assert_eq!(bytes, 0);
+            Ok(())
+        }
+    }
+    let (tmp, root, cancel) = library();
+    let source = tmp.path().join("source");
+    fs::create_dir(&source).unwrap();
+    let exe = source.join("game.exe");
+    fs::write(&exe, b"MZgame").unwrap();
+    let file = File::open(&exe).unwrap();
+    let parent = File::open(tmp.path()).unwrap();
+    let (_, supported) = reflink::create(&file, &parent, "probe").unwrap();
+    let root = root.canonicalize().unwrap();
+    let m = root.metadata().unwrap();
+    let result = prepare_directory_at_with_budget(
+        &source, &root, (m.dev(), m.ino()), &cancel, &mut TightBudget,
+    );
+    if supported {
+        let stage = result.unwrap();
+        assert_eq!(stage.entrypoints(), &[PathBuf::from("game.exe")]);
+    } else {
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::StorageFull);
+    }
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    let archive = tmp.path().join("game.zip");
+    package(&archive, &[("game.exe", b"MZgame")]);
+    let result = prepare_archives_at_with_budget(
+        &[archive], &root, (m.dev(), m.ino()), &cancel, &mut TightBudget,
+    );
+    assert_eq!(result.err().unwrap().kind(), io::ErrorKind::StorageFull);
+}

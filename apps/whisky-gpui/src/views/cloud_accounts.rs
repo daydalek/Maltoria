@@ -50,6 +50,8 @@ pub(crate) struct CloudAccounts {
     rows: Option<[LocalStatus; 4]>,
     operation: Option<(Role, Uuid, Stop)>,
     notice: Option<&'static str>,
+    extraction_cleanup_busy: bool,
+    extraction_cleanup_notice: Option<String>,
 }
 
 #[derive(Clone)]
@@ -454,11 +456,50 @@ impl WhiskyApp {
         cx.notify();
     }
 
+    fn clean_leftover_extractions(&mut self, cx: &mut Context<Self>) {
+        if self.demo || self.cloud_accounts.extraction_cleanup_busy {
+            return;
+        }
+        let (active, has_active) = self.active_extraction_workspaces();
+        self.cloud_accounts.extraction_cleanup_busy = true;
+        self.cloud_accounts.extraction_cleanup_notice = None;
+        let task = smol::unblock(move || {
+            let root = crate::views::cloud_archive::archive_data_root()?;
+            maltoria_saves::archive_install::external::cleanup_leftover_extractions(
+                &root,
+                &active,
+                !has_active,
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.cloud_accounts.extraction_cleanup_busy = false;
+                let t = &s().cloud_accounts;
+                this.cloud_accounts.extraction_cleanup_notice = Some(match result {
+                    Ok(report) if report.removed_dirs == 0 && report.removed_files == 0 => {
+                        t.extraction_cleanup_empty.to_owned()
+                    }
+                    Ok(report) => {
+                        let count = (report.removed_dirs + report.removed_files).to_string();
+                        let size = crate::translation::format_bytes_human(report.freed_bytes);
+                        t.extraction_cleanup_done(&count, &size)
+                    }
+                    Err(_) => t.extraction_cleanup_failed.to_owned(),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(crate) fn cloud_accounts_section(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         if self.cloud_accounts.rows.is_none() {
             self.refresh_cloud_accounts(cx);
         }
         let t = &s().cloud_accounts;
+        let cleanup_busy = self.cloud_accounts.extraction_cleanup_busy;
         let mut content = vec![
             section_card(
                 t.title,
@@ -468,6 +509,42 @@ impl WhiskyApp {
                     .child(self.cloud_login_preference(cx))
                     .child(divider_line())
                     .child(self.cloud_preference(false, cx))
+                    .child(divider_line())
+                    .child(
+                        col()
+                            .gap(px(theme::SPACE_SM))
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(px(theme::SPACE_XL))
+                                    .child(
+                                        col()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(theme::SPACE_XS))
+                                            .child(t.clean_extractions)
+                                            .child(
+                                                muted(t.clean_extractions_hint)
+                                                    .line_height(relative(1.35)),
+                                            ),
+                                    )
+                                    .when(cleanup_busy, |r| r.child(Spinner::new()))
+                                    .child(
+                                        Button::new("clean-leftover-extractions")
+                                            .icon(crate::controls::icon("trash-2", theme::ICON_SM))
+                                            .label(t.clean_extractions_button)
+                                            .disabled(self.demo || cleanup_busy)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.clean_leftover_extractions(cx)
+                                            })),
+                                    ),
+                            )
+                            .when_some(
+                                self.cloud_accounts.extraction_cleanup_notice.clone(),
+                                |c, msg| c.child(muted(msg)),
+                            ),
+                    )
+                    .child(divider_line())
                     .child(self.google_setup_button(GoogleUse::Settings { archives: true },
                         self.cloud_accounts.operation.is_some() || self.cloud_pref_pending(), cx))
                     .child(

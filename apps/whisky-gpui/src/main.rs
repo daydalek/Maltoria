@@ -366,7 +366,9 @@ impl Render for WhiskyApp {
                     this.preview_dismiss(cx);
                     this.restore_preview_sheet_focus(window, cx);
                     return;
-                } else if this.dismiss_archive_download_details(window, cx) {
+                } else if this.dismiss_archive_download_details(window, cx)
+                    || this.dismiss_save_backup_details(window, cx)
+                {
                     return;
                 } else if this.detail_open {
                     this.close_detail(window, cx);
@@ -530,6 +532,9 @@ impl Render for WhiskyApp {
             );
         }
         if let Some(widget) = self.archive_download_widget(sw + 12., ww - sw - 24., wh, cx) {
+            root = root.child(widget);
+        }
+        if let Some(widget) = self.save_backup_widget(sw + 12., ww - sw - 24., wh, cx) {
             root = root.child(widget);
         }
         if self.scroll_needs_measurement.get() {

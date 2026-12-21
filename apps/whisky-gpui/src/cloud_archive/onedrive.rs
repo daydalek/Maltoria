@@ -23,7 +23,6 @@ const MAX_RESPONSE: usize = 1 << 20;
 const MAX_CHILDREN: usize = 4096;
 const MAX_PAGES: usize = 64;
 const MAX_PARTS: usize = 128;
-const MAX_RANGE: u64 = 4 * 1024 * 1024;
 const SIGNED_URL_TTL: Duration = Duration::from_secs(240);
 
 fn invalid(label: &'static str) -> io::Error {
@@ -90,15 +89,6 @@ impl OneDriveArchivePicker {
             Some(expected),
         )?))
     }
-    pub(crate) fn start(
-        self,
-        received: &'static str,
-        rejected: &'static str,
-    ) -> io::Result<OneDriveArchiveAuthorization> {
-        Ok(OneDriveArchiveAuthorization(
-            self.0.start(received, rejected)?,
-        ))
-    }
 }
 
 impl OneDriveArchiveAuthorization {
@@ -123,6 +113,7 @@ pub(crate) struct OneDriveEntry {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) folder: bool,
+    #[cfg(test)]
     pub(crate) length: u64,
 }
 
@@ -233,9 +224,18 @@ struct Page<T> {
     next: Option<String>,
 }
 
+fn check_graph_status(status: u16, retry_after: Option<u64>) -> io::Result<()> {
+    if let Some(error) = super::provider_http_error(status, retry_after) {
+        return Err(error);
+    }
+    if matches!(status, 401 | 403) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
 fn decode<T: serde::de::DeserializeOwned>(response: ArchiveHttpResponse) -> io::Result<T> {
-    if let Some(error) = super::provider_http_error(response.status, response.retry_after) { return Err(error); }
-    if matches!(response.status, 401 | 403) { return Err(io::ErrorKind::PermissionDenied.into()); }
+    check_graph_status(response.status, response.retry_after)?;
     if response.status != 200 {
         return Err(invalid("OneDrive archive metadata unavailable"));
     }
@@ -254,9 +254,7 @@ fn permitted_next(base: &str, next: &str) -> bool {
 
 fn accepted_file(item: &Item, drive: &str) -> bool {
     safe_id(&item.id)
-        && !item.name.is_empty()
-        && item.name.len() <= 1024
-        && !item.name.chars().any(char::is_control)
+        && super::opaque(&item.name)
         && item.file.is_some()
         && item.folder.is_none()
         && item.remote_item.is_none()
@@ -334,9 +332,7 @@ impl OneDriveArchive {
                 let same_parent = self.parent_id(item.parent_reference.as_ref()) == Some(parent);
                 if !same_parent
                     || !safe_id(&item.id)
-                    || item.name.is_empty()
-                    || item.name.len() > 1024
-                    || item.name.chars().any(char::is_control)
+                    || !super::opaque(&item.name)
                     || item.remote_item.is_some()
                 {
                     continue;
@@ -350,6 +346,7 @@ impl OneDriveArchive {
                     id: item.id,
                     name: item.name,
                     folder,
+                    #[cfg(test)]
                     length: item.size.unwrap_or(0),
                 });
             }
@@ -536,8 +533,7 @@ impl OneDriveArchive {
         let redirect = self
             .transport
             .graph_get(&format!("{version_url}/content"), 4096)?;
-        if let Some(error) = super::provider_http_error(redirect.status, redirect.retry_after) { return Err(error); }
-        if matches!(redirect.status, 401 | 403) { return Err(io::ErrorKind::PermissionDenied.into()); }
+        check_graph_status(redirect.status, redirect.retry_after)?;
         let url = redirect
             .location
             .filter(|s| redirect.status == 302 && !s.is_empty())
@@ -586,11 +582,9 @@ impl ArchiveSource for OneDriveArchive {
 
     fn read_range(&self, object: &RemoteObject, range: Range<u64>) -> io::Result<Vec<u8>> {
         let url = self.version_url(object)?;
-        let count = range
-            .end
-            .checked_sub(range.start)
-            .filter(|n| *n > 0 && *n <= MAX_RANGE && range.end <= object.length)
-            .ok_or_else(|| invalid("invalid OneDrive archive range"))?;
+        if super::checked_range_len(&range, object.length).is_none() {
+            return Err(invalid("invalid OneDrive archive range"));
+        }
         let signed = self.signed_url(object, &url, false)?;
         let mut response = self
             .transport
@@ -606,11 +600,14 @@ impl ArchiveSource for OneDriveArchive {
         {
             return Err(error);
         }
-        let expected = format!("bytes {}-{}/{}", range.start, range.end - 1, object.length);
-        if response.status != 206
-            || response.content_range.as_deref() != Some(&expected)
-            || response.body.len() as u64 != count
-        {
+        if !super::range_response_matches(
+            response.status,
+            response.content_range.as_deref(),
+            response.body.len(),
+            &range,
+            object.length,
+            false,
+        ) {
             return Err(invalid(
                 "OneDrive archive response did not match the requested range",
             ));

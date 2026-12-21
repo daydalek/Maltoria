@@ -49,6 +49,7 @@ extension LibraryMetadataService {
         let selection: CloudSelection
         let metadata: GameMetadata
         let coverID: String?
+        let characterImages: [String: String]
     }
 
     /// Standalone catalogue work: no local entry, no automatic metadata apply,
@@ -87,8 +88,12 @@ extension LibraryMetadataService {
                 for: entry, metadata: metadata, thumbnailID: request.thumbnailID,
                 directory: directory, store: store, session: session
             )
-            // Only the selected text/provenance snapshot and a generated cover
-            // receipt cross the bridge. Nothing in the reply can trigger a URL
+            try Task.checkCancellation()
+            var characterImages = await Self.keepCharacterImages(
+                metadata: metadata, directory: directory, store: store, session: session
+            )
+            // Only the selected text/provenance snapshot and generated cover/portrait
+            // receipts cross the bridge. Nothing in the reply can trigger a URL
             // fetch later, including on install or while drawing the library.
             metadata.coverURL = nil
             metadata.thumbnailURL = nil
@@ -101,15 +106,77 @@ extension LibraryMetadataService {
             }
             if try JSONEncoder().encode(metadata).count > 512 * 1024 {
                 metadata.characters = nil
+                characterImages = [:]
             }
             if try JSONEncoder().encode(metadata).count > 512 * 1024 {
                 metadata = GameMetadata(source: selection.source, sourceID: selection.sourceID, title: "")
+                characterImages = [:]
             }
             return try .encoded(CloudPresentationReply(
                 workID: work.uuidString.lowercased(), selection: selection,
-                metadata: metadata, coverID: coverID
+                metadata: metadata, coverID: coverID, characterImages: characterImages
             ))
         }
+    }
+
+    private static func keepCharacterImages(
+        metadata: GameMetadata, directory: URL, store: GameMetadataStore, session: URLSession
+    ) async -> [String: String] {
+        for folder in [directory, directory.appendingPathComponent("Covers")] {
+            if let flags = try? folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+               flags.isSymbolicLink == true || flags.isDirectory != true {
+                return [:]
+            }
+        }
+        let characters = metadata.characters ?? []
+        guard !characters.isEmpty else { return [:] }
+        var seen = Set<URL>()
+        let urls = characters.compactMap(\.imageURL).filter { url in
+            url.scheme == "https" && seen.insert(url).inserted && store.cachedCoverURL(for: url) == nil
+        }
+        if !urls.isEmpty && !Task.isCancelled {
+            await withTaskGroup(of: Void.self) { group in
+                var nextIndex = 0
+                let limit = min(4, urls.count)
+                while nextIndex < limit {
+                    let url = urls[nextIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        guard !Task.isCancelled else { return }
+                        try? await store.cacheCover(from: url, session: session)
+                    }
+                }
+                for await _ in group {
+                    guard !Task.isCancelled else {
+                        group.cancelAll()
+                        break
+                    }
+                    if nextIndex < urls.count {
+                        let url = urls[nextIndex]
+                        nextIndex += 1
+                        group.addTask {
+                            guard !Task.isCancelled else { return }
+                            try? await store.cacheCover(from: url, session: session)
+                        }
+                    }
+                }
+            }
+        }
+        let coversDir = directory.appendingPathComponent("Covers").standardizedFileURL
+        var result: [String: String] = [:]
+        for character in characters {
+            guard !character.id.isEmpty, result[character.id] == nil,
+                  let remote = character.imageURL, remote.scheme == "https",
+                  let cached = store.cachedCoverURL(for: remote)
+            else { continue }
+            let leaf = cached.lastPathComponent
+            guard cached.deletingLastPathComponent().standardizedFileURL.path == coversDir.path,
+                  leaf.utf8.count == 64,
+                  leaf.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+            else { continue }
+            result[character.id] = leaf
+        }
+        return result
     }
 
     private static func keepWorkCover(
