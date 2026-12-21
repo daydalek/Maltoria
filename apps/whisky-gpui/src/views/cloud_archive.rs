@@ -112,6 +112,29 @@ mod tests {
     use gpui_kit::TestAppContext;
     use sha2::Digest;
     use std::{fs, sync::{Arc, atomic::{AtomicBool, Ordering}}};
+
+    #[test]
+    fn import_status_prioritizes_cleanup_and_specific_activity_over_resume() {
+        use super::{ArchiveActivity::*, import_status, s};
+        let t = &s().cloud_archive;
+        for (phase, label) in [
+            (CheckingCache, t.cleanup_checking),
+            (RemovingCopies, t.cleanup_copies),
+            (RemovingDownloads, t.cleanup_downloads),
+        ] {
+            assert_eq!(import_status(Some(phase), Some(DriveSelection), true), label);
+        }
+        for (phase, label) in [
+            (DriveSelection, t.drive_wait_selection),
+            (DriveMetadata, t.drive_read_selection),
+            (PreparingExternal, t.external_preparing),
+        ] {
+            assert_eq!(import_status(None, Some(phase), true), label);
+        }
+        assert_eq!(import_status(None, None, true), s().cloud_library.download_restoring);
+        assert_eq!(import_status(None, None, false), s().common.processing);
+    }
+
     #[test]
     fn late_archive_success_wins_over_replay_and_stale_failures() {
         let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
@@ -257,6 +280,18 @@ impl ArchiveActivity {
             Self::DriveMetadata => t.drive_read_selection,
             Self::PreparingExternal => t.external_preparing,
         }
+    }
+}
+
+fn import_status(
+    cleanup: Option<ArchiveActivity>,
+    activity: Option<ArchiveActivity>,
+    restoring: bool,
+) -> &'static str {
+    match cleanup.or(activity) {
+        Some(phase) => phase.label(),
+        None if restoring => s().cloud_library.download_restoring,
+        None => s().common.processing,
     }
 }
 
@@ -2935,7 +2970,7 @@ impl WhiskyApp {
             None
         };
 
-        let header = col()
+        let mut header = col()
             .gap(px(theme::SPACE_LG))
             .child(
                 row()
@@ -2983,6 +3018,50 @@ impl WhiskyApp {
                     ),
             )
             .child(Self::archive_step_bar(active_step, installed));
+
+        if cleaning.is_some() || v.activity.is_some() || v.local_busy() {
+            let status = import_status(
+                cleaning.map(|task| task.activity),
+                v.activity,
+                v.authorizing.is_some() && v.durable.is_some(),
+            );
+            let mut busy_bar = row()
+                .justify_between()
+                .items_center()
+                .gap(px(theme::SPACE_SM))
+                .px(px(theme::SPACE_XL))
+                .py(px(theme::SPACE_MD))
+                .rounded(px(theme::RADIUS_SM))
+                .bg(rgb(theme::surface_container()))
+                .border_1()
+                .border_color(rgba(theme::card_border()))
+                .child(
+                    row()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(theme::SPACE_SM))
+                        .items_center()
+                        .child(Spinner::new().with_size(px(14.)))
+                        .child(muted(status)),
+                );
+            if cleaning.is_none() && let Some(cancel) = v.cancel.clone() {
+                busy_bar = busy_bar.child(
+                    Button::new("archive-cancel")
+                        .ghost()
+                        .small()
+                        .label(s().common.cancel)
+                        .disabled(cancel.load(Ordering::Relaxed))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.cancel_archive_job(&cancel, cx);
+                            cx.notify();
+                        })),
+                );
+            }
+            header = header.child(busy_bar);
+        }
+        if cleaning.is_some() {
+            return self.form("archive-cleanup", vec![header.into_any_element()], cx);
+        }
 
         if v.cleanup_choice && v.recovered.is_empty() && !v.recovery_warning {
             let prompt = if matches!(v.result, Some(Notice::CleanupFailed)) {
@@ -3353,12 +3432,14 @@ impl WhiskyApp {
                     let group = v.batch_group();
                     let outside = group
                         .is_some_and(|i| v.uses_external_extraction(i) || self.has_external_session(v));
-                    action_card = action_card.child(
-                        div()
-                            .typ(theme::TypeRole::BodyMedium)
-                            .text_color(rgb(theme::subtext()))
-                            .child(if outside { t.open_hint } else { t.review_download }),
-                    );
+                    if v.activity.is_none() {
+                        action_card = action_card.child(
+                            div()
+                                .typ(theme::TypeRole::BodyMedium)
+                                .text_color(rgb(theme::subtext()))
+                                .child(if outside { t.open_hint } else { t.review_download }),
+                        );
+                    }
                     if !outside && (group.is_some() || v.batch.is_none()) {
                         action_card = action_card.child(
                             Button::new("archive-prepare")
@@ -3726,40 +3807,7 @@ impl WhiskyApp {
             );
         }
 
-        if v.local_busy() {
-            let mut busy_bar = row()
-                .justify_between()
-                .items_center()
-                .px(px(theme::SPACE_XL))
-                .py(px(theme::SPACE_MD))
-                .rounded(px(theme::RADIUS_SM))
-                .bg(rgb(theme::surface_container()))
-                .border_1()
-                .border_color(rgba(theme::card_border()))
-                .child(
-                    row()
-                        .gap(px(theme::SPACE_SM))
-                        .items_center()
-                        .child(Spinner::new().with_size(px(14.)))
-                        .child(muted(s().common.processing)),
-                );
-            if let Some(cancel) = v.cancel.clone() {
-                busy_bar = busy_bar.child(
-                    Button::new("archive-cancel")
-                        .ghost()
-                        .small()
-                        .label(s().common.cancel)
-                        .disabled(cancel.load(Ordering::Relaxed))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.cancel_archive_job(&cancel, cx);
-                            cx.notify();
-                        })),
-                );
-            }
-            root = root.child(busy_bar);
-        }
-
-        if let Some(notice) = v.result {
+        if let Some(notice) = v.result && v.activity.is_none() {
             let (label, is_error, is_ok) = match notice {
                 Notice::Failed => (t.failed, true, false),
                 Notice::SignInAgain => (t.sign_in_again, true, false),
