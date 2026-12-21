@@ -824,7 +824,7 @@ pub(crate) fn archive_candidate(name: &str) -> bool {
     })
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Checkpoint {
     length: u64,
@@ -844,6 +844,7 @@ fn valid_quick_xor(s: &str) -> bool {
 // Microsoft QuickXorHash rotates each byte by 11 bits in a 160-bit ring.
 // Fold full periods before rotating. This is a transfer checksum only. The
 // cache and checkpoints always use SHA-256, including for QuickXor-only files.
+#[derive(Clone)]
 struct ArchiveHash {
     sha: Sha256,
     lanes: Option<[u8; 160]>,
@@ -1318,12 +1319,32 @@ fn require_space(work: &Path, need: u64) -> io::Result<()> {
 fn unchanged(a: &Metadata, b: &Metadata) -> bool {
     same_node(a,b) && a.len()==b.len() && (a.mtime(),a.mtime_nsec())==(b.mtime(),b.mtime_nsec()) && (a.ctime(), a.ctime_nsec()) == (b.ctime(), b.ctime_nsec())
 }
+fn cached_matches(
+    file: &File,
+    before: &Metadata,
+    expected: &Checkpoint,
+    item: &RemoteObject,
+    completed: Option<&(Checkpoint, Metadata)>,
+) -> io::Result<bool> {
+    // The reservation and worker use the same pinned item for this slot.
+    // Reuse its verification only after reopening and rereading the manifest.
+    if let Some((record, snapshot)) = completed
+        && record == expected
+        && unchanged(snapshot, before)
+    {
+        return Ok(true);
+    }
+    let hash = ArchiveHash::read(file, item)?;
+    Ok(hash.matches(item) && hash_text(&hash.sha) == expected.sha256)
+}
+
 fn cached(
     dest: &Path,
     verified: &Path,
     work: &Path,
     item: &RemoteObject,
-    repair:bool,
+    repair: bool,
+    completed: Option<&(Checkpoint, Metadata)>,
 ) -> io::Result<Option<(Checkpoint, Metadata)>> {
     let file = match regular(dest) {
         Ok(f) => f,
@@ -1333,14 +1354,11 @@ fn cached(
     let before = file.metadata()?;
     let expected: Checkpoint = read_json(verified, 1024)?
         .ok_or_else(|| invalid("cached archive has no verification record"))?;
-    if before.len() == item.length && expected.length == item.length {
-        let hash = ArchiveHash::read(&file, item)?;
-        if hash.matches(item)
-            && hash_text(&hash.sha) == expected.sha256
-            && unchanged(&before, &fs::symlink_metadata(dest)?)
-        {
-            return Ok(Some((expected, before)));
-        }
+    if before.len() == item.length && expected.length == item.length
+        && cached_matches(&file, &before, &expected, item, completed)?
+        && unchanged(&before, &fs::symlink_metadata(dest)?)
+    {
+        return Ok(Some((expected, before)));
     }
     if !repair || expected.published_node != Some((before.dev(), before.ino()))
         || !unchanged(&before, &fs::symlink_metadata(dest)?)
@@ -1365,11 +1383,25 @@ fn checkpoint_state(file: &File, id: Uuid, hash: &ArchiveHash) -> io::Result<Par
     })
 }
 
+struct VerifiedPrefix {
+    file: Uuid,
+    metadata: Metadata,
+    hash: ArchiveHash,
+}
+
+#[derive(Default)]
+struct BudgetCredit {
+    bytes: u64,
+    prefix: Option<Box<VerifiedPrefix>>,
+    completed: Option<Box<(Checkpoint, Metadata)>>,
+}
+
 fn resume_hash(
     file: &File,
     old: &PartialState,
     item: &RemoteObject,
     source: &dyn ArchiveSource,
+    prefix: Option<&VerifiedPrefix>,
 ) -> io::Result<Option<ArchiveHash>> {
     let m = file.metadata()?;
     if m.nlink() != 1
@@ -1378,7 +1410,14 @@ fn resume_hash(
     {
         return Ok(None);
     }
-    let mut hash = ArchiveHash::read(file.take(old.length), item)?;
+    // Only exact checkpoints were credited. If a tail appeared, reread the
+    // prefix as well so the file cursor is positioned for remote comparison.
+    let mut hash = match prefix {
+        Some(p) if p.file == old.file && p.hash.length == old.length && unchanged(&p.metadata, &m) => {
+            p.hash.clone()
+        }
+        _ => ArchiveHash::read(file.take(old.length), item)?,
+    };
     if hash.length != old.length || hash_text(&hash.sha) != old.sha256 {
         return Ok(None);
     }
@@ -1400,11 +1439,13 @@ fn resume_hash(
 
 /// Count only bytes verifiable from the app-owned, pinned manifest checkpoint.
 /// A crash tail remains uncredited until the normal resume validates it remotely.
-fn budget_credit(object_dir: &Path, work: &Path, slot: usize, item: &RemoteObject) -> u64 {
+fn budget_credit(object_dir: &Path, work: &Path, slot: usize, item: &RemoteObject) -> BudgetCredit {
     let dest = object_dir.join(&item.name);
     let verified = work.join(format!("{slot}.verified.json"));
-    if cached(&dest, &verified, work, item, false).ok().flatten().is_some() { return item.length; }
-    let partial = (|| -> io::Result<Option<u64>> {
+    if let Ok(Some(record)) = cached(&dest, &verified, work, item, false, None) {
+        return BudgetCredit { bytes: item.length, prefix: None, completed: Some(Box::new(record)) };
+    }
+    let partial = (|| -> io::Result<Option<BudgetCredit>> {
         let Some(old) = read_json::<PartialState>(&work.join(format!("{slot}.json")), 1024)? else { return Ok(None); };
         if old.file.get_version_num() != 4 || old.length > item.length { return Ok(None); }
         let file = regular(&work.join(format!("partial-{}", old.file)))?;
@@ -1415,7 +1456,11 @@ fn budget_credit(object_dir: &Path, work: &Path, slot: usize, item: &RemoteObjec
         }
         let hash = ArchiveHash::read((&file).take(old.length), item)?;
         Ok((hash.length == old.length && hash_text(&hash.sha) == old.sha256
-            && unchanged(&before, &file.metadata()?)).then_some(old.length))
+            && unchanged(&before, &file.metadata()?)).then(|| BudgetCredit {
+                bytes: old.length,
+                prefix: Some(Box::new(VerifiedPrefix { file: old.file, metadata: before, hash })),
+                completed: None,
+            }))
     })();
     partial.ok().flatten().unwrap_or_default()
 }
@@ -1621,7 +1666,7 @@ fn acquire_batch_inner(
             interrupted(cancel)?;
             credits.push(budget_credit(&object_dir, &work, i, &binding.objects[i]));
         }
-        let remaining = total - credits.iter().sum::<u64>();
+        let remaining = total - credits.iter().map(|credit| credit.bytes).sum::<u64>();
         let directory = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY).open(&work)?;
         if !same_node(&transfers, &directory.metadata()?) { return Err(invalid("archive transfer directory changed")); }
         let permit = budget.try_reserve_with(transfers.dev(), attempt, remaining, || available_space(&directory))?;
@@ -1690,9 +1735,11 @@ fn acquire_batch_inner(
             }
             return Ok(SlotOutput { dest, owned: slot_owned, manifests: slot_manifests });
         }
-        let (actual, metadata) = if let Some(record) = cached(&dest, &verified, &work, item, source.is_some())? {
+        let credit = budget.as_ref().map(|(credits, _, _)| &credits[position]);
+        let completed = credit.and_then(|c| c.completed.as_deref());
+        let (actual, metadata) = if let Some(record) = cached(&dest, &verified, &work, item, source.is_some(), completed)? {
             if let Some((credits, _, permit)) = &budget {
-                permit.consume_written(item.length - credits[position])?;
+                permit.consume_written(item.length - credits[position].bytes)?;
             }
             record
         } else {
@@ -1704,7 +1751,8 @@ fn acquire_batch_inner(
             {
                 let path = work.join(format!("partial-{}", old.file));
                 if let Ok(f) = regular(&path) {
-                    if let Some(hash) = resume_hash(&f, &old, item, source)? {
+                    let prefix = credit.and_then(|c| c.prefix.as_deref());
+                    if let Some(hash) = resume_hash(&f, &old, item, source, prefix)? {
                         let append = OpenOptions::new()
                             .append(true)
                             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -1720,7 +1768,7 @@ fn acquire_batch_inner(
             }
             let mut offset = resume.as_ref().map_or(0, |(_, _, _, hash)| hash.length);
             if let Some((credits, directory, permit)) = &budget {
-                let credit = credits[position];
+                let credit = credits[position].bytes;
                 if offset < credit {
                     permit.expand_remaining(credit - offset, || available_space(directory))?;
                 } else {
@@ -2510,6 +2558,84 @@ mod tests {
                 f.file_name().to_string_lossy().starts_with("quarantine-")
                     && fs::read(f.path()).unwrap() == changed
             }));
+        });
+    }
+
+    #[test]
+    fn reserved_resume_reuses_only_unchanged_completed_parts_and_manifests() {
+        with_root(|root| {
+            let src = fixture();
+            let item = &src.object;
+            let dest = root.join(&item.name);
+            let verified = root.join("0.verified.json");
+            fs::write(&dest, &src.data).unwrap();
+            let mut file = regular(&dest).unwrap();
+            let before = file.metadata().unwrap();
+            let mut record = Checkpoint {
+                length: item.length,
+                sha256: item.sha256.clone().unwrap(),
+                published_node: Some((before.dev(), before.ino())),
+            };
+            atomic_json(&verified, &record).unwrap();
+            let credit = budget_credit(root, root, 0, item);
+            assert_eq!(credit.bytes, item.length);
+            let completed = credit.completed.as_deref();
+            assert!(cached_matches(&file, &before, &record, item, completed).unwrap());
+            assert_eq!(file.stream_position().unwrap(), 0, "completed part was read twice");
+
+            let digest = std::mem::take(&mut record.sha256);
+            atomic_json(&verified, &record).unwrap();
+            assert!(cached(&dest, &verified, root, item, false, completed).is_err());
+            record.sha256 = digest;
+            atomic_json(&verified, &record).unwrap();
+
+            fs::write(&dest, vec![0u8; src.data.len()]).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH).unwrap();
+            assert!(cached(&dest, &verified, root, item, false, completed).is_err());
+            fs::rename(&dest, root.join("original")).unwrap();
+            fs::write(&dest, vec![1u8; src.data.len()]).unwrap();
+            assert!(cached(&dest, &verified, root, item, false, completed).is_err());
+        });
+    }
+
+    #[test]
+    fn reserved_resume_reuses_only_an_unchanged_verified_prefix() {
+        with_root(|root| {
+            let mut src = fixture();
+            src.object.quick_xor = Some(String::new());
+            src.object.quick_xor = ArchiveHash::read(&src.data[..], &src.object).unwrap().quick_xor();
+            let item = &src.object;
+            let id = Uuid::new_v4();
+            let path = root.join(format!("partial-{id}"));
+            fs::write(&path, &src.data[..37]).unwrap();
+            let initial = ArchiveHash::read(&src.data[..37], item).unwrap();
+            let mut old = checkpoint_state(&regular(&path).unwrap(), id, &initial).unwrap();
+            atomic_json(&root.join("0.json"), &old).unwrap();
+            let credit = budget_credit(root, root, 0, item);
+            assert_eq!(credit.bytes, 37);
+            let prefix = credit.prefix.as_deref();
+            let mut file = regular(&path).unwrap();
+            let mut hash = resume_hash(&file, &old, item, &src, prefix).unwrap().unwrap();
+            assert_eq!(file.stream_position().unwrap(), 0, "prefix was read twice");
+            hash.update(&src.data[37..]);
+            assert!(hash.matches(item));
+
+            let digest = std::mem::take(&mut old.sha256);
+            assert!(resume_hash(&file, &old, item, &src, prefix).unwrap().is_none());
+            old.sha256 = digest;
+
+            // Same inode and size, but different bytes. Force a distinct
+            // timestamp even on filesystems with coarse clock resolution.
+            fs::write(&path, [0u8; 37]).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH).unwrap();
+            assert!(resume_hash(&file, &old, item, &src, prefix).unwrap().is_none());
+            assert_eq!(file.stream_position().unwrap(), 37);
+
+            fs::write(&path, &src.data[..42]).unwrap();
+            assert_eq!(budget_credit(root, root, 0, item).bytes, 0);
+            let file = regular(&path).unwrap();
+            let hash = resume_hash(&file, &old, item, &src, prefix).unwrap().unwrap();
+            assert_eq!(hash.length, 42);
         });
     }
 
