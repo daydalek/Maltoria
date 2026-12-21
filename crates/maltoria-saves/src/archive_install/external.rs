@@ -65,6 +65,102 @@ pub struct Candidate {
 fn id(m: &Metadata) -> (u64, u64) {
     (m.dev(), m.ino())
 }
+
+/// A reflink has its own inode and private writes. Never hard-link the cache.
+/// Unsupported filesystems and cross-device copies use the streaming path.
+fn create_volume(
+    staging: &mut super::Stage,
+    path: &str,
+    parent: &File,
+    part: &Volume,
+) -> io::Result<(File, bool)> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::{ffi::CString, os::fd::AsRawFd};
+        let src = part.reader.as_raw_fd();
+        let m = part.reader.metadata()?;
+        let name = CString::new(part.name.as_str()).map_err(|_| invalid("invalid volume name"))?;
+        // fclonefileat creates exclusively and also copies metadata. Only
+        // clone private cache files without extra streams (e.g. resource forks).
+        if m.uid() == unsafe { libc::geteuid() }
+            && m.mode() & 0o7777 == 0o600
+            && unsafe { libc::flistxattr(src, std::ptr::null_mut(), 0, 0) } == 0
+            && unsafe { libc::fclonefileat(src, parent.as_raw_fd(), name.as_ptr(), 0) } == 0
+        {
+            let file = staging.open_clone(path, parent, &part.name, &m, |dir, name| {
+                scan::openat(dir, name, libc::O_RDWR)
+            })?;
+            return Ok((file, true));
+        }
+    }
+    let dest = create_file(parent, &part.name)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let cloned = unsafe { libc::ioctl(dest.as_raw_fd(), libc::FICLONE, part.reader.as_raw_fd()) } == 0;
+        // Even a failed ioctl may leave a partial tail. Record the original
+        // descriptor before any operation that can fail or resolve the name.
+        staging.track(path, &dest)?;
+        if cloned {
+            let reader = scan::openat(parent, &part.name, libc::O_RDWR)?;
+            if id(&reader.metadata()?) != id(&dest.metadata()?) {
+                return Err(invalid("cloned volume replaced"));
+            }
+            return Ok((reader, true));
+        }
+        if dest.metadata()?.len() != 0 {
+            dest.set_len(0)?;
+        }
+    }
+    Ok((dest, false))
+}
+
+/// Hash the actual clone, or hash while streaming to an exclusive new file.
+fn verify_volume(
+    part: &mut Volume,
+    dest: &mut File,
+    cloned: bool,
+    buf: &mut [u8],
+    cancel: &AtomicBool,
+) -> io::Result<Fingerprint> {
+    let initial = dest.metadata()?;
+    if !initial.is_file()
+        || initial.nlink() != 1
+        || initial.mode() & 0o7177 != 0
+        || initial.uid() != unsafe { libc::geteuid() }
+        || id(&initial) == id(&part.reader.metadata()?)
+    {
+        return Err(invalid("invalid private volume"));
+    }
+    let mut sha = Sha256::new();
+    let mut remaining = part.len;
+    while remaining > 0 {
+        stopped(cancel)?;
+        let len = remaining.min(buf.len() as u64) as usize;
+        let chunk = &mut buf[..len];
+        if cloned {
+            dest.read_exact(chunk)?;
+        } else {
+            part.reader.read_exact(chunk)?;
+            dest.write_all(chunk)?;
+        }
+        sha.update(chunk);
+        remaining -= len as u64;
+    }
+    if (!cloned && part.reader.read(&mut buf[..1])? != 0)
+        || format!("{:x}", sha.finalize()) != part.sha256
+    {
+        return Err(invalid("verified archive copy changed"));
+    }
+    dest.sync_all()?;
+    let m = dest.metadata()?;
+    let stamp = Fingerprint::from(&m);
+    if m.len() != part.len || m.nlink() != 1 || (cloned && stamp != Fingerprint::from(&initial)) {
+        return Err(invalid("staged volume changed"));
+    }
+    Ok(stamp)
+}
+
 fn remote_component(path: &Path) -> bool {
     path.components().any(|c| {
         let n = c.as_os_str().to_string_lossy().to_ascii_lowercase();
@@ -169,33 +265,21 @@ impl Workspace {
         for p in &mut parts {
             let before = Fingerprint::from(&p.reader.metadata()?);
             budget.begin_file(p.len)?;
-            let mut dest = create_file(&volumes, &p.name)?;
-            let copied = (|| -> io::Result<()> {
-                let mut sha = Sha256::new();
-                let mut remaining = p.len;
-                while remaining > 0 {
-                    stopped(cancel)?;
-                    let len = remaining.min(buf.len() as u64) as usize;
-                    let n = p.reader.read(&mut buf[..len])?;
-                    if n == 0 {
-                        return Err(invalid("verified archive copy truncated"));
-                    }
-                    sha.update(&buf[..n]);
-                    dest.write_all(&buf[..n])?;
-                    remaining -= n as u64;
-                }
-                if p.reader.read(&mut buf[..1])? != 0
-                    || before != Fingerprint::from(&p.reader.metadata()?)
-                    || format!("{:x}", sha.finalize()) != p.sha256
-                {
-                    return Err(invalid("verified archive copy changed"));
-                }
-                dest.sync_all()
-            })();
-            staging.track(&format!("{VOLUMES}/{}", p.name), &dest)?;
-            copied?;
+            stopped(cancel)?;
+            let path = format!("{VOLUMES}/{}", p.name);
+            let (mut dest, cloned) = create_volume(&mut staging, &path, &volumes, p)?;
+            let copied = verify_volume(p, &mut dest, cloned, &mut buf, cancel);
+            // Clones are already tracked and must not change during verification.
+            if !cloned {
+                staging.track(&path, &dest)?;
+            }
+            let stamp = copied?;
+            let source = p.reader.metadata()?;
+            if source.len() != p.len || source.nlink() != 1 || before != Fingerprint::from(&source) {
+                return Err(invalid("verified archive source changed"));
+            }
             budget.finish_file()?;
-            inputs.push((p.name.clone(), Fingerprint::from(&dest.metadata()?)));
+            inputs.push((p.name.clone(), stamp));
         }
         stopped(cancel)?;
         staging.verify()?;
@@ -692,6 +776,7 @@ mod tests {
                 let bytes = vec![65 + i as u8; 28];
                 let path = dir.path().join(n);
                 fs::write(&path, &bytes).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
                 Volume {
                     name: n.into(),
                     reader: File::open(path).unwrap(),
@@ -711,6 +796,99 @@ mod tests {
         .unwrap();
         (dir, w)
     }
+
+    #[test]
+    fn failed_clone_open_removes_only_the_original_staged_file() {
+        for replace in [false, true] {
+            let dir = tempdir().unwrap();
+            let data = dir.path().canonicalize().unwrap();
+            let source = tempfile::NamedTempFile::new_in(&data).unwrap();
+            let mut stage = super::super::Stage::new(Root::open(&data).unwrap()).unwrap();
+            let path = data.join(stage.path_leaf()).join("game.rar");
+            let volumes = stage.fd.try_clone().unwrap();
+            let name = "game.rar";
+            let original = create_file(&volumes, name).unwrap();
+            let result = stage.open_clone(
+                name, &volumes, name, &source.as_file().metadata().unwrap(),
+                |parent, name| {
+                    if replace {
+                        fs::remove_file(&path)?;
+                        fs::write(&path, b"foreign")?;
+                        scan::openat(parent, name, libc::O_RDWR)
+                    } else {
+                        Err(io::Error::from_raw_os_error(libc::EMFILE))
+                    }
+                },
+            );
+            assert!(result.is_err());
+            drop(original);
+            drop(stage);
+            if replace {
+                assert_eq!(fs::read(path).unwrap(), b"foreign");
+            } else {
+                assert!(!path.parent().unwrap().exists());
+            }
+        }
+    }
+
+    #[test]
+    fn clone_verification_reads_the_private_bytes_and_honors_cancellation() {
+        use std::io::{Seek, SeekFrom};
+        let mut src = tempfile::tempfile().unwrap();
+        src.write_all(b"verified").unwrap();
+        let mut part = Volume {
+            name: "game.rar".into(),
+            reader: src,
+            len: 8,
+            sha256: format!("{:x}", Sha256::digest(b"verified")),
+        };
+        // Exercise both paths even on a filesystem without reflink support.
+        let mut buf = [0; 3];
+        let run = AtomicBool::new(false);
+        let mut dest = tempfile::NamedTempFile::new().unwrap();
+        let file = dest.as_file_mut();
+        part.reader.rewind().unwrap();
+        verify_volume(&mut part, file, false, &mut buf, &run).unwrap();
+        file.rewind().unwrap();
+        verify_volume(&mut part, file, true, &mut buf, &run).unwrap();
+        file.rewind().unwrap();
+        assert!(matches!(
+            verify_volume(&mut part, file, true, &mut buf, &AtomicBool::new(true)),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted
+        ));
+        file.seek(SeekFrom::End(-1)).unwrap();
+        file.write_all(b"!").unwrap();
+        file.rewind().unwrap();
+        part.reader.rewind().unwrap();
+        assert!(verify_volume(&mut part, file, true, &mut buf, &run).is_err());
+    }
+
+    #[test]
+    fn bad_digest_never_publishes_a_workspace() {
+        let dir = tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let mut src = tempfile::NamedTempFile::new().unwrap();
+        src.write_all(b"modified").unwrap();
+        let part = Volume {
+            name: "game.rar".into(),
+            reader: File::open(src.path()).unwrap(),
+            len: 8,
+            sha256: format!("{:x}", Sha256::digest(b"verified")),
+        };
+        let data = dir.path().canonicalize().unwrap();
+        assert!(
+            Workspace::prepare(
+                &data,
+                Uuid::new_v4(),
+                part.name.clone(),
+                vec![part],
+                &AtomicBool::new(false),
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_dir(data).unwrap().count(), 0);
+    }
+
     #[test]
     fn isolated_volumes_and_explicit_candidate_selection() {
         let (tmp, w) = fixture();

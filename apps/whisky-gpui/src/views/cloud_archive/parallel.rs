@@ -20,6 +20,7 @@ pub(crate) enum DownloadStage {
     Failed(Phase),
     Attention,
     Cleanup,
+    Activity(ArchiveActivity),
 }
 
 impl DownloadStage {
@@ -53,6 +54,7 @@ impl DownloadStage {
             Self::Failed(_) => t.download_failed,
             Self::Attention => t.download_attention,
             Self::Cleanup => t.cleanup_pending,
+            Self::Activity(activity) => activity.label(),
         }.into()
     }
 }
@@ -742,11 +744,31 @@ impl WhiskyApp {
                 }
             })
             .collect::<Vec<_>>();
+        // Local work can outlive its sheet or start before the journal scan.
+        // It supersedes the saved row, but never attests downloaded bytes.
+        let mut activity_row = |key: &str, id, title: &str, activity| {
+            rows.push(DownloadJobUi {
+                key: key.to_owned(), id, title: title.to_owned(),
+                stage: DownloadStage::Activity(activity),
+                done: 0, total: 0, verified_progress: false, rate: 0, eta: None,
+                part: None, parts: Vec::new(), can_pause: false, can_cancel: false,
+            });
+        };
+        for (key, task) in &self.cloud_library.cleaning {
+            activity_row(key, task.id, &task.title, task.activity);
+        }
+        let active_view = self.cloud_archive_view.as_ref().filter(|v| v.activity.is_some()
+            && self.download_registry.worker(&v.key).is_none());
+        if let Some(v) = active_view && let Some(activity) = v.activity {
+            activity_row(&v.key, v.id, &v.title, activity);
+        }
         rows.extend(
             self.cloud_library
                 .saved_tasks
                 .iter()
                 .filter(|j| self.download_registry.worker(&j.key).is_none())
+                .filter(|j| !self.cloud_library.cleaning.contains_key(&j.key)
+                    && !active_view.is_some_and(|v| v.key == j.key))
                 .filter_map(|saved| {
                     let view = self.cloud_archive_view.as_ref()
                         .filter(|v| v.key == saved.key);

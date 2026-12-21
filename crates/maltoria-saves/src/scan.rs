@@ -41,7 +41,7 @@ fn entry_identity(parent: &File, name: &str) -> io::Result<(u64, u64)> {
     let stat = entry_stat(parent, name)?;
     Ok((stat.st_dev as u64, stat.st_ino as u64))
 }
-fn entry_stat(parent: &File, name: &str) -> io::Result<libc::stat> {
+pub(crate) fn entry_stat(parent: &File, name: &str) -> io::Result<libc::stat> {
     let name = cstr(name)?;
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
     let status = unsafe {

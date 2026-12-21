@@ -2573,6 +2573,12 @@ choose_target = "Выбранная установка"
 search_candidates = "Показать установленные игры"
 
 [cloud_archive]
+cleanup_checking = "Очистка кеша · Проверка файлов"
+cleanup_copies = "Очистка кеша · Удаление копий для распаковки"
+cleanup_downloads = "Очистка кеша · Удаление загрузок"
+drive_wait_selection = "Выберите архивы на Google Drive в браузере…"
+drive_read_selection = "Получение имён и размеров выбранных файлов с Google Drive…"
+external_preparing = "Подготовка архивов для системного архиватора…"
 retry_time = "Повторите после {time}"
 cover_failed = "Обложка недоступна. Повторите попытку в облачных играх."
 fetch_cover = "Загрузить обложку ещё раз"

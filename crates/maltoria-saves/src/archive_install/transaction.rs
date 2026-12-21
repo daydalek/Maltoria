@@ -101,6 +101,35 @@ impl Stage {
         self.owned.insert(inventory_key(path), stamp(file)?);
         Ok(())
     }
+    // fclonefileat creates exclusively but returns no descriptor. Snapshot the
+    // new entry without following links before attempting the fallible open.
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn open_clone(
+        &mut self,
+        path: &str,
+        parent: &File,
+        name: &str,
+        source: &fs::Metadata,
+        open: impl FnOnce(&File, &str) -> io::Result<File>,
+    ) -> io::Result<File> {
+        let m = scan::entry_stat(parent, name)?;
+        if m.st_mode & libc::S_IFMT != libc::S_IFREG || m.st_nlink != 1
+            || m.st_uid != source.uid() || m.st_mode & 0o7777 != 0o600
+            || m.st_size as u64 != source.len() || m.st_dev as u64 != source.dev()
+            || m.st_ino == source.ino()
+        {
+            return Err(invalid("unexpected staged clone"));
+        }
+        let expected = self.owned.entry(inventory_key(path)).or_insert(Stamp {
+            identity: Identity { dev: m.st_dev as u64, ino: m.st_ino },
+            file: Some((m.st_size as u64, m.st_mtime, m.st_mtime_nsec, m.st_ctime, m.st_ctime_nsec)),
+        });
+        let file = open(parent, name)?;
+        if stamp(&file)? != *expected {
+            return Err(invalid("staged clone replaced"));
+        }
+        Ok(file)
+    }
     pub(super) fn proof(&self, entry: &str) -> io::Result<String> {
         self.verify()?;
         if inventory(&self.fd, self.root.mount)? != self.owned {

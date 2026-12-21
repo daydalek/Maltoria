@@ -2573,6 +2573,12 @@ choose_target = "Installation choisie"
 search_candidates = "Afficher les jeux installés"
 
 [cloud_archive]
+cleanup_checking = "Nettoyage du cache · Vérification des fichiers"
+cleanup_copies = "Nettoyage du cache · Suppression des copies d’extraction"
+cleanup_downloads = "Nettoyage du cache · Suppression des téléchargements"
+drive_wait_selection = "Sélectionnez les archives Google Drive dans votre navigateur…"
+drive_read_selection = "Lecture des noms et tailles des fichiers sélectionnés sur Google Drive…"
+external_preparing = "Préparation des archives pour l’utilitaire d’extraction du système…"
 retry_time = "Réessayez après {time}"
 cover_failed = "Jaquette indisponible. Réessayez dans les jeux cloud."
 fetch_cover = "Récupérer la jaquette"

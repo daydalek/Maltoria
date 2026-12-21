@@ -336,6 +336,7 @@ impl WhiskyApp {
             return;
         };
         let mut budget = self.download_registry.install_budget();
+        v.activity = Some(ArchiveActivity::PreparingExternal);
         self.archive_prepare_job(
             cx,
             move |stop| {
@@ -1085,6 +1086,10 @@ mod tests {
             w.update(cx, |a, _, cx| {
                 assert!(a.download_registry.is_active());
                 a.start_external(0, false, cx);
+                assert!(matches!(
+                    a.cloud_archive_view.as_ref().unwrap().activity,
+                    Some(super::ArchiveActivity::PreparingExternal)
+                ));
             }).unwrap();
         }
         crate::saves::await_save_worker(cx, w, |a| {
@@ -1124,6 +1129,7 @@ mod tests {
             return;
         }
         w.update(cx, |app, _, cx| {
+            assert!(app.cloud_archive_view.as_ref().unwrap().activity.is_none());
             assert!(app.cloud_archive_view.as_ref().unwrap().prepared.is_none());
             app.start_external(0, true, cx);
             assert!(drain().is_empty());
