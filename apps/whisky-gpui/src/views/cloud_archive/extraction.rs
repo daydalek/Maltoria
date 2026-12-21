@@ -588,24 +588,26 @@ impl Folder {
             Self::Suggested(_, _) => true,
         }
     }
-    pub(super) fn output(&self) -> io::Result<Option<archive_install::external::ImportedOutput>> {
-        match self {
-            Self::Chosen(_) => Ok(None),
-            Self::Private(ws, path) => ws.capture_output(path).map(Some),
-            Self::Suggested(ws, choice) => ws.capture_output(&ws.browse_path(Some(choice))?).map(Some),
-        }
-    }
     pub(super) fn prepare(
         &self,
         root: &Path,
         node: (u64, u64),
         stop: &AtomicBool,
         budget: &mut impl archive_install::StagingBudget,
-    ) -> io::Result<PreparedInstall> {
-        match self {
-            Self::Chosen(path) | Self::Private(_, path) => archive_install::prepare_directory_at_with_budget(path, root, node, stop, budget),
-            Self::Suggested(ws, c) => ws.prepare_candidate_with_budget(c, root, node, stop, budget),
-        }
+    ) -> io::Result<(PreparedInstall, Option<archive_install::external::ImportedOutput>)> {
+        let (stage, receipt) = match self {
+            Self::Chosen(path) => {
+                let stage = archive_install::prepare_directory_at_with_budget(path, root, node, stop, budget)?;
+                return Ok((stage, None));
+            }
+            Self::Private(ws, path) => ws.track_import(path, || {
+                archive_install::prepare_directory_at_with_budget(path, root, node, stop, budget)
+            })?,
+            Self::Suggested(ws, c) => ws.track_import(&ws.browse_path(Some(c))?, || {
+                ws.prepare_candidate_with_budget(c, root, node, stop, budget)
+            })?,
+        };
+        Ok((stage, Some(receipt)))
     }
 }
 impl WhiskyApp {

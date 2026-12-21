@@ -9,6 +9,7 @@ mod transaction;
 
 use crate::{folded_path, invalid, portable_relative, scan};
 use input::{Fingerprint, MAX_ENTRIES, ZipInput};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     ffi::CString,
@@ -345,14 +346,15 @@ fn prepare_directory_impl(
         }
         let (mut out, cloned) = reflink::create(&src, parent, leaf)?;
         let result = if cloned {
-            out.sync_all()
+            out.sync_all().and_then(|()| {
+                stream_exact(&mut out, &mut io::sink(), node.size, cancel)
+            })
         } else if clone_only && node.size != 0 {
             Err(staged_space_full())
         } else {
             copy_exact(&mut src, &mut out, node.size, cancel)
         };
-        stage.track(&node.path, &out)?;
-        result?;
+        stage.track_payload(&node.path, &out, result)?;
         if out.metadata()?.len() != node.size {
             return Err(invalid("staged file size changed"));
         }
@@ -470,7 +472,19 @@ fn copy_exact(
     out: &mut File,
     declared: u64,
     cancel: &AtomicBool,
-) -> io::Result<()> {
+) -> io::Result<[u8; 32]> {
+    let digest = stream_exact(input, out, declared, cancel)?;
+    out.sync_all()?;
+    Ok(digest)
+}
+
+fn stream_exact(
+    input: &mut impl Read,
+    out: &mut impl Write,
+    declared: u64,
+    cancel: &AtomicBool,
+) -> io::Result<[u8; 32]> {
+    let mut hash = Sha256::new();
     let mut bytes = 0;
     let mut buf = [0u8; 65536];
     loop {
@@ -484,11 +498,12 @@ fn copy_exact(
             return Err(invalid("expanded bytes exceed entry size"));
         }
         out.write_all(&buf[..got])?;
+        hash.update(&buf[..got]);
     }
     if bytes != declared {
         return Err(invalid("expanded bytes do not match declared size"));
     }
-    out.sync_all()
+    Ok(hash.finalize().into())
 }
 
 /// Receives a checked payload size from the same validated manifest used for
@@ -583,13 +598,12 @@ fn extract(
     root: Root,
     cancel: &AtomicBool,
     budget: &mut impl StagingBudget,
-    mut read: impl FnMut(&Node, &mut File) -> io::Result<()>,
+    mut read: impl FnMut(&Node, &mut File) -> io::Result<[u8; 32]>,
 ) -> io::Result<PreparedInstall> {
     stage_entries(manifest, root, cancel, budget, false, |node, stage, parent, leaf, _| {
         let mut file = create_file(parent, leaf)?;
         let result = read(node, &mut file);
-        stage.track(&node.path, &file)?;
-        result
+        stage.track_payload(&node.path, &file, result)
     })
 }
 

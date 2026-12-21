@@ -649,6 +649,15 @@ fn destination_leaf(title: &str) -> String {
     }
 }
 impl ArchiveView {
+    fn discard_prepared(&mut self, cx: &Context<WhiskyApp>) {
+        if let Some(prepared) = self.prepared.take() {
+            // Dropping an unpublished stage rechecks its contents before deletion.
+            cx.background_executor().spawn(async move { drop(prepared) }).detach();
+        }
+        self.prepared_output = None;
+        self.prepared_approval = None;
+    }
+
     fn local_busy(&self) -> bool {
         self.unlink_running || self.cancel.is_some() || self.registration.active.is_some() || self.picker_pending
     }
@@ -1301,8 +1310,7 @@ impl WhiskyApp {
             v.cancel = None;
             v.preparation = None;
             if leave {
-                v.prepared = None;
-                v.prepared_approval = None;
+                v.discard_prepared(cx);
             }
         }
         if !leave {
@@ -1467,7 +1475,9 @@ impl WhiskyApp {
                         });
                         this.cloud_library.expanded = false;
                     }
-                    if canceled {
+                    if canceled && preparing {
+                        cx.background_executor().spawn(async move { drop(result) }).detach();
+                    } else if canceled {
                         drop(result);
                     } else {
                         done(this, result, cx);
@@ -1478,7 +1488,7 @@ impl WhiskyApp {
                 } else {
                     // A dismissed staging result can own private temporary
                     // data. Drop it, but never apply it to the replacement view.
-                    drop(result);
+                    cx.background_executor().spawn(async move { drop(result) }).detach();
                 }
                 // The staging permit was dropped by the worker, even when
                 // its original sheet no longer exists. Reconsider waiters.
@@ -1526,8 +1536,7 @@ impl WhiskyApp {
                             view.local_files = paths;
                             view.batch = None;
                             view.opening.clear();
-                            view.prepared = None;
-                            view.prepared_approval=None;
+                            view.discard_prepared(cx);
                             view.result = None;
                         }
                         Picker::LibraryFolder if paths.len() == 1 => {
@@ -1538,8 +1547,7 @@ impl WhiskyApp {
                             {
                                 if !view.mark_destination(&path){cx.notify();return;}
                                 view.install_root = Some(path);
-                                view.prepared = None;
-                            view.prepared_approval=None;
+                                view.discard_prepared(cx);
                                 view.alternate_leaf = None;
                                 view.result = None;
                             } else {
@@ -1656,16 +1664,15 @@ impl WhiskyApp {
             cx,
             move |cancel| {
                 approved.check()?;
-                let output = extracted.as_ref().map(|p| p.output()).transpose()?.flatten();
-                let stage=if let Some(path)=&extracted {
-                    path.prepare(&root, approved.library_node, &cancel, &mut budget)
-                }else{
-                    archive_install::prepare_archives_at_with_budget(&files, &root, approved.library_node, &cancel, &mut budget)
-                }?;
+                let (stage, output) = if let Some(path) = &extracted {
+                    path.prepare(&root, approved.library_node, &cancel, &mut budget)?
+                } else {
+                    let stage = archive_install::prepare_archives_at_with_budget(
+                        &files, &root, approved.library_node, &cancel, &mut budget,
+                    )?;
+                    (stage, None)
+                };
                 approved.check()?;
-                if output != extracted.as_ref().map(|p| p.output()).transpose()?.flatten() {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
                 Ok((stage,approved,output))
             },
             move |this, result, cx| {

@@ -787,6 +787,40 @@ impl Workspace {
     }
 
     pub fn capture_output(&self, path: &Path) -> io::Result<ImportedOutput> {
+        self.capture_output_with(path, super::transaction::output_snapshot)
+    }
+
+    /// Bind cleanup to the bytes actually staged. Capture source identities on
+    /// both sides of preparation without hashing the source two more times.
+    pub fn track_import(
+        &self,
+        path: &Path,
+        prepare: impl FnOnce() -> io::Result<super::PreparedInstall>,
+    ) -> io::Result<(super::PreparedInstall, ImportedOutput)> {
+        let before = self.capture_output_with(path, |dir, mount, exclude| {
+            Ok(super::transaction::staged_output_snapshot(dir, mount, exclude, None)?.0)
+        })?;
+        let install = prepare()?;
+        let mut receipt = None;
+        let mut after = self.capture_output_with(path, |dir, mount, exclude| {
+            let (metadata, digest) = super::transaction::staged_output_snapshot(
+                dir, mount, exclude, Some(&install.stage),
+            )?;
+            receipt = digest;
+            Ok(metadata)
+        })?;
+        if before != after {
+            return Err(invalid("extraction output changed during import"));
+        }
+        after.snapshot = receipt.ok_or_else(|| invalid("missing staged output digest"))?;
+        Ok((install, after))
+    }
+
+    fn capture_output_with(
+        &self,
+        path: &Path,
+        snapshot: impl FnOnce(&File, u64, &[&str]) -> io::Result<[u8; 32]>,
+    ) -> io::Result<ImportedOutput> {
         self.check()?;
         let folder = path.strip_prefix(&self.root.path)
             .map_err(|_| invalid("output outside private workspace"))?;
@@ -809,7 +843,7 @@ impl Workspace {
             workspace: id(&self.root.fd.metadata()?),
             relative: relative.into(),
             node: id(&dir.metadata()?),
-            snapshot: super::transaction::output_snapshot(&dir, self.root.mount, &exclude)?,
+            snapshot: snapshot(&dir, self.root.mount, &exclude)?,
         })
     }
 
