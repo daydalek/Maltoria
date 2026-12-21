@@ -30,6 +30,7 @@ const METADATA_LIMIT: usize = 64 * 1024;
 const RANGE_LIMIT: u64 = 4 * 1024 * 1024;
 const CALLBACK_LIMIT: usize = 32 * 1024;
 const MAX_PICKED: usize = 64;
+const METADATA_CONCURRENCY: usize = 4;
 
 fn bad(text: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, text)
@@ -280,13 +281,23 @@ impl GoogleArchiveConsent {
         self,
         cancel: &AtomicBool,
     ) -> io::Result<(GoogleArchiveSource, Vec<RemoteObject>)> {
-        self.finish_with(cancel, Arc::new(Curl))
+        self.finish_with_selection(cancel, |_| {})
+    }
+
+    /// Reports validated picker IDs, not authorization or download success.
+    pub(crate) fn finish_with_selection(
+        self,
+        cancel: &AtomicBool,
+        on_selected: impl FnOnce(usize),
+    ) -> io::Result<(GoogleArchiveSource, Vec<RemoteObject>)> {
+        self.finish_with(cancel, Arc::new(Curl), on_selected)
     }
 
     fn finish_with(
         self,
         cancel: &AtomicBool,
         http: Arc<dyn Http>,
+        on_selected: impl FnOnce(usize),
     ) -> io::Result<(GoogleArchiveSource, Vec<RemoteObject>)> {
         let until = Instant::now() + Duration::from_secs(180);
         let stopped = || cancel.load(Ordering::Relaxed);
@@ -335,6 +346,10 @@ impl GoogleArchiveConsent {
                 }
                 self.ticket.check()
             };
+            if matches!(&self.intent, Intent::Select) {
+                before_attempt()?;
+                on_selected(selection.ids.len());
+            }
             let mut token = exchange(
                 http.as_ref(),
                 &self.registration,
@@ -373,13 +388,8 @@ impl GoogleArchiveConsent {
                 lease,
                 http,
             };
-            let mut objects = Vec::new();
-            for id in ids {
-                if stopped() {
-                    return Err(io::ErrorKind::Interrupted.into());
-                }
-                objects.push(source.metadata(&id)?);
-            }
+            let objects = selected_metadata(&ids, cancel, |id| source.metadata(id))?;
+            source.lease.check()?;
             if let Intent::SignIn(Some(group)) = self.intent && !group.matches(&objects) {
                 return Err(changed());
             }
@@ -394,6 +404,47 @@ impl GoogleArchiveConsent {
             "Google Picker did not finish",
         ))
     }
+}
+
+// Join in input order to preserve both preview order and the first validation
+// error on resume, even when a later part finishes first.
+fn selected_metadata<I: Sync, T: Send>(
+    items: &[I],
+    cancel: &AtomicBool,
+    lookup: impl Fn(&I) -> io::Result<T> + Sync,
+) -> io::Result<Vec<T>> {
+    let check = || {
+        if cancel.load(Ordering::Relaxed) {
+            Err(io::Error::from(io::ErrorKind::Interrupted))
+        } else {
+            Ok(())
+        }
+    };
+    let fetch = |item: &I| {
+        check()?;
+        lookup(item)
+    };
+    let mut objects = Vec::with_capacity(items.len());
+    for batch in items.chunks(METADATA_CONCURRENCY) {
+        if let [item] = batch {
+            objects.push(fetch(item)?);
+            continue;
+        }
+        check()?;
+        std::thread::scope(|scope| -> io::Result<()> {
+            let mut workers = Vec::new();
+            for item in &batch[1..] {
+                workers.push(std::thread::Builder::new().spawn_scoped(scope, || fetch(item))?);
+            }
+            objects.push(fetch(&batch[0])?);
+            for worker in workers {
+                objects.push(worker.join().map_err(|_| io::Error::other("Drive metadata worker failed"))??);
+            }
+            Ok(())
+        })?;
+    }
+    check()?;
+    Ok(objects)
 }
 
 fn reply(stream: &mut TcpStream, accepted: bool) {
@@ -686,13 +737,19 @@ impl GoogleArchiveSource {
     pub(crate) fn remembered(&self) -> bool { self.lease.remembered() }
 
     fn check_group(&self, group: &PinnedGroup) -> io::Result<()> {
-        for pinned in &group.0 {
+        // A cold restore may still need a grant refresh and account check.
+        // Resolve it once so competing workers cannot retry a failed refresh.
+        if group.0.len() > 1 {
+            self.access(None)?;
+        }
+        selected_metadata(&group.0, &AtomicBool::new(false), |pinned| {
             let current = self.refresh(pinned)?;
             if pinned.name != current.name || !super::same_version(pinned, &current) {
                 return Err(changed());
             }
-        }
-        Ok(())
+            Ok(())
+        })?;
+        self.lease.check()
     }
 
     fn access(&self, rejected: Option<&str>) -> io::Result<String> {
@@ -1163,9 +1220,70 @@ mod tests {
             s.read_to_string(&mut answer).unwrap();
             assert!(answer.starts_with("HTTP/1.1 204 "));
         });
-        let result = pending.finish_with(&AtomicBool::new(false), http).unwrap();
+        let mut selected = None;
+        let result = pending.finish_with(&AtomicBool::new(false), http.clone(), |count| {
+            assert_eq!(http.metadata_reads.load(Ordering::Relaxed), 0);
+            selected = Some(count);
+        }).unwrap();
         browser.join().unwrap();
+        assert_eq!(selected, Some(2));
         result
+    }
+
+    #[test]
+    fn metadata_overlaps_but_preserves_picker_order() {
+        let ids = ["first".to_owned(), "second".to_owned()];
+        let ready = std::sync::Condvar::new();
+        let second = Mutex::new(false);
+        let objects = selected_metadata(&ids, &AtomicBool::new(false), |id| {
+            if id == "first" {
+                let (done, _) = ready.wait_timeout_while(
+                    second.lock().unwrap(), Duration::from_secs(5), |done| !*done,
+                ).unwrap();
+                assert!(*done, "second lookup did not overlap the first");
+            } else {
+                *second.lock().unwrap() = true;
+                ready.notify_one();
+            }
+            Ok(id.to_owned())
+        }).unwrap();
+        assert_eq!(objects, ids);
+    }
+
+    #[test]
+    fn metadata_keeps_single_file_inline_and_first_error_in_group_order() {
+        let cancel = AtomicBool::new(false);
+        let caller = std::thread::current().id();
+        let single = selected_metadata(&[1], &cancel, |_| Ok(std::thread::current().id())).unwrap();
+        assert_eq!(single, [caller]);
+
+        let error = selected_metadata(&[0, 1, 2], &cancel, |part| match part {
+            0 => Ok(()),
+            1 => Err(changed()),
+            _ => Err(io::ErrorKind::PermissionDenied.into()),
+        }).unwrap_err();
+        assert!(binding_changed(&error));
+    }
+
+    #[test]
+    fn cancelled_or_invalid_metadata_never_returns_a_partial_selection() {
+        let ids: Vec<_> = (0..MAX_PICKED).map(|i| i.to_string()).collect();
+        let cancel = AtomicBool::new(false);
+        let error = selected_metadata(&ids, &cancel, |id| {
+            assert!(id.parse::<usize>().unwrap() < METADATA_CONCURRENCY);
+            if id == "1" {
+                return Err(changed());
+            }
+            Ok(())
+        }).unwrap_err();
+        assert!(binding_changed(&error));
+
+        let error = selected_metadata(&ids, &cancel, |id| {
+            assert!(id.parse::<usize>().unwrap() < METADATA_CONCURRENCY);
+            cancel.store(true, Ordering::Relaxed);
+            Ok(())
+        }).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
     }
 
     #[test]
@@ -1229,8 +1347,11 @@ mod tests {
                 let binding=preview.unwrap().binding;
                 let group = PinnedGroup::new(&binding, binding.group_entry(None).unwrap()).unwrap();
                 assert!(objects[0].parent_key.is_some() && objects[0].parent_key==objects[1].parent_key);
+                source.check_group(&group).unwrap();
+                assert_eq!(fake.metadata_reads.load(Ordering::Relaxed), 4);
                 *fake.mode.lock().unwrap()=Mode::SplitDifferentFolders;
-                assert!(source.check_group(&group).is_err());
+                assert!(binding_changed(&source.check_group(&group).unwrap_err()));
+                assert_eq!(fake.metadata_reads.load(Ordering::Relaxed), 6);
             }else{
                 assert!(super::super::is_incomplete_volumes(&preview.err().unwrap()));
             }
@@ -1451,7 +1572,9 @@ mod tests {
             stream.read_to_string(&mut answer).unwrap();
             assert!(answer.starts_with("HTTP/1.1 204 "));
         });
-        let (fresh, files) = consent.finish_with(&AtomicBool::new(false), provider.clone()).unwrap();
+        let (fresh, files) = consent.finish_with(&AtomicBool::new(false), provider.clone(), |_| {
+            panic!("sign-in must not announce a picker selection")
+        }).unwrap();
         browser.join().unwrap();
         assert_eq!(files.len(), 1);
         assert!(group.matches(&files));
