@@ -96,7 +96,10 @@ impl WhiskyApp {
             return None;
         }
         let title = count_title(rows.len());
-        let tip = if let [one] = rows.as_slice() {
+        let activity = rows.iter().find(|r| matches!(r.stage, Stage::Activity(_)))
+            .or_else(|| rows.iter().find(|r| r.stage == Stage::Restoring
+                || (r.stage == Stage::Running && !r.verified_progress)));
+        let tip = if let Some(one) = activity.or_else(|| (rows.len() == 1).then(|| &rows[0])) {
             format!("{} · {}", one.title, stage_label(one))
         } else {
             title.clone()
@@ -153,6 +156,13 @@ impl WhiskyApp {
                             "⌃"
                         }),
                 )
+                .when_some(activity, |chip, task| {
+                    chip.child(row().gap(px(5.)).items_center()
+                        .child(Spinner::new().with_size(px(12.)))
+                        .child(div().flex_1().min_w_0().text_xs()
+                            .child(stage_label(task))))
+                        .child(div().text_xs().truncate().child(task.title.clone()))
+                })
                 .child(
                     row()
                         .w_full()
@@ -307,6 +317,13 @@ pub(super) fn render_snapshot_progress(
     detailed: bool,
 ) -> Div {
     let mut progress = col().gap(px(5.));
+    if matches!(task.stage, Stage::Activity(_) | Stage::Restoring)
+        || (task.stage == Stage::Running && !task.verified_progress)
+    {
+        return progress.child(row().items_center().gap(px(5.))
+            .child(Spinner::new().with_size(px(14.)))
+            .when(matches!(task.stage, Stage::Activity(_)), |r| r.child(muted(stage_label(task)))));
+    }
     if let Stage::Failed(phase) = task.stage {
         return progress.child(muted(super::durable::phase_label(phase)));
     }
@@ -417,7 +434,7 @@ fn task_action(task: &DownloadJobUi) -> CardAction {
         Stage::Running if task.can_pause => CardAction::Pause,
         Stage::Paused if task.can_pause => CardAction::Resume,
         Stage::Queued if task.can_cancel => CardAction::Cancel,
-        Stage::Pausing | Stage::Restoring | Stage::Stopping | Stage::Installing => CardAction::None,
+        Stage::Activity(_) | Stage::Pausing | Stage::Restoring | Stage::Stopping | Stage::Installing => CardAction::None,
         Stage::Review => CardAction::Import,
         _ => CardAction::Open,
     }
@@ -501,12 +518,12 @@ fn task_card(task: DownloadJobUi, cx: &Context<WhiskyApp>) -> AnyElement {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(task.title.clone()),
                 )
-                .child(
+                .when(!matches!(task.stage, Stage::Activity(_)), |r| r.child(
                     div()
                         .text_xs()
                         .text_color(rgb(tone(&task.stage)))
                         .child(stage_label(&task)),
-                ),
+                )),
         );
     body.child(render_snapshot_progress(&task, "queue-current-file", false))
         .child(actions)
@@ -516,7 +533,7 @@ fn task_card(task: DownloadJobUi, cx: &Context<WhiskyApp>) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::{
-        CardAction, DownloadJobUi, Stage, compact_lanes, download_panel, fraction, list_height_cap,
+        ArchiveActivity, CardAction, DownloadJobUi, Stage, compact_lanes, download_panel, fraction, list_height_cap,
         render_snapshot_progress, show_current_part, stage_label, task_action, verified_bytes,
     };
     use crate::views::cloud_archive::transfer::{PartProgressView, PartTransferState};
@@ -568,6 +585,7 @@ mod tests {
             (Stage::Pausing, CardAction::None),
             (Stage::Paused, CardAction::Resume),
             (Stage::Restoring, CardAction::None),
+            (Stage::Activity(ArchiveActivity::RemovingDownloads), CardAction::None),
             (Stage::Stopping, CardAction::None),
             (Stage::Review, CardAction::Import),
             (Stage::Installing, CardAction::None),

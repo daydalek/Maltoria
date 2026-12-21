@@ -2573,6 +2573,12 @@ choose_target = "Gewählte Installation"
 search_candidates = "Installierte Spiele anzeigen"
 
 [cloud_archive]
+cleanup_checking = "Cache leeren · Dateien prüfen"
+cleanup_copies = "Cache leeren · Kopien zum Entpacken entfernen"
+cleanup_downloads = "Cache leeren · Downloads entfernen"
+drive_wait_selection = "Archive in Google Drive im Browser auswählen…"
+drive_read_selection = "Namen und Größen der ausgewählten Dateien aus Google Drive abrufen…"
+external_preparing = "Archive für das Entpackprogramm des Systems vorbereiten…"
 retry_time = "Erneut versuchen ab {time}"
 cover_failed = "Cover nicht verfügbar. Versuche es in den Cloud-Spielen erneut."
 fetch_cover = "Cover erneut laden"

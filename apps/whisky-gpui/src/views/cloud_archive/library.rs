@@ -11,7 +11,7 @@ pub(super) type Key = (String, String);
 #[derive(Default)]
 pub(crate) struct CloudLibrary {
     pub(super) retry_wakeup: Option<u64>,
-    pub(super) cleaning: BTreeSet<String>,
+    pub(super) cleaning: BTreeMap<String, CleanupTask>,
     works: Vec<CloudWork>,
     previous: Option<(usize, f32)>,
     selected: BTreeSet<Key>,

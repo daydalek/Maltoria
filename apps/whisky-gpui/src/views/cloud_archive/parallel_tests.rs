@@ -631,6 +631,26 @@ fn terminal_archive_summary_does_not_return_or_retire_a_new_attempt(cx: &mut Tes
         let generation = app.cloud_library.task_scan_generation;
         let mut complete = first.clone();
         complete.phase = queue::Phase::Complete;
+        // Cleanup runs independently of the sheet and of saved-task scans.
+        let mut pending = complete.clone();
+        pending.cleanup = queue::Cleanup::Ask;
+        pending.cleanup_pending = true;
+        assert!(app.accept_saved_task_scan(generation, vec![pending]));
+        assert_eq!(app.archive_download_rows()[0].stage, DownloadStage::Cleanup);
+        let activity = super::ArchiveActivity::RemovingCopies;
+        app.cloud_library.cleaning.insert(key.clone(), super::CleanupTask {
+            id: Uuid::new_v4(), title: first.title.clone(), activity,
+        });
+        for _ in 0..2 {
+            let rows = app.archive_download_rows();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].stage, DownloadStage::Activity(activity));
+            assert_eq!(rows[0].title, first.title);
+            assert!(!rows[0].verified_progress && !rows[0].can_cancel && !rows[0].can_pause);
+            app.cloud_library.saved_tasks.clear();
+        }
+        app.cloud_library.cleaning.remove(&key);
+        assert!(app.archive_download_rows().is_empty());
         let mut cancelled = first.clone();
         cancelled.phase = queue::Phase::Cancelled;
         assert!(app.accept_saved_task_scan(generation, vec![complete, cancelled, next.clone()]));

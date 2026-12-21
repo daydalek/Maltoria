@@ -233,6 +233,36 @@ struct ArchivePreparation {
     exit: Option<ArchiveExit>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArchiveActivity {
+    CheckingCache,
+    RemovingCopies,
+    RemovingDownloads,
+    DriveSelection,
+    DriveMetadata,
+    PreparingExternal,
+}
+
+impl ArchiveActivity {
+    fn label(self) -> &'static str {
+        let t = &s().cloud_archive;
+        match self {
+            Self::CheckingCache => t.cleanup_checking,
+            Self::RemovingCopies => t.cleanup_copies,
+            Self::RemovingDownloads => t.cleanup_downloads,
+            Self::DriveSelection => t.drive_wait_selection,
+            Self::DriveMetadata => t.drive_read_selection,
+            Self::PreparingExternal => t.external_preparing,
+        }
+    }
+}
+
+struct CleanupTask {
+    id: Uuid,
+    title: String,
+    activity: ArchiveActivity,
+}
+
 pub(crate) struct ArchiveView {
     pub(crate) id: Uuid,
     title: String,
@@ -246,6 +276,7 @@ pub(crate) struct ArchiveView {
     review_groups: GroupReview,
     chosen_archive_group: Option<usize>,
     authorizing: Option<Provider>,
+    activity: Option<ArchiveActivity>,
     remembered: Option<bool>,
     active_source: Option<Arc<dyn ArchiveSource>>,
     transfer: Option<Transfer>,
@@ -630,7 +661,7 @@ impl WhiskyApp {
         self.open_archive_view_mode(title,key,container,cloud_work,true,false,cx);
     }
     fn open_archive_view_mode(&mut self,title:String,key:String,container:String,cloud_work:Option<Uuid>,present:bool,auto:bool,cx:&mut Context<Self>)->OpenOutcome{
-        if self.cloud_library.cleaning.contains(&key) {
+        if self.cloud_library.cleaning.contains_key(&key) {
             if present { self.show_notice(s().cloud_library.busy, cx); }
             return OpenOutcome::Deferred;
         }
@@ -675,6 +706,7 @@ impl WhiskyApp {
             review_groups:Default::default(),
             chosen_archive_group:None,
             authorizing: None,
+            activity: None,
             remembered: None,
             active_source: None,
             transfer: None,
@@ -1318,6 +1350,7 @@ impl WhiskyApp {
             let _ = this.update(cx, |this, cx| {
                 if let Some(view) = this.cloud_archive_view.as_mut().filter(|v| v.id == id) {
                     view.authorizing = None;
+                    view.activity = None;
                     if view.preparation.take().is_some_and(|p| p.exit.is_some()) {
                         // If the local worker finishes during the question,
                         // leave its result for review. Do not open an app or
@@ -1966,10 +1999,17 @@ impl WhiskyApp {
                 && !v.busy() && v.installed()) else { return };
         let id = v.id;
         let key = v.key.clone();
-        if !self.cloud_library.cleaning.insert(key.clone()) { return; }
+        if self.cloud_library.cleaning.contains_key(&key) { return; }
+        let attempt = Uuid::new_v4();
+        self.cloud_library.cleaning.insert(key.clone(), CleanupTask {
+            id: attempt, title: v.title.clone(), activity: ArchiveActivity::CheckingCache,
+        });
+        v.result = Some(Notice::Installed);
+        let (progress, updates) = smol::channel::unbounded();
         let workspaces = v.external.workspaces_for_cleanup(v);
         let history = extraction::Scope::current(v).map(|scope|scope.durable_key());
         let durable = v.durable.as_ref().map(|d| (d.job.clone(), d.lease.clone()));
+        let job_id = durable.as_ref().map(|(job, _)| job.id);
         let mut batch = v.batch.take();
         v.cleanup_choice = false;
         v.opening.clear();
@@ -1990,6 +2030,7 @@ impl WhiskyApp {
                     let history = history?;
                     let marks = archive::extraction_history(&root,&history)?;
                     if !marks.is_empty() {
+                        let _ = progress.try_send(ArchiveActivity::RemovingCopies);
                         let (entry, parts) = b.extraction_inputs_for_review(0)?;
                         for mark in marks {
                             archive_install::external::Workspace::cleanup_bookmark(&root, mark, &entry, &parts)?;
@@ -1997,7 +2038,11 @@ impl WhiskyApp {
                         archive::forget_extractions(&root,&history)?;
                     }
                 }
+                if !workspaces.is_empty() {
+                    let _ = progress.try_send(ArchiveActivity::RemovingCopies);
+                }
                 for ws in workspaces { ws.cleanup_verified_copies_after_success()?; }
+                let _ = progress.try_send(ArchiveActivity::RemovingDownloads);
                 b.cleanup_after_success()?;
                 if let Some((mut job, lease)) = durable {
                     job.cleanup_pending = false;
@@ -2007,10 +2052,26 @@ impl WhiskyApp {
             })();
             (result, batch)
         });
+        let progress_key = key.clone();
+        cx.spawn(async move |this,cx| {
+            while let Ok(activity) = updates.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(task) = this.cloud_library.cleaning.get_mut(&progress_key)
+                        .filter(|task| task.id == attempt)
+                    {
+                        task.activity = activity;
+                        cx.notify();
+                    }
+                });
+            }
+        }).detach();
         cx.spawn(async move |this,cx| {
             let (result,batch) = task.await;
             let _ = this.update(cx, |this,cx| {
                 this.cloud_library.cleaning.remove(&key);
+                if result.is_ok() && let Some(job_id) = job_id {
+                    this.reconcile_terminal_download(&key, job_id);
+                }
                 if let Some(v) = this.cloud_archive_view.as_mut().filter(|v|v.id == id) {
                     if result.is_ok() {
                         if let Some(d) = &mut v.durable { d.job.cleanup_pending = false; }
@@ -2239,7 +2300,8 @@ impl WhiskyApp {
                 cx,
             );
         }
-        let busy = v.busy() || self.google_setup.busy() || self.cloud_library.cleaning.contains(&v.key);
+        let cleaning = self.cloud_library.cleaning.get(&v.key);
+        let busy = v.busy() || self.google_setup.busy() || cleaning.is_some();
         let installed = v.installed();
         let mut body = col()
             .gap(px(theme::SPACE_MD))
@@ -2274,6 +2336,14 @@ impl WhiskyApp {
                     t.help
                 },
             ));
+        if let Some(activity) = cleaning.map(|task| task.activity).or(v.activity) {
+            body = body.child(row().gap(px(theme::SPACE_SM)).items_center()
+                .child(Spinner::new().with_size(px(14.)))
+                .child(muted(activity.label())));
+        }
+        if cleaning.is_some() {
+            return self.form("archive-cleanup", vec![section_card(t.title, None, body).into_any_element()], cx);
+        }
         if let Some(d)=&v.durable && !busy && !installed {
             body=body.child(muted(durable::phase_label(d.job.phase)));
             if d.job.phase==Phase::Installing && v.committed.is_none() && v.recovered.is_empty() && !v.recovery_warning {
@@ -2747,13 +2817,16 @@ impl WhiskyApp {
                         .on_click(cx.listener(move |this, _, _, cx| this.cancel_archive_task(&queued.key, action, cx)))));
         }
         if v.local_busy() {
-            body = body.child(
-                row()
-                    .gap(px(theme::SPACE_SM))
-                    .items_center()
+            if v.activity.is_none() {
+                let status = if v.authorizing.is_some() && v.durable.is_some() {
+                    s().cloud_library.download_restoring
+                } else {
+                    s().common.processing
+                };
+                body = body.child(row().gap(px(theme::SPACE_SM)).items_center()
                     .child(Spinner::new().with_size(px(14.)))
-                    .child(muted(s().common.processing)),
-            );
+                    .child(muted(status)));
+            }
             if let Some(cancel) = v.cancel.clone() {
                 body = body.child(
                     Button::new("archive-cancel")
@@ -2763,7 +2836,7 @@ impl WhiskyApp {
                 );
             }
         }
-        if let Some(notice) = v.result {
+        if let Some(notice) = v.result && v.activity.is_none() {
             let label = match notice {
                 Notice::Failed => t.failed,
                 Notice::SignInAgain => t.sign_in_again,

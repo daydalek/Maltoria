@@ -2573,6 +2573,12 @@ choose_target = "Instalación seleccionada"
 search_candidates = "Mostrar juegos instalados"
 
 [cloud_archive]
+cleanup_checking = "Limpiando caché · Verificando archivos"
+cleanup_copies = "Limpiando caché · Eliminando copias de extracción"
+cleanup_downloads = "Limpiando caché · Eliminando descargas"
+drive_wait_selection = "Selecciona los archivos comprimidos de Google Drive en el navegador…"
+drive_read_selection = "Leyendo nombres y tamaños de los archivos seleccionados en Google Drive…"
+external_preparing = "Preparando archivos para el descompresor del sistema…"
 retry_time = "Reintentar después de {time}"
 cover_failed = "Portada no disponible. Reinténtalo en juegos en la nube."
 fetch_cover = "Volver a obtener la portada"

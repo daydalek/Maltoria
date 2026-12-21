@@ -2573,6 +2573,12 @@ choose_target = "選択したインストール先"
 search_candidates = "インストール済みゲームを表示"
 
 [cloud_archive]
+cleanup_checking = "キャッシュを削除中 · ファイルを確認中"
+cleanup_copies = "キャッシュを削除中 · 展開用コピーを削除中"
+cleanup_downloads = "キャッシュを削除中 · ダウンロードファイルを削除中"
+drive_wait_selection = "ブラウザで Google Drive のアーカイブを選択してください…"
+drive_read_selection = "Google Drive から選択したファイルの名前とサイズを取得中…"
+external_preparing = "システムの解凍アプリ用にアーカイブを準備中…"
 retry_time = "{time} 以降に再試行"
 cover_failed = "表紙を取得できません。クラウド作品の管理から再試行できます。"
 fetch_cover = "表紙を再取得"

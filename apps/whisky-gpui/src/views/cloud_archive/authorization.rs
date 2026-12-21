@@ -361,10 +361,30 @@ impl WhiskyApp {
                             return;
                         };
                         cx.open_url(consent.url().as_ref());
+                        let (selected, updates) = smol::channel::bounded(1);
+                        if !fetch {
+                            this.cloud_archive_view.as_mut().unwrap().activity =
+                                Some(ArchiveActivity::DriveSelection);
+                            cx.spawn(async move |this, cx| {
+                                let Ok(attempt) = updates.recv().await else { return };
+                                let _ = this.update(cx, |this, cx| {
+                                    if let Some(v) = this.cloud_archive_view.as_mut()
+                                        && v.activity == Some(ArchiveActivity::DriveSelection)
+                                        && v.cancel.as_ref().is_some_and(|c| Arc::ptr_eq(c, &attempt)
+                                            && !c.load(Ordering::Acquire))
+                                    {
+                                        v.activity = Some(ArchiveActivity::DriveMetadata);
+                                        cx.notify();
+                                    }
+                                });
+                            }).detach();
+                        }
                         this.archive_auth_job(
                             provider,
                             cx,
-                            move |cancel| consent.finish(&cancel),
+                            move |cancel| consent.finish_with_selection(&cancel, |_| {
+                                let _ = selected.try_send(cancel.clone());
+                            }),
                             move |this, result, cx| match result {
                                 Ok((source, objects)) if fetch => {
                                     let Some((binding, entry)) = selection.as_ref() else {

@@ -2573,6 +2573,12 @@ choose_target = "所选安装实例"
 search_candidates = "显示已安装的游戏"
 
 [cloud_archive]
+cleanup_checking = "正在清理缓存 · 核验文件"
+cleanup_copies = "正在清理缓存 · 移除解压副本"
+cleanup_downloads = "正在清理缓存 · 移除下载文件"
+drive_wait_selection = "请在浏览器中选择 Google Drive 压缩包…"
+drive_read_selection = "正在从 Google Drive 读取所选文件的名称和大小…"
+external_preparing = "正在为系统解压应用准备压缩包…"
 retry_time = "可在 {time} 后重试"
 cover_failed = "暂时无法获取封面，可在云端作品管理中重试。"
 fetch_cover = "重新获取封面"

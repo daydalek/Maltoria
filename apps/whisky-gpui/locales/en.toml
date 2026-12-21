@@ -2573,6 +2573,12 @@ choose_target = "Selected installation"
 search_candidates = "Show installed games"
 
 [cloud_archive]
+cleanup_checking = "Clearing cache · Checking files"
+cleanup_copies = "Clearing cache · Removing extraction copies"
+cleanup_downloads = "Clearing cache · Removing downloads"
+drive_wait_selection = "Select archives in Google Drive in your browser…"
+drive_read_selection = "Reading selected file names and sizes from Google Drive…"
+external_preparing = "Preparing archives for the system extractor…"
 retry_time = "Retry after {time}"
 cover_failed = "Cover unavailable. Retry in cloud games."
 fetch_cover = "Fetch missing cover"
