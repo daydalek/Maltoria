@@ -93,6 +93,18 @@ pub(crate) struct RemoteObject {
     pub parent_key: Option<String>,
 }
 
+impl RemoteObject {
+    /// Keep the provider's exact name for review, grouping and reauthorization.
+    /// Only private files use a spelling compatible with the external installer.
+    pub(crate) fn cache_name(&self) -> std::borrow::Cow<'_, str> {
+        if self.provider == Provider::GoogleDrive && self.name.contains(['<', '>']) {
+            self.name.replace('<', "＜").replace('>', "＞").into()
+        } else {
+            self.name.as_str().into()
+        }
+    }
+}
+
 pub(crate) trait ArchiveSource: Send + Sync {
     fn refresh(&self, object: &RemoteObject) -> io::Result<RemoteObject>;
     fn read_range(&self, object: &RemoteObject, range: Range<u64>) -> io::Result<Vec<u8>>;
@@ -129,11 +141,11 @@ pub(super) fn range_response_matches(
     };
     extent_ok && (body_len as u64) == (range.end - range.start)
 }
-fn leaf(s: &str) -> bool {
+fn remote_leaf(s: &str) -> bool {
     s.len() <= 200
         && !s.starts_with('.')
         && !s.ends_with([' ', '.'])
-        && !s.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        && !s.contains(['/', '\\', ':', '*', '?', '"', '|'])
         && !s.chars().any(char::is_control)
         && matches!(
             Path::new(s).components().collect::<Vec<_>>().as_slice(),
@@ -304,7 +316,6 @@ impl Binding {
             return Err(invalid("invalid cloud archive binding"));
         }
         let mut items = BTreeSet::new();
-        let mut names = BTreeSet::new();
         let mut length = 0u64;
         for item in &self.objects {
             if item.provider != first.provider
@@ -314,10 +325,9 @@ impl Binding {
                 || !opaque(&item.drive)
                 || !opaque(&item.item)
                 || !opaque(&item.revision)
-                || !leaf(&item.name)
+                || !remote_leaf(&item.name)
                 || item.length == 0
                 || !items.insert(&item.item)
-                || !names.insert(folded_path(&item.name))
                 || item.sha256.as_ref().is_some_and(|hash| !digest(hash))
                 || item.parent_key.as_ref().is_some_and(|key| !digest(key))
                 || item
@@ -333,7 +343,16 @@ impl Binding {
                 .filter(|&v| v <= MAX_ARCHIVE_BYTES)
                 .ok_or_else(|| invalid("cloud archive exceeds download limit"))?;
         }
-        archive_entries(self.objects.iter().map(|o| o.name.as_str()))?;
+        let original = self.groups()?;
+        // Reject aliases that collide or silently combine independent sets.
+        if self.objects.iter().any(|item| item.name.contains(['<', '>'])) {
+            let local = self.objects.iter().map(RemoteObject::cache_name).collect::<Vec<_>>();
+            if local.iter().any(|name| !maltoria_saves::safe_component(name))
+                || archive_entries(local.iter().map(|name| name.as_ref()))?.groups != original
+            {
+                return Err(incomplete_volumes());
+            }
+        }
         if let Some(entry) = self.preferred_group {
             self.group_entry(Some(entry))?;
         }
@@ -791,7 +810,7 @@ fn plan_archive_groups<'a>(names:impl IntoIterator<Item=&'a str>)->io::Result<Ar
     let mut unavailable=Vec::new();
     let mut seen=BTreeSet::new();
     for (i,spelling) in names.into_iter().enumerate(){
-        if !leaf(spelling) || i>=MAX_PARTS{return Err(invalid("invalid archive file name or count"));}
+        if !remote_leaf(spelling) || i>=MAX_PARTS{return Err(invalid("invalid archive file name or count"));}
         let name=folded_path(spelling);
         if !seen.insert(name.clone()){return Err(incomplete_volumes());}
         let Some((prefix,ext))=name.rsplit_once('.') else{unavailable.push(i);continue;};
@@ -947,7 +966,7 @@ impl BindingPreview {
 /// Folder selection imports known archive-looking files only; a malformed or
 /// incomplete selection is still rejected by Binding::new.
 pub(crate) fn archive_candidate(name: &str) -> bool {
-    if !leaf(name) {
+    if !remote_leaf(name) {
         return false;
     }
     let name = folded_path(name);
@@ -1551,7 +1570,7 @@ fn resume_hash(
 /// Count only bytes verifiable from the app-owned, pinned manifest checkpoint.
 /// A crash tail remains uncredited until the normal resume validates it remotely.
 fn budget_credit(object_dir: &Path, work: &Path, slot: usize, item: &RemoteObject) -> BudgetCredit {
-    let dest = object_dir.join(&item.name);
+    let dest = object_dir.join(item.cache_name().as_ref());
     let verified = work.join(format!("{slot}.verified.json"));
     if let Ok(Some(record)) = cached(&dest, &verified, work, item, false, None) {
         return BudgetCredit { bytes: item.length, prefix: None, completed: Some(Box::new(record)) };
@@ -1767,7 +1786,7 @@ fn acquire_batch_inner(
     for i in slots.iter().copied() {
         if cleanup_only { break; }
         let item = &binding.objects[i];
-        if regular(&object_dir.join(&item.name)).is_ok() {
+        if regular(&object_dir.join(item.cache_name().as_ref())).is_ok() {
             continue;
         }
         let prefix = read_json::<PartialState>(&work.join(format!("{i}.json")), 1024)?
@@ -1830,7 +1849,7 @@ fn acquire_batch_inner(
         if let Some(source) = source && !same_version(item, &source.refresh(item)?) {
             return Err(download_issue(queue::Phase::SourceChanged));
         }
-        let dest = object_dir.join(&item.name);
+        let dest = object_dir.join(item.cache_name().as_ref());
         let checkpoint = work.join(format!("{i}.json"));
         let verified = work.join(format!("{i}.verified.json"));
         let mut slot_owned = Vec::new();
@@ -2512,6 +2531,77 @@ mod tests {
             fs::write(&end,zip_terminal(2)).unwrap(); // Third disk claimed, only two supplied.
             assert!(is_incomplete_volumes(&matches_archive_signature(&end,&[head,end.clone()]).unwrap_err()));
             assert!(is_incomplete_volumes(&matches_archive_signature(&end,std::slice::from_ref(&end)).unwrap_err()));
+        });
+    }
+
+    #[test]
+    fn drive_aliases_cannot_merge_volumes_or_bypass_name_checks() {
+        let object = |id: &str, name: &str| {
+            let mut item = fixture().object;
+            item.item = id.into();
+            item.name = name.into();
+            item
+        };
+        let first = object("1", "Example<1>_part1.rar");
+        let collision = object("2", "example＜1＞_PART1.RAR");
+        assert!(BindingPreview::new(vec![first.clone(), collision]).is_err());
+        let mut other = object("2", "Example<1>_part2.rar");
+        other.parent_key = Some("b".repeat(64));
+        assert!(BindingPreview::new(vec![first, other]).is_err());
+        for invalid in ["../<test>.zip", "a\\<test>.rar", ".<hidden>.zip", "<bad>:file.zip"] {
+            assert!(BindingPreview::new(vec![object("1", invalid)]).is_err());
+        }
+    }
+
+    #[test]
+    fn drive_angle_bracket_volumes_keep_remote_names_through_resume_and_discard() {
+        struct Source;
+        impl ArchiveSource for Source {
+            fn refresh(&self, item: &RemoteObject) -> io::Result<RemoteObject> {
+                assert!(item.name.contains("<TEST_EDITION>"));
+                Ok(item.clone())
+            }
+            fn read_range(&self, _: &RemoteObject, range: Range<u64>) -> io::Result<Vec<u8>> {
+                Ok(b"Rar!\x1a\x07\x00data"[range.start as usize..range.end as usize].to_vec())
+            }
+        }
+        let objects = [3, 1, 2].map(|part| {
+            let mut item = fixture().object;
+            item.item = part.to_string();
+            item.name = format!("示例～测试～<TEST_EDITION>V1_1_part{part}.rar");
+            let bytes = b"Rar!\x1a\x07\x00data";
+            item.length = bytes.len() as u64;
+            item.sha256 = Some(format!("{:x}", Sha256::digest(bytes)));
+            item
+        });
+        let preview = BindingPreview::new(objects.to_vec()).unwrap();
+        assert_eq!(preview.binding.objects(), &objects);
+        assert_eq!(preview.binding.group_entry(None).unwrap(), 1);
+        assert_eq!(preview.binding.groups().unwrap()[0].members, [1, 2, 0]);
+        let binding = preview.binding.with_selected_groups(vec![1], 1).unwrap();
+        with_root(|data| {
+            let cache = data.join("downloads");
+            let stop = AtomicBool::new(false);
+            let batch = download_group_with_progress(&cache, &binding, 1, &Source, &stop, |_| {}).unwrap();
+            let files = batch.files().to_vec();
+            drop(batch);
+            let resumed = reopen_group_batch(&cache, &binding, 1, &stop).unwrap();
+            let (entry, parts) = resumed.external_inputs(0).unwrap();
+            assert_eq!(entry, "示例～测试～＜TEST_EDITION＞V1_1_part1.rar");
+            let ws = maltoria_saves::archive_install::external::Workspace::prepare(
+                data, Uuid::new_v4(), entry.clone(), parts, &stop,
+            ).unwrap();
+            let opener = ws.dispatch_path().unwrap();
+            assert_eq!(opener.file_name().unwrap(), entry.as_str());
+            for part in 1..=3 {
+                assert!(opener.with_file_name(entry.replace("part1", &format!("part{part}"))).is_file());
+            }
+            let key = "c".repeat(64);
+            remember_extraction(data, &key, &ws).unwrap();
+            drop(ws);
+            drop(resumed);
+            discard_downloads(data, &binding, Some(&key)).unwrap();
+            assert!(!opener.exists() && files.iter().all(|p| !p.exists()));
         });
     }
 

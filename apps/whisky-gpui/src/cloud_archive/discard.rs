@@ -45,7 +45,8 @@ pub(crate) fn discard_downloads(
     if let Some(key) = history {
         let marks = extraction_history(data, key)?;
         if !marks.is_empty() {
-            let names = binding.objects().iter().map(|o| o.name.as_str()).collect();
+            let local = binding.objects().iter().map(RemoteObject::cache_name).collect::<Vec<_>>();
+            let names = local.iter().map(|name| name.as_ref()).collect();
             for mark in marks {
                 mark.discard(data, &names)?;
             }
@@ -60,7 +61,7 @@ pub(crate) fn discard_downloads(
     existing_dir(&archives)?;
     existing_dir(&work)?;
     for (i, object) in binding.objects().iter().enumerate() {
-        let dest = archives.join(&object.name);
+        let dest = archives.join(object.cache_name().as_ref());
         let verified = work.join(format!("{i}.verified.json"));
         let checkpoint = work.join(format!("{i}.json"));
         if let Some(record) = read_json::<Checkpoint>(&verified, 1024)? {
