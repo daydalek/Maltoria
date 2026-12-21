@@ -406,8 +406,8 @@ impl ArchiveView {
         let batch=self.batch.as_ref()?;
         let entry=self.bound_group()?;
         if batch.group_count()==1 {return Some(0);}
-        let name=&self.binding.as_ref()?.objects().get(entry)?.name;
-        self.opening.iter().position(|path|path.file_name().and_then(|name|name.to_str())==Some(name.as_str()))
+        let name = self.binding.as_ref()?.objects().get(entry)?.cache_name();
+        self.opening.iter().position(|path| path.file_name().and_then(|n| n.to_str()) == Some(name.as_ref()))
     }
     fn uses_external_extraction(&self,index:usize)->bool{
         self.batch.as_ref().and_then(|b|b.group_requires_external(index)).unwrap_or(false)
