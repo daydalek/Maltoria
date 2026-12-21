@@ -370,11 +370,15 @@ impl WhiskyApp {
         let Ok(bookmark_key) = scope.durable_key() else {
             return;
         };
+        // Dismissing the sheet must not release the sweep guard between
+        // publishing a workspace and recording its recovery bookmark.
+        let Some(lease) = v.durable.as_ref().map(|d| d.lease.clone()) else { return };
         let mut budget = self.download_registry.install_budget();
         v.activity = Some(ArchiveActivity::PreparingExternal);
         self.archive_prepare_job(
             cx,
             move |stop| {
+                let _lease = lease;
                 let space = Workspace::prepare_with_budget(&root, attempt, entry, parts, &stop, &mut budget)?;
                 archive::remember_extraction(&root, &bookmark_key, &space)?;
                 Ok(space)
@@ -584,24 +588,26 @@ impl Folder {
             Self::Suggested(_, _) => true,
         }
     }
-    pub(super) fn output(&self) -> io::Result<Option<archive_install::external::ImportedOutput>> {
-        match self {
-            Self::Chosen(_) => Ok(None),
-            Self::Private(ws, path) => ws.capture_output(path).map(Some),
-            Self::Suggested(ws, choice) => ws.capture_output(&ws.browse_path(Some(choice))?).map(Some),
-        }
-    }
     pub(super) fn prepare(
         &self,
         root: &Path,
         node: (u64, u64),
         stop: &AtomicBool,
         budget: &mut impl archive_install::StagingBudget,
-    ) -> io::Result<PreparedInstall> {
-        match self {
-            Self::Chosen(path) | Self::Private(_, path) => archive_install::prepare_directory_at_with_budget(path, root, node, stop, budget),
-            Self::Suggested(ws, c) => ws.prepare_candidate_with_budget(c, root, node, stop, budget),
-        }
+    ) -> io::Result<(PreparedInstall, Option<archive_install::external::ImportedOutput>)> {
+        let (stage, receipt) = match self {
+            Self::Chosen(path) => {
+                let stage = archive_install::prepare_directory_at_with_budget(path, root, node, stop, budget)?;
+                return Ok((stage, None));
+            }
+            Self::Private(ws, path) => ws.track_import(path, || {
+                archive_install::prepare_directory_at_with_budget(path, root, node, stop, budget)
+            })?,
+            Self::Suggested(ws, c) => ws.track_import(&ws.browse_path(Some(c))?, || {
+                ws.prepare_candidate_with_budget(c, root, node, stop, budget)
+            })?,
+        };
+        Ok((stage, Some(receipt)))
     }
 }
 impl WhiskyApp {
@@ -923,6 +929,53 @@ mod tests {
             Ok(self.0[r.start as usize..r.end as usize].to_vec())
         }
     }
+    #[test]
+    fn sweep_preserves_all_bookmarked_attempts_before_sidebar_restore() {
+        use archive::queue::{Cleanup, Job, Lease, Phase};
+        use std::os::unix::fs::DirBuilderExt;
+        let data = data_root().unwrap().join(Uuid::new_v4().to_string());
+        fs::DirBuilder::new().mode(0o700).create(&data).unwrap();
+        let bytes = b"Rar!\x1a\x07\0fixture";
+        let binding = Binding::new(vec![archive::RemoteObject {
+            provider: Provider::GoogleDrive, account: "test".into(), drive: "drive".into(),
+            item: "item".into(), revision: "1".into(), name: "game.rar".into(),
+            length: bytes.len() as u64, sha256: Some(format!("{:x}", Sha256::digest(bytes))),
+            quick_xor: None, parent_key: None,
+        }]).unwrap();
+        let key = "a".repeat(64);
+        let mut job = Job::new(
+            key.clone(), "Fixture".into(), None, data.clone(),
+            archive::container_identity(&data).unwrap(),
+            Some(archive::InstallApproval::capture(&data, &data).unwrap()),
+            Cleanup::Ask, binding, None,
+        ).unwrap();
+        job.phase = Phase::AwaitingReview;
+        job.group_entry = Some(0);
+        let history = Scope::job_history(&job).unwrap().unwrap();
+        let lease = Lease::acquire(&data, &key).unwrap();
+        lease.save(&job).unwrap();
+        let source = Fake(bytes.to_vec(), Arc::new(true.into()), Default::default());
+        let batch = archive::download_group_with_progress(
+            &data.join("downloads"), &job.binding, 0, &source, &Default::default(), |_| {},
+        ).unwrap();
+        let mut paths = Vec::new();
+        for _ in 0..3 {
+            let (entry, parts) = batch.external_inputs(0).unwrap();
+            let ws = super::Workspace::prepare(&data, Uuid::new_v4(), entry, parts, &Default::default()).unwrap();
+            if paths.len() < 2 {
+                archive::remember_extraction(&data, &history, &ws).unwrap();
+            }
+            paths.push(ws.workspace_path().unwrap());
+        }
+        drop(batch);
+        drop(lease);
+        let report = super::super::sweep_extractions_at(&data, Default::default()).unwrap();
+        assert_eq!(report.removed_dirs, 1);
+        assert!(paths[0].exists() && paths[1].exists() && !paths[2].exists());
+        assert_eq!(archive::extraction_history(&data, &history).unwrap().len(), 2);
+        fs::remove_dir_all(data).unwrap();
+    }
+
     #[test]
     fn external_grant_is_scoped_and_only_one_attempt_is_admitted() {
         let scope = Scope {

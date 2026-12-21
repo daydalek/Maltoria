@@ -112,6 +112,29 @@ mod tests {
     use gpui_kit::TestAppContext;
     use sha2::Digest;
     use std::{fs, sync::{Arc, atomic::{AtomicBool, Ordering}}};
+
+    #[test]
+    fn import_status_prioritizes_cleanup_and_specific_activity_over_resume() {
+        use super::{ArchiveActivity::*, import_status, s};
+        let t = &s().cloud_archive;
+        for (phase, label) in [
+            (CheckingCache, t.cleanup_checking),
+            (RemovingCopies, t.cleanup_copies),
+            (RemovingDownloads, t.cleanup_downloads),
+        ] {
+            assert_eq!(import_status(Some(phase), Some(DriveSelection), true), label);
+        }
+        for (phase, label) in [
+            (DriveSelection, t.drive_wait_selection),
+            (DriveMetadata, t.drive_read_selection),
+            (PreparingExternal, t.external_preparing),
+        ] {
+            assert_eq!(import_status(None, Some(phase), true), label);
+        }
+        assert_eq!(import_status(None, None, true), s().cloud_library.download_restoring);
+        assert_eq!(import_status(None, None, false), s().common.processing);
+    }
+
     #[test]
     fn late_archive_success_wins_over_replay_and_stale_failures() {
         let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
@@ -257,6 +280,18 @@ impl ArchiveActivity {
             Self::DriveMetadata => t.drive_read_selection,
             Self::PreparingExternal => t.external_preparing,
         }
+    }
+}
+
+fn import_status(
+    cleanup: Option<ArchiveActivity>,
+    activity: Option<ArchiveActivity>,
+    restoring: bool,
+) -> &'static str {
+    match cleanup.or(activity) {
+        Some(phase) => phase.label(),
+        None if restoring => s().cloud_library.download_restoring,
+        None => s().common.processing,
     }
 }
 
@@ -534,8 +569,33 @@ fn write_shelf(
     Ok(rows)
 }
 
-pub(crate) fn archive_data_root() -> io::Result<PathBuf> {
-    data_root()
+pub(crate) fn sweep_extractions(
+    active: BTreeSet<String>,
+) -> io::Result<archive_install::external::LeftoverCleanupReport> {
+    sweep_extractions_at(&data_root()?, active)
+}
+
+fn sweep_extractions_at(
+    root: &Path,
+    mut active: BTreeSet<String>,
+) -> io::Result<archive_install::external::LeftoverCleanupReport> {
+    queue::with_idle_jobs(root, |jobs| {
+        // A closed sheet may still have an extractor running or awaiting
+        // review. Preserve all its attempts, not just the latest result.
+        for job in &jobs {
+            if let Some(key) = extraction::Scope::job_history(job)? {
+                for mark in archive::extraction_history(root, &key)? {
+                    active.insert(mark.workspace_dir_name());
+                }
+            }
+            if let Some(output) = &job.imported_output {
+                active.insert(output.workspace_dir_name());
+            }
+        }
+        archive_install::external::cleanup_leftover_extractions(
+            root, &active, jobs.is_empty() && active.is_empty(),
+        )
+    })
 }
 
 fn data_root() -> io::Result<PathBuf> {
@@ -624,6 +684,15 @@ fn destination_leaf(title: &str) -> String {
     }
 }
 impl ArchiveView {
+    fn discard_prepared(&mut self, cx: &Context<WhiskyApp>) {
+        if let Some(prepared) = self.prepared.take() {
+            // Dropping an unpublished stage rechecks its contents before deletion.
+            cx.background_executor().spawn(async move { drop(prepared) }).detach();
+        }
+        self.prepared_output = None;
+        self.prepared_approval = None;
+    }
+
     fn local_busy(&self) -> bool {
         self.unlink_running || self.cancel.is_some() || self.registration.active.is_some() || self.picker_pending
     }
@@ -662,7 +731,7 @@ impl WhiskyApp {
         let mut active = BTreeSet::new();
         let mut has_active = !self.cloud_library.cleaning.is_empty();
         if let Some(v) = &self.cloud_archive_view {
-            if v.busy() || v.has_active_work() || self.has_external_session(v) {
+            if v.busy() || v.has_active_work() || v.durable.is_some() || self.has_external_session(v) {
                 has_active = true;
             }
             for ws in v.external.workspaces_for_cleanup(v) {
@@ -684,15 +753,9 @@ impl WhiskyApp {
             }
         }
         for job in &self.cloud_library.saved_tasks {
-            if job.phase != Phase::Complete && job.phase != Phase::Cancelled {
-                has_active = true;
-            }
             if let Some(output) = &job.imported_output {
                 active.insert(output.workspace_dir_name());
             }
-        }
-        if !self.archive_download_rows().is_empty() {
-            has_active = true;
         }
         (active, has_active)
     }
@@ -722,7 +785,7 @@ impl WhiskyApp {
         self.open_archive_view_mode(title,key,container,cloud_work,true,false,cx);
     }
     fn open_archive_view_mode(&mut self,title:String,key:String,container:String,cloud_work:Option<Uuid>,present:bool,auto:bool,cx:&mut Context<Self>)->OpenOutcome{
-        if self.cloud_library.cleaning.contains_key(&key) {
+        if self.extraction_sweep_busy() || self.cloud_library.cleaning.contains_key(&key) {
             if present { self.show_notice(s().cloud_library.busy, cx); }
             return OpenOutcome::Deferred;
         }
@@ -1282,8 +1345,7 @@ impl WhiskyApp {
             v.cancel = None;
             v.preparation = None;
             if leave {
-                v.prepared = None;
-                v.prepared_approval = None;
+                v.discard_prepared(cx);
             }
         }
         if !leave {
@@ -1448,7 +1510,9 @@ impl WhiskyApp {
                         });
                         this.cloud_library.expanded = false;
                     }
-                    if canceled {
+                    if canceled && preparing {
+                        cx.background_executor().spawn(async move { drop(result) }).detach();
+                    } else if canceled {
                         drop(result);
                     } else {
                         done(this, result, cx);
@@ -1459,7 +1523,7 @@ impl WhiskyApp {
                 } else {
                     // A dismissed staging result can own private temporary
                     // data. Drop it, but never apply it to the replacement view.
-                    drop(result);
+                    cx.background_executor().spawn(async move { drop(result) }).detach();
                 }
                 // The staging permit was dropped by the worker, even when
                 // its original sheet no longer exists. Reconsider waiters.
@@ -1507,8 +1571,7 @@ impl WhiskyApp {
                             view.local_files = paths;
                             view.batch = None;
                             view.opening.clear();
-                            view.prepared = None;
-                            view.prepared_approval=None;
+                            view.discard_prepared(cx);
                             view.result = None;
                         }
                         Picker::LibraryFolder if paths.len() == 1 => {
@@ -1519,8 +1582,7 @@ impl WhiskyApp {
                             {
                                 if !view.mark_destination(&path){cx.notify();return;}
                                 view.install_root = Some(path);
-                                view.prepared = None;
-                            view.prepared_approval=None;
+                                view.discard_prepared(cx);
                                 view.alternate_leaf = None;
                                 view.result = None;
                             } else {
@@ -1637,16 +1699,15 @@ impl WhiskyApp {
             cx,
             move |cancel| {
                 approved.check()?;
-                let output = extracted.as_ref().map(|p| p.output()).transpose()?.flatten();
-                let stage=if let Some(path)=&extracted {
-                    path.prepare(&root, approved.library_node, &cancel, &mut budget)
-                }else{
-                    archive_install::prepare_archives_at_with_budget(&files, &root, approved.library_node, &cancel, &mut budget)
-                }?;
+                let (stage, output) = if let Some(path) = &extracted {
+                    path.prepare(&root, approved.library_node, &cancel, &mut budget)?
+                } else {
+                    let stage = archive_install::prepare_archives_at_with_budget(
+                        &files, &root, approved.library_node, &cancel, &mut budget,
+                    )?;
+                    (stage, None)
+                };
                 approved.check()?;
-                if output != extracted.as_ref().map(|p| p.output()).transpose()?.flatten() {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
                 Ok((stage,approved,output))
             },
             move |this, result, cx| {
@@ -2909,7 +2970,7 @@ impl WhiskyApp {
             None
         };
 
-        let header = col()
+        let mut header = col()
             .gap(px(theme::SPACE_LG))
             .child(
                 row()
@@ -2957,6 +3018,50 @@ impl WhiskyApp {
                     ),
             )
             .child(Self::archive_step_bar(active_step, installed));
+
+        if cleaning.is_some() || v.activity.is_some() || v.local_busy() {
+            let status = import_status(
+                cleaning.map(|task| task.activity),
+                v.activity,
+                v.authorizing.is_some() && v.durable.is_some(),
+            );
+            let mut busy_bar = row()
+                .justify_between()
+                .items_center()
+                .gap(px(theme::SPACE_SM))
+                .px(px(theme::SPACE_XL))
+                .py(px(theme::SPACE_MD))
+                .rounded(px(theme::RADIUS_SM))
+                .bg(rgb(theme::surface_container()))
+                .border_1()
+                .border_color(rgba(theme::card_border()))
+                .child(
+                    row()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(theme::SPACE_SM))
+                        .items_center()
+                        .child(Spinner::new().with_size(px(14.)))
+                        .child(muted(status)),
+                );
+            if cleaning.is_none() && let Some(cancel) = v.cancel.clone() {
+                busy_bar = busy_bar.child(
+                    Button::new("archive-cancel")
+                        .ghost()
+                        .small()
+                        .label(s().common.cancel)
+                        .disabled(cancel.load(Ordering::Relaxed))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.cancel_archive_job(&cancel, cx);
+                            cx.notify();
+                        })),
+                );
+            }
+            header = header.child(busy_bar);
+        }
+        if cleaning.is_some() {
+            return self.form("archive-cleanup", vec![header.into_any_element()], cx);
+        }
 
         if v.cleanup_choice && v.recovered.is_empty() && !v.recovery_warning {
             let prompt = if matches!(v.result, Some(Notice::CleanupFailed)) {
@@ -3327,12 +3432,14 @@ impl WhiskyApp {
                     let group = v.batch_group();
                     let outside = group
                         .is_some_and(|i| v.uses_external_extraction(i) || self.has_external_session(v));
-                    action_card = action_card.child(
-                        div()
-                            .typ(theme::TypeRole::BodyMedium)
-                            .text_color(rgb(theme::subtext()))
-                            .child(if outside { t.open_hint } else { t.review_download }),
-                    );
+                    if v.activity.is_none() {
+                        action_card = action_card.child(
+                            div()
+                                .typ(theme::TypeRole::BodyMedium)
+                                .text_color(rgb(theme::subtext()))
+                                .child(if outside { t.open_hint } else { t.review_download }),
+                        );
+                    }
                     if !outside && (group.is_some() || v.batch.is_none()) {
                         action_card = action_card.child(
                             Button::new("archive-prepare")
@@ -3700,40 +3807,7 @@ impl WhiskyApp {
             );
         }
 
-        if v.local_busy() {
-            let mut busy_bar = row()
-                .justify_between()
-                .items_center()
-                .px(px(theme::SPACE_XL))
-                .py(px(theme::SPACE_MD))
-                .rounded(px(theme::RADIUS_SM))
-                .bg(rgb(theme::surface_container()))
-                .border_1()
-                .border_color(rgba(theme::card_border()))
-                .child(
-                    row()
-                        .gap(px(theme::SPACE_SM))
-                        .items_center()
-                        .child(Spinner::new().with_size(px(14.)))
-                        .child(muted(s().common.processing)),
-                );
-            if let Some(cancel) = v.cancel.clone() {
-                busy_bar = busy_bar.child(
-                    Button::new("archive-cancel")
-                        .ghost()
-                        .small()
-                        .label(s().common.cancel)
-                        .disabled(cancel.load(Ordering::Relaxed))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.cancel_archive_job(&cancel, cx);
-                            cx.notify();
-                        })),
-                );
-            }
-            root = root.child(busy_bar);
-        }
-
-        if let Some(notice) = v.result {
+        if let Some(notice) = v.result && v.activity.is_none() {
             let (label, is_error, is_ok) = match notice {
                 Notice::Failed => (t.failed, true, false),
                 Notice::SignInAgain => (t.sign_in_again, true, false),

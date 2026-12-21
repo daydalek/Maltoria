@@ -224,6 +224,70 @@ fn only_created_unchanged_content_can_be_removed_or_committed() {
     }
 }
 #[test]
+fn staged_output_receipt_binds_imported_bytes_even_with_live_metadata() {
+    use transaction::{output_snapshot, remove_output, staged_output_snapshot};
+
+    let (tmp, library, cancel) = library();
+    let output = tmp.path().join("output");
+    fs::create_dir_all(output.join("data")).unwrap();
+    fs::write(output.join("Game.exe"), b"MZgame").unwrap();
+    let asset = output.join("data/asset");
+    fs::write(&asset, b"original").unwrap();
+    fs::write(output.join(".DS_Store"), b"finder").unwrap();
+    let prepared = prepare_directory(&output, &library, &cancel).unwrap();
+    let root = Root::open(&output).unwrap();
+    let snapshot = |stage| staged_output_snapshot(&root.fd, root.mount, &[], stage);
+    let (metadata, receipt) = snapshot(None).unwrap();
+    assert!(receipt.is_none());
+    let live = output_snapshot(&root.fd, root.mount, &[]).unwrap();
+    assert_eq!(snapshot(Some(&prepared.stage)).unwrap(), (metadata, Some(live)));
+    // Legacy metadata-only receipts must not authorize deletion.
+    assert!(remove_output(&root.fd, root.mount, metadata).is_err());
+
+    fs::write(&asset, b"modified").unwrap();
+    // Both hashes now use the *same* current timestamps, even on precise filesystems.
+    let (_, receipt) = snapshot(Some(&prepared.stage)).unwrap();
+    let current = output_snapshot(&root.fd, root.mount, &[]).unwrap();
+    assert_ne!(receipt, Some(current));
+    assert!(remove_output(&root.fd, root.mount, receipt.unwrap()).is_err());
+    assert_eq!(fs::read(&asset).unwrap(), b"modified");
+    assert!(output.join("Game.exe").exists());
+
+    fs::rename(&asset, output.join("data/other")).unwrap();
+    assert!(snapshot(Some(&prepared.stage)).is_err());
+    fs::rename(output.join("data/other"), &asset).unwrap();
+    fs::remove_file(&asset).unwrap();
+    assert!(snapshot(Some(&prepared.stage)).is_err());
+}
+
+#[test]
+fn clone_hashing_observes_cancellation_between_chunks() {
+    let cancel = AtomicBool::new(false);
+    struct Reader<'a>(&'a AtomicBool);
+    impl Read for Reader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            assert!(!self.0.swap(true, Ordering::Relaxed));
+            Ok(buf.len())
+        }
+    }
+    let result = stream_exact(&mut Reader(&cancel), &mut io::sink(), MAX_FILE, &cancel);
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+}
+
+#[test]
+fn dropping_directory_install_preserves_same_size_edits() {
+    let (tmp, root, cancel) = library();
+    let source = tmp.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("Game.exe"), b"MZgame").unwrap();
+    let prepared = prepare_directory(&source, &root, &cancel).unwrap();
+    let exe = root.join(prepared.stage.path_leaf()).join("Game.exe");
+    fs::write(&exe, b"MZedit").unwrap();
+    drop(prepared);
+    assert_eq!(fs::read(exe).unwrap(), b"MZedit");
+}
+
+#[test]
 fn receipt_rejects_changed_executable_even_in_original_directory() {
     let (tmp, root, cancel) = library();
     let zip = tmp.path().join("game.zip");

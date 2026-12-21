@@ -2,6 +2,13 @@
 //! Callers may stream into an empty fallback only with a full reservation.
 use std::{fs::File, io, os::fd::AsRawFd};
 
+/// A failed ioctl may leave partial contents. Keep the descriptor available
+/// for stage tracking even when the reservation forbids a streaming fallback.
+#[cfg(target_os = "linux")]
+pub(super) fn try_clone_into(src: &File, dest: &File) -> bool {
+    unsafe { libc::ioctl(dest.as_raw_fd(), libc::FICLONE, src.as_raw_fd()) == 0 }
+}
+
 /// Returns a complete clone or a new empty file for the streaming fallback.
 /// Neither path overwrites an existing destination or creates a hard link.
 pub(super) fn create(src: &File, parent: &File, leaf: &str) -> io::Result<(File, bool)> {
@@ -36,7 +43,7 @@ pub(super) fn create(src: &File, parent: &File, leaf: &str) -> io::Result<(File,
     #[cfg(target_os = "linux")]
     {
         let file = super::create_new_file(parent, leaf, libc::O_RDWR)?;
-        let cloned = unsafe { libc::ioctl(file.as_raw_fd(), libc::FICLONE, src.as_raw_fd()) } == 0;
+        let cloned = try_clone_into(src, &file);
         if !cloned {
             file.set_len(0)?;
         }

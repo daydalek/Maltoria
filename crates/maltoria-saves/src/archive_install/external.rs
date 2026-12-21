@@ -109,10 +109,14 @@ pub struct Bookmark {
 }
 
 impl Bookmark {
+    pub fn workspace_dir_name(&self) -> String {
+        format!("extract-{}-{}", self.attempt, self.nonce)
+    }
+
     /// Explicit discard of an entire private attempt, including unfinished output.
     /// Never accept an extraction path chosen by the user or by the extractor.
     pub fn discard(self, data: &Path, names: &BTreeSet<&str>) -> io::Result<()> {
-        let name = format!("extract-{}-{}", self.attempt, self.nonce);
+        let name = self.workspace_dir_name();
         let parent = Root::open(data)?;
         let m = parent.fd.metadata()?;
         if !is_extract_workspace_dir_name(&name) || parent.path != data
@@ -367,6 +371,7 @@ fn create_volume(
     path: &str,
     parent: &File,
     part: &Volume,
+    clone_only: bool,
 ) -> io::Result<(File, bool)> {
     #[cfg(target_os = "macos")]
     {
@@ -387,11 +392,15 @@ fn create_volume(
             return Ok((file, true));
         }
     }
+    // Only Linux needs a destination file to attempt the clone.
+    #[cfg(not(target_os = "linux"))]
+    if clone_only {
+        return Err(super::staged_space_full());
+    }
     let dest = create_file(parent, &part.name)?;
     #[cfg(target_os = "linux")]
     {
-        use std::os::fd::AsRawFd;
-        let cloned = unsafe { libc::ioctl(dest.as_raw_fd(), libc::FICLONE, part.reader.as_raw_fd()) } == 0;
+        let cloned = super::reflink::try_clone_into(&part.reader, &dest);
         // Even a failed ioctl may leave a partial tail. Record the original
         // descriptor before any operation that can fail or resolve the name.
         staging.track(path, &dest)?;
@@ -401,6 +410,9 @@ fn create_volume(
                 return Err(invalid("cloned volume replaced"));
             }
             return Ok((reader, true));
+        }
+        if clone_only {
+            return Err(super::staged_space_full());
         }
         if dest.metadata()?.len() != 0 {
             dest.set_len(0)?;
@@ -562,8 +574,7 @@ impl Workspace {
             budget.begin_file(if clone_only { 0 } else { p.len })?;
             stopped(cancel)?;
             let path = format!("{VOLUMES}/{}", p.name);
-            let (mut dest, cloned) = create_volume(&mut staging, &path, &volumes, p)?;
-            if clone_only && !cloned { return Err(super::staged_space_full()); }
+            let (mut dest, cloned) = create_volume(&mut staging, &path, &volumes, p, clone_only)?;
             let copied = verify_volume(p, &mut dest, cloned, &mut buf, cancel);
             // Clones are already tracked and must not change during verification.
             if !cloned {
@@ -776,6 +787,40 @@ impl Workspace {
     }
 
     pub fn capture_output(&self, path: &Path) -> io::Result<ImportedOutput> {
+        self.capture_output_with(path, super::transaction::output_snapshot)
+    }
+
+    /// Bind cleanup to the bytes actually staged. Capture source identities on
+    /// both sides of preparation without hashing the source two more times.
+    pub fn track_import(
+        &self,
+        path: &Path,
+        prepare: impl FnOnce() -> io::Result<super::PreparedInstall>,
+    ) -> io::Result<(super::PreparedInstall, ImportedOutput)> {
+        let before = self.capture_output_with(path, |dir, mount, exclude| {
+            Ok(super::transaction::staged_output_snapshot(dir, mount, exclude, None)?.0)
+        })?;
+        let install = prepare()?;
+        let mut receipt = None;
+        let mut after = self.capture_output_with(path, |dir, mount, exclude| {
+            let (metadata, digest) = super::transaction::staged_output_snapshot(
+                dir, mount, exclude, Some(&install.stage),
+            )?;
+            receipt = digest;
+            Ok(metadata)
+        })?;
+        if before != after {
+            return Err(invalid("extraction output changed during import"));
+        }
+        after.snapshot = receipt.ok_or_else(|| invalid("missing staged output digest"))?;
+        Ok((install, after))
+    }
+
+    fn capture_output_with(
+        &self,
+        path: &Path,
+        snapshot: impl FnOnce(&File, u64, &[&str]) -> io::Result<[u8; 32]>,
+    ) -> io::Result<ImportedOutput> {
         self.check()?;
         let folder = path.strip_prefix(&self.root.path)
             .map_err(|_| invalid("output outside private workspace"))?;
@@ -798,7 +843,7 @@ impl Workspace {
             workspace: id(&self.root.fd.metadata()?),
             relative: relative.into(),
             node: id(&dir.metadata()?),
-            snapshot: super::transaction::output_snapshot(&dir, self.root.mount, &exclude)?,
+            snapshot: snapshot(&dir, self.root.mount, &exclude)?,
         })
     }
 
@@ -1167,6 +1212,52 @@ mod tests {
         file.rewind().unwrap();
         part.reader.rewind().unwrap();
         assert!(verify_volume(&mut part, file, true, &mut buf, &run).is_err());
+    }
+
+    #[test]
+    fn clone_only_fallback_leaves_no_private_stage() {
+        struct MetadataOnly;
+        impl StagingBudget for MetadataOnly {
+            fn reserve(
+                &mut self,
+                _: u64,
+                payload: u64,
+                _: u64,
+                _: &mut dyn FnMut() -> io::Result<u64>,
+            ) -> io::Result<()> {
+                if payload == 0 {
+                    Ok(())
+                } else {
+                    Err(super::super::staged_space_full())
+                }
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let data = dir.path().canonicalize().unwrap();
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut src = tempfile::NamedTempFile::new().unwrap();
+        src.write_all(b"verified").unwrap();
+        // Force fallback even on clone-capable filesystems: non-private mode
+        // disqualifies macOS clones and Linux FICLONE needs a readable source.
+        fs::set_permissions(src.path(), fs::Permissions::from_mode(0o644)).unwrap();
+        let part = Volume {
+            name: "game.rar".into(),
+            reader: File::options().write(true).open(src.path()).unwrap(),
+            len: 8,
+            sha256: format!("{:x}", Sha256::digest(b"verified")),
+        };
+        let result = Workspace::prepare_with_budget(
+            &data,
+            Uuid::new_v4(),
+            part.name.clone(),
+            vec![part],
+            &AtomicBool::new(false),
+            &mut MetadataOnly,
+        );
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::StorageFull);
+        assert_eq!(fs::read_dir(data).unwrap().count(), 0);
+        assert_eq!(fs::read(src.path()).unwrap(), b"verified");
     }
 
     #[test]

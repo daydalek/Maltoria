@@ -63,6 +63,7 @@ pub(super) struct Stage {
     id: Uuid,
     stage_name: String,
     owned: Inventory,
+    payloads: BTreeMap<String, [u8; 32]>,
 }
 impl Stage {
     pub(super) fn path_leaf(&self)->&str{&self.stage_name}
@@ -74,6 +75,7 @@ impl Stage {
         fd.try_lock().map_err(io::Error::from)?;
         let stage = Self {
             owned: Inventory::new(),
+            payloads: BTreeMap::new(),
             root,
             id,
             stage_name,
@@ -99,6 +101,27 @@ impl Stage {
     }
     pub(super) fn track(&mut self, path: &str, file: &File) -> io::Result<()> {
         self.owned.insert(inventory_key(path), stamp(file)?);
+        Ok(())
+    }
+    pub(super) fn track_payload(
+        &mut self,
+        path: &str,
+        file: &File,
+        result: io::Result<[u8; 32]>,
+    ) -> io::Result<()> {
+        // Keep tracking partial writes on extraction errors.
+        self.track(path, file)?;
+        self.payloads.insert(inventory_key(path), result?);
+        Ok(())
+    }
+    fn verify_payloads(&self, verified_entry: Option<&str>) -> io::Result<()> {
+        for (path, expected) in &self.payloads {
+            if Some(path.as_str()) != verified_entry
+                && file_digest(&self.fd, path, &self.owned[path])? != *expected
+            {
+                return Err(invalid("staged game contents changed"));
+            }
+        }
         Ok(())
     }
     // fclonefileat creates exclusively but returns no descriptor. Snapshot the
@@ -135,7 +158,13 @@ impl Stage {
         if inventory(&self.fd, self.root.mount)? != self.owned {
             return Err(invalid("staged game contents changed"));
         }
-        proof(&self.fd, self.id, &self.owned, entry)
+        proof(
+            &self.fd,
+            self.id,
+            &self.owned,
+            entry,
+            self.payloads.get(&inventory_key(entry)),
+        )
     }
     pub(super) fn transaction_id(&self) -> Uuid {
         self.id
@@ -176,6 +205,9 @@ impl Stage {
             directory: directory.into(),
             entry: entry.into(),
         };
+        // The selected entry was just checked by proof(). Check every other
+        // payload here, not when merely recording a registration intent.
+        self.verify_payloads(Some(&inventory_key(entry)))?;
         write_receipt(&self.root, &receipt)?;
         self.verify()?;
         if let Err(error) = rename_exclusive(&self.root.fd, &self.stage_name, directory) {
@@ -212,7 +244,8 @@ impl Drop for Stage {
         // A successful rename makes verification fail, so final installs are
         // never recursively deleted. Avoid cleanup of replaced or detached paths.
         if self.verify().is_ok() {
-            if remove_owned(&self.fd, self.root.mount, &self.owned).is_ok() && self.verify().is_ok()
+            if remove_owned(&self.fd, self.root.mount, &self.owned, || self.verify_payloads(None)).is_ok()
+                && self.verify().is_ok()
             {
                 let _ = unlink(&self.root.fd, &self.stage_name, libc::AT_REMOVEDIR);
             }
@@ -309,33 +342,128 @@ fn inventory_with_names(root: &File, mount: u64, mut names: Option<&mut std::col
     walk(root, mount, "", &mut items, &mut names, &mut budget)?;
     Ok(items)
 }
-fn proof(dir: &File, id: Uuid, items: &Inventory, entry: &str) -> io::Result<String> {
+fn proof(
+    dir: &File,
+    id: Uuid,
+    items: &Inventory,
+    entry: &str,
+    expected: Option<&[u8; 32]>,
+) -> io::Result<String> {
     let mut hash = Sha256::new();
     hash.update(serde_json::to_vec(&(id, identity(dir)?, items, entry)).map_err(invalid_json)?);
     let mut file = super::open_relative(dir, entry)?;
     let initial = stamp(&file)?;
-    if initial.file.is_none() || items.get(&inventory_key(entry)) != Some(&initial) {
+    let Some((size, ..)) = initial.file else {
+        return Err(invalid("entrypoint is not a regular file"));
+    };
+    if items.get(&inventory_key(entry)) != Some(&initial) {
         return Err(invalid("entrypoint identity changed"));
     }
-    io::copy(&mut file, &mut hash)?;
+    if let Some(expected) = expected {
+        // Preserve the receipt encoding while checking the staged executable
+        // in the same pass as the registration proof.
+        let digest = super::stream_exact(
+            &mut file,
+            &mut hash,
+            size,
+            &super::AtomicBool::new(false),
+        )?;
+        if digest != *expected {
+            return Err(invalid("staged executable changed"));
+        }
+    } else {
+        io::copy(&mut file, &mut hash)?;
+    }
     if stamp(&file)? != initial {
         return Err(invalid("entrypoint changed while hashing"));
     }
     Ok(format!("{:x}", hash.finalize()))
 }
+fn file_digest(dir: &File, path: &str, expected: &Stamp) -> io::Result<[u8; 32]> {
+    let Some((size, ..)) = expected.file else {
+        return Err(invalid("expected a regular file"));
+    };
+    let file = super::open_relative(dir, path)?;
+    if stamp(&file)? != *expected {
+        return Err(invalid("file changed before hashing"));
+    }
+    let mut hash = Sha256::new();
+    if io::copy(&mut (&file).take(size), &mut hash)? != size || stamp(&file)? != *expected {
+        return Err(invalid("file changed while hashing"));
+    }
+    Ok(hash.finalize().into())
+}
+
 fn is_finder_metadata(path: &str) -> bool {
     path == ".DS_Store" || path.ends_with("/.DS_Store")
 }
 
 // The filtered flat output shares its directory with archive inputs.
 // Those inputs are retired separately before the final inventory check.
-pub(super) fn output_snapshot(dir: &File, mount: u64, exclude: &[&str]) -> io::Result<[u8; 32]> {
+fn output_inventory(dir: &File, mount: u64, exclude: &[&str]) -> io::Result<Inventory> {
     let mut items = inventory(dir, mount)?;
     for name in exclude {
         items.remove(&inventory_key(name));
     }
     items.retain(|path, _| !is_finder_metadata(path));
-    Ok(Sha256::digest(serde_json::to_vec(&items)?).into())
+    Ok(items)
+}
+
+pub(super) fn output_snapshot(dir: &File, mount: u64, exclude: &[&str]) -> io::Result<[u8; 32]> {
+    let items = output_inventory(dir, mount, exclude)?;
+    output_digest(&items, metadata_digest(&items)?, |path, stamp| {
+        file_digest(dir, path, stamp)
+    })
+}
+
+fn metadata_digest(items: &Inventory) -> io::Result<[u8; 32]> {
+    Ok(Sha256::digest(serde_json::to_vec(items)?).into())
+}
+
+/// Without a stage, this is only a before/after inventory comparison, not
+/// permission to delete. A completed stage supplies the bytes actually imported.
+pub(super) fn staged_output_snapshot(
+    dir: &File,
+    mount: u64,
+    exclude: &[&str],
+    stage: Option<&Stage>,
+) -> io::Result<([u8; 32], Option<[u8; 32]>)> {
+    let items = output_inventory(dir, mount, exclude)?;
+    let metadata = metadata_digest(&items)?;
+    let Some(stage) = stage else {
+        return Ok((metadata, None));
+    };
+    let staged_files = stage.payloads.keys()
+        .filter(|path| !is_finder_metadata(path))
+        .count();
+    if items.values().filter(|stamp| stamp.file.is_some()).count() != staged_files {
+        return Err(invalid("extraction output file count changed"));
+    }
+    let receipt = output_digest(&items, metadata, |path, stamp| {
+        let size = stage.owned.get(path).and_then(|item| item.file).map(|file| file.0);
+        if size != stamp.file.map(|file| file.0) {
+            return Err(invalid("extraction output path or size changed"));
+        }
+        stage.payloads.get(path).copied()
+            .ok_or_else(|| invalid("missing staged payload"))
+    })?;
+    Ok((metadata, Some(receipt)))
+}
+
+fn output_digest(
+    items: &Inventory,
+    metadata: [u8; 32],
+    digest: impl Fn(&str, &Stamp) -> io::Result<[u8; 32]>,
+) -> io::Result<[u8; 32]> {
+    // Old metadata-only snapshots cannot authorize deleting payload files.
+    let mut hash = Sha256::new();
+    hash.update(metadata);
+    for (path, stamp) in items {
+        if stamp.file.is_some() {
+            hash.update(digest(path, stamp)?);
+        }
+    }
+    Ok(hash.finalize().into())
 }
 
 pub(super) fn remove_output(dir: &File, mount: u64, expected: [u8; 32]) -> io::Result<()> {
@@ -346,19 +474,28 @@ pub(super) fn remove_output(dir: &File, mount: u64, expected: [u8; 32]) -> io::R
     let mut filtered = items.clone();
     filtered.retain(|path, _| !is_finder_metadata(path));
     if !filtered.is_empty() {
-        let digest: [u8; 32] = Sha256::digest(serde_json::to_vec(&filtered)?).into();
-        if digest != expected {
+        let metadata = metadata_digest(&filtered)?;
+        if metadata == expected
+            || output_digest(&filtered, metadata, |path, stamp| file_digest(dir, path, stamp))?
+                != expected
+        {
             return Err(invalid("preserving changed extraction output"));
         }
     }
-    remove_owned(dir, mount, &items)
+    remove_owned(dir, mount, &items, || Ok(()))
 }
 
-fn remove_owned(dir: &File, mount: u64, owned: &Inventory) -> io::Result<()> {
+fn remove_owned(
+    dir: &File,
+    mount: u64,
+    owned: &Inventory,
+    verify: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     let mut names = std::collections::BTreeMap::new();
     if inventory_with_names(dir, mount, Some(&mut names))? != *owned {
         return Err(invalid("unknown contents in staging directory"));
     }
+    verify()?;
     for (path, expected) in owned.iter().rev() {
         let (parent, leaf) = super::parent_of(dir, &names[path])?;
         let node = scan::openat(&parent, leaf, libc::O_RDONLY)?;
@@ -506,7 +643,7 @@ impl CommittedInstall {
             return Err(invalid("installed game does not match the receipt"));
         }
         let items = inventory(&fd, root.mount)?;
-        if proof(&fd, receipt.id, &items, &receipt.entry)? != receipt.proof {
+        if proof(&fd, receipt.id, &items, &receipt.entry, None)? != receipt.proof {
             return Err(invalid("installed game does not match the receipt"));
         }
         let executable = items
@@ -639,7 +776,7 @@ pub fn discard_unpublished(
         return Err(invalid("staging mount changed"));
     }
     let items = inventory(&fd, root.mount)?;
-    if proof(&fd, id, &items, entry)? != expected {
+    if proof(&fd, id, &items, entry, None)? != expected {
         return Err(invalid("unpublished staging proof changed"));
     }
     let journal = journal_name(id);
@@ -661,7 +798,7 @@ pub fn discard_unpublished(
         unlink(&root.fd, &journal, 0)?;
         root.fd.sync_all()?;
     }
-    remove_owned(&fd, root.mount, &items)?;
+    remove_owned(&fd, root.mount, &items, || Ok(()))?;
     if identity(&scan::openat(&root.fd, &name, libc::O_DIRECTORY)?)? == identity(&fd)? {
         unlink(&root.fd, &name, libc::AT_REMOVEDIR)?;
         root.fd.sync_all()?;

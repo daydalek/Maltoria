@@ -363,9 +363,35 @@ pub(crate) fn pending(data: &Path) -> io::Result<Vec<Job>> {
     jobs.sort_by_cached_key(|j| (!j.can_auto_resume(), j.id));
     Ok(jobs)
 }
+
+// Unlike the bounded, best-effort sidebar scan, a destructive sweep must
+// account for every recoverable job, including those not yet loaded at startup.
+pub(crate) fn with_idle_jobs<T>(
+    data: &Path,
+    sweep: impl FnOnce(Vec<Job>) -> io::Result<T>,
+) -> io::Result<T> {
+    let dir = directory(data)?;
+    let guard = File::open(&dir)?;
+    guard.try_lock().map_err(io::Error::from)?;
+    let mut jobs = Vec::new();
+    for entry in fs::read_dir(&dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|e| e == "json")
+            && let Some(key) = path.file_stem().and_then(|s| s.to_str()).filter(|s| digest(s))
+        {
+            let job = load(data, key)?.ok_or(io::ErrorKind::NotFound)?;
+            if !job.phase.is_terminal() || job.needs_cleanup() {
+                jobs.push(job);
+            }
+        }
+    }
+    sweep(jobs)
+}
+
 pub(crate) struct Lease {
     dir: PathBuf,
     key: String,
+    _sweep_guard: File,
     _lock: File,
 }
 impl Lease {
@@ -374,6 +400,9 @@ impl Lease {
             return Err(invalid("invalid download work identity"));
         }
         let dir = directory(data)?;
+        // Independent jobs can coexist, but none may start during a sweep.
+        let sweep_guard = File::open(&dir)?;
+        sweep_guard.try_lock_shared().map_err(io::Error::from)?;
         let path = dir.join(format!("{key}.lock"));
         let lock = OpenOptions::new()
             .read(true)
@@ -395,6 +424,7 @@ impl Lease {
         Ok(Self {
             dir,
             key: key.into(),
+            _sweep_guard: sweep_guard,
             _lock: lock,
         })
     }
@@ -592,6 +622,29 @@ mod tests {
         owned_directory(&p).unwrap();
         p
     }
+    #[test]
+    fn extraction_sweep_excludes_live_leases_and_requires_a_complete_scan() {
+        let data = root();
+        let task = job(&data, fixture().1);
+        let lease = Lease::acquire(&data, &key()).unwrap();
+        lease.save(&task).unwrap();
+        let other = "c".repeat(64);
+        let concurrent = Lease::acquire(&data, &other).unwrap();
+        drop(lease);
+        assert_eq!(with_idle_jobs(&data, |_| Ok(())).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        drop(concurrent);
+        with_idle_jobs(&data, |jobs| {
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].id, task.id);
+            assert!(matches!(Lease::acquire(&data, &other), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+            Ok(())
+        }).unwrap();
+        Lease::acquire(&data, &other).unwrap();
+        fs::write(directory(&data).unwrap().join(format!("{other}.json")), b"{").unwrap();
+        assert!(with_idle_jobs::<()>(&data, |_| panic!("incomplete scan")).is_err());
+        fs::remove_dir_all(data).unwrap();
+    }
+
     #[test]
     fn completed_cleanup_survives_reopen_without_starting_a_download() {
         let data = root();

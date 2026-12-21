@@ -456,21 +456,23 @@ impl WhiskyApp {
         cx.notify();
     }
 
+    pub(crate) fn extraction_sweep_busy(&self) -> bool {
+        self.cloud_accounts.extraction_cleanup_busy
+    }
+
     fn clean_leftover_extractions(&mut self, cx: &mut Context<Self>) {
         if self.demo || self.cloud_accounts.extraction_cleanup_busy {
             return;
         }
         let (active, has_active) = self.active_extraction_workspaces();
+        if has_active {
+            self.cloud_accounts.extraction_cleanup_notice = Some(s().cloud_library.busy.to_owned());
+            cx.notify();
+            return;
+        }
         self.cloud_accounts.extraction_cleanup_busy = true;
         self.cloud_accounts.extraction_cleanup_notice = None;
-        let task = smol::unblock(move || {
-            let root = crate::views::cloud_archive::archive_data_root()?;
-            maltoria_saves::archive_install::external::cleanup_leftover_extractions(
-                &root,
-                &active,
-                !has_active,
-            )
-        });
+        let task = smol::unblock(move || crate::views::cloud_archive::sweep_extractions(active));
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -485,8 +487,10 @@ impl WhiskyApp {
                         let size = crate::translation::format_bytes_human(report.freed_bytes);
                         t.extraction_cleanup_done(&count, &size)
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => s().cloud_library.busy.to_owned(),
                     Err(_) => t.extraction_cleanup_failed.to_owned(),
                 });
+                this.advance_archive_startup(cx);
                 cx.notify();
             });
         })
