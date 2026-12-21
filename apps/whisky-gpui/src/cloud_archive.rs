@@ -347,9 +347,13 @@ impl Binding {
         // Reject aliases that collide or silently combine independent sets.
         if self.objects.iter().any(|item| item.name.contains(['<', '>'])) {
             let local = self.objects.iter().map(RemoteObject::cache_name).collect::<Vec<_>>();
-            if local.iter().any(|name| !maltoria_saves::safe_component(name))
-                || archive_entries(local.iter().map(|name| name.as_ref()))?.groups != original
-            {
+            // Fullwidth brackets expand in UTF-8. Apply the installer's local
+            // component limit here, not the provider name limit a second time.
+            let mapped = plan_archive_groups(
+                local.iter().map(|name| name.as_ref()),
+                maltoria_saves::safe_component,
+            )?;
+            if !mapped.unavailable.is_empty() || mapped.groups != original {
                 return Err(incomplete_volumes());
             }
         }
@@ -804,13 +808,16 @@ struct ArchivePlan { groups: Vec<ArchiveGroup>, unavailable: Vec<usize> }
 
 /// Parse names only. A visible gap invalidates its own group, not another
 /// independent package in a provider's explicitly selected direct children.
-fn plan_archive_groups<'a>(names:impl IntoIterator<Item=&'a str>)->io::Result<ArchivePlan>{
+fn plan_archive_groups<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    valid_name: impl Fn(&str) -> bool,
+) -> io::Result<ArchivePlan> {
     let mut sets=BTreeMap::<(Family,String),GroupParts>::new();
     let mut singles=BTreeMap::<String,(usize,ArchiveFormat)>::new();
     let mut unavailable=Vec::new();
     let mut seen=BTreeSet::new();
     for (i,spelling) in names.into_iter().enumerate(){
-        if !remote_leaf(spelling) || i>=MAX_PARTS{return Err(invalid("invalid archive file name or count"));}
+        if !valid_name(spelling) || i>=MAX_PARTS{return Err(invalid("invalid archive file name or count"));}
         let name=folded_path(spelling);
         if !seen.insert(name.clone()){return Err(incomplete_volumes());}
         let Some((prefix,ext))=name.rsplit_once('.') else{unavailable.push(i);continue;};
@@ -896,7 +903,7 @@ fn plan_archive_groups<'a>(names:impl IntoIterator<Item=&'a str>)->io::Result<Ar
 /// Strict persisted binding check. No claimed completeness for an unknown last
 /// volume; missing main, first, or interior indices are rejected here.
 pub(crate) fn archive_entries<'a>(names:impl IntoIterator<Item=&'a str>)->io::Result<ArchiveEntries>{
-    let ArchivePlan{groups,unavailable}=plan_archive_groups(names)?;
+    let ArchivePlan{groups,unavailable}=plan_archive_groups(names, remote_leaf)?;
     if !unavailable.is_empty(){return Err(incomplete_volumes());}
     if groups.is_empty(){return Err(invalid("no supported archives selected"));}
     #[cfg(test)]
@@ -937,7 +944,7 @@ impl BindingPreview {
     }
 
     fn from_selection(objects: Vec<RemoteObject>, require_browsed_parent: bool) -> io::Result<Self> {
-        let mut plan = plan_archive_groups(objects.iter().map(|o| o.name.as_str()))?;
+        let mut plan = plan_archive_groups(objects.iter().map(|o| o.name.as_str()), remote_leaf)?;
         plan.groups.retain(|group| {
             let inside_selection = !require_browsed_parent
                 || group.members.iter().all(|&i| objects[i].parent_key.is_some());
@@ -2532,6 +2539,22 @@ mod tests {
             assert!(is_incomplete_volumes(&matches_archive_signature(&end,&[head,end.clone()]).unwrap_err()));
             assert!(is_incomplete_volumes(&matches_archive_signature(&end,std::slice::from_ref(&end)).unwrap_err()));
         });
+    }
+
+    #[test]
+    fn drive_aliases_use_separate_remote_and_local_byte_limits() {
+        let preview = |remote_len: usize, brackets: usize| {
+            let mut item = fixture().object;
+            item.name = format!("{}{}.rar", "a".repeat(remote_len - brackets - 4), "<".repeat(brackets));
+            BindingPreview::new(vec![item])
+        };
+        for (remote, brackets, local) in [(200, 2, 204), (199, 28, 255)] {
+            let binding = preview(remote, brackets).unwrap().binding;
+            assert_eq!(binding.objects()[0].cache_name().len(), local);
+            assert_eq!(binding.group_entry(None).unwrap(), 0);
+        }
+        assert!(preview(201, 2).is_err());
+        assert!(preview(200, 28).is_err()); // 256 bytes locally
     }
 
     #[test]
