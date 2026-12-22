@@ -2679,7 +2679,10 @@ fn run_with_spawner_and_backoff<F, B>(
                     metadata_records = pending_records;
                     if let Some(session) = live.as_mut() {
                         match poll_runtime(&mut client, session, &events) {
-                            Ok(()) => {}
+                            Ok(true) => {
+                                cache = None;
+                            }
+                            Ok(false) => {}
                             // A poll failure is not a session failure: keep the
                             // last known states, back off, and try again.
                             Err(CallFailure::Remote(reason)) => {
@@ -3450,8 +3453,10 @@ fn run_with_spawner_and_backoff<F, B>(
                     let mut params = json!({ "container": container, "entryID": entry_id });
                     if let Some(executable) = &executable {
                         params["executable"] = json!(executable);
-                        cache = None;
                     }
+                    // Launching updates game activity (lastPlayed / lastSessionEndedAt)
+                    // on disk, so any cached entry snapshot is stale.
+                    cache = None;
                     if let Err(failure) = runtime_launch(
                         &mut client,
                         params,
@@ -3471,6 +3476,7 @@ fn run_with_spawner_and_backoff<F, B>(
                 }
                 Some(Command::DecideClipboard { prompt, decision }) => {
                     let params = prompt.params(decision);
+                    cache = None;
                     if let Err(failure) = runtime_launch(
                         &mut client,
                         params,
@@ -3502,6 +3508,7 @@ fn run_with_spawner_and_backoff<F, B>(
                     poll_soon(&mut live);
                 }
                 Some(Command::Stop { container, entry_id }) => {
+                    cache = None;
                     if let Err(failure) =
                         runtime_control(&mut client, "runtime.stop", &container, &entry_id)
                     {
@@ -6488,21 +6495,28 @@ struct LiveRuntime {
     failures: u32,
     /// Last reported query failures, so they are logged once, not per poll.
     query_failures: BTreeMap<String, String>,
+    /// Entry IDs that were active on the previous snapshot, used to invalidate
+    /// the entries cache as soon as a game exits.
+    active_entries: std::collections::BTreeSet<String>,
 }
 
 impl LiveRuntime {
     fn new(container: &str, snapshot: &RuntimeSnapshotDto) -> Self {
         log_query_failures(&snapshot.query_failures);
-        let any_active = snapshot
+        let active_entries: std::collections::BTreeSet<String> = snapshot
             .entries
             .iter()
-            .any(|entry| RuntimeState::from_wire(&entry.state).is_active());
+            .filter(|entry| RuntimeState::from_wire(&entry.state).is_active())
+            .map(|entry| entry.id.clone())
+            .collect();
+        let any_active = !active_entries.is_empty();
         Self {
             container: container.to_owned(),
             sequence: snapshot.sequence.clone(),
             due: Instant::now() + poll_interval(any_active),
             failures: 0,
             query_failures: snapshot.query_failures.clone(),
+            active_entries,
         }
     }
 }
@@ -6555,7 +6569,7 @@ fn poll_runtime(
     client: &mut Client,
     session: &mut LiveRuntime,
     events: &smol::channel::Sender<BridgeEvent>,
-) -> Result<(), CallFailure> {
+) -> Result<bool, CallFailure> {
     let value = client
         .call("runtime.events", json!({ "after": session.sequence }))
         .map_err(classify)?;
@@ -6567,6 +6581,7 @@ fn poll_runtime(
         events: batch_events,
         snapshot,
     } = batch;
+    let saw_state_or_launch_event = !batch_events.is_empty();
     // A state event carries a whole snapshot; keep the newest as a fallback for
     // a reply that omits `snapshot`.
     let mut latest_state = None;
@@ -6612,10 +6627,18 @@ fn poll_runtime(
     if !sequence.is_empty() {
         session.sequence = sequence;
     }
-    let any_active = snapshot
+    let next_active: std::collections::BTreeSet<String> = snapshot
         .entries
         .iter()
-        .any(|entry| RuntimeState::from_wire(&entry.state).is_active());
+        .filter(|entry| RuntimeState::from_wire(&entry.state).is_active())
+        .map(|entry| entry.id.clone())
+        .collect();
+    let exited_any = session
+        .active_entries
+        .iter()
+        .any(|id| !next_active.contains(id));
+    let any_active = !next_active.is_empty();
+    session.active_entries = next_active;
     session.due = Instant::now() + poll_interval(any_active);
     session.failures = 0;
     // A gap in the ring means the delta set is incomplete, so the frontend must
@@ -6627,7 +6650,7 @@ fn poll_runtime(
     };
     update.failed_queries = session.query_failures.keys().cloned().collect();
     emit_event(events, BridgeEvent::Runtime(update));
-    Ok(())
+    Ok(exited_any || saw_state_or_launch_event)
 }
 
 /// Helpers for the bottle surfaces. Each returns a domain value or a classified
@@ -10089,6 +10112,96 @@ mod tests {
         assert_eq!(
             entries_calls, 3,
             "SetHidden and SetRating must both invalidate the entries cache"
+        );
+        drop(supervisor);
+    }
+
+    #[test]
+    fn test_launch_without_executable_and_stop_invalidate_entries_cache() {
+        let server = whisky_bridge::MockBridgeServer::new_arc();
+        {
+            let state_arc = server.state();
+            let mut state = state_arc.lock().unwrap();
+            for method in [
+                "library.entries",
+                "runtime.launch",
+                "runtime.stop",
+                "runtime.events",
+            ] {
+                if !state.methods.iter().any(|m| m == method) {
+                    state.methods.push(method.into());
+                }
+            }
+        }
+        server.set_response("library.entries", json!([]));
+        server.set_response(
+            "runtime.launch",
+            json!({ "accepted": true, "entryID": "folder:/g", "backend": "Hitode (adv-run)" }),
+        );
+        server.set_response(
+            "runtime.stop",
+            json!({ "accepted": true, "entryID": "folder:/g" }),
+        );
+
+        let server_clone = server.clone();
+        let (delays_tx, _delays_rx) = mpsc::channel::<Duration>();
+        let (supervisor, rx) = BridgeSupervisor::start_with_spawner_and_backoff(
+            move || Client::new_mock(server_clone.clone()).map_err(|e| e.to_string()),
+            recording_backoff(delays_tx),
+        );
+
+        let wait_for = |pred: &dyn Fn(&BridgeEvent) -> bool, label: &str| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if let Ok(event) = rx.try_recv() {
+                    if pred(&event) {
+                        return;
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            panic!("Timed out waiting for {label}");
+        };
+
+        wait_for(
+            &|e| matches!(e, BridgeEvent::Status(BridgeStatus::Connected { .. })),
+            "Connected",
+        );
+
+        let container = "/virtual/bottles/Default";
+        supervisor.load_entries(container);
+        wait_for(&|e| matches!(e, BridgeEvent::Entries { .. }), "initial Entries");
+
+        // Standard library launch passes executable = None; it must still invalidate cache.
+        supervisor.launch(container, "folder:/g", None);
+        wait_for(
+            &|e| matches!(e, BridgeEvent::RuntimeLaunched { entry_id, .. } if entry_id == "folder:/g"),
+            "RuntimeLaunched",
+        );
+
+        supervisor.load_entries(container);
+        wait_for(
+            &|e| matches!(e, BridgeEvent::Entries { .. }),
+            "Entries after Launch",
+        );
+
+        // Stopping a Hitode/native process must also invalidate cache.
+        supervisor.stop(container, "folder:/g");
+        supervisor.load_entries(container);
+        wait_for(
+            &|e| matches!(e, BridgeEvent::Entries { .. }),
+            "Entries after Stop",
+        );
+
+        let entries_calls = server
+            .recorded_calls()
+            .iter()
+            .filter(|(method, _)| method == "library.entries")
+            .count();
+        assert_eq!(
+            entries_calls, 3,
+            "Launch (even without executable override) and Stop must invalidate the entries cache"
         );
         drop(supervisor);
     }
