@@ -7,6 +7,7 @@ use gpui_kit::component::{
     Disableable,
     button::{Button, ButtonVariants},
     switch::Switch,
+    tooltip::Tooltip,
 };
 use gpui_kit::{prelude::*, *};
 
@@ -78,12 +79,14 @@ impl WhiskyApp {
             .get(game.bottle.checked_sub(1).unwrap_or(usize::MAX))
             .map(|bottle| bottle.name.clone())
             .unwrap_or_else(|| container.clone());
-        let path = game
+        let path: SharedString = game
             .executable
             .as_ref()
             .or_else(|| game.folder_path.as_ref())
             .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_else(|| game.id.clone());
+            .unwrap_or_else(|| game.id.clone())
+            .into();
+        let monogram: String = title.chars().find(|c| !c.is_whitespace()).into_iter().flat_map(char::to_uppercase).collect();
         let needs_executable = game.needs_executable;
         let primary = self.primary_action(index);
         let auto_start = self.launcher_auto_start(index);
@@ -100,28 +103,29 @@ impl WhiskyApp {
             .py(px(theme::SPACE_2XL))
             .rounded(px(theme::RADIUS_MD))
             .bg(rgb(theme::surface_container_low()))
-            .border_1()
-            .border_color(rgba(theme::card_border()))
-            .hover(|s| {
-                s.bg(rgb(theme::surface_container_high()))
-                    .border_color(rgba(theme::energy_surface_border()))
-            })
+            .hover(|s| s.bg(rgb(theme::surface_container_high())))
+            .tooltip(move |_, cx| cx.new(|_| Tooltip::new(path.clone())).into())
             .child(
                 div()
-                    .w(px(50.))
-                    .h(px(50.))
-                    .rounded(px(theme::RADIUS_SM))
+                    .w(px(48.))
+                    .h(px(48.))
+                    .flex_shrink_0()
+                    .rounded(px(theme::RADIUS_LG))
                     .overflow_hidden()
-                    .bg(rgba(theme::energy_surface_bg()))
-                    .border_1()
-                    .border_color(rgba(theme::energy_surface_border()))
+                    .bg(rgb(theme::surface_container_highest()))
                     .flex()
                     .items_center()
                     .justify_center()
                     .child(match artwork {
                         Some(image) => image,
-                        None => icon("store", theme::ICON_2XL)
-                            .text_color(rgb(theme::energy_violet()))
+                        None if !monogram.is_empty() => div()
+                            .typ(theme::TypeRole::HeadlineLarge)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::subtext()))
+                            .child(monogram)
+                            .into_any_element(),
+                        None => icon("store", theme::ICON_XL)
+                            .text_color(rgb(theme::muted_color()))
                             .into_any_element(),
                     }),
             )
@@ -137,7 +141,6 @@ impl WhiskyApp {
                             .truncate()
                             .child(title),
                     )
-                    .child(muted(path).truncate().typ(theme::TypeRole::LabelLarge))
                     .child(
                         row().child(badge(
                             "package",
@@ -173,7 +176,7 @@ impl WhiskyApp {
                             .child(
                                 Button::new(("launcher-run", index))
                                     .label(primary.label)
-                                    .primary()
+                                    .outline()
                                     .disabled(!primary.enabled || primary.busy)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.command(Command::Runtime(index), cx);
