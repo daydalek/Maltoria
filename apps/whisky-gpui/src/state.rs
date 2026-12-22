@@ -11037,7 +11037,7 @@ impl WhiskyApp {
             .game(index)
             .and_then(|g| self.active_backends.get(&g.id))
         {
-            Some(backend) => format!("{base} · {backend}"),
+            Some(backend) => format!("{base} · {}", badge_backend_name(backend)),
             None => base.to_owned(),
         }
     }
@@ -13168,6 +13168,15 @@ fn backend_label(backend: Option<String>, backend_from: Option<String>) -> Strin
     }
 }
 
+/// Cover badges name the engine only; the bridge's parenthesised internal
+/// backend id (`Hitode (adv-run)`) stays in toasts and settings.
+fn badge_backend_name(backend: &str) -> &str {
+    match backend.trim_end().strip_suffix(')').and_then(|rest| rest.rsplit_once(" (")) {
+        Some((name, _)) if !name.trim().is_empty() => name.trim_end(),
+        _ => backend,
+    }
+}
+
 /// Finder's duplicate naming: "Name Copy", then "Name Copy 2", …
 fn next_duplicate_name(base: &str, bottles: &[BottleVm]) -> String {
     let candidate = format!("{base} Copy");
@@ -13202,6 +13211,19 @@ mod about_tab_tests {
         WhiskyApp::reset_about_state(&mut about, &mut tab);
         assert!(!about);
         assert_eq!(tab, AboutTab::Overview);
+    }
+}
+
+#[cfg(test)]
+mod badge_backend_name_tests {
+    use super::badge_backend_name;
+
+    #[test]
+    fn drops_only_a_trailing_internal_id() {
+        assert_eq!(badge_backend_name("Hitode (adv-run)"), "Hitode");
+        assert_eq!(badge_backend_name("Wine"), "Wine");
+        assert_eq!(badge_backend_name("(adv-run)"), "(adv-run)");
+        assert_eq!(badge_backend_name("Engine (beta) Plus"), "Engine (beta) Plus");
     }
 }
 
