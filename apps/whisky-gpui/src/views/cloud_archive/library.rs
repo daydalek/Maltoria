@@ -701,6 +701,7 @@ impl WhiskyApp {
                 (640., 398.)
             }
             PreviewSheet::CloudRemove => (580., 388.),
+            PreviewSheet::CreateBottle => (560., 440.),
             _ => (740., 700.),
         }
     }
@@ -975,7 +976,7 @@ impl WhiskyApp {
                     this.select_cloud_search_source(name.clone(), cx)
                 }));
             buttons = buttons.child(if selected == Some(source.as_str()) {
-                button.primary()
+                button.outline()
             } else {
                 button.ghost()
             });
@@ -992,7 +993,7 @@ impl WhiskyApp {
                     )
                     .child(
                         Button::new("cloud-search")
-                            .primary()
+                            .when(!disabled, |b| b.primary())
                             .label(s().common.search)
                             .disabled(disabled)
                             .on_click(cx.listener(move |this, _, _, cx| this.search_cloud(cx))),

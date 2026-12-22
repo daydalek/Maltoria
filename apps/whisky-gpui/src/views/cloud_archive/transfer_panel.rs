@@ -472,7 +472,11 @@ fn task_card(app: &WhiskyApp, task: DownloadJobUi, cx: &Context<WhiskyApp>) -> A
         actions = actions.child(
             Button::new("queue-task-action")
                 .small()
-                .when(primary != CardAction::Cancel, |b| b.primary())
+                .map(|b| match primary {
+                    CardAction::Import => b.primary(),
+                    CardAction::Cancel => b,
+                    _ => b.outline(),
+                })
                 .label(label)
                 .on_click(cx.listener(move |this, _, window, cx| match primary {
                     CardAction::Pause | CardAction::Resume => {
@@ -513,10 +517,8 @@ fn task_card(app: &WhiskyApp, task: DownloadJobUi, cx: &Context<WhiskyApp>) -> A
     let body = col()
         .id(SharedString::from(task.key.clone()))
         .gap(px(5.))
-        .p(px(8.))
+        .p(px(10.))
         .rounded(px(8.))
-        .border_1()
-        .border_color(rgba(theme::card_border()))
         .bg(rgba(theme::card_bg_subtle()))
         .child(
             row()

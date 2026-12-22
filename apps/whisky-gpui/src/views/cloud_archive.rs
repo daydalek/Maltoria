@@ -1115,20 +1115,6 @@ impl WhiskyApp {
             );
         }
         body = body.children(self.archive_removal_recovery_panel(cx));
-        let task_rows = self.archive_download_rows();
-        if !task_rows.is_empty() {
-            let mut jobs = col().gap(px(theme::SPACE_XS));
-            for job in task_rows {
-                let status = transfer_panel::stage_label(&job);
-                jobs = jobs.child(
-                    Button::new(job.id).label(format!("{} · {status}", job.title))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_archive_task(&job.key, job.id, cx);
-                        })),
-                );
-            }
-            body = body.child(section_card(s().cloud_library.download_tasks, None, jobs));
-        }
         body = body.child(self.cloud_search_controls(shelf, cx));
         if self.bottles.iter().filter(|b| b.available).count() != 1 {
             let mut targets = row().flex_wrap().gap(px(6.)).child(muted(t.choose_bottle));
