@@ -1361,7 +1361,7 @@ fn test_root_window_real_state_and_settings_keybinding(cx: &mut gpui_kit::TestAp
     window
         .update(cx, |this, _, cx| {
             crate::theme::sync_theme(AppearanceMode::Light, None, cx);
-            let expected: gpui_kit::Hsla = gpui_kit::rgb(0xe8770f).into();
+            let expected: gpui_kit::Hsla = gpui_kit::rgb(crate::theme::ACCENT_LIGHT).into();
             assert_eq!(
                 gpui_kit::component::theme::Theme::global(cx).colors.primary,
                 expected

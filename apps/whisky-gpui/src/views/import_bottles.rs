@@ -135,8 +135,7 @@ impl WhiskyApp {
                 }
             }),
             |card| {
-                card.child(energy_ribbon(3., false))
-            .child(
+                card.child(
                 row()
                     .flex_shrink_0()
                     .h(px(54.))

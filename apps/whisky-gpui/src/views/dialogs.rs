@@ -5457,9 +5457,6 @@ impl WhiskyApp {
             }),
             |card| {
                 card.tab_group()
-                    .when(matches!(sheet, PreviewSheet::GameInfo(_)), |d| {
-                        d.child(energy_ribbon(3., true))
-                    })
                     .child(
                         dialog_header(title)
                             .when(!self.preview.sheet_history.is_empty(), |d| {

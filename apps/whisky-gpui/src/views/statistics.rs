@@ -148,19 +148,19 @@ fn heading(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
-/// Google AI Era hue-shifted 5-level heatmap ramp:
-/// empty -> indigo -> violet -> electric cyan -> warm malt peak.
+/// Sequential heatmap ramp: one hue stepping in strength, so "less → more"
+/// stays readable at a glance.
 fn heat_color(seconds: f64) -> Rgba {
     if seconds <= 0. {
         rgb(theme::surface_container_high())
     } else if seconds < 1800. {
-        rgb(theme::energy_indigo()).opacity(0.45)
+        rgb(theme::accent_fg()).opacity(0.26)
     } else if seconds < 3600. {
-        rgb(theme::energy_violet()).opacity(0.76)
+        rgb(theme::accent_fg()).opacity(0.48)
     } else if seconds < 7200. {
-        rgb(theme::energy_cyan()).opacity(0.90)
+        rgb(theme::accent_fg()).opacity(0.74)
     } else {
-        rgb(theme::ACCENT)
+        rgb(theme::accent_fg())
     }
 }
 
@@ -230,11 +230,7 @@ impl WhiskyApp {
                         .bg(heat_color(seconds))
                         .border_1()
                         .border_color(if is_selected {
-                            if seconds >= 7200. {
-                                rgb(theme::energy_spark()).into()
-                            } else {
-                                rgb(theme::ACCENT).into()
-                            }
+                            rgb(theme::text()).into()
                         } else {
                             rgba(0x00000000)
                         })
@@ -258,7 +254,7 @@ impl WhiskyApp {
             (
                 true,
                 "hourglass",
-                theme::accent_fg(),
+                theme::muted_color(),
                 strings.statistics.total_playtime,
                 duration(journal.lifetime as f64),
                 strings.statistics.total_playtime_sub,
@@ -266,7 +262,7 @@ impl WhiskyApp {
             (
                 false,
                 "calendar-clock",
-                theme::energy_cyan(),
+                theme::muted_color(),
                 strings.statistics.last_7_days,
                 duration(weekly),
                 strings.statistics.last_7_days_sub,
@@ -274,7 +270,7 @@ impl WhiskyApp {
             (
                 false,
                 "sparkles",
-                theme::energy_violet(),
+                theme::muted_color(),
                 strings.statistics.active_days,
                 crate::i18n::s().statistics.statistics_active_days(active),
                 strings.statistics.active_days_sub,
@@ -282,7 +278,7 @@ impl WhiskyApp {
             (
                 false,
                 "clock-3",
-                theme::energy_coral(),
+                theme::muted_color(),
                 strings.statistics.today,
                 duration(journal.seconds(today)),
                 strings.statistics.today_sub,
@@ -301,17 +297,9 @@ impl WhiskyApp {
                         .rounded(px(theme::RADIUS_LG))
                         .bg(rgb(theme::surface_container_low()))
                         .border_1()
-                        .border_color(rgba(if hero {
-                            theme::energy_surface_border()
-                        } else {
-                            theme::card_border()
-                        }));
+                        .border_color(rgba(theme::card_border()));
                     if hero {
-                        card = card.bg(energy_gradient(
-                            135.,
-                            theme::energy_surface_bg(),
-                            0x00000000,
-                        ));
+                        card = card.bg(rgb(theme::surface_container()));
                     }
                     card.child(
                         row()
@@ -320,7 +308,7 @@ impl WhiskyApp {
                                 div()
                                     .size(px(26.))
                                     .rounded_full()
-                                    .bg(rgb(hue).opacity(0.16))
+                                    .bg(rgb(theme::surface_container_high()))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -347,7 +335,6 @@ impl WhiskyApp {
             .bg(rgb(theme::surface_container_low()))
             .border_1()
             .border_color(rgba(theme::card_border()))
-            .child(energy_ribbon(3., true))
             .child(
                 col()
                     .gap(px(theme::SPACE_2XL))
@@ -414,8 +401,6 @@ impl WhiskyApp {
 
         // Middle Right: 7-Day Activity Bar Chart & Streak Bento Card
         let max_bar_s = peak_7d.max(1.);
-        let intel_stops = theme::energy_intelligence_gradient();
-        let malt_stops = theme::energy_malt_gradient();
         let trend_bars = row()
             .w_full()
             .justify_between()
@@ -438,10 +423,10 @@ impl WhiskyApp {
                     .get(weekday_idx)
                     .copied()
                     .unwrap_or("");
-                let bar_stops = if is_selected {
-                    &malt_stops
+                let bar_fill = if is_selected {
+                    rgb(theme::accent_fg())
                 } else {
-                    &intel_stops
+                    rgb(theme::muted_color()).opacity(0.55)
                 };
                 Button::new(SharedString::from(format!("trend-day-{date}")))
                     .ghost()
@@ -468,12 +453,6 @@ impl WhiskyApp {
                                     .h(px(104.))
                                     .rounded_full()
                                     .bg(rgb(theme::surface_container_high()))
-                                    .border_1()
-                                    .border_color(if is_selected {
-                                        rgb(theme::ACCENT).into()
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
                                     .flex()
                                     .flex_col()
                                     .justify_end()
@@ -481,12 +460,10 @@ impl WhiskyApp {
                                     .when(bar_h > 0., |d| {
                                         d.child(
                                             div()
-                                                .relative()
                                                 .w_full()
                                                 .h(px(bar_h))
                                                 .rounded_full()
-                                                .overflow_hidden()
-                                                .child(energy_gradient_fill(0., bar_stops)),
+                                                .bg(bar_fill),
                                         )
                                     }),
                             )
@@ -513,10 +490,10 @@ impl WhiskyApp {
             .px(px(theme::SPACE_LG))
             .py(px(theme::SPACE_XS))
             .rounded_full()
-            .bg(rgba(theme::energy_surface_bg()))
+            .bg(rgb(theme::surface_container()))
             .border_1()
-            .border_color(rgba(theme::energy_surface_border()))
-            .child(icon("flame", theme::ICON_SM).text_color(rgb(theme::accent_fg())))
+            .border_color(rgba(theme::card_border()))
+            .child(icon("flame", theme::ICON_SM).text_color(rgb(theme::muted_color())))
             .child(
                 div()
                     .typ(theme::TypeRole::LabelLarge)
@@ -535,7 +512,6 @@ impl WhiskyApp {
             .bg(rgb(theme::surface_container_low()))
             .border_1()
             .border_color(rgba(theme::card_border()))
-            .child(energy_ribbon(3., false))
             .child(
                 col()
                     .flex_1()
@@ -714,7 +690,7 @@ impl WhiskyApp {
                                         div()
                                             .typ(theme::TypeRole::BodyMedium)
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(theme::energy_cyan()))
+                                            .text_color(rgb(theme::accent_fg()))
                                             .child(duration(seconds)),
                                     ),
                             )
@@ -722,7 +698,7 @@ impl WhiskyApp {
                                 Progress::new(("statistics-progress", index))
                                     .value((seconds / total * 100.) as f32)
                                     .small()
-                                    .color(rgb(theme::energy_cyan()))
+                                    .color(rgb(theme::accent_fg()))
                                     .accessibility_label(
                                         crate::i18n::s()
                                             .statistics
@@ -790,8 +766,6 @@ impl WhiskyApp {
                 let game = &self.games()[index];
                 let rank_hue = match rank {
                     0 => theme::accent_fg(),
-                    1 => theme::energy_cyan(),
-                    2 => theme::energy_violet(),
                     _ => theme::muted_color(),
                 };
                 let thumb = match self.artwork(index) {
