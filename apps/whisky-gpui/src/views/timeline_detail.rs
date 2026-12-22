@@ -41,7 +41,6 @@ fn detail_pane(content: AnyElement) -> AnyElement {
         .bg(rgb(surface_container_low()))
         .border_1()
         .border_color(rgba(card_border()))
-        .child(energy_ribbon(3., true))
         .child(content)
         .into_any_element()
 }

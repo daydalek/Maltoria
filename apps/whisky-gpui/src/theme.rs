@@ -32,6 +32,9 @@ pub(crate) const TEXT: u32 = 0xf0edf6;
 /// Signature Maltoria warm malt-amber accent.
 pub(crate) const ACCENT: u32 = 0xff891b;
 pub(crate) const ACCENT_HOVER: u32 = 0xffa03d;
+/// Light-mode accent: a deeper, less saturated amber so large filled
+/// controls stay warm instead of reading as safety orange on a pale page.
+pub(crate) const ACCENT_LIGHT: u32 = 0xdc6c12;
 // Connection state. Added for the M1a status pill and failure dialog.
 pub(crate) const SUCCESS: u32 = 0x3ecf8e;
 pub(crate) const DANGER: u32 = 0xff5f57;
@@ -41,7 +44,7 @@ pub(crate) const DANGER: u32 = 0xff5f57;
 // a crisp rectangle and only its hierarchy changes.
 /// Cover card curvature: tighter than the 10 pt macOS window corner so a cover
 /// reads as a rectangle first and a rounded tile second.
-pub(crate) const RADIUS_CARD: f32 = 6.;
+pub(crate) const RADIUS_CARD: f32 = 8.;
 pub(crate) const RADIUS_XS: f32 = 4.;
 pub(crate) const RADIUS_SM: f32 = 6.;
 pub(crate) const RADIUS_MD: f32 = 8.;
@@ -579,7 +582,7 @@ pub(crate) fn sync_theme(
     // holds gpui-kit's default colors, so the brand tokens must be applied
     // whenever this app's theme doesn't already carry them.
     let expected_primary: gpui_kit::Hsla =
-        gpui_kit::rgb(if dark { ACCENT } else { 0xe8770f }).into();
+        gpui_kit::rgb(if dark { ACCENT } else { ACCENT_LIGHT }).into();
     if Theme::global(cx).mode != kit_mode
         || SYNCED_THEME_STATE.load(Ordering::Relaxed) != target_tag
         || Theme::global(cx).colors.primary != expected_primary
@@ -590,7 +593,7 @@ pub(crate) fn sync_theme(
             let (primary, primary_hover, primary_active) = if dark {
                 (ACCENT, ACCENT_HOVER, 0xe0740e)
             } else {
-                (0xe8770f, 0xf4841b, 0xd16808)
+                (ACCENT_LIGHT, 0xe87a1f, 0xc35f0c)
             };
             let primary: gpui_kit::Hsla = gpui_kit::rgb(primary).into();
             let primary_hover: gpui_kit::Hsla = gpui_kit::rgb(primary_hover).into();
@@ -627,10 +630,10 @@ pub(crate) fn sync_theme(
             theme.colors.table_active = tonal_container;
             theme.colors.table_active_border = tonal_border;
             if dark {
-                theme.colors.ring = gpui_kit::rgba(0xa78bfa99).into();
+                theme.colors.ring = gpui_kit::rgba(0xffb06699).into();
                 theme.colors.selection = gpui_kit::rgba(0xff891b38).into();
             } else {
-                theme.colors.ring = gpui_kit::rgba(0x7c3aed70).into();
+                theme.colors.ring = gpui_kit::rgba(0xc25a0070).into();
                 theme.colors.selection = gpui_kit::rgba(0xff891b2e).into();
             }
         });
