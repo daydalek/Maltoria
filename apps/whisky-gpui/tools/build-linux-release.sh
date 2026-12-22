@@ -2,6 +2,8 @@
 # Build a Linux release in isolated SwiftPM scratch storage and package it.
 set -euo pipefail
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"
+# The target selected in build.sh must match the ELF payload, even for tar-only builds.
+arch="${WHISKY_LINUX_TARGET_ARCH:-$(uname -m)}"
 output="${WHISKY_LINUX_RELEASE_OUTPUT:-$repo_root/build/portability/linux-release}"
 mkdir -p "$output"
 output="$(cd -- "$output" && pwd)"
@@ -43,5 +45,5 @@ python3 "$repo_root/apps/whisky-gpui/tools/build-linux-upscaler.py" \
 python3 "$repo_root/apps/whisky-gpui/tools/package-linux.py" \
     --frontend "$cache/rust-build/release/whisky-gpui" \
     --products "$(cat "$output/products-path.txt")" --output "$output/Maltoria" \
-    --archive "$output/maltoria-linux-$(uname -m).tar.gz" --upscaler "$upscaler" \
+    --architecture "$arch" --archive "$output/maltoria-linux-$arch.tar.gz" --upscaler "$upscaler" \
     ${MALTORIA_LUNAHOOK_ARTIFACTS:+--lunahook-artifacts "$MALTORIA_LUNAHOOK_ARTIFACTS"}

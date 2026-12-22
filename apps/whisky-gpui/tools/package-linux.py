@@ -40,6 +40,16 @@ def elf_machine(path):
     return machine
 
 
+def product_architecture(products, expected=None):
+    machines = {elf_machine(path) for path in products}
+    if len(machines) != 1 or any(not os.access(path, os.X_OK) for path in products):
+        raise ValueError('Products must be executable ELF files for one architecture')
+    actual = 'aarch64' if machines == {183} else 'x86_64'
+    if expected and expected != actual:
+        raise ValueError(f'Requested Linux target {expected}, but compiled products are {actual}')
+    return actual
+
+
 def dependencies(path):
     result = command('ldd', path)
     if 'not found' in result:
@@ -149,6 +159,8 @@ def main():
     parser.add_argument('--products', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--archive', required=True, type=Path)
+    parser.add_argument('--architecture', choices=('aarch64', 'x86_64'),
+                        help='Require this ELF architecture before packaging the application')
     parser.add_argument('--upscaler', required=True, type=Path)
     parser.add_argument('--lunahook-artifacts', type=Path,
                         help='Merged NativeLunaHook CI artifacts staged as bin/LunaHook')
@@ -171,10 +183,10 @@ def main():
     database_resources = (args.products / 'WhiskyCore_WhiskyCore.resources').resolve(strict=True)
     if not (database_resources / 'GameDB.json').is_file():
         parser.error('The shared GameDB resource bundle is required')
-    machines = {elf_machine(path) for path in sources.values()}
-    if len(machines) != 1 or any(not os.access(path, os.X_OK) for path in sources.values()):
-        parser.error('Products must be executable ELF files for one architecture')
-    architecture = 'aarch64' if machines == {183} else 'x86_64'
+    try:
+        architecture = product_architecture(sources.values(), args.architecture)
+    except ValueError as err:
+        parser.error(str(err))
     verify_upscaler(args.upscaler.resolve(strict=True), architecture)
     target = f'{architecture}-unknown-linux-gnu'
     swift = json.loads(command('swift', '-print-target-info'))

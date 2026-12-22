@@ -128,6 +128,7 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(['deb', 'rpm', 'appimage'], command[command.index('--formats') + 1:])
         self.assertEqual('maltoria-linux-x86_64.tar.gz', Path(command[command.index('--archive') + 1]).name)
         raw = build.plan(self.args('whisky-linux-amd64', '--formats', 'tar'))
+        self.assertEqual('x86_64', raw['environment']['WHISKY_LINUX_TARGET_ARCH'])
         # tar-only skips packaging; the plan is the two local LunaHook build
         # steps plus release and audit.
         self.assertEqual(4, len(raw['steps']))
@@ -143,6 +144,9 @@ class BuildTests(unittest.TestCase):
 
     def test_linux_arm64_target_plans_aarch64_archive_and_docker_platform(self):
         self.assertEqual('arm64', build.TARGETS['whisky-linux-arm64'][1])
+        raw = build.plan(self.args('whisky-linux-arm64', '--formats', 'tar', '--without-lunahook'))
+        self.assertEqual('aarch64', raw['environment']['WHISKY_LINUX_TARGET_ARCH'])
+        self.assertFalse(raw['lunahookBuild'])
         value = build.plan(self.args('whisky-linux-arm64', '--version', '0.3.0', '--formats', 'deb'))
         command = value['steps'][-1]['command']
         self.assertEqual('maltoria-linux-aarch64.tar.gz', Path(command[command.index('--archive') + 1]).name)

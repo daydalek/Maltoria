@@ -47,6 +47,22 @@ class UpscalerBuildTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
 
+    def test_product_architecture_matches_requested_linux_target(self):
+        binaries = {}
+        for arch, machine in [('aarch64', 183), ('x86_64', 62)]:
+            header = bytearray(20)
+            header[:6] = bytes.fromhex('7f454c460201')
+            struct.pack_into('<H', header, 18, machine)
+            binary = self.root / arch
+            binary.write_bytes(header)
+            binary.chmod(0o755)
+            binaries[arch] = binary
+            self.assertEqual(arch, packager.product_architecture([binary], arch))
+        with self.assertRaisesRegex(ValueError, 'Requested Linux target aarch64'):
+            packager.product_architecture([binaries['x86_64']], 'aarch64')
+        with self.assertRaisesRegex(ValueError, 'one architecture'):
+            packager.product_architecture(binaries.values(), 'aarch64')
+
     def test_source_extractors_reject_traversal_and_links(self):
         tar_path = self.root / 'unsafe.tar.gz'
         with tarfile.open(tar_path, 'w:gz') as archive:

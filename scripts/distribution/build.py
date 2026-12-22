@@ -257,13 +257,14 @@ def plan(args):
         if not re.fullmatch(r'\d+\.\d+\.\d+', version):
             raise ValueError('请提供 --version X.Y.Z')
         env['WHISKY_LINUX_VERSION'] = version
+        archive_arch = LINUX_RELEASE_ARCH[TARGETS[args.target][1]]
+        env['WHISKY_LINUX_TARGET_ARCH'] = archive_arch
         env['WHISKY_LINUX_RELEASE_OUTPUT'] = str(output / 'artifacts')
         step('Linux Release 与源码、许可证打包', ['bash', repo / 'apps/whisky-gpui/tools/build-linux-release.sh'])
         step('glibc 基线和 ELF 依赖报告', ['python3', ROOT / 'scripts/distribution/audit-elf.py',
              output / 'artifacts/Maltoria', '--output', output / 'elf-abi.json'])
         formats = [name for name in (args.formats or ['tar', 'deb', 'rpm', 'appimage']) if name != 'tar']
         if formats:
-            archive_arch = LINUX_RELEASE_ARCH[TARGETS[args.target][1]]
             step('Linux 安装包与 AppImage', ['python3', ROOT / 'scripts/distribution/package-linux.py',
                 '--archive', output / f'artifacts/maltoria-linux-{archive_arch}.tar.gz', '--version', version,
                 '--output', output / 'packages', '--formats', *formats])

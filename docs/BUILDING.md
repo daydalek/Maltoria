@@ -22,10 +22,11 @@
 | --- | --- |
 | `whisky-macos-gpui-arm64` | Apple Silicon + Swift/Rust；GPUI 开发 `.app`，指定版本时附带 ad-hoc ZIP 与源码包 |
 | `whisky-linux-amd64` | Ubuntu 24.04 amd64 或 Docker；Release tar.gz / deb / rpm / AppImage、源码与许可材料 |
+| `whisky-linux-arm64` | 原生 Linux AArch64 或 `linux/arm64` Docker；本地测试 tar.gz / deb / rpm / AppImage |
 | `wine-macos-arm64` | macOS 27+ Apple Silicon、Rosetta、CMake/pkg-config；x86_64 Libraries 与源码包 |
 | `wine-linux-amd64` | Ubuntu 24.04 amd64 或 Docker；new WoW64 runner 与源码包 |
 
-Linux arm64 保留后续目标。公众分发规划见 [DistributionStrategy.md](DistributionStrategy.md)。
+Linux ARM64 是 Maltoria **应用**的本地构建目标，不会产出 ARM Wine，也不改变公开发布、自动更新或 CI 的架构范围。公众分发规划见 [DistributionStrategy.md](DistributionStrategy.md)。
 
 `doctor` 检查平台、基础工具与 Wine 配方；编译阶段继续检查开发库、SDK 和源码。
 macOS 签名类型、Wine 的 Rosetta 要求和产品最低系统版本分别以对应脚本/manifest 为准。
@@ -76,6 +77,25 @@ Apple Silicon 上的 amd64 容器需要相应 CPU 转译能力，正式构建优
 ./build.sh plan whisky-linux-amd64 --executor docker --json
 ./build.sh run whisky-linux-amd64 --executor docker --jobs 4
 ```
+
+**Linux ARM64 本地测试。** 在 Apple Silicon Mac 上可使用支持 Linux 容器的 Docker；
+在 x86_64 上使用同一命令则要求 Docker 已能运行 `linux/arm64` 容器。用普通 Git clone
+（容器内的源码打包也需要可读取的 Git 历史）。只测试 Hitode 时不需要构建 Wine 或 LunaHook：
+
+```bash
+# --output 必须是尚不存在的目录；0.10.0 是此检出版本，可按需替换。
+./build.sh run whisky-linux-arm64 --executor docker --without-lunahook --formats tar \
+  --version 0.10.0 --output "$PWD/../maltoria-arm64-test"
+# 复制到 Linux AArch64 桌面主机并在空目录解包，保留完整目录结构：
+# tar -xzf /path/to/maltoria-linux-aarch64.tar.gz && ./Maltoria/Maltoria
+```
+
+压缩包在 `../maltoria-arm64-test/task/artifacts/maltoria-linux-aarch64.tar.gz`；
+需要 Debian 安装包时改传 `--formats deb`，文件位于 `task/packages/maltoria_0.10.0_arm64.deb`。
+如果已在配好 Swift/Rust 与 Linux 开发依赖的 ARM64 主机上，可去掉 `--executor docker`；
+产物路径没有 `task/` 这一层。发行配方会检查 glibc 符号不高于 2.34，在较新发行版上
+推荐 Docker 的 EL9 构建环境。ARM64 应用不等于自带 Hitode 运行时，测试时另行提供
+适用于 Linux AArch64 的 Hitode。`--without-lunahook` 仅关闭文本捕获载荷。
 
 Docker 任务将内部构建记录放在 `<output>/task/`，最终应用位于 `task/artifacts/`。
 源码只读挂载；镜像构建上下文只包含配方与依赖安装脚本；用户目录和 Cargo 下载缓存在

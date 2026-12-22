@@ -5,7 +5,7 @@ COPY install-deps.sh /tmp/install-linux-deps.sh
 RUN bash /tmp/install-linux-deps.sh && rm /tmp/install-linux-deps.sh
 # Official UBI9 Swift toolchain, same version family as the previous noble image.
 ARG TARGETARCH
-RUN case "${TARGETARCH:-amd64}" in amd64) variant=ubi9 ;; arm64) variant=ubi9-aarch64 ;; *) echo "unsupported arch $TARGETARCH" >&2; exit 1 ;; esac \
+RUN arch="${TARGETARCH:-$(uname -m)}" && case "$arch" in amd64|x86_64) variant=ubi9 ;; arm64|aarch64) variant=ubi9-aarch64 ;; *) echo "unsupported arch $arch" >&2; exit 1 ;; esac \
     && curl --proto '=https' --tlsv1.2 -sSfL \
       "https://download.swift.org/swift-6.4.0-release/$variant/swift-6.4.0-RELEASE/swift-6.4.0-RELEASE-$variant.tar.gz" \
       -o /tmp/swift.tar.gz \
