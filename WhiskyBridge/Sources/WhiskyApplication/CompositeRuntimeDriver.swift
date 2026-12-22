@@ -343,6 +343,7 @@ public final class CompositeRuntimeDriver: LibraryRuntimeDriver {
             runHistory: runHistory,
             logHandle: logHandle
         )
+        try? activity.sample(entry, seconds: 0, at: startedAt, completed: false)
         pendingEndedIDs.remove(entryID)
         onStarted()
         rebuildSnapshot(publish: true)
@@ -376,20 +377,33 @@ public final class CompositeRuntimeDriver: LibraryRuntimeDriver {
             }
             if active.process.isRunning {
                 kill(active.process.processIdentifier, SIGKILL)
+                let killDeadline = Date().addingTimeInterval(1.0)
+                while active.process.isRunning, Date() < killDeadline {
+                    try? await Task.sleep(for: .milliseconds(50))
+                }
             }
+        }
+        if !active.process.isRunning {
+            handleNativeExit(entryID: entry.id, exitCode: active.process.terminationStatus)
         }
     }
 
     public func stopTracking() {
         forwardTask?.cancel()
         forwardTask = nil
-        for active in runningNative.values {
+        let endedAt = Date()
+        let activeProcesses = Array(runningNative.values)
+        runningNative.removeAll()
+        for active in activeProcesses {
+            let exitCode: Int32
             if active.process.isRunning {
                 active.process.terminate()
+                exitCode = -1
+            } else {
+                exitCode = active.process.terminationStatus
             }
-            try? active.logHandle?.close()
+            finalizeNativeProcess(active, exitCode: exitCode, at: endedAt)
         }
-        runningNative.removeAll()
         wineDriver.stopTracking()
     }
 
@@ -462,14 +476,22 @@ public final class CompositeRuntimeDriver: LibraryRuntimeDriver {
             .appendingPathComponent(sanitize(entryID), isDirectory: true)
     }
 
-    private func handleNativeExit(entryID: String, exitCode: Int32) {
-        guard let active = runningNative.removeValue(forKey: entryID) else { return }
-        let endedAt = Date()
+    private func finalizeNativeProcess(
+        _ active: RunningNativeProcess,
+        exitCode: Int32,
+        at endedAt: Date
+    ) {
         try? active.logHandle?.close()
         try? active.runHistory?.finish(exitCode: exitCode, at: endedAt)
         let duration = max(0, endedAt.timeIntervalSince(active.startedAt))
         try? activity.sample(active.entry, seconds: duration, at: endedAt, completed: true)
         try? activity.release(active.entry)
+    }
+
+    private func handleNativeExit(entryID: String, exitCode: Int32) {
+        guard let active = runningNative.removeValue(forKey: entryID) else { return }
+        let endedAt = Date()
+        finalizeNativeProcess(active, exitCode: exitCode, at: endedAt)
         pendingEndedIDs.insert(entryID)
         completedAt[entryID] = endedAt
         rebuildSnapshot(publish: true)

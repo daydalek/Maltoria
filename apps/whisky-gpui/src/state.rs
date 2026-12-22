@@ -10931,7 +10931,9 @@ impl WhiskyApp {
                 self.bridge.cancel(&container, &entry_id);
             }
             RuntimeAction::Stop => {
-                self.runtime.set_state(&entry_id, RuntimeState::Idle);
+                // Wait for the bridge's `idle` update so `BridgeEvent::Runtime`
+                // still observes the active -> idle transition and reloads
+                // `GameActivity` (`lastSessionEndedAt`) for recent sorting.
                 self.bridge.stop(&container, &entry_id);
             }
         }
