@@ -1169,10 +1169,8 @@ impl WhiskyApp {
                     )
                     .child(
                         row()
-                            .justify_between()
                             .px(px(theme::SPACE_XS))
                             .py(px(theme::SPACE_XS))
-                            .child(brand_wordmark())
                             .child(
                                 row()
                                     .gap(px(theme::SPACE_SM))
@@ -1294,7 +1292,7 @@ impl WhiskyApp {
     }
 
     /// Top of the expanded sidebar: native traffic lights (macOS) or
-    /// left-edge window buttons (Linux), then the collapse button.
+    /// left-edge window buttons (Linux), the app brand and the collapse button.
     pub(crate) fn sidebar_header(
         &self,
         fullscreen: bool,
@@ -1303,22 +1301,41 @@ impl WhiskyApp {
     ) -> AnyElement {
         let (grad_start, _) = sidebar_gradient();
         let left_controls = self.window_controls(true, window, cx);
+        // Centres the emblem and the collapse button on the rows' icon and
+        // count columns.
+        let inset = theme::SPACE_XL + theme::SPACE_LG;
+        let lead = crate::platform::traffic_light_padding(0., inset, fullscreen);
+        // Beside the traffic lights or left-edge buttons the 200px column only
+        // fits the emblem; the wordmark text needs the full width.
+        let brand = if left_controls.is_some() || lead > inset {
+            brand_mark(20.).into_any_element()
+        } else {
+            brand_wordmark().into_any_element()
+        };
         let bar = row()
             .id("sidebar-header")
             .h(px(crate::window_chrome::BAR_HEIGHT))
             .flex_shrink_0()
-            .pl(px(crate::platform::traffic_light_padding(0., theme::SPACE_XL, fullscreen)))
-            .pr(px(theme::SPACE_MD))
+            .pl(px(lead))
+            .pr(px(inset))
             .gap(px(theme::SPACE_MD))
             .bg(rgba(grad_start))
             .border_r_1()
             .border_color(rgba(divider()))
             .children(left_controls)
+            .child(brand)
             .child(div().flex_1())
             .child(
                 track_key_focus(
-                    round_button("sidebar-hide", "panel-left")
-                        .size(px(30.))
+                    row()
+                        .id("sidebar-hide")
+                        .justify_center()
+                        .size(px(28.))
+                        .rounded(px(theme::RADIUS_CARD))
+                        .cursor_pointer()
+                        .text_color(rgb(muted_color()))
+                        .hover(|s| s.bg(rgba(hover())).text_color(rgb(theme::text())))
+                        .child(icon("panel-left", theme::ICON_MD))
                         .tooltip(text_tip(crate::i18n::s().library.collapse_sidebar_tip))
                         .on_click(cx.listener(|this, _, _, cx| {
                             let style = this.sidebar_collapsed_style;

@@ -1163,7 +1163,7 @@ pub(crate) fn brand_mark(size: f32) -> Div {
     }
 }
 
-/// Compact Maltoria emblem paired with the app wordmark for chrome footers.
+/// Compact Maltoria emblem paired with the app wordmark for the sidebar header.
 pub(crate) fn brand_wordmark() -> Div {
     row()
         .items_center()
@@ -1173,7 +1173,7 @@ pub(crate) fn brand_wordmark() -> Div {
             div()
                 .typ(theme::TypeRole::LabelLarge)
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(theme::subtext()))
+                .text_color(rgb(theme::text()))
                 .child("Maltoria"),
         )
 }
