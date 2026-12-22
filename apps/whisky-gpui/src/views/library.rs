@@ -1149,8 +1149,8 @@ impl WhiskyApp {
             .bg(gradient(grad_start, grad_end))
             .border_r_1()
             .border_color(rgba(divider()))
-            // The collapse button lives in the toolbar beside the traffic
-            // lights, so the rows start directly under it like the rail's.
+            // The collapse button lives in the sidebar header (or the
+            // toolbar when collapsed), so the rows start directly under it.
             .child(self.flex_scroll(
                 "sidebar-entries-scroll",
                 entries.px(px(theme::SPACE_SM)).pt(px(theme::SPACE_SM)).pb(px(theme::SPACE_LG)), cx,
@@ -1269,6 +1269,87 @@ impl WhiskyApp {
             )
             .into_any_element()
     }
+    /// With the sidebar expanded it runs the full window height and its header
+    /// carries the traffic lights and the collapse button, so the toolbar only
+    /// spans the content column.
+    pub(crate) fn sidebar_owns_chrome(&self) -> bool {
+        matches!(self.sidebar, SidebarMode::Expanded)
+    }
+
+    /// Pages whose content opens with its own large heading drop the toolbar
+    /// for a bare drag strip when the sidebar owns the window chrome.
+    pub(crate) fn page_uses_toolbar(&self) -> bool {
+        !self.sidebar_owns_chrome()
+            || self.inline_settings_active()
+            || self.inline_capture_active()
+            || self.can_navigate_back()
+            || !matches!(self.preview.page, PreviewPage::Statistics | PreviewPage::Launchers)
+    }
+
+    fn window_controls(&self, left_edge: bool, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let app = cx.entity().downgrade();
+        crate::window_chrome::controls(left_edge, window, move |window, cx| {
+            let _ = app.update(cx, |this, cx| this.request_quit(window, cx));
+        })
+    }
+
+    /// Top of the expanded sidebar: native traffic lights (macOS) or
+    /// left-edge window buttons (Linux), then the collapse button.
+    pub(crate) fn sidebar_header(
+        &self,
+        fullscreen: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (grad_start, _) = sidebar_gradient();
+        let left_controls = self.window_controls(true, window, cx);
+        let bar = row()
+            .id("sidebar-header")
+            .h(px(crate::window_chrome::BAR_HEIGHT))
+            .flex_shrink_0()
+            .pl(px(crate::platform::traffic_light_padding(0., theme::SPACE_XL, fullscreen)))
+            .pr(px(theme::SPACE_MD))
+            .gap(px(theme::SPACE_MD))
+            .bg(rgba(grad_start))
+            .border_r_1()
+            .border_color(rgba(divider()))
+            .children(left_controls)
+            .child(div().flex_1())
+            .child(
+                track_key_focus(
+                    round_button("sidebar-hide", "panel-left")
+                        .size(px(30.))
+                        .tooltip(text_tip(crate::i18n::s().library.collapse_sidebar_tip))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let style = this.sidebar_collapsed_style;
+                            this.set_sidebar(style, cx);
+                        })),
+                    "sidebar-hide",
+                    0,
+                    ACCENT,
+                    window,
+                    cx,
+                )
+                .context_menu(self.sidebar_mode_menu(cx)),
+            );
+        crate::window_chrome::drag_region(bar, "sidebar-header-drag", window, cx).into_any_element()
+    }
+
+    /// The toolbar's stand-in on pages that title themselves: a transparent
+    /// strip that still moves the window and holds the right-edge buttons.
+    pub(crate) fn chrome_strip(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let controls = self.window_controls(false, window, cx);
+        let height = if controls.is_some() { 44. } else { theme::SPACE_XL };
+        let strip = row()
+            .id("chrome-strip")
+            .h(px(height))
+            .flex_shrink_0()
+            .justify_end()
+            .px(px(theme::SPACE_3XL))
+            .children(controls);
+        crate::window_chrome::drag_region(strip, "chrome-strip-drag", window, cx).into_any_element()
+    }
+
     pub(crate) fn toolbar(
         &self,
         left_padding: f32,
@@ -1285,15 +1366,26 @@ impl WhiskyApp {
         let back_dest = self.back_destination_label();
         let editing = is_library && self.cloud_library.editing();
         let modes = self.library_mode_menu(cx);
-        row()
-            .h(px(54.))
+        let in_content = self.sidebar_owns_chrome();
+        let left_controls = if in_content { None } else { self.window_controls(true, window, cx) };
+        let right_controls = self.window_controls(false, window, cx);
+        let bar = row()
+            .id("toolbar")
+            .h(px(crate::window_chrome::BAR_HEIGHT))
             .flex_shrink_0()
             .pl(px(left_padding))
             .pr(px(theme::SPACE_3XL))
             .gap(px(theme::SPACE_LG))
-            .bg(rgb(surface_container_low()))
-            .border_b_1()
-            .border_color(rgba(divider()))
+            .map(|bar| {
+                if !in_content {
+                    bar.bg(rgb(surface_container_low())).border_b_1().border_color(rgba(divider()))
+                } else if is_library {
+                    bar.border_b_1().border_color(rgba(divider()))
+                } else {
+                    bar
+                }
+            })
+            .children(left_controls)
             .when(matches!(self.sidebar, SidebarMode::Hidden), |d| {
                 d.child(
                     track_key_focus(
@@ -1311,7 +1403,7 @@ impl WhiskyApp {
                     .context_menu(self.sidebar_mode_menu(cx)),
                 )
             })
-            .when(matches!(self.sidebar, SidebarMode::Expanded), |d| {
+            .when(matches!(self.sidebar, SidebarMode::Expanded) && !in_content, |d| {
                 d.child(
                     track_key_focus(
                         round_button("sidebar-hide", "panel-left")
@@ -1452,6 +1544,7 @@ impl WhiskyApp {
                     div()
                         .w(px(210.))
                         .flex_shrink_0()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .rounded_full()
                         .overflow_hidden()
                         .bg(rgb(surface_container_high()))
@@ -1464,6 +1557,8 @@ impl WhiskyApp {
                         ),
                 )
             })
+            .children(right_controls);
+        crate::window_chrome::drag_region(bar, "toolbar-drag", window, cx)
     }
 
     /// 单列/双列 segmented switch for the timeline family. The staggered rail

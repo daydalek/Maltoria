@@ -52,6 +52,7 @@ mod translation;
 mod ui_state;
 mod upscale;
 mod views;
+mod window_chrome;
 mod windows;
 mod winetricks;
 #[cfg(all(test, feature = "visual-test", target_os = "linux"))]
@@ -125,15 +126,6 @@ impl Render for WhiskyApp {
         self.scroll_needs_measurement.set(false);
         let ww = f32::from(window.viewport_size().width);
         let wh = f32::from(window.viewport_size().height);
-        #[cfg(target_os = "linux")]
-        let client_titlebar = matches!(window.window_decorations(), Decorations::Client { .. });
-        #[cfg(target_os = "linux")]
-        let wh = wh
-            - if client_titlebar {
-                f32::from(gpui_kit::component::TITLE_BAR_HEIGHT)
-            } else {
-                0.
-            };
         let sw = spring(
             "sidebar-width",
             self.sidebar.width(),
@@ -147,6 +139,7 @@ impl Render for WhiskyApp {
         // Native fullscreen auto-hides the lights; simple (borderless)
         // fullscreen removes them entirely. Either way content hugs the edge.
         let fullscreen = window.is_fullscreen() || window.is_simple_fullscreen();
+        let sidebar_chrome = self.sidebar_owns_chrome();
         self.apply_pending_tag_inputs(window, cx);
         let backdrop = self.backdrop(window, cx);
         let body = if self.inline_capture_active() {
@@ -391,17 +384,17 @@ impl Render for WhiskyApp {
                 this.focus_handle.focus(window, cx);
                 cx.notify();
             }))
-            // The toolbar spans the window's full width so the sidebar's right
-            // border starts below it, never slicing the traffic light cluster.
-            .child(
-                div()
-                    .relative()
-                    .child(self.toolbar(
-                        platform::traffic_light_padding(0., 18., fullscreen),
-                        window,
-                        cx,
-                    )),
-            )
+            // An expanded sidebar runs the full height and its header holds
+            // the traffic lights; otherwise the toolbar spans the window's full
+            // width so the sidebar's right border starts below it, never
+            // slicing the traffic light cluster.
+            .when(!sidebar_chrome, |root| {
+                root.child(div().relative().child(self.toolbar(
+                    platform::traffic_light_padding(0., 18., fullscreen),
+                    window,
+                    cx,
+                )))
+            })
             .child(
                 row()
                     .flex_1()
@@ -415,12 +408,20 @@ impl Render for WhiskyApp {
                             .overflow_hidden()
                             .flex_shrink_0()
                             .child(
-                                div()
+                                col()
                                     .w(px(self.sidebar.layout_width()))
                                     .h_full()
-                                    .tab_group()
-                                    .tab_index(1)
-                                    .child(self.sidebar(window, cx)),
+                                    .when(sidebar_chrome, |column| {
+                                        column.child(self.sidebar_header(fullscreen, window, cx))
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .tab_group()
+                                            .tab_index(1)
+                                            .child(self.sidebar(window, cx)),
+                                    ),
                             ),
                     )
                     .child(
@@ -429,8 +430,25 @@ impl Render for WhiskyApp {
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .child(backdrop)
-                            .child(div().relative().flex_1().min_h_0().w_full().child(body)),
+                            .when(sidebar_chrome, |column| {
+                                column.child(if self.page_uses_toolbar() {
+                                    div()
+                                        .relative()
+                                        .child(self.toolbar(theme::SPACE_3XL, window, cx))
+                                        .into_any_element()
+                                } else {
+                                    self.chrome_strip(window, cx)
+                                })
+                            })
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .child(backdrop)
+                                    .child(div().relative().size_full().child(body)),
+                            ),
                     ),
             );
         if presence.should_render() {
@@ -540,22 +558,6 @@ impl Render for WhiskyApp {
         if self.scroll_needs_measurement.get() {
             window.request_animation_frame();
         }
-        #[cfg(target_os = "linux")]
-        {
-            col()
-                .size_full()
-                .when(client_titlebar, |column| {
-                    column.child(
-                        gpui_kit::component::TitleBar::new()
-                            .child("Maltoria")
-                            .on_close_window(cx.listener(|this, _, window, cx| {
-                                this.request_quit(window, cx);
-                            })),
-                    )
-                })
-                .child(div().relative().flex_1().min_h_0().child(root))
-        }
-        #[cfg(not(target_os = "linux"))]
         root
     }
 }
