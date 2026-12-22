@@ -149,7 +149,7 @@ impl WhiskyApp {
                     .bottom_0()
                     .left_0()
                     .w_full()
-                    .h(px(200.))
+                    .h(px(300.))
                     .bg(linear_gradient(
                         180.,
                         linear_color_stop(rgba(0x00000000), 0.),
@@ -162,7 +162,7 @@ impl WhiskyApp {
                     .bottom_0()
                     .left_0()
                     .w_full()
-                    .h(px(110.))
+                    .h(px(160.))
                     .bg(linear_gradient(
                         180.,
                         linear_color_stop(rgba(0x00000000), 0.3),
@@ -350,8 +350,8 @@ impl WhiskyApp {
                 .w_full()
                 .min_w_0()
                 .flex_shrink_0()
-                .text_size(px(if width < 1000. { 34. } else { 48. }))
-                .line_height(relative(1.1))
+                .text_size(px(hero_title_size(&game.title, width)))
+                .line_height(relative(1.15))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(HERO_TEXT))
                 .line_clamp(2)
@@ -390,7 +390,7 @@ impl WhiskyApp {
                     .typ(theme::TypeRole::BodyLarge)
                     .text_color(rgba(HERO_MUTED))
                     .line_height(relative(1.5))
-                    .line_clamp(3)
+                    .line_clamp(2)
                     .child(
                         description
                             .split_whitespace()
@@ -875,4 +875,19 @@ fn hero_chip_button(
         .child(icon(icon_name, theme::ICON_LG))
         .child(label)
         .key_focus(id)
+}
+
+/// Long titles step down in size so a two-line clamp breaks between phrases
+/// rather than mid-word; CJK glyphs are roughly square, so the character count
+/// approximates the rendered width.
+fn hero_title_size(title: &str, width: f32) -> f32 {
+    let base: f32 = if width < 1000. { 34. } else { 48. };
+    let weight: f32 = title.chars().map(|c| if c.is_ascii() { 0.55 } else { 1. }).sum();
+    if weight > 22. {
+        base * 0.66
+    } else if weight > 12. {
+        base * 0.8
+    } else {
+        base
+    }
 }

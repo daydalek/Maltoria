@@ -5439,8 +5439,12 @@ impl WhiskyApp {
                 )
             }
         };
-        let pw = (width - 64.).min(740.);
-        let ph = (height - 64.).min(700.);
+        let (max_w, max_h) = match sheet {
+            PreviewSheet::CreateBottle => (560., 440.),
+            _ => (740., 700.),
+        };
+        let pw = (width - 64.).min(max_w);
+        let ph = (height - 64.).min(max_h);
         dialog_frame(
             "preview-sheet-card",
             "settings-dismiss",
