@@ -33,7 +33,18 @@ public enum AdvRunPlatform {
     public static let displayName = "Hitode (adv-run)"
     public static let capability = "adv_run.backend"
 
-    /// `adv-run` is strictly enabled on Apple Silicon macOS.
+    /// Managed macOS runtime discovery, installation, and removal. Linux is manual only.
+    public static var supportsLocalDirectory: Bool {
+        #if os(Linux) && arch(arm64)
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    public static var canLaunch: Bool { isSupported || supportsLocalDirectory }
+
+    /// The managed distribution is only available on Apple Silicon macOS.
     public static var isSupported: Bool {
         #if os(macOS) && arch(arm64)
         return true
@@ -263,19 +274,19 @@ public struct AdvRunSettings: Codable, Equatable, Sendable {
         if let value = raw["scaling"] as? String, validScalings.contains(value) {
             result.scaling = value
         }
-        if let value = raw["windowWidth"] as? Int, (200 ... 16_384).contains(value) {
+        if let value = raw["windowWidth"] as? Int, (200 ... Self.maxWindowSize).contains(value) {
             result.windowWidth = value
         } else if let value = raw["windowWidth"] as? NSNumber {
             let intValue = value.intValue
-            if (200 ... 16_384).contains(intValue) {
+            if (200 ... Self.maxWindowSize).contains(intValue) {
                 result.windowWidth = intValue
             }
         }
-        if let value = raw["windowHeight"] as? Int, (200 ... 16_384).contains(value) {
+        if let value = raw["windowHeight"] as? Int, (200 ... Self.maxWindowSize).contains(value) {
             result.windowHeight = value
         } else if let value = raw["windowHeight"] as? NSNumber {
             let intValue = value.intValue
-            if (200 ... 16_384).contains(intValue) {
+            if (200 ... Self.maxWindowSize).contains(intValue) {
                 result.windowHeight = intValue
             }
         }
@@ -319,9 +330,17 @@ public struct AdvRunSettings: Codable, Equatable, Sendable {
         return flag
     }
 
+    private static let maxWindowSize: Int = {
+        #if os(Linux)
+        return 8_192
+        #else
+        return 16_384
+        #endif
+    }()
+
     private static func parseWindowDimension(_ object: [String: JSONValue], key: String) throws -> Int? {
         guard let value = object[key], value != .null else { return nil }
-        guard let dimension = value.integer, (200 ... 16_384).contains(dimension) else {
+        guard let dimension = value.integer, (200 ... Int64(Self.maxWindowSize)).contains(dimension) else {
             throw BridgeFailure("invalid_params", "Invalid advRunSettings.\(key)")
         }
         return Int(dimension)
@@ -1012,10 +1031,10 @@ public enum AdvRunCommandBuilder {
         textLogURL: URL? = nil,
         baseEnvironment: [String: String] = ProcessInfo.processInfo.environment
     ) throws -> NativeEngineLaunchPlan {
-        guard AdvRunPlatform.isSupported else {
+        guard AdvRunPlatform.canLaunch else {
             throw BridgeFailure(
                 "capability_unavailable",
-                "Hitode (adv-run) is only available on Apple Silicon macOS."
+                "Hitode (adv-run) requires an ARM64 Linux or macOS host."
             )
         }
 
@@ -1026,22 +1045,53 @@ public enum AdvRunCommandBuilder {
         }
         try FileManager.default.createDirectory(at: resolvedDataDir, withIntermediateDirectories: true)
 
+        #if !os(Linux)
         let shaderCacheDir = resolvedDataDir.appendingPathComponent("shader-cache", isDirectory: true)
         try FileManager.default.createDirectory(at: shaderCacheDir, withIntermediateDirectories: true)
+        #endif
+        let args = arguments(
+            installation: installation, settings: settings, programLocale: programLocale, dataDir: resolvedDataDir,
+            executableURL: executableURL, extraArguments: extraArguments, textLogURL: textLogURL
+        )
 
+        var mergedEnv = baseEnvironment
+        for (key, value) in extraEnvironment {
+            mergedEnv[key] = value
+        }
+
+        return NativeEngineLaunchPlan(
+            executableURL: installation.executableURL.standardizedFileURL,
+            arguments: args,
+            workingDirectoryURL: gameDirectory.standardizedFileURL,
+            environment: mergedEnv
+        )
+    }
+
+    static func arguments(
+        installation: AdvRunInstallation, settings: AdvRunSettings, programLocale: String, dataDir: URL,
+        executableURL: URL, extraArguments: String, textLogURL: URL? = nil
+    ) -> [String] {
         var args: [String] = []
         if let wineDistURL = installation.wineDistURL {
             args.append(contentsOf: ["--wine", wineDistURL.standardizedFileURL.path])
         }
-        args.append(contentsOf: ["--data-dir", resolvedDataDir.path])
-        args.append(contentsOf: ["--d3d9-shader-cache", shaderCacheDir.path])
+        args.append(contentsOf: ["--data-dir", dataDir.path])
+        #if !os(Linux)
+        args.append(contentsOf: ["--d3d9-shader-cache", dataDir.appendingPathComponent("shader-cache").path])
+        #endif
 
         if settings.cpuBackend != "jit" {
             args.append(contentsOf: ["--backend", settings.cpuBackend])
         }
+        #if os(Linux)
+        // The Linux CLI's default is fast, while Maltoria's stored default is speed.
+        args.append(contentsOf: ["--compile", settings.compileStrategy])
+        #else
         if settings.compileStrategy != "speed" {
             args.append(contentsOf: ["--compile", settings.compileStrategy])
         }
+
+        #endif
 
         let effectiveCodepage = settings.resolvedCodepage(programLocale: programLocale)
         if effectiveCodepage != "auto" {
@@ -1063,12 +1113,14 @@ public enum AdvRunCommandBuilder {
         if settings.d3d9Sm3 {
             args.append("--d3d9-sm3")
         }
+        #if !os(Linux)
         if settings.upscaler != "off", AdvRunSettings.validUpscalers.contains(settings.upscaler) {
             args.append(contentsOf: ["--upscaler", settings.upscaler])
         }
         if settings.scaling != "fit", AdvRunSettings.validScalings.contains(settings.scaling) {
             args.append(contentsOf: ["--scaling", settings.scaling])
         }
+        #endif
         if let width = settings.windowWidth {
             args.append(contentsOf: ["--width", String(width)])
         }
@@ -1084,19 +1136,16 @@ public enum AdvRunCommandBuilder {
         }
 
         args.append(contentsOf: ["--exe", executableURL.standardizedFileURL.path])
-        args.append(contentsOf: NativeEngineCommandBuilder.tokenize(extraArguments))
-
-        var mergedEnv = baseEnvironment
-        for (key, value) in extraEnvironment {
-            mergedEnv[key] = value
+        #if os(Linux)
+        // adv-shell requires --program when --arguments is supplied. The guest
+        // command line is one opaque Windows string, never runner switches.
+        if !extraArguments.isEmpty {
+            args.append(contentsOf: ["--program", executableURL.standardizedFileURL.path, "--arguments", extraArguments])
         }
-
-        return NativeEngineLaunchPlan(
-            executableURL: installation.executableURL.standardizedFileURL,
-            arguments: args,
-            workingDirectoryURL: gameDirectory.standardizedFileURL,
-            environment: mergedEnv
-        )
+        #else
+        args.append(contentsOf: NativeEngineCommandBuilder.tokenize(extraArguments))
+        #endif
+        return args
     }
 
     private static func expandTilde(_ raw: String) -> String {

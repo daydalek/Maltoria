@@ -631,7 +631,7 @@ pub(crate) struct SetupStatusDto {
     pub(crate) apple_silicon: bool,
 }
 
-/// `setup.advrun.status`, `setup.advrun.install`, and `setup.advrun.remove`.
+/// `setup.advrun.status`, `setup.advrun.install`, `setup.advrun.remove`, and `setup.advrun.setDirectory`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AdvRunStatusDto {
@@ -643,6 +643,9 @@ pub(crate) struct AdvRunStatusDto {
     pub(crate) version: Option<String>,
     #[serde(default)]
     pub(crate) path: Option<String>,
+    /// Explicit local runtime folder, retained even when no longer usable.
+    #[serde(default)]
+    pub(crate) custom_directory: Option<String>,
     #[serde(default)]
     pub(crate) source: Option<String>,
     #[serde(default)]

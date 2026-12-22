@@ -1230,8 +1230,10 @@ enum Command {
     /// `setup.status` at connection time.
     LoadSetupStatus,
     LoadGptkStatus,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     LoadAdvRunStatus,
+    #[cfg(target_os = "linux")]
+    SetAdvRunDirectory { path: Option<String> },
     #[cfg(target_os = "macos")]
     InstallAdvRun,
     #[cfg(target_os = "macos")]
@@ -2180,9 +2182,14 @@ impl BridgeSupervisor {
         let _ = self.commands.send(Command::LoadGptkStatus);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn load_adv_run_status(&self) {
         let _ = self.commands.send(Command::LoadAdvRunStatus);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_adv_run_directory(&self, path: Option<String>) {
+        let _ = self.commands.send(Command::SetAdvRunDirectory { path });
     }
 
     #[cfg(target_os = "macos")]
@@ -5399,7 +5406,7 @@ fn run_with_spawner_and_backoff<F, B>(
                 Some(Command::LoadGptkStatus) => {
                     fetch_gptk_status(&mut client, &events);
                 }
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 Some(Command::LoadAdvRunStatus) => {
                     match client
                         .call_with_timeout(
@@ -5407,6 +5414,27 @@ fn run_with_spawner_and_backoff<F, B>(
                             json!({}),
                             Duration::from_secs(45),
                         )
+                        .map_err(classify)
+                    {
+                        Ok(reply) => match serde_json::from_value::<AdvRunStatusDto>(reply) {
+                            Ok(status) => emit_event(&events, BridgeEvent::AdvRunStatus(status)),
+                            Err(error) => emit_event(
+                                &events,
+                                BridgeEvent::AdvRunStatusFailed {
+                                    reason: format!("invalid Hitode runtime reply: {error}"),
+                                },
+                            ),
+                        },
+                        Err(CallFailure::Remote(reason)) => {
+                            emit_event(&events, BridgeEvent::AdvRunStatusFailed { reason });
+                        }
+                        Err(CallFailure::Session(reason)) => reconnect = Some(reason),
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                Some(Command::SetAdvRunDirectory { path }) => {
+                    match client
+                        .call("setup.advrun.setDirectory", json!({ "path": path }))
                         .map_err(classify)
                     {
                         Ok(reply) => match serde_json::from_value::<AdvRunStatusDto>(reply) {

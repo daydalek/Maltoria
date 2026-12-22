@@ -3601,6 +3601,13 @@ impl WhiskyApp {
             }
             BridgeEvent::PathChosen { purpose, path } => {
                 if !self.demo {
+                    #[cfg(target_os = "linux")]
+                    if purpose == "hitode-runtime-directory" {
+                        if let Some(path) = path {
+                            self.set_hitode_runtime_directory(Some(path), cx);
+                        }
+                        return;
+                    }
                     if purpose == "register-native-engine" {
                         if let Some(path) = path {
                             self.bridge.register_native_engine(&path, None, None, None);
@@ -5304,7 +5311,7 @@ impl WhiskyApp {
             #[cfg(not(target_os = "linux"))]
             self.bridge.load_gptk_status();
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if !self.demo && self.service_available("setup.advrun.status") {
             self.bridge.load_adv_run_status();
         }
@@ -5616,7 +5623,7 @@ impl WhiskyApp {
             .unwrap_or_else(|| "daydalek/hitode".to_owned())
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn refresh_hitode_runtime(&mut self, cx: &mut Context<Self>) {
         if self.demo {
             self.show_notice(demo_notice(), cx);
@@ -5629,6 +5636,37 @@ impl WhiskyApp {
         self.adv_run_confirm_remove = false;
         self.adv_run_busy = true;
         self.bridge.load_adv_run_status();
+        cx.notify();
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn choose_hitode_runtime_directory(&mut self, cx: &mut Context<Self>) {
+        if self.demo {
+            self.show_notice(demo_notice(), cx);
+            return;
+        }
+        if self.adv_run_busy
+            || !self.service_available("setup.advrun.setDirectory")
+            || !self.service_available("system.choosePath")
+        {
+            return;
+        }
+        let start = self.adv_run_status.as_ref()
+            .and_then(|status| status.custom_directory.as_deref());
+        self.bridge.choose_path("hitode-runtime-directory", "folder", start, None, &[]);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_hitode_runtime_directory(&mut self, path: Option<String>, cx: &mut Context<Self>) {
+        if self.demo {
+            self.show_notice(demo_notice(), cx);
+            return;
+        }
+        if self.adv_run_busy || !self.service_available("setup.advrun.setDirectory") {
+            return;
+        }
+        self.adv_run_busy = true;
+        self.bridge.set_adv_run_directory(path);
         cx.notify();
     }
 
@@ -9201,7 +9239,7 @@ impl WhiskyApp {
         if self.service_available("native.engines.list") && self.native_engines.is_empty() {
             self.bridge.load_native_engines();
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if self.service_available("setup.advrun.status")
             && self.adv_run_status.is_none()
             && !self.adv_run_busy
@@ -9423,7 +9461,7 @@ impl WhiskyApp {
                     let Ok(width) = trimmed.parse::<i64>() else {
                         return Err(crate::i18n::s().state.custom_res_integer.to_owned());
                     };
-                    if !(200..=16_384).contains(&width) {
+                    if !(200..=crate::program_settings::ADV_RUN_WINDOW_MAX).contains(&width) {
                         return Err(crate::i18n::s().state.custom_res_range.to_owned());
                     }
                     adv.window_width = Some(width);
@@ -9438,7 +9476,7 @@ impl WhiskyApp {
                     let Ok(height) = trimmed.parse::<i64>() else {
                         return Err(crate::i18n::s().state.custom_res_integer.to_owned());
                     };
-                    if !(200..=16_384).contains(&height) {
+                    if !(200..=crate::program_settings::ADV_RUN_WINDOW_MAX).contains(&height) {
                         return Err(crate::i18n::s().state.custom_res_range.to_owned());
                     }
                     adv.window_height = Some(height);
@@ -9909,7 +9947,7 @@ impl WhiskyApp {
     }
 
     /// Whether the host platform supports the Hitode (`adv-run`) backend.
-    /// Strictly enabled on Apple Silicon macOS (or when advertised by the macOS arm64 bridge).
+    /// Enabled on supported ARM64 hosts advertised by the bridge.
     pub(crate) fn adv_run_backend_supported(&self) -> bool {
         if let Some(status) = &self.adv_run_status {
             status.supported

@@ -149,7 +149,7 @@ public enum ExecutionBackendPolicy {
         defaultBackend: DefaultExecutionBackend,
         hasBeenRun: Bool,
         executableIs64Bit: Bool,
-        advRunSupported: Bool = AdvRunPlatform.isSupported
+        advRunSupported: Bool = AdvRunPlatform.canLaunch
     ) -> ExecutionBackendResolution {
         if isExplicit(raw) || hasBeenRun {
             return ExecutionBackendResolution(

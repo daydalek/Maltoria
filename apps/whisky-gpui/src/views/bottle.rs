@@ -387,7 +387,9 @@ impl WhiskyApp {
         for group in config::group_sections(&page.fields) {
             let mut rows = Vec::new();
             for field in group.fields {
-                if field.id == "shareHitodeUserData" && !self.adv_run_backend_supported() {
+                if field.id == "shareHitodeUserData"
+                    && (cfg!(target_os = "linux") || !self.adv_run_backend_supported())
+                {
                     continue;
                 }
                 let value = page

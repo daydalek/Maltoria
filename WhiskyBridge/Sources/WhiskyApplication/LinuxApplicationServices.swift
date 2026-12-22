@@ -109,6 +109,9 @@ public final class LinuxApplicationServices: NativeApplicationServices {
             "programs.shortcut",
             "translation.overlay"
         ]
+        if AdvRunPlatform.supportsLocalDirectory, preferences != nil {
+            values.append(AdvRunPlatform.capability)
+        }
         if wineSetup != nil || bottleCreation != nil {
             values.append("setup")
         }
@@ -141,6 +144,9 @@ public final class LinuxApplicationServices: NativeApplicationServices {
             "system.importLegacyData", "system.legacyImportOffer",
             "bottle.tools", "bottle.cleanCache"
         ] + LinuxFilePicker.methods + LinuxDesktopService.methods + LinuxSubtitleOverlay.methods
+        if AdvRunPlatform.supportsLocalDirectory, preferences != nil {
+            values += ["setup.advrun.status", "setup.advrun.setDirectory"]
+        }
         if engineStore != nil {
             values += Self.engineMethods
         }
@@ -255,6 +261,11 @@ public final class LinuxApplicationServices: NativeApplicationServices {
         params: [String: JSONValue],
         workspace: ApplicationWorkspace
     ) async throws -> JSONValue {
+        #if os(Linux)
+        if method == "setup.advrun.status" || method == "setup.advrun.setDirectory", let preferences {
+            return try LinuxHitodeDirectory.call(method, params: params, preferences: preferences)
+        }
+        #endif
         if let wineSetup, wineSetup.externalRuntime == nil || bottleCreation == nil || method != "setup.status" {
             if method == "setup.status" {
                 return wineSetup.status(anyEngineAvailable: engineStore?.anyEngineAvailable() ?? false)

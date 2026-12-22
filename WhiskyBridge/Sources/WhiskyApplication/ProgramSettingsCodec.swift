@@ -231,10 +231,10 @@ enum ProgramSettingsCodec {
             else {
                 throw BridgeFailure("invalid_params", "Expected executionBackend: wine, adv-run, or native")
             }
-            if backend == .advRun, !AdvRunPlatform.isSupported, previousBackend != .advRun {
+            if backend == .advRun, !AdvRunPlatform.canLaunch, previousBackend != .advRun {
                 throw BridgeFailure(
                     "capability_unavailable",
-                    "Hitode (adv-run) is only available on Apple Silicon macOS"
+                    "Hitode (adv-run) requires an ARM64 Linux or macOS host"
                 )
             }
             if backend == .wine {

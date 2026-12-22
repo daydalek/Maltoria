@@ -11,6 +11,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+/// Maximum explicit Hitode canvas dimension supported by the platform runtime.
+pub(crate) const ADV_RUN_WINDOW_MAX: i64 = if cfg!(target_os = "linux") { 8_192 } else { 16_384 };
+
 fn default_adv_codepage() -> String {
     "auto".to_owned()
 }

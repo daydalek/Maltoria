@@ -178,7 +178,10 @@ struct BridgeHost {
             CompositeRuntimeDriver(
                 wineDriver: $0,
                 nativeEngines: nativeEngines,
-                logsDirectory: logsDir
+                logsDirectory: logsDir,
+                locateAdvRun: {
+                    try LinuxHitodeDirectory.selectedInstallation(preferences: preferences)
+                }
             )
         }
         let wineRuntimeService = compositeDriver.map { driver in

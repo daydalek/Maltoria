@@ -26,7 +26,7 @@
 | `wine-macos-arm64` | macOS 27+ Apple Silicon、Rosetta、CMake/pkg-config；x86_64 Libraries 与源码包 |
 | `wine-linux-amd64` | Ubuntu 24.04 amd64 或 Docker；new WoW64 runner 与源码包 |
 
-Linux ARM64 是 Maltoria **应用**的本地构建目标，不会产出 ARM Wine，也不改变公开发布、自动更新或 CI 的架构范围。公众分发规划见 [DistributionStrategy.md](DistributionStrategy.md)。
+Linux ARM64 是 Maltoria **应用**的本地构建目标，不会产出 ARM Wine。公开 Linux 更新仍仅发布 x86_64 包，ARM64 应用不会提示或下载该更新；升级本地测试版请重新构建。CI 与发布配置不变。公众分发规划见 [DistributionStrategy.md](DistributionStrategy.md)。
 
 `doctor` 检查平台、基础工具与 Wine 配方；编译阶段继续检查开发库、SDK 和源码。
 macOS 签名类型、Wine 的 Rosetta 要求和产品最低系统版本分别以对应脚本/manifest 为准。
