@@ -17,7 +17,7 @@ mod managed;
 mod password_input;
 mod password_picker;
 #[cfg(test)]
-mod managed_acceptance;
+mod managed_acceptance_tests;
 mod presentation;
 mod display_links;
 mod remove_sheet;
