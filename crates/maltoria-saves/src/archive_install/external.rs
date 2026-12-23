@@ -16,6 +16,8 @@ use std::{
 };
 use uuid::Uuid;
 
+mod managed_receipt;
+
 const VOLUMES: &str = "volumes";
 const OUTPUT: &str = "result";
 const MAX_NAMES: usize = 4096;
@@ -237,6 +239,8 @@ fn try_prune_empty_workspace(data: &Path, workspace_name: &str, root: &Root) {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LeftoverCleanupReport {
+    /// Interrupted private input copies for which exact ownership could not be established.
+    pub pending_managed: usize,
     pub removed_dirs: usize,
     pub removed_files: usize,
     pub freed_bytes: u64,
@@ -316,7 +320,17 @@ pub fn cleanup_leftover_extractions(
         if meta.file_type().is_symlink() || meta.dev() != dev {
             continue;
         }
-        if meta.is_dir() && is_extract_workspace_dir_name(&name) {
+        if meta.is_dir() && let Some(job) = managed_receipt::stage_id(&name) {
+            // A UUID-shaped name is only a candidate, never permission to delete.
+            match managed_receipt::reclaim(&data, &name, job) {
+                Ok(Some(bytes)) => {
+                    report.removed_dirs += 1;
+                    report.freed_bytes = report.freed_bytes.saturating_add(bytes);
+                }
+                Ok(None) => (), // live lease, or the stage has already gone
+                Err(_) => report.pending_managed += 1,
+            }
+        } else if meta.is_dir() && is_extract_workspace_dir_name(&name) {
             if active_workspaces.contains(&name) {
                 continue;
             }
@@ -355,7 +369,7 @@ impl ManagedVolumes {
         cancel: &AtomicBool, budget: &mut impl StagingBudget,
     ) -> io::Result<Self> {
         let (stage, volumes, _, inputs, _) =
-            stage_verified_parts(base, &entry, &mut parts, cancel, budget)?;
+            stage_verified_parts(base, &entry, &mut parts, cancel, budget, true)?;
         let path = base.join(stage.path_leaf()).join(VOLUMES).join(&entry);
         Ok(Self { stage, volumes, entry, inputs, path })
     }
@@ -380,7 +394,7 @@ impl ManagedVolumes {
 type InputStage = (super::Stage, File, File, Vec<(String, Fingerprint)>, (u64,u64));
 fn stage_verified_parts(
     app_data: &Path, entry: &str, parts: &mut [Volume],
-    cancel: &AtomicBool, budget: &mut impl StagingBudget,
+    cancel: &AtomicBool, budget: &mut impl StagingBudget, managed: bool,
 ) -> io::Result<InputStage> {
         stopped(cancel)?;
         let data = Root::open(app_data)?;
@@ -427,6 +441,9 @@ fn stage_verified_parts(
         staging.track(VOLUMES, &volumes)?;
         let output = mkdir_at(&staging.fd, OUTPUT)?;
         staging.track(OUTPUT, &output)?;
+        let mut receipt = if managed {
+            Some(managed_receipt::Writer::begin(&mut staging, id(&dm), &volumes, &output)?)
+        } else { None };
         let mut inputs = Vec::new();
         let mut buf = vec![0; 256 * 1024];
         for p in parts.iter_mut() {
@@ -436,12 +453,19 @@ fn stage_verified_parts(
             stopped(cancel)?;
             let path = format!("{VOLUMES}/{}", p.name);
             let (mut dest, cloned) = create_volume(&mut staging, &path, &volumes, p, clone_only)?;
+            if let Some(receipt) = &mut receipt {
+                // Persist the identity before the potentially long streaming copy.
+                receipt.created(&mut staging, &p.name, &dest, p.len)?;
+            }
             let copied = verify_volume(p, &mut dest, cloned, &mut buf, cancel);
             // Clones are already tracked and must not change during verification.
             if !cloned {
                 staging.track(&path, &dest)?;
             }
             let stamp = copied?;
+            if let Some(receipt) = &mut receipt {
+                receipt.complete(&mut staging, &p.name, &stamp)?;
+            }
             let source = p.reader.metadata()?;
             if source.len() != p.len || source.nlink() != 1 || before != Fingerprint::from(&source) {
                 return Err(invalid("verified archive source changed"));
@@ -634,7 +658,7 @@ impl Workspace {
         budget: &mut impl StagingBudget,
     ) -> io::Result<Self> {
         let (staging, volumes, output, inputs, parent_id) =
-            stage_verified_parts(app_data, &entry, &mut parts, cancel, budget)?;
+            stage_verified_parts(app_data, &entry, &mut parts, cancel, budget, false)?;
         let nonce = Uuid::new_v4();
         let name = format!("extract-{attempt}-{nonce}");
         let data = Root::open_expected(app_data, Some(parent_id))?;

@@ -680,3 +680,107 @@ fn terminal_archive_summary_does_not_return_or_retire_a_new_attempt(cx: &mut Tes
         assert!(app.cloud_library.startup_queue.is_empty());
     }).unwrap();
 }
+
+
+// A regular stored ZIP, containing only a synthetic test file.
+const PREPARE_SAMPLE: &[u8] = &[80, 75, 3, 4, 20, 0, 0, 0, 0, 0, 112, 42, 151, 93, 49, 115, 195, 59, 36, 0, 0, 0, 36, 0, 0, 0, 8, 0, 0, 0, 103, 97, 109, 101, 46, 101, 120, 101, 77, 90, 98, 101, 110, 105, 103, 110, 32, 110, 111, 110, 45, 101, 120, 101, 99, 117, 116, 97, 98, 108, 101, 32, 116, 101, 115, 116, 32, 102, 105, 120, 116, 117, 114, 101, 80, 75, 1, 2, 20, 3, 20, 0, 0, 0, 0, 0, 112, 42, 151, 93, 49, 115, 195, 59, 36, 0, 0, 0, 36, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 1, 0, 0, 0, 0, 103, 97, 109, 101, 46, 101, 120, 101, 80, 75, 5, 6, 0, 0, 0, 0, 1, 0, 1, 0, 54, 0, 0, 0, 74, 0, 0, 0, 0, 0];
+
+#[gpui_kit::test]
+fn explicit_import_preparation_survives_switching_works(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let w = test_app_window(cx);
+    let container = data_root().unwrap().join(format!("parked-imports-{}", Uuid::new_v4()));
+    fs::create_dir(&container).unwrap();
+    let shared = Arc::new(Concurrency::default());
+    let source_a = Source::with_bytes(shared.clone(), PREPARE_SAMPLE.to_vec());
+    let source_b = Source::with_bytes(shared, PREPARE_SAMPLE.to_vec());
+    let mut keys = Vec::new();
+    for (title, source) in [("Prepared A", source_a.clone()), ("Prepared B", source_b.clone())] {
+        let key = format!("{:x}", Sha256::digest(Uuid::new_v4().as_bytes()));
+        let binding = Binding::new(vec![archive::RemoteObject {
+            provider: Provider::GoogleDrive,
+            account: "test-account".into(),
+            drive: "test-drive".into(),
+            item: title.into(),
+            revision: "1".into(),
+            name: "fixture.zip".into(),
+            length: source.bytes.len() as u64,
+            sha256: Some(format!("{:x}", Sha256::digest(&source.bytes))),
+            quick_xor: None,
+            parent_key: None,
+        }]).unwrap();
+        binding_store().unwrap().save(&key, &binding).unwrap();
+        w.update(cx, |app, _, cx| {
+            assert_eq!(app.open_archive_view_mode(title.into(), key.clone(),
+                container.to_str().unwrap().into(), None, true, false, cx), OpenOutcome::Opened);
+        }).unwrap();
+        crate::saves::await_save_worker(cx, w, |a| a.cloud_archive_view.as_ref().unwrap().busy());
+        w.update(cx, |app, _, cx| {
+            app.cloud_archive_view.as_mut().unwrap().foreground_install_intent = true;
+            app.enqueue_parallel_download(source.clone(), cx);
+        }).unwrap();
+        keys.push(key);
+    }
+    let third = format!("{:x}", Sha256::digest(Uuid::new_v4().as_bytes()));
+    let foreground = w.update(cx, |app, _, cx| {
+        assert_eq!(app.open_archive_view_mode("Unrelated work".into(), third.clone(),
+            container.to_str().unwrap().into(), None, true, false, cx), OpenOutcome::Opened);
+        assert!(keys.iter().all(|k| app.cloud_library.parked_imports.contains_key(k)));
+        app.cloud_archive_view.as_ref().unwrap().id
+    }).unwrap();
+    source_a.release.store(true, Ordering::Release);
+    source_b.release.store(true, Ordering::Release);
+    crate::saves::await_save_worker(cx, w, |app| {
+        app.cloud_archive_view.as_ref().is_some_and(|v| v.busy())
+            || keys.iter().any(|k| app.cloud_library.parked_imports.get(k).is_some_and(|v| v.busy()))
+    });
+    let (owner, transaction, cached) = w.update(cx, |app, _, cx| {
+        assert_eq!(app.cloud_archive_view.as_ref().unwrap().id, foreground);
+        for key in &keys {
+            let parked = app.cloud_library.parked_imports.get(key).unwrap();
+            assert_eq!(parked.prepared.as_ref().unwrap().entrypoints(), &[PathBuf::from("game.exe")]);
+            assert!(parked.committed.is_none());
+            assert_eq!(parked.durable.as_ref().unwrap().job.phase, queue::Phase::AwaitingReview);
+        }
+        assert_eq!(app.open_archive_view_mode("Prepared A".into(), keys[0].clone(),
+            container.to_str().unwrap().into(), None, true, false, cx), OpenOutcome::Opened);
+        assert_eq!(app.cloud_archive_view.as_ref().unwrap().key, keys[0]);
+        let view = app.cloud_archive_view.as_ref().unwrap();
+        assert!(view.prepared.is_some());
+        let owner = view.id;
+        let transaction = view.prepared.as_ref().unwrap().transaction_id();
+        let cached: Vec<_> = view.batch.as_ref().unwrap().files().to_vec();
+        let other = app.cloud_library.parked_imports.get(&keys[1]).unwrap();
+        let other_owner = other.id;
+        let other_transaction = other.prepared.as_ref().unwrap().transaction_id();
+
+        // A click captured in another work, or for an older transaction in this
+        // work, is ignored even after the intended work was parked and reopened.
+        app.discard_archive_stage(other_owner, other_transaction, cx);
+        app.discard_archive_stage(owner, Uuid::new_v4(), cx);
+        assert_eq!(app.cloud_archive_view.as_ref().unwrap().prepared.as_ref().unwrap().transaction_id(), transaction);
+
+        app.discard_archive_stage(owner, transaction, cx);
+        let view = app.cloud_archive_view.as_ref().unwrap();
+        assert!(view.prepared.is_none() && !view.has_active_work());
+        assert_eq!(view.batch.as_ref().unwrap().files(), cached.as_slice());
+        assert_eq!(view.durable.as_ref().unwrap().job.phase, queue::Phase::AwaitingReview);
+        assert!(cached.iter().all(|path| fs::read(path).unwrap() == PREPARE_SAMPLE));
+        assert_eq!(app.cloud_library.parked_imports[&keys[1]].prepared.as_ref().unwrap().transaction_id(), other_transaction);
+
+        // Discarded stage stays unpublished. Retrying accepts the same verified
+        // bytes into a new transaction; stale clicks still cannot discard it.
+        app.prepare_archive(None, cx);
+        (owner, transaction, cached)
+    }).unwrap();
+    crate::saves::await_save_worker(cx, w, |app| app.cloud_archive_view.as_ref().unwrap().busy());
+    w.update(cx, |app, _, cx| {
+        let fresh = app.cloud_archive_view.as_ref().unwrap().prepared.as_ref().unwrap().transaction_id();
+        assert_ne!(fresh, transaction);
+        app.discard_archive_stage(owner, transaction, cx);
+        let view = app.cloud_archive_view.as_ref().unwrap();
+        assert_eq!(view.prepared.as_ref().unwrap().transaction_id(), fresh);
+        assert_eq!(view.batch.as_ref().unwrap().files(), cached.as_slice());
+        assert!(view.committed.is_none());
+    }).unwrap();
+}

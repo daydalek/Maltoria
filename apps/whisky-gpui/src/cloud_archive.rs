@@ -1280,6 +1280,8 @@ pub(crate) struct DownloadBatch {
     owned: Vec<OwnedPart>,
     manifests: Vec<OwnedPart>,
     entries: ArchiveEntries,
+    // Keep complementary packages distinct even though the manual fallback presents a single workspace.
+    selected_sets: Option<Vec<ArchiveGroup>>,
     external_zips: BTreeSet<usize>,
     _lease: File,
 }
@@ -1313,7 +1315,7 @@ impl DownloadBatch {
     /// extraction for an independently validated codec/encryption can switch.
     pub(crate) fn allow_external_zip(&mut self, index: usize, error: &io::Error) -> bool {
         if !maltoria_saves::archive_install::needs_external_zip(error)
-            || self.entries.groups.get(index).is_none_or(|group| group.external_required())
+            || !self.native_first(index)
             || self.checked_group_entry(index).is_err()
         {
             return false;
@@ -1343,8 +1345,11 @@ impl DownloadBatch {
     }
     pub(crate) fn extraction_inputs_for_review(&self,index:usize)->io::Result<(String,Vec<maltoria_saves::archive_install::external::Volume>)>{
         let entry=self.checked_group_entry(index)?;
+        self.pin_parts(entry,self.group_files(index)?)
+    }
+    fn pin_parts(&self,entry:PathBuf,files:Vec<PathBuf>)->io::Result<(String,Vec<maltoria_saves::archive_install::external::Volume>)>{
         let mut parts=Vec::new();
-        for path in self.group_files(index)? {
+        for path in files {
             let owned=self.owned.iter().find(|p|p.path==path).ok_or_else(||invalid("unverified archive volume"))?;
             let reader=regular(&path)?;
             if !unchanged(&owned.metadata,&reader.metadata()?){return Err(invalid("verified volume replaced"));}
@@ -1355,6 +1360,30 @@ impl DownloadBatch {
         }
         self.check_directories()?;
         Ok((entry.file_name().and_then(|x|x.to_str()).ok_or_else(||invalid("invalid opener"))?.into(),parts))
+    }
+    pub(crate) fn managed_inputs(&self, index:usize)->io::Result<Vec<maltoria_saves::archive_install::managed::VerifiedGroup>>{
+        self.check_directories()?;
+        let sets=match &self.selected_sets {
+            Some(sets) if index==0 => &sets[..],
+            _=>std::slice::from_ref(self.entries.groups.get(index).ok_or_else(||invalid("invalid archive set"))?),
+        };
+        sets.iter().map(|set|{
+            let entry=self.files.get(set.entry).ok_or_else(||invalid("invalid archive entry"))?.clone();
+            let files: Vec<PathBuf> =set.members.iter().map(|&i|self.files.get(i).cloned().ok_or_else(||invalid("invalid archive member"))).collect::<io::Result<_>>()?;
+            if !matches_archive_signature(&entry,&files)? {return Err(invalid("archive signature changed"));}
+            let (entry,parts)=self.pin_parts(entry,files)?;
+            Ok(maltoria_saves::archive_install::managed::VerifiedGroup{entry,parts})
+        }).collect()
+    }
+    pub(crate) fn native_first(&self,index:usize)->bool {
+        let sets=match &self.selected_sets {
+            Some(sets) if index==0=> &sets[..],
+            _=>match self.entries.groups.get(index){Some(set)=>std::slice::from_ref(set), None=>return false},
+        };
+        // Classic split ZIP ends in .zip with separate .z01-style members;
+        // it is not the concatenated byte stream of a .zip.001 set.
+        !self.external_zips.contains(&index) && sets.iter().all(|g|g.format==ArchiveFormat::Zip && (!g.split ||
+            self.files[g.entry].file_name().and_then(|s|s.to_str()).is_some_and(|s|s.to_ascii_lowercase().ends_with(".zip.001"))))
     }
     fn checked_group_entry(&self,index:usize)->io::Result<PathBuf>{
         self.check_directories()?;
@@ -1368,7 +1397,16 @@ impl DownloadBatch {
             }
         }
         let entry=self.files[group.entry].clone();
-        if !matches_archive_signature(&entry,&group_files)?{
+        // The legacy external opener sees one shared workspace, but every
+        // constituent package has its own signature/volume count.
+        if let Some(sets)=&self.selected_sets {
+            for set in sets {
+                let files=set.members.iter().map(|&i|self.files[i].clone()).collect::<Vec<_>>();
+                if !matches_archive_signature(&self.files[set.entry],&files)? {
+                    return Err(invalid("archive content did not match the selected format"));
+                }
+            }
+        } else if !matches_archive_signature(&entry,&group_files)?{
             return Err(invalid("archive content did not match the selected format"));
         }
         Ok(entry)
@@ -2219,6 +2257,7 @@ fn acquire_batch_inner(
         owned.extend(slot.owned);
         manifests.extend(slot.manifests);
     }
+    let mut selected_sets=None;
     let entries = if let Some(e) = entry
         && binding.selected_groups.len() > 1
         && binding.selected_groups.contains(&e)
@@ -2227,6 +2266,13 @@ fn acquire_batch_inner(
             .iter()
             .position(|&slot| slot == e)
             .ok_or_else(|| invalid("archive entry missing from selected slots"))?;
+        let remap=|i|slots.iter().position(|&s|s==i).ok_or_else(||invalid("archive group no longer bound"));
+        let groups=binding.groups()?;
+        let sets=binding.selected_groups.iter().map(|&n|{
+            let g=groups.iter().find(|g|g.entry==n).ok_or_else(||invalid("archive group no longer bound"))?;
+            Ok(ArchiveGroup{entry:remap(g.entry)?,members:g.members.iter().copied().map(remap).collect::<io::Result<Vec<_>>>()?,format:g.format,split:g.split})
+        }).collect::<io::Result<Vec<_>>>()?;
+        selected_sets=Some(sets);
         let primary_format = binding
             .groups()?
             .into_iter()
@@ -2257,6 +2303,7 @@ fn acquire_batch_inner(
         manifests,
         _lease: lease,
         entries,
+        selected_sets,
         external_zips: BTreeSet::new(),
     })
 }
@@ -2597,6 +2644,10 @@ mod tests {
                 group.dispatch_opener(0,|path|opened.push(path.to_owned())).unwrap();
                 assert_eq!(opened.len(),1);
                 assert_eq!(opened[0].file_name().unwrap(),binding.objects()[entry].name.as_str());
+                let managed=group.managed_inputs(0).unwrap();
+                assert_eq!(managed.len(),1);
+                assert_eq!(managed[0].parts.len(),2);
+                assert_eq!(managed[0].entry,binding.objects()[entry].cache_name());
                 let checkpoints=cache.join(binding.cache_id().to_string()).join("transfers");
                 assert!(checkpoints.join("0.json").exists() && checkpoints.join("2.json").exists());
                 drop(group);
@@ -2608,6 +2659,17 @@ mod tests {
                 discard_downloads(data, &binding, None).unwrap();
                 assert!(!other_path.exists());
                 assert!(!checkpoints.exists());
+                let complementary=binding.clone().with_selected_groups(vec![entry,1],entry).unwrap();
+                let batch=download_group_with_progress(&cache,&complementary,entry,&remote,&stop,|_|{}).unwrap();
+                // In particular, the extra archive is not disk 3 of the
+                // two-disk classic ZIP. Externally the primary opener stays single.
+                assert_eq!(batch.opening_entries().unwrap().len(),1);
+                let managed=batch.managed_inputs(0).unwrap();
+                assert_eq!(managed.len(),2);
+                assert_eq!(managed[0].entry,binding.objects()[entry].cache_name());
+                assert_eq!(managed[0].parts.len(),2);
+                assert_eq!(managed[1].entry,"other.zip");
+                assert_eq!(managed[1].parts.len(),1);
             });
         }
     }

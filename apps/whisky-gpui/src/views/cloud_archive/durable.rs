@@ -216,14 +216,16 @@ impl WhiskyApp {
         if let Some(task) = self.download_registry.work_state(work) {
             return Some(task);
         }
-        let view = self.cloud_archive_view.as_ref().filter(|v| v.cloud_work == Some(work));
+        let view = self.cloud_archive_view.iter().chain(self.cloud_library.parked_imports.values())
+            .find(|v| v.cloud_work == Some(work));
         let j = view.and_then(|v| v.durable.as_ref().map(|d| &d.job))
             .or_else(|| self.cloud_library.saved_tasks.iter().find(|j| j.cloud_work == Some(work)))?;
         let stage = match j.phase {
             Phase::Downloading if view.is_some_and(|v| v.local_busy()) => Some(DownloadStage::Restoring),
             Phase::Downloading if self.cloud_library.startup_queue.iter().any(|p| p.key == j.key) => Some(DownloadStage::Queued),
             Phase::Installing if self.archive_install_active(&j.key) => Some(DownloadStage::Installing),
-            Phase::AwaitingReview => Some(DownloadStage::Review),
+            Phase::AwaitingReview => view.and_then(|v| v.activity).map(DownloadStage::Activity)
+                .or(Some(DownloadStage::Review)),
             phase => DownloadStage::failure_stage(phase),
         };
         let percent = view.is_some_and(|v| v.batch.is_some() && matches!(j.phase,
@@ -513,7 +515,6 @@ impl WhiskyApp {
                         let v = this.cloud_archive_view.as_mut().unwrap();
                         match r {
                             Ok((b, op)) => {
-                                if b.group_count()==1 && b.external_required(){v.result=Some(Notice::OpenOutside);}
                                 v.batch = Some(b);
                                 v.opening = op;
                                 this.recover_external_result(cx);

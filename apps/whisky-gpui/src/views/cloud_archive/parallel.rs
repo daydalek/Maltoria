@@ -115,6 +115,7 @@ pub(crate) struct DownloadRegistry(
 );
 
 impl DownloadRegistry {
+    pub(super) fn managed_disk_budget(&self)->Arc<archive::space_budget::DiskBudget>{self.1.clone()}
     pub(super) fn install_budget(&self) -> archive::space_budget::InstallBudget {
         self.1.staging()
     }
@@ -390,7 +391,9 @@ impl WhiskyApp {
         {
             cur.task.attempt = None;
             cur.task.action = Uuid::new_v4();
-            cur.task.foreground_install = None;
+            if let Some(token) = cur.task.foreground_install.as_mut() {
+                token.reset_attempt();
+            }
             cur.task.waiting_for_space = Some(wait);
             self.download_registry.0.release(id);
             self.watch_parallel_capacity(cx);
@@ -428,9 +431,6 @@ impl WhiskyApp {
         if durable.job.phase == Phase::Downloading && !slot.task.cancel.load(Ordering::Acquire) {
             let transition = match result {
                 Ok((batch, opening)) => {
-                    if batch.external_required() {
-                        notice = Some(Notice::OpenOutside);
-                    }
                     handoff = Some((batch, opening));
                     Some(Phase::AwaitingReview)
                 }
@@ -451,6 +451,9 @@ impl WhiskyApp {
             }
         }
         let summary = durable.job.clone();
+        let parked = self.cloud_library.parked_imports.get(&slot.key)
+            .filter(|v| v.worker == Some(id)).map(|v| v.id);
+        let previous = parked.and_then(|view| self.enter_parked_archive(view));
         let mut foreground = None;
         if let Some(view) = self
             .cloud_archive_view
@@ -469,17 +472,20 @@ impl WhiskyApp {
                 view.opening = opening;
                 view.local_files.clear();
             }
-            // Only the explicitly selected view can inherit a batch for manual
-            // review. Never prepare, extract, register, clean or launch here.
+            // The matching view exclusively owns the verified batch. A
+            // separate, identity-checked approval permits private staging only.
             view.durable = Some(durable);
         }
         self.apply_parallel_summary(summary);
         if journal_failed {
             self.show_notice(s().cloud_archive.download_status_unsaved, cx);
         }
-        if self.adopt_import_intent(foreground,attempt,cx) {
+        if self.cloud_archive_view.as_ref().is_some_and(|v|
+            foreground.as_ref().is_some_and(|token| token.authorizes_preparation(v, attempt)))
+        {
             self.prepare_archive_with_intent(None, true, cx);
         }
+        self.exit_parked_archive(previous);
         self.pump_parallel_downloads(cx);
         self.advance_archive_startup(cx);
         cx.notify();
@@ -491,28 +497,16 @@ impl WhiskyApp {
     }
 
     pub(crate) fn revoke_foreground_install_intent(&mut self) {
+        self.forget_archive_secrets();
         if let Some(view) = self.cloud_archive_view.as_mut() {
             view.foreground_install_intent = false;
             view.external.revoke();
-            if let Some(worker) = view
-                .worker
-                .and_then(|id| self.download_registry.0.get_mut(id))
-            {
-                worker.task.foreground_install = None;
-            }
         }
     }
 
     pub(crate) fn revoke_window_focus_intent(&mut self) {
         if let Some(view) = self.cloud_archive_view.as_mut() {
-            view.foreground_install_intent = false;
             view.external.revoke_auto();
-            if let Some(worker) = view
-                .worker
-                .and_then(|id| self.download_registry.0.get_mut(id))
-            {
-                worker.task.foreground_install = None;
-            }
         }
     }
 
@@ -699,7 +693,13 @@ impl WhiskyApp {
     }
 
     pub(super) fn open_archive_task(&mut self, key: &str, id: Uuid, cx: &mut Context<Self>) {
-        if let Some(job) = self
+        if let Some(v) = self.cloud_archive_view.iter()
+            .chain(self.cloud_library.parked_imports.values())
+            .find(|v| v.key == key && v.id == id)
+        {
+            let (title, container, work) = (v.title.clone(), v.container.clone(), v.cloud_work);
+            self.open_archive_view_mode(title, key.to_owned(), container, work, true, false, cx);
+        } else if let Some(job) = self
             .download_registry
             .0
             .find(key)
@@ -771,10 +771,14 @@ impl WhiskyApp {
         for (key, task) in &self.cloud_library.cleaning {
             activity_row(key, task.id, &task.title, task.activity);
         }
-        let active_view = self.cloud_archive_view.as_ref().filter(|v| v.activity.is_some()
-            && self.download_registry.worker(&v.key).is_none());
-        if let Some(v) = active_view && let Some(activity) = v.activity {
-            activity_row(&v.key, v.id, &v.title, activity);
+        let active_views: Vec<_> = self.cloud_archive_view.iter()
+            .chain(self.cloud_library.parked_imports.values())
+            .filter(|v| v.activity.is_some() && self.download_registry.worker(&v.key).is_none())
+            .collect();
+        for v in &active_views {
+            if let Some(activity) = v.activity {
+                activity_row(&v.key, v.id, &v.title, activity);
+            }
         }
         rows.extend(
             self.cloud_library
@@ -782,10 +786,11 @@ impl WhiskyApp {
                 .iter()
                 .filter(|j| self.download_registry.worker(&j.key).is_none())
                 .filter(|j| !self.cloud_library.cleaning.contains_key(&j.key)
-                    && !active_view.is_some_and(|v| v.key == j.key))
+                    && !active_views.iter().any(|v| v.key == j.key))
                 .filter_map(|saved| {
                     let view = self.cloud_archive_view.as_ref()
-                        .filter(|v| v.key == saved.key);
+                        .filter(|v| v.key == saved.key)
+                        .or_else(|| self.cloud_library.parked_imports.get(&saved.key));
                     // A bounded automatic disk scan cannot overwrite an
                     // already open transfer's current local transition.
                     let j = view.and_then(|v| v.durable.as_ref().map(|d| &d.job))

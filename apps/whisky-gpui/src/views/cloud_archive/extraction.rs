@@ -1,4 +1,4 @@
-//! One-use foreground approval and the resulting private (never provider-owned) workspace.
+//! Private archive staging and an explicitly opened external fallback workspace.
 use super::*;
 use maltoria_saves::archive_install::external::{Candidate, Workspace};
 
@@ -67,7 +67,7 @@ impl Scope {
     pub(super) fn durable_key(&self) -> io::Result<String> {
         Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(self)?)))
     }
-    fn still_bound(v: &ArchiveView) -> bool {
+    pub(super) fn still_bound(v: &ArchiveView) -> bool {
         let Some(b) = v.binding.as_ref() else {
             return false;
         };
@@ -98,14 +98,12 @@ impl Scope {
 #[derive(Debug)]
 pub(super) struct Foreground {
     scope: Scope,
-    generation: Uuid,
     attempt: Option<Uuid>,
 }
 impl Foreground {
     pub(super) fn new(v: &ArchiveView, j: &Job) -> Option<Self> {
         Some(Self {
             scope: Scope::capture(v, j)?,
-            generation: v.external.generation,
             attempt: None,
         })
     }
@@ -116,18 +114,23 @@ impl Foreground {
         self.attempt = Some(attempt);
         true
     }
-    pub(super) fn authorizes(
-        &self,
-        scope: Option<&Scope>,
-        generation: Uuid,
-        attempt: Option<Uuid>,
-        visible: bool,
+    pub(super) fn reset_attempt(&mut self) {
+        self.attempt = None;
+    }
+    /// An explicit download-and-import request permits private preparation of
+    /// that same verified batch, including when no sheet is visible. It does
+    /// not authorize system.open or registration.
+    pub(super) fn authorizes_preparation(
+        &self, v: &ArchiveView, attempt: Option<Uuid>,
     ) -> bool {
-        visible
-            && attempt.is_some()
-            && self.attempt == attempt
-            && self.generation == generation
-            && Some(&self.scope) == scope
+        self.matches_attempt(Scope::current(v).as_ref(), attempt)
+            && Scope::still_bound(v)
+            && !v.busy() && !v.recovery_warning && v.recovered.is_empty()
+            && v.prepared.is_none() && v.committed.is_none()
+    }
+
+    fn matches_attempt(&self, scope: Option<&Scope>, attempt: Option<Uuid>) -> bool {
+        attempt.is_some() && self.attempt == attempt && Some(&self.scope) == scope
     }
 }
 
@@ -164,16 +167,12 @@ impl Followup {
 }
 pub(super) struct Flow {
     pub(super) generation: Uuid,
-    pub(super) auto_generation: Uuid,
-    pub(super) intent: Option<Foreground>,
     followup: Option<Followup>,
 }
 impl Default for Flow {
     fn default() -> Self {
         Self {
             generation: Uuid::new_v4(),
-            auto_generation: Uuid::new_v4(),
-            intent: None,
             followup: None,
         }
     }
@@ -199,73 +198,20 @@ impl Flow {
             .collect()
     }
     pub(super) fn revoke(&mut self) {
-        self.intent = None;
         self.generation = Uuid::new_v4();
-        self.auto_generation = Uuid::new_v4();
     }
     pub(super) fn revoke_auto(&mut self) {
-        self.intent = None;
-        self.auto_generation = Uuid::new_v4();
+        // Focus changes revoke only a pending system-open click, not private staging.
+        self.revoke();
     }
 }
 
 impl WhiskyApp {
-    pub(super) fn adopt_import_intent(
-        &mut self,
-        token: Option<Foreground>,
-        attempt: Option<Uuid>,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let visible = !self.offline()
-            && self.preview.sheet == Some(PreviewSheet::CloudArchive)
-            && cx.active_window().is_some();
-        let Some(v) = self.cloud_archive_view.as_mut() else {
-            return false;
-        };
-        let Some(token) = token.filter(|t| {
-            t.authorizes(
-                Scope::current(v).as_ref(),
-                v.external.generation,
-                attempt,
-                visible
-                    && !v.busy()
-                    && !v.recovery_warning
-                    && v.recovered.is_empty()
-                    && v.prepared.is_none()
-                    && v.committed.is_none(),
-            )
-        }) else {
-            return false;
-        };
-        v.external.intent = Some(token);
-        true
-    }
-    pub(super) fn import_eligible(&self, cx: &Context<Self>) -> bool {
-        let Some(v) = self.cloud_archive_view.as_ref() else {
-            return false;
-        };
-        v.external.intent.as_ref().is_some_and(|t| {
-            t.authorizes(
-                Scope::current(v).as_ref(),
-                v.external.generation,
-                t.attempt,
-                !self.offline()
-                    && self.preview.sheet == Some(PreviewSheet::CloudArchive)
-                    && cx.active_window().is_some()
-                    && !v.busy()
-                    && !v.recovery_warning
-                    && v.recovered.is_empty()
-                    && v.committed.is_none(),
-            )
-        })
-    }
-
     /// Revalidate the exact cached group, then copy/re-hash off the UI thread.
-    pub(super) fn start_external(&mut self, index: usize, automatic: bool, cx: &mut Context<Self>) {
+    pub(super) fn start_external(&mut self, index: usize, cx: &mut Context<Self>) {
         if !self.service_available("system.open")
-            || (automatic && self.offline())
             || self.preview.sheet != Some(PreviewSheet::CloudArchive)
-            || (automatic && !self.import_eligible(cx))
+            || cx.active_window().is_none()
         {
             return;
         }
@@ -277,24 +223,20 @@ impl WhiskyApp {
                 && !v.recovery_warning
                 && v.prepared.is_none()
                 && v.committed.is_none()
+                && matches!(v.result, Some(Notice::OpenOutside))
         }) else {
             return;
         };
         let Some(scope) = Scope::current(v) else {
             return;
         };
-        if v.batch_group() != Some(index)
-            || (!v.uses_external_extraction(index) && (automatic || !v.external.has_result(v)))
-        {
+        if v.batch_group() != Some(index) || !Scope::still_bound(v) {
             return;
         }
         // If visibility changed during local preparation, the user can open that
         // exact fresh copy once without copying all volumes a second time. A
         // bookmark, prior request, or uncertain proof cannot use this path.
-        if !automatic
-            && cx.active_window().is_some()
-            && Scope::still_bound(v)
-            && v.batch
+        if v.batch
                 .as_ref()
                 .is_some_and(|b| b.checked_group_files(index).is_ok())
             && let Some(f) = v
@@ -309,7 +251,7 @@ impl WhiskyApp {
                 // Consume before sending even if the system helper won't answer.
                 f.dispatch = Dispatch::Requested;
                 f.picker = None;
-                v.external.intent = None;
+                v.external.generation = Uuid::new_v4();
                 v.result = Some(Notice::OpenOutside);
                 self.bridge.open(&v.container, path);
                 cx.notify();
@@ -320,43 +262,24 @@ impl WhiskyApp {
         }
         // Real retries stage fresh, never using a previous archive application's
         // working directory or releasing its output. Cold recovery only reviews.
+        // Once the user chooses the interactive fallback, use its original
+        // foreground lifecycle and recovery bookmark, not private-stage parking.
+        v.managed_preparation=false;
         let previous = v
             .external
             .followup
             .as_ref()
             .filter(|f| f.scope == scope)
             .map(|f| f.workspace.clone());
-        if previous.is_some() && automatic {
-            v.external.intent = None;
-            return;
-        }
-        let attempt = if automatic {
-            let Some(t) = v.external.intent.take() else {
-                return;
-            };
-            let Some(id) = t.attempt else {
-                return;
-            };
-            id
-        } else {
-            v.external.intent = None;
-            Uuid::new_v4()
-        };
+        let attempt = Uuid::new_v4();
+        v.external.revoke();
         let generation = v.external.generation;
-        let auto_generation = v.external.auto_generation;
         let result = (|| {
-            if !Scope::still_bound(v) {
-                return Err(io::ErrorKind::InvalidInput.into());
-            }
             let root = data_root()?;
             let batch = v.batch.as_ref().ok_or(io::ErrorKind::NotFound)?;
-            let (entry, parts) = if previous.is_some() {
-                // The bound prior attempt already established external handling;
-                // a cold batch can forget the retired in-process ZIP override.
-                batch.extraction_inputs_for_review(index)?
-            } else {
-                batch.external_inputs(index)?
-            };
+            // The managed attempt has explicitly classified this batch as
+            // unsupported. Pin the verified files; never expose the originals.
+            let (entry, parts) = batch.extraction_inputs_for_review(index)?;
             Ok::<_, io::Error>((root, entry, parts))
         })();
         let (root, entry, parts) = match result {
@@ -384,7 +307,7 @@ impl WhiskyApp {
                 Ok(space)
             },
             move |this, result, cx| {
-                let visible = (!automatic || (!this.offline() && cx.active_window().is_some()))
+                let visible = cx.active_window().is_some()
                     && this.preview.sheet == Some(PreviewSheet::CloudArchive)
                     && this.service_available("system.open");
                 let Some(v) = this.cloud_archive_view.as_mut() else {
@@ -406,7 +329,7 @@ impl WhiskyApp {
                 let can_send = visible
                     && Scope::still_bound(v)
                     && v.external.generation == generation
-                    && (!automatic || v.external.auto_generation == auto_generation)
+                    && matches!(v.result, Some(Notice::OpenOutside))
                     && !v.busy()
                     && v.prepared.is_none()
                     && v.committed.is_none()
@@ -659,12 +582,8 @@ impl WhiskyApp {
             return;
         }
         let ws = f.workspace.clone();
-        let Some(mut grant) = v.durable.as_ref().and_then(|d| Foreground::new(v, &d.job)) else {
-            return;
-        };
-        grant.begin(Uuid::new_v4());
-        v.external.intent = Some(grant);
-        self.prepare_archive_with_intent(Some(Folder::Suggested(ws, choice)), true, cx);
+        // Review the staged output and choose an executable explicitly.
+        self.prepare_archive_with_intent(Some(Folder::Suggested(ws, choice)), false, cx);
     }
     fn choose_external_folder(&mut self, cx: &mut Context<Self>) {
         let available = self.service_available("system.chooseFolders");
@@ -831,6 +750,9 @@ impl WhiskyApp {
                     })),
             );
         }
+        let shown_scope = f.scope.clone();
+        let shown_workspace = Arc::downgrade(&f.workspace);
+        let shown_generation = v.external.generation;
         let mut actions = row()
             .gap(px(theme::SPACE_SM))
             .flex_wrap()
@@ -838,13 +760,22 @@ impl WhiskyApp {
                 Button::new("external-show-result")
                     .label(t.extraction_show)
                     .disabled(busy || !self.service_available("system.open"))
-                    .on_click(cx.listener(|this, _, _, _| {
-                        if let Some(v) = this.cloud_archive_view.as_ref()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.preview.sheet == Some(PreviewSheet::CloudArchive)
+                            && cx.active_window().is_some()
+                            && this.service_available("system.open")
+                            && let Some(v) = this.cloud_archive_view.as_ref()
+                            && !v.busy()
+                            && matches!(v.result, Some(Notice::OpenOutside))
+                            && v.external.generation == shown_generation
+                            && Scope::still_bound(v)
                             && let Some(f) = v
                                 .external
                                 .followup
                                 .as_ref()
-                                .filter(|f| Some(&f.scope) == Scope::current(v).as_ref())
+                                .filter(|f| f.scope == shown_scope
+                                    && Some(&f.scope) == Scope::current(v).as_ref()
+                                    && std::sync::Weak::ptr_eq(&shown_workspace, &Arc::downgrade(&f.workspace)))
                             && let Ok(p) = f.browse_path()
                             && let Some(path) = p.to_str()
                         {
@@ -903,8 +834,9 @@ impl WhiskyApp {
 mod tests {
     use super::{
         Arc, ArchiveSource, Binding, Foreground, Path, Provider, Scope, Sha256, Uuid, WhiskyApp,
-        archive, binding_store, data_root, fs, io,
+        archive, binding_store, data_root, fs, io, Notice,
     };
+    use archive::queue::{self, Cleanup, Phase};
     use gpui_kit::TestAppContext;
     use sha2::Digest;
     use std::ops::Range;
@@ -977,7 +909,7 @@ mod tests {
     }
 
     #[test]
-    fn external_grant_is_scoped_and_only_one_attempt_is_admitted() {
+    fn preparation_grant_is_scoped_and_only_one_attempt_is_admitted() {
         let scope = Scope {
             view: Uuid::new_v4(),
             job: Uuid::new_v4(),
@@ -991,29 +923,26 @@ mod tests {
             container: "/tmp/bottle".into(),
             container_node: (1, 3),
         };
-        let generation = Uuid::new_v4();
         let attempt = Uuid::new_v4();
         let mut t = Foreground {
             scope: scope.clone(),
-            generation,
             attempt: None,
         };
-        assert!(!t.authorizes(Some(&scope), generation, None, true));
+        assert!(!t.matches_attempt(Some(&scope), None));
         assert!(t.begin(attempt));
         assert!(!t.begin(Uuid::new_v4()));
-        assert!(t.authorizes(Some(&scope), generation, Some(attempt), true));
-        assert!(!t.authorizes(Some(&scope), generation, Some(attempt), false));
-        assert!(!t.authorizes(Some(&scope), Uuid::new_v4(), Some(attempt), true));
-        assert!(!t.authorizes(Some(&scope), generation, Some(Uuid::new_v4()), true));
+        assert!(t.matches_attempt(Some(&scope), Some(attempt)));
+        assert!(!t.matches_attempt(None, Some(attempt)));
+        assert!(!t.matches_attempt(Some(&scope), Some(Uuid::new_v4())));
         let mut changed = scope.clone();
         changed.group = 1;
-        assert!(!t.authorizes(Some(&changed), generation, Some(attempt), true));
+        assert!(!t.matches_attempt(Some(&changed), Some(attempt)));
         changed = scope.clone();
         changed.target_node = (1, 4);
-        assert!(!t.authorizes(Some(&changed), generation, Some(attempt), true));
+        assert!(!t.matches_attempt(Some(&changed), Some(attempt)));
         changed = scope.clone();
         changed.view = Uuid::new_v4();
-        assert!(!t.authorizes(Some(&changed), generation, Some(attempt), true));
+        assert!(!t.matches_attempt(Some(&changed), Some(attempt)));
     }
     #[gpui_kit::test]
     fn startup_finishes_cleanup_after_manual_output_removal(cx: &mut TestAppContext) {
@@ -1081,30 +1010,36 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn foreground_external_download_dispatches_one_private_archive_not_game_launch(
+    fn external_fallback_requires_click_and_never_launches_game(
         cx: &mut TestAppContext,
     ) {
-        external_download_foreground_case(cx, false, false);
+        external_download_foreground_case(cx, false, false, Cleanup::Ask);
     }
 
     #[gpui_kit::test]
-    fn returning_to_a_still_running_download_does_not_restore_automatic_opening(
+    fn focus_change_revokes_fallback_open_until_the_next_click(
         cx: &mut TestAppContext,
     ) {
-        external_download_foreground_case(cx, true, false);
+        external_download_foreground_case(cx, true, false, Cleanup::Ask);
     }
 
     #[gpui_kit::test]
     fn completed_rar_opens_then_prepares_selected_output_during_same_volume_download(
         cx: &mut TestAppContext,
     ) {
-        external_download_foreground_case(cx, false, true);
+        external_download_foreground_case(cx, false, true, Cleanup::Ask);
+    }
+
+    #[gpui_kit::test]
+    fn registered_install_can_keep_verified_downloads(cx: &mut TestAppContext) {
+        external_download_foreground_case(cx, false, true, Cleanup::Keep);
     }
 
     fn external_download_foreground_case(
         cx: &mut TestAppContext,
         leave_and_return: bool,
         other_inflight: bool,
+        cleanup: Cleanup,
     ) {
         cx.executor().allow_parking();
         cx.update(|app| {
@@ -1185,6 +1120,9 @@ mod tests {
         crate::saves::await_save_worker(cx, w, |a| a.cloud_archive_view.as_ref().unwrap().busy());
         let release = Arc::new(std::sync::atomic::AtomicBool::new(!leave_and_return));
         w.update(cx, |app, _, cx| {
+            let id = app.cloud_archive_view.as_ref().unwrap().id;
+            assert_eq!(app.cloud_archive_view.as_ref().unwrap().cleanup_pref, Cleanup::Ask);
+            app.set_archive_cleanup(id, cleanup, cx);
             let v = app.cloud_archive_view.as_mut().unwrap();
             v.foreground_install_intent = !other_inflight;
             app.enqueue_parallel_download(Arc::new(Fake(bytes, release.clone(), Default::default())), cx);
@@ -1192,28 +1130,44 @@ mod tests {
                 let id = app.cloud_archive_view.as_ref().unwrap().worker.unwrap();
                 assert!(app.has_foreground_archive_intent(id));
                 app.open_preview_sheet(crate::state::PreviewSheet::CloudArchiveShelf, cx);
-                assert!(!app.has_foreground_archive_intent(id));
+                assert!(app.has_foreground_archive_intent(id));
                 app.preview_back(cx);
                 let v = app.cloud_archive_view.as_ref().unwrap();
                 assert_eq!(v.worker, Some(id));
-                assert!(!app.has_foreground_archive_intent(id));
+                assert!(app.has_foreground_archive_intent(id));
             }
         })
         .unwrap();
-        if leave_and_return {
-            release.store(true, std::sync::atomic::Ordering::Release);
-            crate::saves::await_save_worker(cx, w, |a| {
-                let v = a.cloud_archive_view.as_ref().unwrap();
-                v.worker.is_some() || v.batch.is_none()
-            });
+        release.store(true, std::sync::atomic::Ordering::Release);
+        crate::saves::await_save_worker(cx, w, |a| {
+            let v = a.cloud_archive_view.as_ref().unwrap();
+            v.busy() || v.batch.is_none()
+        });
+        assert!(drain().is_empty(), "a verified download or managed preparation must never open an app");
+        w.update(cx, |a, _, cx| {
+            // This fixture tests dispatch, independently of whether its test
+            // binary has a bundled decoder. Invalid or cancelled attempts
+            // cannot open an external application.
+            for notice in [Notice::ManagedInvalid, Notice::ManagedCancelled] {
+                a.cloud_archive_view.as_mut().unwrap().result = Some(notice);
+                a.start_external(0, cx);
+                assert!(!a.cloud_archive_view.as_ref().unwrap().busy());
+                assert!(a.cloud_archive_view.as_ref().unwrap().external.followup.is_none());
+                assert!(drain().is_empty());
+            }
+            // Model the helper reporting Unsupported (including an absent
+            // bundled helper); only an explicit click can open this batch.
+            a.cloud_archive_view.as_mut().unwrap().result = Some(Notice::OpenOutside);
             assert!(drain().is_empty());
+        }).unwrap();
+        if leave_and_return {
             w.update(cx, |a, _, cx| {
                 let v = a.cloud_archive_view.as_ref().unwrap();
                 assert!(v.external.followup.is_none() && v.prepared.is_none());
-                a.start_external(0, false, cx);
-                // Revoke before the async local-copy callback can deliver an
+                a.start_external(0, cx);
+                // Revoke focus before the async local-copy callback can deliver an
                 // OS-open request. The correctly prepared files are still usable.
-                a.cloud_archive_view.as_mut().unwrap().external.revoke();
+                a.revoke_window_focus_intent();
             })
             .unwrap();
             crate::saves::await_save_worker(cx, w, |a| {
@@ -1229,34 +1183,26 @@ mod tests {
                     v.external.followup.as_ref().unwrap().dispatch,
                     super::Dispatch::NeverSent
                 );
-                a.start_external(0, false, cx);
+                a.start_external(0, cx);
                 let v = a.cloud_archive_view.as_ref().unwrap();
                 let followup = v.external.followup.as_ref().unwrap();
                 assert!(Arc::ptr_eq(&before, &followup.workspace));
                 assert!(!v.busy() && followup.previous.is_none());
                 assert_eq!(followup.dispatch, super::Dispatch::Requested);
                 assert_eq!(drain(), [verified_path.to_str().unwrap()]);
-                a.start_external(0, true, cx);
                 assert!(drain().is_empty());
             })
             .unwrap();
             return;
         }
-        if held.is_some() {
-            crate::saves::await_save_worker(cx, w, |a| {
-                let v = a.cloud_archive_view.as_ref().unwrap();
-                v.worker.is_some() || v.batch.is_none()
-            });
-            assert!(drain().is_empty());
-            w.update(cx, |a, _, cx| {
-                assert!(a.download_registry.is_active());
-                a.start_external(0, false, cx);
-                assert!(matches!(
-                    a.cloud_archive_view.as_ref().unwrap().activity,
-                    Some(super::ArchiveActivity::PreparingExternal)
-                ));
-            }).unwrap();
-        }
+        w.update(cx, |a, _, cx| {
+            if held.is_some() { assert!(a.download_registry.is_active()); }
+            a.start_external(0, cx);
+            assert!(matches!(
+                a.cloud_archive_view.as_ref().unwrap().activity,
+                Some(super::ArchiveActivity::PreparingExternal)
+            ));
+        }).unwrap();
         crate::saves::await_save_worker(cx, w, |a| {
             let v = a.cloud_archive_view.as_ref().unwrap();
             v.busy() || v.external.followup.is_none()
@@ -1294,13 +1240,13 @@ mod tests {
                 let stage = v.prepared.take().unwrap();
                 let (tx, output) = v.prepared_output.take().unwrap();
                 assert_eq!(tx, stage.transaction_id());
-                let committed = stage.try_commit("Synthetic", Path::new("extracted.exe")).unwrap();
+                let committed = stage.try_commit(&format!("Synthetic-{}",v.id), Path::new("extracted.exe")).unwrap();
                 let installed = committed.directory().join("extracted.exe");
                 let cache = v.batch.as_ref().unwrap().files()[0].clone();
                 v.committed = Some(committed);
                 v.durable.as_mut().unwrap().update(|j| {
                     j.imported_output = Some(output);
-                    j.cleanup = archive::queue::Cleanup::Keep;
+                    assert_eq!(j.cleanup, cleanup);
                     j.transition(archive::queue::Phase::Installing)
                 }).unwrap();
                 let request = Uuid::new_v4();
@@ -1311,6 +1257,26 @@ mod tests {
             crate::saves::await_save_worker(cx, w, |a| {
                 a.cloud_archive_view.as_ref().unwrap().busy() || !a.cloud_library.cleaning.is_empty()
             });
+            assert_eq!(fs::read(&installed).unwrap(), b"MZsynthetic selected game");
+            assert_eq!(fs::read(&got).unwrap(), b"MZsynthetic selected game");
+            assert!(cache.is_file() && p.is_file());
+            w.update(cx, |app, _, cx| {
+                let v = app.cloud_archive_view.as_ref().unwrap();
+                let job = queue::load(&data, &v.key).unwrap().unwrap();
+                assert_eq!(job.phase, Phase::Complete);
+                assert_eq!(job.cleanup, cleanup);
+                assert_eq!(job.needs_cleanup(), cleanup == Cleanup::Ask);
+                assert_eq!(v.cleanup_choice, cleanup == Cleanup::Ask);
+                if cleanup == Cleanup::Ask {
+                    app.clean_archive_download(cx);
+                }
+            }).unwrap();
+            if cleanup == Cleanup::Keep {
+                held.store(true, std::sync::atomic::Ordering::Release);
+                crate::saves::await_save_worker(cx, w, |a| a.download_registry.is_active());
+                return;
+            }
+            crate::saves::await_save_worker(cx, w, |a| !a.cloud_library.cleaning.is_empty());
             assert_eq!(fs::read(installed).unwrap(), b"MZsynthetic selected game");
             assert!(!got.exists(), "extracted duplicate");
             assert!(!p.exists(), "private archive");
@@ -1328,13 +1294,12 @@ mod tests {
         w.update(cx, |app, _, cx| {
             assert!(app.cloud_archive_view.as_ref().unwrap().activity.is_none());
             assert!(app.cloud_archive_view.as_ref().unwrap().prepared.is_none());
-            app.start_external(0, true, cx);
             assert!(drain().is_empty());
         })
         .unwrap();
         let prior = p.parent().unwrap().join("extracted.exe");
         fs::write(&prior, b"MZprevious output").unwrap();
-        w.update(cx, |app, _, cx| app.start_external(0, false, cx))
+        w.update(cx, |app, _, cx| app.start_external(0, cx))
             .unwrap();
         crate::saves::await_save_worker(cx, w, |a| {
             let v = a.cloud_archive_view.as_ref().unwrap();

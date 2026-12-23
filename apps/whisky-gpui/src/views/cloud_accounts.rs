@@ -479,6 +479,7 @@ impl WhiskyApp {
                 this.cloud_accounts.extraction_cleanup_busy = false;
                 let t = &s().cloud_accounts;
                 this.cloud_accounts.extraction_cleanup_notice = Some(match result {
+                    Ok(report) if report.pending_managed != 0 => t.extraction_cleanup_unverified.to_owned(),
                     Ok(report) if report.removed_dirs == 0 && report.removed_files == 0 => {
                         t.extraction_cleanup_empty.to_owned()
                     }

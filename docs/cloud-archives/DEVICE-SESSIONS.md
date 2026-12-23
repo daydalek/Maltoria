@@ -52,22 +52,11 @@ for this import, according to the choice for this task.
 
 ## Extracting a downloaded game package
 
-A complete, verified archive group is handled as one input. For a format
-that needs a system archive tool, Maltoria copies the group into a private
-local workspace, keeps the volumes together, and opens only the entry volume.
-It does not extract inside the Google Drive or OneDrive folder or manage the
-archive password. Enter any password in the archive tool itself.
+Maltoria downloads and verifies the chosen files first. Ordinary ZIP and byte-split ZIP use the native reader where possible. The bundled 7zz handles supported 7z, RAR, encrypted ZIP and other split groups in private local staging, never inside a cloud-sync folder. Distinct packages stay separate inputs to the same install; split volumes are not separate installations. The password prompt identifies its package. A wrong password or a damaged encrypted package can look the same; retry without downloading verified files again. Passwords are not saved, logged or passed to the provider.
 
-If you explicitly selected **Download and install**, the foreground flow can
-open that archive tool once while the same task is still visible and its
-source and destination are unchanged. A resumed/background task or an
-interrupted app session waits for review instead. Seeing a folder with an
-executable only makes it a suggested output; Maltoria does not treat the
-system opener returning as extraction completion, run a suggested executable,
-or register a game without the existing review. Choose from the detected
-folders or point Maltoria to the actual result if the tool writes elsewhere.
-A restarted app can reopen the review for the exact remembered workspace
-without opening the archive tool again.
+Explicitly choosing **Download and install** approves preparing that work and destination, even when you close its card or view another game. It does not register the game, run a file or launch an external application. Come back to the same work to choose its EXE. Restarting the app never replays a password or approval to install.
+
+Only an unsupported format/decoder capability or missing bundled helper offers the external archive application. Open it explicitly; Maltoria makes a private copy of the verified inputs and opens only the designated entry. Select or confirm the output afterwards. A detected executable is a suggestion, not proof that an external tool finished. A damaged package or a low-space, verification or cancellation error does not implicitly switch to an external extractor.
 
 Once a local install is registered, the offer to clean the download applies to
 Maltoria's verified temporary archive copies and recorded external extraction

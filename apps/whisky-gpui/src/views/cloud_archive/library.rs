@@ -12,6 +12,9 @@ pub(super) type Key = (String, String);
 pub(crate) struct CloudLibrary {
     pub(super) retry_wakeup: Option<u64>,
     pub(super) cleaning: BTreeMap<String, CleanupTask>,
+    // Explicitly approved archive preparations retain their verified batch and
+    // lease independently of the sheet that is being displayed.
+    pub(super) parked_imports: BTreeMap<String, ArchiveView>,
     works: Vec<CloudWork>,
     previous: Option<(usize, f32)>,
     selected: BTreeSet<Key>,

@@ -99,8 +99,11 @@ pub(crate) fn unix_now() -> u64 {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Cleanup {
     #[default]
+    // Older builds wrote Auto without asking. Those journals require a choice.
+    #[serde(alias = "Auto")]
     Ask,
     Keep,
+    #[serde(rename = "AutoApproved")]
     Auto,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -658,6 +661,10 @@ mod tests {
         assert!(rows[0].needs_cleanup());
         assert!(!rows[0].can_auto_resume());
         assert!(!rows[0].can_auto_clean());
+        // Legacy records cannot prove an intentional automatic cleanup.
+        assert_eq!(serde_json::from_str::<Cleanup>(r#""Auto""#).unwrap(), Cleanup::Ask);
+        assert_eq!(serde_json::from_str::<Cleanup>(r#""AutoApproved""#).unwrap(), Cleanup::Auto);
+        assert_eq!(serde_json::to_string(&Cleanup::Auto).unwrap(), r#""AutoApproved""#);
         let mut auto = rows[0].clone();
         auto.cleanup = Cleanup::Auto;
         assert!(auto.can_auto_clean());

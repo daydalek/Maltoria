@@ -5087,7 +5087,7 @@ impl WhiskyApp {
             PreviewSheet::OpenFile => self.open_file_sheet(cx, OpenFileSheetMode::Run),
             PreviewSheet::InstallClient => self.open_file_sheet(cx, OpenFileSheetMode::InstallClient),
             PreviewSheet::AddClient => self.open_file_sheet(cx, OpenFileSheetMode::AddClient),
-            PreviewSheet::CloudArchive => self.cloud_archive_sheet(cx),
+            PreviewSheet::CloudArchive => self.cloud_archive_sheet(window,cx),
             PreviewSheet::CloudArchiveShelf => self.cloud_archive_shelf(cx),
             PreviewSheet::CloudRemove => self.cloud_remove_sheet(cx),
             PreviewSheet::GlobalSaves => self.global_save_sheet(window, cx),
