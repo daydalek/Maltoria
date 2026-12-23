@@ -4466,6 +4466,8 @@ fn immersive_detail_navigation_tabs_and_child_sheet_return(cx: &mut gpui_kit::Te
                 events_rx,
                 false,
             );
+            app.onboarding = None;
+            app.motion = false;
             app.preview.sort = 1; // Name sort so Alpha precedes Beta deterministically.
             app.apply_bridge_event(
                 crate::bridge::BridgeEvent::Containers(vec![crate::bridge::dto::Container {
@@ -4594,6 +4596,47 @@ fn immersive_detail_navigation_tabs_and_child_sheet_return(cx: &mut gpui_kit::Te
     });
     draw(cx);
 
+    // Plain arrows page the focused detail. Neither edge wraps.
+    for key in ["left", "right", "right"] {
+        press_key(cx, app_handle.into(), key);
+        draw(cx);
+        if key == "left" {
+            read_app(cx, |app, _| assert_eq!(app.detail, Some(0)));
+        } else {
+            read_app(cx, |app, _| assert_eq!(app.detail, Some(1)));
+        }
+    }
+    press_key(cx, app_handle.into(), "left");
+    draw(cx);
+    read_app(cx, |app, _| assert_eq!(app.detail, Some(0)));
+
+    // An actual editable child owns arrows, even though the game detail is open.
+    update_app(cx, |app, _, cx| {
+        app.detail_tags_expanded = true;
+        app.detail_scroll.set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-4000.)));
+        cx.notify();
+    });
+    draw(cx);
+    update_app(cx, |app, window, cx| {
+        app.tag_input.update(cx, |input, cx| {
+            input.set_value("abcd", window, cx);
+            input.set_cursor_position(gpui_kit::base::input::Position::new(0, 2), window, cx);
+        });
+    });
+    draw(cx);
+    press_key(cx, app_handle.into(), "right");
+    read_app(cx, |app, cx| {
+        assert_eq!(app.detail, Some(0));
+        assert_eq!(app.tag_input.read(cx).cursor_position().character, 3);
+    });
+    press_key(cx, app_handle.into(), "left");
+    read_app(cx, |app, cx| {
+        assert_eq!(app.detail, Some(0));
+        assert_eq!(app.tag_input.read(cx).cursor_position().character, 2);
+    });
+    update_app(cx, |app, _, cx| app.open_detail(0, cx));
+    draw(cx);
+
     // 2. Switch across Characters (with selected showcase) and Runtime tabs.
     update_app(cx, |app, _, cx| {
         app.detail_tab = crate::state::DetailTab::Characters;
@@ -4601,6 +4644,11 @@ fn immersive_detail_navigation_tabs_and_child_sheet_return(cx: &mut gpui_kit::Te
         cx.notify();
     });
     draw(cx);
+    press_key(cx, app_handle.into(), "right");
+    read_app(cx, |app, _| {
+        assert_eq!(app.detail, Some(0));
+        assert_eq!(app.detail_character.as_deref(), Some("c1"));
+    });
     update_app(cx, |app, _, cx| {
         app.detail_tab = crate::state::DetailTab::Runtime;
         cx.notify();
@@ -4658,6 +4706,8 @@ fn immersive_detail_navigation_tabs_and_child_sheet_return(cx: &mut gpui_kit::Te
         ));
         assert!(app.detail_open, "RunSettings must keep detail view open underneath");
     });
+    press_key(cx, app_handle.into(), "right");
+    read_app(cx, |app, _| assert_eq!(app.detail, Some(0), "sheet owns its keys"));
     press_key(cx, app_handle.into(), "escape");
     draw(cx);
     read_app(cx, |app, _| {
@@ -4670,6 +4720,8 @@ fn immersive_detail_navigation_tabs_and_child_sheet_return(cx: &mut gpui_kit::Te
         assert!(!app.detail_open, "second Escape closes detail view");
     });
 
+    press_key(cx, app_handle.into(), "right");
+    read_app(cx, |app, _| assert!(!app.detail_open));
     // 6. Opening detail from a focused library card and pressing NavigateBack restores focus.
     let search_focus = app_handle
         .read_with(cx, |root, cx| {
@@ -5039,6 +5091,34 @@ fn immersive_archive_hero_distinguishes_cloud_local_and_launcher(
         }
     }
 
+    // Arrow paging uses the real ordered library and updates the cloud/local hero,
+    // rather than triggering either the download or the play action.
+    handle.update(cx, |app, _, cx| {
+        let mut game = demo_data()[0].clone();
+        app.entries[0].title = "01 Cloud".into();
+        game.title = "02 Local".into();
+        game.id = "local-sibling".into();
+        game.identity = game.id.clone();
+        app.entries.push(game);
+        // This capture fixture writes entries directly, bypassing rebuild_entries.
+        // Use the normal sort command to invalidate the cached empty library.
+        app.command(crate::views::Command::Sort(1), cx);
+        assert_eq!(app.detail_sibling_games(cx), vec![0, 1]);
+        cx.notify();
+    }).unwrap();
+    draw(cx);
+    press_key(cx, handle.into(), "right");
+    draw(cx);
+    assert!(!visible(cx, "detail-cloud-badge"));
+    handle.update(cx, |app, _, _| assert_eq!(app.detail, Some(1))).unwrap();
+    press_key(cx, handle.into(), "left");
+    draw(cx);
+    assert!(visible(cx, "detail-cloud-badge"));
+    handle.update(cx, |app, _, _| {
+        assert_eq!(app.detail, Some(0));
+        assert!(app.preview.sheet.is_none());
+    }).unwrap();
+
     handle.update(cx, |app, _, cx| {
         app.clear_capture_cloud_detail();
         app.demo = false;
@@ -5070,4 +5150,61 @@ fn immersive_archive_hero_distinguishes_cloud_local_and_launcher(
     draw(cx);
     assert!(visible(cx, "detail-saves"), "launcher should retain per-entry saves");
     assert!(!visible(cx, "detail-cloud-archive"), "launcher must not bind game packages");
+}
+
+#[gpui_kit::test]
+fn detail_tab_focus_activates_translation_before_saves(cx: &mut gpui_kit::TestAppContext) {
+    use crate::state::PreviewSheet;
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::bind_shortcuts(cx);
+    });
+    // The production Root owns Tab/Shift+Tab dispatch and the modal focus trap.
+    let (_events_tx, events_rx) = smol::channel::unbounded();
+    let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
+    let handle = cx.add_window(|window, cx| {
+        let app = cx.new(|cx| crate::state::WhiskyApp::new_with_bridge(
+            window, cx, bridge, events_rx, false,
+        ));
+        gpui_kit::base::Root::new(app, window, cx)
+    });
+    let app_view = handle.read_with(cx, |root, _| {
+        root.view().clone().downcast::<crate::state::WhiskyApp>().unwrap()
+    }).unwrap();
+    let open = |cx: &mut gpui_kit::TestAppContext| {
+        app_view.update(cx, |app, cx| {
+            app.onboarding = None;
+            app.motion = false;
+            app.capture.panel_open = false;
+            app.preview.page = crate::state::PreviewPage::Library;
+            app.demo = false;
+            let mut game = demo_data()[0].clone();
+            game.id = "local-translate".into();
+            game.container = "/test-keyboard".into();
+            app.entries = vec![game];
+            app.open_detail(0, cx);
+        });
+        cx.update_window(handle.into(), |_, w, cx| w.draw(cx).clear(cx)).unwrap();
+    };
+    // Use separate opens so the primary action regains focus each time.
+    for key in ["enter", "space"] {
+        open(cx);
+        press_key(cx, handle.into(), "tab");
+        press_key(cx, handle.into(), key);
+        app_view.update(cx, |app, _| {
+            assert!(app.capture.panel_open);
+            assert!(matches!(&app.capture.context, Some((container, entry, _))
+                if container == "/test-keyboard" && entry == "local-translate"));
+            assert!(app.preview.sheet.is_none());
+        });
+    }
+    open(cx);
+    press_key(cx, handle.into(), "tab");
+    press_key(cx, handle.into(), "tab");
+    press_key(cx, handle.into(), "enter");
+    app_view.update(cx, |app, _| {
+        assert!(matches!(&app.preview.sheet, Some(PreviewSheet::Saves(key))
+            if key.container == "/test-keyboard" && key.id == "local-translate"));
+        assert!(!app.capture.panel_open);
+    });
 }
