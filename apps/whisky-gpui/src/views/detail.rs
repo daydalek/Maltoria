@@ -20,6 +20,7 @@ use crate::theme::{
 };
 use crate::views::fade_rgb;
 
+const DETAIL_KEY_CONTEXT: &str = "MaltoriaGameDetail";
 const TOP_BAR_H: f32 = 52.;
 const SYNOPSIS_COLLAPSE_LINES: usize = 7;
 
@@ -1193,7 +1194,9 @@ impl WhiskyApp {
                                     strip_trailing_ellipsis(lib.game_translation_capture_ellipsis)
                                         .to_owned(),
                                 ),
-                        ),
+                        )
+                        .key_focus("detail-translation")
+                        .tab_stop(self.detail_open),
                 ).child(
                     utility("detail-saves", "hard-drive", crate::i18n::s().saves.title)
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1496,6 +1499,29 @@ impl WhiskyApp {
 
         if self.detail_open {
             shell
+                .key_context(DETAIL_KEY_CONTEXT)
+                // Handle only unclaimed keys bubbling out of the page. A nested
+                // key context owns its arrows (inputs, menus, galleries, etc.).
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    let step = match event.keystroke.key.as_str() {
+                        "left" => -1,
+                        "right" => 1,
+                        _ => return,
+                    };
+                    if event.keystroke.modifiers.modified()
+                        || !this.detail_open
+                        || this.detail_character.is_some()
+                        || this.has_overlay_above_detail()
+                        || this.import_bottles.is_some()
+                        || window.has_active_prompt()
+                        || !window.context_stack().last().is_some_and(|ctx| ctx.contains(DETAIL_KEY_CONTEXT))
+                    {
+                        return;
+                    }
+                    this.step_detail_game(step, cx);
+                    // A boundary must not fall through to library navigation.
+                    cx.stop_propagation();
+                }))
                 .track_focus(&trap_handle)
                 .focus_trap("detail-modal", &trap_handle)
                 .into_any_element()
@@ -1608,6 +1634,7 @@ impl WhiskyApp {
         // translated badge the complete line can scroll without moving Play.
         let mut meta_line = row()
             .id(("detail-meta-line", index))
+            .key_context("DetailCredits")
             .w_full()
             .min_w_0()
             .whitespace_nowrap()
@@ -3190,6 +3217,7 @@ impl WhiskyApp {
         } else {
             row()
                 .id("detail-character-cards")
+                .key_context("DetailCharacterGallery")
                 .items_start()
                 .gap(px(theme::SPACE_2XL))
                 .overflow_x_scroll()

@@ -12334,8 +12334,11 @@ impl WhiskyApp {
     }
 
     pub(crate) fn has_library_overlay_open(&self) -> bool {
-        self.detail_open
-            || self.preview.sheet.is_some()
+        self.detail_open || self.has_overlay_above_detail()
+    }
+
+    pub(crate) fn has_overlay_above_detail(&self) -> bool {
+        self.preview.sheet.is_some()
             || self.inline_settings_active()
             || self.bridge_dialog
             || self.bottle_dialog.is_some()

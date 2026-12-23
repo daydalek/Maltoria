@@ -69,15 +69,9 @@ pub(crate) const DETAIL_NEXT_SHORTCUT: &str = "cmd-alt-right";
 #[cfg(not(target_os = "macos"))]
 pub(crate) const DETAIL_NEXT_SHORTCUT: &str = "ctrl-alt-right";
 
-#[cfg(target_os = "macos")]
-pub(crate) const PREV_GAME_SHORTCUT_LABEL: &str = "⌥⌘←";
-#[cfg(not(target_os = "macos"))]
-pub(crate) const PREV_GAME_SHORTCUT_LABEL: &str = "Ctrl+Alt+←";
-
-#[cfg(target_os = "macos")]
-pub(crate) const NEXT_GAME_SHORTCUT_LABEL: &str = "⌥⌘→";
-#[cfg(not(target_os = "macos"))]
-pub(crate) const NEXT_GAME_SHORTCUT_LABEL: &str = "Ctrl+Alt+→";
+// The menu advertises the direct route; existing modified shortcuts remain valid.
+pub(crate) const PREV_GAME_SHORTCUT_LABEL: &str = "←";
+pub(crate) const NEXT_GAME_SHORTCUT_LABEL: &str = "→";
 
 #[allow(dead_code)]
 pub(crate) fn motion_menu() -> &'static str {
