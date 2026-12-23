@@ -394,57 +394,14 @@ pub(super) fn render_part_breakdown(
     panel
 }
 
-const MAX_TRANSIENT_RETRIES: u32 = 3;
-const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
-const CANCEL_POLL_STEP: Duration = Duration::from_millis(50);
+use archive::download_retry::retry_source_op_default;
 
-fn sleep_cancellable(total: Duration, cancel: &AtomicBool) -> bool {
-    let deadline = Instant::now() + total;
-    loop {
-        if cancel.load(Ordering::Acquire) {
-            return false;
-        }
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return true;
-        };
-        if remaining.is_zero() {
-            return true;
-        }
-        std::thread::sleep(remaining.min(CANCEL_POLL_STEP));
-    }
-}
-
-fn retry_source_op<T>(
-    cancel: &AtomicBool,
-    base_delay: Duration,
-    mut op: impl FnMut() -> io::Result<T>,
-) -> io::Result<T> {
-    let mut attempt = 0u32;
-    loop {
-        if cancel.load(Ordering::Acquire) {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        match op() {
-            Ok(value) => return Ok(value),
-            Err(err) => {
-                if cancel.load(Ordering::Acquire) {
-                    return Err(io::ErrorKind::Interrupted.into());
-                }
-                let phase = queue::source_failure(&err);
-                let retryable = matches!(
-                    phase,
-                    queue::Phase::DownloadFailed(queue::DownloadFailure::Connection)
-                );
-                if !retryable || attempt >= MAX_TRANSIENT_RETRIES {
-                    return Err(archive::download_issue(phase));
-                }
-                let wait = base_delay.saturating_mul(1u32 << attempt);
-                attempt += 1;
-                if !sleep_cancellable(wait, cancel) {
-                    return Err(io::ErrorKind::Interrupted.into());
-                }
-            }
-        }
+/// Map a source failure into a download job phase while keeping cancellation.
+fn map_download_source_error(err: io::Error) -> io::Error {
+    if err.kind() == io::ErrorKind::Interrupted {
+        err
+    } else {
+        archive::download_issue(queue::source_failure(&err))
     }
 }
 
@@ -454,10 +411,12 @@ pub(super) struct CancellableSource<'a> {
 }
 impl ArchiveSource for CancellableSource<'_> {
     fn refresh(&self, object: &archive::RemoteObject) -> io::Result<archive::RemoteObject> {
-        retry_source_op(self.cancel, RETRY_BASE_DELAY, || self.source.refresh(object))
+        retry_source_op_default(self.cancel, || self.source.refresh(object))
+            .map_err(map_download_source_error)
     }
     fn read_range(&self, object: &archive::RemoteObject, range: std::ops::Range<u64>) -> io::Result<Vec<u8>> {
-        retry_source_op(self.cancel, RETRY_BASE_DELAY, || self.source.read_range(object, range.clone()))
+        retry_source_op_default(self.cancel, || self.source.read_range(object, range.clone()))
+            .map_err(map_download_source_error)
     }
 }
 impl WhiskyApp {
@@ -596,46 +555,233 @@ mod tests {
 
     #[test]
     fn transient_disconnect_retries_up_to_three_times_with_backoff() {
-        use super::{AtomicBool, io, queue, retry_source_op};
+        use super::{AtomicBool, io, queue};
+        use archive::download_retry::{retry_source_op, DownloadRetryPolicy};
         let cancel = AtomicBool::new(false);
+        let policy = DownloadRetryPolicy {
+            initial_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(4),
+            max_auto_retry_after: Duration::from_millis(4),
+            ..DownloadRetryPolicy::default()
+        };
         let mut attempts = 0u32;
-        let ok = retry_source_op(&cancel, Duration::from_millis(1), || {
-            attempts += 1;
-            if attempts < 4 {
-                Err(io::Error::from(io::ErrorKind::ConnectionReset))
-            } else {
-                Ok(42usize)
-            }
-        })
+        let mut events = Vec::new();
+        let ok = retry_source_op(
+            &cancel,
+            policy,
+            || 1.0,
+            |attempt, reason, wait| events.push((attempt, reason.to_owned(), wait)),
+            std::time::SystemTime::now,
+            || {
+                attempts += 1;
+                if attempts < 4 {
+                    Err(io::Error::from(io::ErrorKind::ConnectionReset))
+                } else {
+                    Ok(42usize)
+                }
+            },
+        )
         .unwrap();
         assert_eq!(ok, 42);
         assert_eq!(attempts, 4);
+        assert_eq!(events.len(), 3);
+        assert!(events.iter().all(|(_, reason, _)| reason == "connection"));
 
         let mut persistent_attempts = 0u32;
-        let err = retry_source_op(&cancel, Duration::from_millis(1), || -> io::Result<()> {
-            persistent_attempts += 1;
-            Err(io::Error::from(io::ErrorKind::TimedOut))
-        })
+        let err = retry_source_op(
+            &cancel,
+            policy,
+            || 1.0,
+            |_, _, _| {},
+            std::time::SystemTime::now,
+            || -> io::Result<()> {
+                persistent_attempts += 1;
+                Err(io::Error::from(io::ErrorKind::TimedOut))
+            },
+        )
         .unwrap_err();
         assert_eq!(persistent_attempts, 4);
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(archive::download_issue_phase(&err).is_none());
         assert_eq!(
-            archive::download_issue_phase(&err),
+            archive::download_issue_phase(&super::map_download_source_error(io::Error::from(
+                io::ErrorKind::TimedOut
+            ))),
             Some(queue::Phase::DownloadFailed(queue::DownloadFailure::Connection))
         );
 
+        let mut provider_attempts = 0u32;
+        let provider_err = retry_source_op(
+            &cancel,
+            policy,
+            || 1.0,
+            |_, _, _| {},
+            std::time::SystemTime::now,
+            || -> io::Result<()> {
+                provider_attempts += 1;
+                Err(archive::provider_http_error(502, None).unwrap())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(provider_attempts, 4);
+        assert_eq!(
+            archive::download_issue_phase(&provider_err),
+            Some(queue::Phase::DownloadFailed(queue::DownloadFailure::Provider))
+        );
+
+        let mut malformed_attempts = 0u32;
+        let malformed = retry_source_op(
+            &cancel,
+            policy,
+            || 1.0,
+            |_, _, _| {},
+            std::time::SystemTime::now,
+            || -> io::Result<()> {
+                malformed_attempts += 1;
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "OneDrive archive response did not match the requested range",
+                ))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(malformed_attempts, 1);
+        assert_eq!(malformed.kind(), io::ErrorKind::InvalidData);
+        assert!(archive::download_issue_phase(&malformed).is_none());
+
+        let mut permanent_attempts = 0u32;
+        let permanent = retry_source_op(
+            &cancel,
+            policy,
+            || 1.0,
+            |_, _, _| {},
+            std::time::SystemTime::now,
+            || -> io::Result<()> {
+                permanent_attempts += 1;
+                Err(archive::download_issue(queue::Phase::DownloadFailed(
+                    queue::DownloadFailure::Provider,
+                )))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(permanent_attempts, 1);
+        assert_eq!(
+            archive::download_issue_phase(&permanent),
+            Some(queue::Phase::DownloadFailed(queue::DownloadFailure::Provider))
+        );
+
         let mut auth_attempts = 0u32;
-        let auth_err = retry_source_op(&cancel, Duration::from_millis(1), || -> io::Result<()> {
-            auth_attempts += 1;
-            Err(io::Error::from(io::ErrorKind::PermissionDenied))
-        })
+        let auth_err = retry_source_op(
+            &cancel,
+            policy,
+            || 1.0,
+            |_, _, _| {},
+            std::time::SystemTime::now,
+            || -> io::Result<()> {
+                auth_attempts += 1;
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            },
+        )
         .unwrap_err();
         assert_eq!(auth_attempts, 1);
-        assert_eq!(archive::download_issue_phase(&auth_err), Some(queue::Phase::NeedsLogin));
+        assert_eq!(auth_err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(archive::download_issue_phase(&auth_err).is_none());
+    }
+
+    #[test]
+    fn transfer_owns_single_retry_budget_for_transient_requests() {
+        use super::{AtomicBool, io, queue};
+        use archive::download_retry::{retry_source_op, DownloadRetryPolicy};
+        // Archive transport is single-shot. One wrapped source call equals one
+        // underlying request, so four connection failures consume the transfer
+        // budget once rather than multiplying an inner retry loop.
+        let cancel = AtomicBool::new(false);
+        let policy = DownloadRetryPolicy {
+            initial_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(4),
+            ..DownloadRetryPolicy::default()
+        };
+        let mut requests = 0u32;
+        let err = retry_source_op(
+            &cancel,
+            policy,
+            || 1.0,
+            |_, _, _| {},
+            std::time::SystemTime::now,
+            || -> io::Result<()> {
+                requests += 1;
+                Err(io::Error::from(io::ErrorKind::ConnectionReset))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(requests, 4);
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(
+            archive::download_issue_phase(&super::map_download_source_error(err)),
+            Some(queue::Phase::DownloadFailed(queue::DownloadFailure::Connection))
+        );
+    }
+
+    #[test]
+    fn rate_limited_short_retry_after_is_honored_long_surfaces() {
+        use super::{AtomicBool, io, queue};
+        use archive::download_retry::{retry_source_op, DownloadRetryPolicy};
+        let cancel = AtomicBool::new(false);
+        let policy = DownloadRetryPolicy {
+            initial_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(4),
+            max_auto_retry_after: Duration::from_secs(2),
+            ..DownloadRetryPolicy::default()
+        };
+        let mut short_attempts = 0u32;
+        let mut waited = Duration::ZERO;
+        let ok = retry_source_op(
+            &cancel,
+            policy,
+            || 0.0,
+            |_, _, wait| waited = wait,
+            std::time::SystemTime::now,
+            || {
+                short_attempts += 1;
+                if short_attempts == 1 {
+                    Err(archive::provider_http_error(429, Some(1)).unwrap())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(ok, ());
+        assert_eq!(short_attempts, 2);
+        assert!(
+            waited > Duration::ZERO && waited <= Duration::from_secs(1),
+            "Retry-After is a precise floor even when jitter is zero, waited {waited:?}"
+        );
+
+        let mut long_attempts = 0u32;
+        let err = retry_source_op(
+            &cancel,
+            policy,
+            || 1.0,
+            |_, _, _| {},
+            std::time::SystemTime::now,
+            || -> io::Result<()> {
+                long_attempts += 1;
+                Err(archive::provider_http_error(429, Some(90)).unwrap())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(long_attempts, 1);
+        assert!(matches!(
+            archive::download_issue_phase(&err),
+            Some(queue::Phase::DownloadFailed(queue::DownloadFailure::RateLimited { .. }))
+        ));
     }
 
     #[test]
     fn backoff_retry_exits_immediately_when_cancelled() {
-        use super::{AtomicBool, Arc, io, retry_source_op};
+        use super::{AtomicBool, Arc, io};
+        use archive::download_retry::{retry_source_op, DownloadRetryPolicy};
         let cancel = Arc::new(AtomicBool::new(false));
         let stopper = cancel.clone();
         let handle = std::thread::spawn(move || {
@@ -643,9 +789,18 @@ mod tests {
             stopper.store(true, Ordering::Release);
         });
         let started = Instant::now();
-        let err = retry_source_op(&cancel, Duration::from_secs(5), || -> io::Result<()> {
-            Err(io::Error::from(io::ErrorKind::ConnectionAborted))
-        })
+        let err = retry_source_op(
+            &cancel,
+            DownloadRetryPolicy {
+                initial_delay: Duration::from_secs(5),
+                max_delay: Duration::from_secs(5),
+                ..DownloadRetryPolicy::default()
+            },
+            || 1.0,
+            |_, _, _| {},
+            std::time::SystemTime::now,
+            || -> io::Result<()> { Err(io::Error::from(io::ErrorKind::ConnectionAborted)) },
+        )
         .unwrap_err();
         handle.join().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);

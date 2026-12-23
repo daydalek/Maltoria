@@ -69,7 +69,9 @@ final class ResumableDownloaderTests: XCTestCase {
 
     private func makeDownloader(
         maxAttempts: Int = 4,
-        initialRetryDelay: TimeInterval = 0.02
+        initialRetryDelay: TimeInterval = 0.02,
+        maxRetryDelay: TimeInterval = 0.1,
+        jitter: any RetryJitterSource = FixedRetryJitter([1])
     ) -> ResumableDownloader {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [HTTPStubProtocol.self]
@@ -78,8 +80,9 @@ final class ResumableDownloaderTests: XCTestCase {
             retryPolicy: ResumableDownloadRetryPolicy(
                 maxAttempts: maxAttempts,
                 initialRetryDelay: initialRetryDelay,
-                maxRetryDelay: 0.1
-            )
+                maxRetryDelay: maxRetryDelay
+            ),
+            jitter: jitter
         )
     }
 
@@ -325,7 +328,7 @@ final class ResumableDownloaderTests: XCTestCase {
             try await makeDownloader(maxAttempts: 2).download(from: sourceURL, to: destination)
             XCTFail("download should fail once the attempt budget is spent")
         } catch {
-            XCTAssertEqual(error as? ResumableDownloadError, .httpStatus(503))
+            XCTAssertEqual(error as? ResumableDownloadError, .httpStatus(503, retryAfter: nil))
         }
         XCTAssertEqual(HTTPStubProtocol.requests.count, 2, "budget of 2 attempts means exactly 2 requests")
     }
@@ -339,9 +342,71 @@ final class ResumableDownloaderTests: XCTestCase {
             try await makeDownloader(maxAttempts: 4).download(from: sourceURL, to: destination)
             XCTFail("404 should fail immediately")
         } catch {
-            XCTAssertEqual(error as? ResumableDownloadError, .httpStatus(404))
+            XCTAssertEqual(error as? ResumableDownloadError, .httpStatus(404, retryAfter: nil))
         }
         XCTAssertEqual(HTTPStubProtocol.requests.count, 1, "permanent errors must not be retried")
+    }
+
+    func testRetryAfterHeaderIsHonoredAsAFloor() async throws {
+        let payload = Self.makePayload(length: 32 * 1_024)
+        Self.installRangeServer(payload: payload) { requestNumber, _ in
+            guard requestNumber == 1 else { return nil }
+            return HTTPStubProtocol.StubResponse(
+                statusCode: 429,
+                headers: ["Retry-After": "0.04"]
+            )
+        }
+        let started = Date()
+        try await makeDownloader(maxAttempts: 3, initialRetryDelay: 0.01, maxRetryDelay: 0.2)
+            .download(from: sourceURL, to: destination)
+        XCTAssertEqual(try Data(contentsOf: destination), payload)
+        XCTAssertEqual(HTTPStubProtocol.requests.count, 2)
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(started), 0.04)
+    }
+
+    func testLongRetryAfterDefersInsteadOfRetryingEarly() async throws {
+        Self.installRangeServer(payload: Data()) { _, _ in
+            HTTPStubProtocol.StubResponse(
+                statusCode: 429,
+                headers: ["Retry-After": "2"]
+            )
+        }
+        do {
+            try await makeDownloader(maxAttempts: 3, initialRetryDelay: 0.02, maxRetryDelay: 0.05)
+                .download(from: sourceURL, to: destination)
+            XCTFail("a Retry-After beyond the auto-wait ceiling should surface")
+        } catch {
+            XCTAssertEqual(error as? ResumableDownloadError, .httpStatus(429, retryAfter: 2))
+        }
+        XCTAssertEqual(HTTPStubProtocol.requests.count, 1, "must not retry before the server delay")
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: destination.path) == false,
+            "failed download must not publish a destination file"
+        )
+    }
+
+    func testForwardProgressResetsConsecutiveFailureBudget() async throws {
+        let payload = Self.makePayload(length: 128 * 1_024)
+        let chunk = 16 * 1_024
+        // Three short interruptions each keep a prefix, then a final success.
+        // With maxAttempts=2, a streak counter that did not reset on progress
+        // would abort before the fourth request. Leave bytes for that request.
+        Self.installRangeServer(payload: payload) { requestNumber, request in
+            if requestNumber <= 3 {
+                var stub = Self.serve(payload: payload, etag: "\"etag-1\"", request: request)
+                stub.deliverOnly = chunk
+                return stub
+            }
+            return nil
+        }
+        try await makeDownloader(maxAttempts: 2, initialRetryDelay: 0.01)
+            .download(from: sourceURL, to: destination)
+        XCTAssertEqual(try Data(contentsOf: destination), payload)
+        XCTAssertEqual(HTTPStubProtocol.requests.count, 4)
+        XCTAssertNil(rangeHeader(ofRequest: 0))
+        XCTAssertEqual(rangeHeader(ofRequest: 1), "bytes=\(chunk)-")
+        XCTAssertEqual(rangeHeader(ofRequest: 2), "bytes=\(chunk * 2)-")
+        XCTAssertEqual(rangeHeader(ofRequest: 3), "bytes=\(chunk * 3)-")
     }
 
     func testCancellationDuringBackoffPreservesPartialAndThrowsCancellation() async throws {
@@ -440,11 +505,56 @@ final class ResumableDownloaderTests: XCTestCase {
 
     func testRetryPolicyBackoffDoublesAndCaps() {
         let policy = ResumableDownloadRetryPolicy(maxAttempts: 6, initialRetryDelay: 1, maxRetryDelay: 5)
-        XCTAssertEqual(policy.delay(beforeRetry: 1), 1)
-        XCTAssertEqual(policy.delay(beforeRetry: 2), 2)
-        XCTAssertEqual(policy.delay(beforeRetry: 3), 4)
-        XCTAssertEqual(policy.delay(beforeRetry: 4), 5, "backoff must cap at maxRetryDelay")
-        XCTAssertEqual(policy.delay(beforeRetry: 100), 5)
+        XCTAssertEqual(policy.baseDelay(beforeRetry: 1), 1)
+        XCTAssertEqual(policy.baseDelay(beforeRetry: 2), 2)
+        XCTAssertEqual(policy.baseDelay(beforeRetry: 3), 4)
+        XCTAssertEqual(policy.baseDelay(beforeRetry: 4), 5, "backoff must cap at maxRetryDelay")
+        XCTAssertEqual(policy.baseDelay(beforeRetry: 100), 5)
+        XCTAssertEqual(policy.delay(beforeRetry: 2, jitterUnit: 1), 2)
+        XCTAssertEqual(policy.delay(beforeRetry: 2, jitterUnit: 0.5), 1)
+        XCTAssertEqual(policy.delay(beforeRetry: 2, jitterUnit: 0), 0)
+        XCTAssertNotEqual(
+            policy.delay(beforeRetry: 3, jitterUnit: 0.25),
+            policy.delay(beforeRetry: 3, jitterUnit: 0.75)
+        )
+    }
+
+    func testRetryAfterParsingDeltaAndHTTPDate() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        XCTAssertEqual(ResumableDownloadRetryPolicy.parseRetryAfter("12", now: now), 12)
+        XCTAssertEqual(
+            ResumableDownloadRetryPolicy.parseRetryAfter("9999", now: now),
+            9_999
+        )
+        XCTAssertNil(ResumableDownloadRetryPolicy.parseRetryAfter("inf", now: now))
+        let header = "Mon, 12 Jan 1970 13:46:55 GMT"
+        XCTAssertEqual(ResumableDownloadRetryPolicy.parseRetryAfter(header, now: now), 15)
+        XCTAssertNil(
+            ResumableDownloadRetryPolicy.parseRetryAfter("Thu, 01 Jan 1970 00:00:00 GMT", now: now)
+        )
+        let policy = ResumableDownloadRetryPolicy(maxAttempts: 4, initialRetryDelay: 1, maxRetryDelay: 30)
+        XCTAssertEqual(
+            policy.delay(beforeRetry: 1, retryAfterHeader: "90", now: now, jitterUnit: 1),
+            90,
+            "Retry-After is a floor and must not be shortened"
+        )
+        XCTAssertEqual(
+            policy.delay(beforeRetry: 1, retryAfterHeader: nil, now: now, jitterUnit: 1),
+            1
+        )
+    }
+
+    func testTransientClassification() {
+        XCTAssertTrue(ResumableDownloader.isTransient(ResumableDownloadError.httpStatus(429, retryAfter: 5)))
+        XCTAssertTrue(ResumableDownloader.isTransient(ResumableDownloadError.httpStatus(503, retryAfter: nil)))
+        XCTAssertTrue(ResumableDownloader.isTransient(ResumableDownloadError.httpStatus(408, retryAfter: nil)))
+        XCTAssertTrue(ResumableDownloader.isTransient(ResumableDownloadError.staleResume))
+        XCTAssertFalse(ResumableDownloader.isTransient(ResumableDownloadError.httpStatus(404, retryAfter: nil)))
+        XCTAssertFalse(ResumableDownloader.isTransient(ResumableDownloadError.httpStatus(401, retryAfter: nil)))
+        XCTAssertFalse(ResumableDownloader.isTransient(ResumableDownloadError.httpStatus(403, retryAfter: nil)))
+        XCTAssertFalse(ResumableDownloader.isTransient(ResumableDownloadError.invalidResponse))
+        XCTAssertTrue(ResumableDownloader.isTransient(URLError(.timedOut)))
+        XCTAssertFalse(ResumableDownloader.isTransient(URLError(.badURL)))
     }
 }
 

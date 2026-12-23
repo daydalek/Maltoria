@@ -59,9 +59,10 @@ impl OneDriveArchivePicker {
         self.0.client_fingerprint()
     }
     pub(crate) fn restore(self, expected: Option<&str>, permit_saved_login: bool) -> io::Result<Option<OneDriveArchive>> {
+        let cancel = AtomicBool::new(false);
         self.0
             .restore(expected, permit_saved_login)?
-            .map(OneDriveArchive::new)
+            .map(|session| OneDriveArchive::new(session, &cancel))
             .transpose()
     }
     pub(crate) fn start_with_policy(
@@ -97,7 +98,7 @@ impl OneDriveArchiveAuthorization {
     }
 
     pub(crate) fn finish(self, cancel: &AtomicBool) -> io::Result<OneDriveArchive> {
-        let session = OneDriveArchive::new(self.0.complete(cancel)?)?;
+        let session = OneDriveArchive::new(self.0.complete(cancel)?, cancel)?;
         if cancel.load(Ordering::Relaxed) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -275,19 +276,19 @@ impl OneDriveArchive {
     pub(crate) fn account(&self) -> &str {
         &self.drive
     }
-    pub(crate) fn new(session: ArchiveSession) -> io::Result<Self> {
-        Self::with_transport(Box::new(session))
+    pub(crate) fn new(session: ArchiveSession, cancel: &AtomicBool) -> io::Result<Self> {
+        Self::with_transport(Box::new(session), cancel)
     }
 
-    fn with_transport(transport: Box<dyn Transport>) -> io::Result<Self> {
+    fn with_transport(transport: Box<dyn Transport>, cancel: &AtomicBool) -> io::Result<Self> {
         let drive = transport.account().to_owned();
         if !safe_id(&drive) {
             return Err(invalid("invalid OneDrive archive drive"));
         }
-        let root: Item = decode(transport.graph_get(
-            &format!("{GRAPH}/drives/{drive}/root?$select=id,name,folder"),
-            MAX_RESPONSE,
-        )?)?;
+        let root_url = format!("{GRAPH}/drives/{drive}/root?$select=id,name,folder");
+        let root: Item = super::download_retry::retry_source_op_default(cancel, || {
+            decode(transport.graph_get(&root_url, MAX_RESPONSE)?)
+        })?;
         if !safe_id(&root.id) || !root.folder.as_ref().is_some_and(|v| v.is_object()) {
             return Err(invalid("invalid OneDrive archive root"));
         }
@@ -312,7 +313,15 @@ impl OneDriveArchive {
 
     /// List only the explicitly opened folder's immediate children. Shortcuts
     /// and shared-drive targets are never traversed.
-    pub(crate) fn list(&self, folder: Option<&str>) -> io::Result<Vec<OneDriveEntry>> {
+    pub(crate) fn list(
+        &self,
+        folder: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> io::Result<Vec<OneDriveEntry>> {
+        super::download_retry::retry_source_op_default(cancel, || self.list_once(folder))
+    }
+
+    fn list_once(&self, folder: Option<&str>) -> io::Result<Vec<OneDriveEntry>> {
         let parent = folder.unwrap_or(&self.root);
         let root = format!("{}/children", self.url(parent)?);
         let mut next = format!("{root}?$top=200&$select={ITEM_FIELDS}");
@@ -380,6 +389,7 @@ impl OneDriveArchive {
         &self,
         selected_folder: Option<&str>,
         ids: &[String],
+        cancel: &AtomicBool,
     ) -> io::Result<Vec<RemoteObject>> {
         let folder = selected_folder.unwrap_or(&self.root);
         if !safe_id(folder)
@@ -389,7 +399,13 @@ impl OneDriveArchive {
         {
             return Err(invalid("invalid OneDrive archive selection"));
         }
-        ids.iter().map(|id| self.bind_one(id, folder)).collect()
+        ids.iter()
+            .map(|id| {
+                super::download_retry::retry_source_op_default(cancel, || {
+                    self.bind_one(id, folder)
+                })
+            })
+            .collect()
     }
 
     fn bind_one(&self, id: &str, expected_folder: &str) -> io::Result<RemoteObject> {
@@ -632,6 +648,8 @@ mod tests {
         part2_reads: usize,
         part2_moves_on_read: Option<usize>,
         standalone_moved: bool,
+        graph_calls: usize,
+        transient_graph: usize,
     }
 
     #[derive(Clone, Default)]
@@ -659,6 +677,17 @@ mod tests {
             let target = url.strip_prefix(&format!("{GRAPH}/drives/drive/")).unwrap();
             let (path, params) = target.split_once('?').unwrap_or((target, ""));
             let mut state = self.0.lock().unwrap();
+            state.graph_calls += 1;
+            if state.transient_graph > 0 {
+                state.transient_graph -= 1;
+                return Ok(ArchiveHttpResponse {
+                    retry_after: None,
+                    status: 503,
+                    body: Vec::new(),
+                    location: None,
+                    content_range: None,
+                });
+            }
             let folder = json!({"id":"folder","name":"Archives", "folder":{},
                 "parentReference":{"driveId":"drive","id":"root1"}});
             let archive1 = item("part1", "game.7z.001", "folder");
@@ -732,7 +761,7 @@ mod tests {
     fn disappearing_cdn_location_does_not_mark_pinned_source_missing() {
         use super::super::queue::{self, DownloadFailure, Phase};
         let fake = Fake::default();
-        let reader = OneDriveArchive::with_transport(Box::new(fake.clone())).unwrap();
+        let reader = OneDriveArchive::with_transport(Box::new(fake.clone()), &AtomicBool::new(false)).unwrap();
         let bound = reader.bind_one("part1", "folder").unwrap();
         fake.0.lock().unwrap().cdn_missing = true;
         let error = reader.read_range(&bound, 0..2).unwrap_err();
@@ -741,20 +770,67 @@ mod tests {
     }
 
     #[test]
+    fn picker_list_and_bind_retry_a_transient_graph_failure() {
+        let fake = Fake::default();
+        fake.0.lock().unwrap().transient_graph = 1;
+        let reader = OneDriveArchive::with_transport(Box::new(fake.clone()), &AtomicBool::new(false)).unwrap();
+        assert_eq!(fake.0.lock().unwrap().graph_calls, 2);
+
+        fake.0.lock().unwrap().transient_graph = 1;
+        let before = fake.0.lock().unwrap().graph_calls;
+        let root = reader.list(None, &AtomicBool::new(false)).unwrap();
+        assert!(root[0].folder);
+        assert!(fake.0.lock().unwrap().graph_calls > before + 1);
+
+        fake.0.lock().unwrap().transient_graph = 1;
+        let bound = reader
+            .bind_files(Some("folder"), &["part1".into()], &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(bound[0].item, "part1");
+
+        // Download refresh stays single-shot; the transfer wrapper owns retries.
+        fake.0.lock().unwrap().transient_graph = 1;
+        let before = fake.0.lock().unwrap().graph_calls;
+        assert!(reader.refresh(&bound[0]).is_err());
+        assert_eq!(fake.0.lock().unwrap().graph_calls, before + 1);
+    }
+
+    #[test]
+    fn picker_list_stops_immediately_when_cancelled_during_backoff() {
+        let fake = Fake::default();
+        let reader =
+            OneDriveArchive::with_transport(Box::new(fake.clone()), &AtomicBool::new(false))
+                .unwrap();
+        // Keep returning 503 so the list path enters the cancellable backoff.
+        fake.0.lock().unwrap().transient_graph = usize::MAX;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stopper = cancel.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            stopper.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let err = reader.list(None, &cancel).unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
     fn picker_pins_separate_volume_ids_and_downloads_ordered_versioned_bytes() {
         let fake = Fake::default();
-        let reader = OneDriveArchive::with_transport(Box::new(fake.clone())).unwrap();
-        let root = reader.list(None).unwrap();
+        let reader = OneDriveArchive::with_transport(Box::new(fake.clone()), &AtomicBool::new(false)).unwrap();
+        let root = reader.list(None, &AtomicBool::new(false)).unwrap();
         assert!(root[0].folder);
         assert_eq!(root[0].name, "Archives");
-        let selected = reader.list(Some(&root[0].id)).unwrap();
+        let selected = reader.list(Some(&root[0].id), &AtomicBool::new(false)).unwrap();
         assert_eq!(selected.len(), 3);
         assert_eq!(selected[1].name, "game.7z.002");
         assert_eq!(selected[1].length, 6);
         let first = selected[0].id.clone();
         let second = selected[1].id.clone();
         let bound = reader
-            .bind_files(Some(&root[0].id), &[second.clone(), first.clone()])
+            .bind_files(Some(&root[0].id), &[second.clone(), first.clone()], &AtomicBool::new(false))
             .unwrap();
         assert_eq!((&bound[0].item, &bound[1].item), (&second, &first));
         assert_eq!(bound[0].revision, "2.0");
@@ -765,13 +841,13 @@ mod tests {
         assert_eq!(fake.0.lock().unwrap().redirects, 1);
         assert_eq!(reader.read_range(&bound[1], 1..3).unwrap(), b"12");
         assert_eq!(fake.0.lock().unwrap().redirects, 2);
-        assert!(reader.bind_files(Some(&root[0].id), &[first.clone(), first]).is_err());
+        assert!(reader.bind_files(Some(&root[0].id), &[first.clone(), first], &AtomicBool::new(false)).is_err());
     }
 
     #[test]
     fn range_never_appends_a_full_or_inexact_response_or_bypasses_binding() {
         let fake = Fake::default();
-        let reader = OneDriveArchive::with_transport(Box::new(fake.clone())).unwrap();
+        let reader = OneDriveArchive::with_transport(Box::new(fake.clone()), &AtomicBool::new(false)).unwrap();
         let bound = reader.bind_one("part1", "folder").unwrap();
         fake.0.lock().unwrap().malformed_range = true;
         assert!(reader.read_range(&bound, 0..2).is_err());
@@ -794,11 +870,11 @@ mod tests {
     fn moved_volume_is_not_confirmed_in_browsed_folder() {
         for move_on in [1, 2] {
             let fake = Fake::default();
-            let reader = OneDriveArchive::with_transport(Box::new(fake.clone())).unwrap();
-            let entries = reader.list(Some("folder")).unwrap();
+            let reader = OneDriveArchive::with_transport(Box::new(fake.clone()), &AtomicBool::new(false)).unwrap();
+            let entries = reader.list(Some("folder"), &AtomicBool::new(false)).unwrap();
             let ids = entries.into_iter().map(|entry| entry.id).collect::<Vec<_>>();
             fake.0.lock().unwrap().part2_moves_on_read = Some(move_on);
-            let objects = reader.bind_files(Some("folder"), &ids).unwrap();
+            let objects = reader.bind_files(Some("folder"), &ids, &AtomicBool::new(false)).unwrap();
             assert!(objects[0].parent_key.is_some());
             assert!(objects[1].parent_key.is_none());
 
@@ -819,9 +895,9 @@ mod tests {
     #[test]
     fn version_refresh_rejects_moved_volume_but_keeps_old_standalone_usable() {
         let fake = Fake::default();
-        let reader = OneDriveArchive::with_transport(Box::new(fake.clone())).unwrap();
+        let reader = OneDriveArchive::with_transport(Box::new(fake.clone()), &AtomicBool::new(false)).unwrap();
         let ids = ["part1".to_owned(), "part2".to_owned(), "single".to_owned()];
-        let objects = reader.bind_files(Some("folder"), &ids).unwrap();
+        let objects = reader.bind_files(Some("folder"), &ids, &AtomicBool::new(false)).unwrap();
         let preview = super::super::BindingPreview::from_onedrive_folder(objects).unwrap();
         let pinned = &preview.binding.objects()[1];
         assert_eq!(reader.refresh(pinned).unwrap(), *pinned);
