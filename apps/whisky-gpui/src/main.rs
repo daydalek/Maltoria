@@ -17,6 +17,7 @@ mod bridge;
 mod capture;
 mod config;
 mod desktop_open;
+mod detail_palette;
 mod guided_install;
 mod host;
 mod i18n;
@@ -77,6 +78,8 @@ gpui_kit::actions!(
         DismissPreview,
         CloseWindow,
         NavigateBack,
+        DetailPrevGame,
+        DetailNextGame,
         QuitPreview,
         ToggleMotion,
         RefreshLibrary,
@@ -159,8 +162,13 @@ impl Render for WhiskyApp {
         } else {
             self.library_page(width, window, cx)
         };
+        let detail_timing = self.timing(DETAIL_MS, cx).easing(if self.detail_open {
+            crate::theme::easing_emphasized_decelerate()
+        } else {
+            crate::theme::easing_emphasized_accelerate()
+        });
         let presence = Presence::new("detail-presence", self.detail_open)
-            .transition(self.timing(DETAIL_MS, cx))
+            .transition(detail_timing)
             .sample(window, cx);
         let notification = Presence::new("notice-presence", self.notice.is_some())
             .transition(self.timing(NOTICE_MS, cx))
@@ -296,7 +304,7 @@ impl Render for WhiskyApp {
             .on_action(cx.listener(|_, _: &CloseWindow, window, _| {
                 window.remove_window();
             }))
-            .on_action(cx.listener(|this, _: &NavigateBack, _, cx| {
+            .on_action(cx.listener(|this, _: &NavigateBack, window, cx| {
                 if this.preview.sheet.is_some() && !this.preview.sheet_history.is_empty() {
                     this.preview_back(cx);
                 } else if this.preview.sheet.is_some() {
@@ -304,8 +312,20 @@ impl Render for WhiskyApp {
                 } else if this.detail_open && this.detail_character.is_some() {
                     this.detail_character = None;
                     cx.notify();
+                } else if this.detail_open && this.preview.sheet.is_none() {
+                    this.close_detail(window, cx);
                 } else if this.can_navigate_back() {
                     this.navigate_back(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DetailPrevGame, _, cx| {
+                if this.detail_open && this.preview.sheet.is_none() && this.launch_chooser.is_none() {
+                    this.step_detail_game(-1, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DetailNextGame, _, cx| {
+                if this.detail_open && this.preview.sheet.is_none() && this.launch_chooser.is_none() {
+                    this.step_detail_game(1, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &DismissPreview, window, cx| {
@@ -356,8 +376,15 @@ impl Render for WhiskyApp {
                     }
                     return;
                 } else if this.preview.sheet.is_some() {
+                    let generation = this.detail_open_generation;
                     this.preview_dismiss(cx);
                     this.restore_preview_sheet_focus(window, cx);
+                    if this.preview.sheet.is_none()
+                        && this.detail_open
+                        && this.detail_open_generation == generation
+                    {
+                        this.refocus_detail_after_sheet(cx);
+                    }
                     return;
                 } else if this.dismiss_archive_download_details(window, cx)
                     || this.dismiss_save_backup_details(window, cx)
@@ -453,7 +480,15 @@ impl Render for WhiskyApp {
             );
         if presence.should_render() {
             if let Some(index) = self.detail {
-                root = root.child(self.detail_panel(index, presence.progress, ww, wh, window, cx));
+                root = root.child(self.detail_panel(
+                    index,
+                    presence.progress,
+                    ww,
+                    wh,
+                    fullscreen,
+                    window,
+                    cx,
+                ));
             }
         }
         if self.preview.sheet.is_none() && self.launch_chooser.is_none() {
@@ -789,6 +824,335 @@ fn capture_preview(handle: AnyWindowHandle, view: Entity<WhiskyApp>, cx: &mut Ap
     .detach();
 }
 
+#[cfg(all(feature = "visual-test", target_os = "linux"))]
+fn linux_x11_window_id(window: &Window) -> Option<u32> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let raw = HasWindowHandle::window_handle(window).ok()?.as_raw();
+    match raw {
+        RawWindowHandle::Xcb(handle) => Some(handle.window.get()),
+        RawWindowHandle::Xlib(handle) => Some(handle.window as u32),
+        _ => None,
+    }
+}
+
+#[cfg(all(feature = "visual-test", target_os = "linux"))]
+fn position_x11_window(window: &Window, w: f32, h: f32) {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt as _};
+    let Some(win_id) = linux_x11_window_id(window) else {
+        return;
+    };
+    let Ok((conn, _)) = x11rb::connect(None) else {
+        return;
+    };
+    let aux = ConfigureWindowAux::new()
+        .x(0)
+        .y(0)
+        .width(w.round().max(1.0) as u32)
+        .height(h.round().max(1.0) as u32);
+    let _ = conn.configure_window(win_id, &aux);
+    let _ = conn.flush();
+}
+
+#[cfg(feature = "visual-test")]
+fn save_window_capture(window: &mut Window, path: &std::path::Path) {
+    #[cfg(not(target_os = "linux"))]
+    {
+        window
+            .render_to_image()
+            .expect("GPU detail capture failed")
+            .save(path)
+            .expect("save detail capture PNG");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat};
+        let win_id = linux_x11_window_id(window).expect("resolve X11 window id");
+        let (conn, _) = x11rb::connect(None).expect("connect X11 for capture");
+        let geom = conn
+            .get_geometry(win_id)
+            .expect("send get_geometry")
+            .reply()
+            .expect("read get_geometry reply");
+        assert!(
+            geom.width > 0 && geom.height > 0,
+            "invalid X11 window geometry {}x{}",
+            geom.width,
+            geom.height
+        );
+        let _ = conn.flush();
+        let img = conn
+            .get_image(
+                ImageFormat::Z_PIXMAP,
+                win_id,
+                0,
+                0,
+                geom.width,
+                geom.height,
+                u32::MAX,
+            )
+            .expect("send get_image")
+            .reply()
+            .expect("read X11 get_image reply");
+        let w = u32::from(geom.width);
+        let h = u32::from(geom.height);
+        let expected = (w as usize) * (h as usize) * 4;
+        assert!(
+            img.data.len() >= expected,
+            "X11 ZPixmap too short: {} < {}",
+            img.data.len(),
+            expected
+        );
+        let mut rgba = Vec::with_capacity(expected);
+        for px in img.data[..expected].chunks_exact(4) {
+            rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+        }
+        image::RgbaImage::from_raw(w, h, rgba)
+            .expect("construct RgbaImage from X11 pixels")
+            .save(path)
+            .expect("save detail capture PNG");
+    }
+}
+
+#[cfg(feature = "visual-test")]
+fn capture_detail(handle: AnyWindowHandle, view: Entity<WhiskyApp>, cx: &mut App) {
+    let out = match std::env::var_os("WHISKY_DETAIL_CAPTURE") {
+        Some(path) => std::path::PathBuf::from(path),
+        None => return,
+    };
+    let fixture_path = match std::env::var_os("WHISKY_DETAIL_CAPTURE_FIXTURE") {
+        Some(path) => std::path::PathBuf::from(path),
+        None => {
+            eprintln!("WHISKY_DETAIL_CAPTURE_FIXTURE is required");
+            return;
+        }
+    };
+    let raw = std::fs::read_to_string(&fixture_path).expect("read detail capture fixture");
+    let fixture: serde_json::Value =
+        serde_json::from_str(&raw).expect("parse detail capture fixture JSON");
+    std::fs::create_dir_all(&out).expect("create detail capture dir");
+
+    cx.spawn(async move |cx| {
+        let mut metrics = Vec::<serde_json::Value>::new();
+        handle
+            .update(cx, |_, _, cx| {
+                view.update(cx, |this, cx| {
+                    this.demo = false;
+                    this.motion = false;
+                    this.preview.sort = 1;
+                    this.preview.page = PreviewPage::Library;
+                    this.selected_bottle = None;
+                    this.settings = false;
+                    this.preview.sheet = None;
+                    this.onboarding = None;
+                    let bottles: Vec<crate::bridge::dto::Container> = fixture["bottles"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|b| crate::bridge::dto::Container {
+                            path: b["path"].as_str().unwrap_or("/bottles/main").into(),
+                            name: b["name"].as_str().unwrap_or("Main").into(),
+                            available: true,
+                        })
+                        .collect();
+                    let container_path = bottles
+                        .first()
+                        .map(|b| b.path.clone())
+                        .unwrap_or_else(|| "/bottles/main".into());
+                    this.apply_bridge_event(crate::bridge::BridgeEvent::Containers(bottles), cx);
+
+                    let games = fixture["games"].as_array().cloned().unwrap_or_default();
+                    let entries: Vec<crate::bridge::dto::EntryDto> = games
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, g)| {
+                            let chars: Vec<serde_json::Value> = g["characters"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .map(|c| {
+                                    serde_json::json!({
+                                        "id": c["id"].as_str().unwrap_or("c0"),
+                                        "name": c["name"].as_str().unwrap_or(""),
+                                        "originalName": c["original_name"].as_str(),
+                                        "role": c["role"].as_str(),
+                                        "voiceActor": c["voice_actor"].as_str(),
+                                        "summary": c["summary"].as_str(),
+                                    })
+                                })
+                                .collect();
+                            let mut meta = serde_json::json!({
+                                "title": g["title"].as_str(),
+                                "originalTitle": g["original_title"].as_str(),
+                                "developer": g["studio"].as_str(),
+                                "releaseDate": g["release"].as_str(),
+                                "summary": g["summary"].as_str(),
+                                "notes": g["notes"].as_str(),
+                                "characters": chars,
+                            });
+                            if let Some(s) = g["summary_source"].as_str() {
+                                meta["provenance"] = serde_json::json!({ "summary": { "source": s } });
+                            }
+                            serde_json::from_value(serde_json::json!({
+                                "id": g["id"].as_str().unwrap_or(&format!("entry:{idx}")),
+                                "name": g["title"].as_str().unwrap_or(""),
+                                "executable": g["executable"].as_str(),
+                                "configured": true,
+                                "tags": g["tags"].as_array().cloned().unwrap_or_default(),
+                                "metadata": meta,
+                            }))
+                            .expect("build EntryDto fixture")
+                        })
+                        .collect();
+                    this.apply_bridge_event(
+                        crate::bridge::BridgeEvent::Entries {
+                            container: container_path.clone(),
+                            entries,
+                        },
+                        cx,
+                    );
+                    if let Some(bucket) = this.bottle_entries.get_mut(&container_path) {
+                        for (game, g) in bucket.iter_mut().zip(games.iter()) {
+                            game.art = g["art"].as_str().map(std::path::PathBuf::from);
+                            game.landscape = g["landscape"].as_bool().unwrap_or(false);
+                            game.rating = g["rating"].as_u64().map(|v| v as u8);
+                            game.play_status = g["play_status"]
+                                .as_str()
+                                .and_then(crate::model::PlayStatus::from_wire);
+                            game.play_time = g["play_time_secs"].as_u64();
+                            game.last_played = g["last_played"].as_u64();
+                            game.last_session_ended_at = g["last_played"].as_u64();
+                            game.game_directory =
+                                g["game_directory"].as_str().map(std::path::PathBuf::from);
+                            if let Some(daily) = g["daily_play_time"].as_object() {
+                                for (day, secs) in daily {
+                                    if let Some(v) = secs.as_f64() {
+                                        game.daily_play_time.insert(day.clone(), v);
+                                    }
+                                }
+                            }
+                            if let Some(chars) = g["characters"].as_array() {
+                                for c in chars {
+                                    if let (Some(cid), Some(img)) =
+                                        (c["id"].as_str(), c["image"].as_str())
+                                    {
+                                        game.character_images.insert(cid.into(), img.into());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    this.rebuild_entries();
+                    cx.notify();
+                });
+            })
+            .unwrap();
+
+        if let Some(shots) = fixture["shots"].as_array() {
+            for shot in shots {
+                let file = shot["file"].as_str().unwrap_or("detail.png");
+                let game_index = shot["game_index"].as_u64().unwrap_or(0) as usize;
+                let w = shot["width"].as_f64().unwrap_or(1440.0) as f32;
+                let h = shot["height"].as_f64().unwrap_or(900.0) as f32;
+                let tab = match shot["tab"].as_str().unwrap_or("overview") {
+                    "characters" => crate::state::DetailTab::Characters,
+                    "runtime" => crate::state::DetailTab::Runtime,
+                    _ => crate::state::DetailTab::Overview,
+                };
+                let appearance = match shot["appearance"].as_str().unwrap_or("dark") {
+                    "light" => crate::theme::AppearanceMode::Light,
+                    _ => crate::theme::AppearanceMode::Dark,
+                };
+                let synopsis_expanded = shot["synopsis_expanded"].as_bool().unwrap_or(false);
+                if let Some(lang) = shot["language"].as_str() {
+                    let mode = match lang {
+                        "zh-Hans" => crate::i18n::LanguageMode::ZhHans,
+                        "ja" => crate::i18n::LanguageMode::Ja,
+                        _ => crate::i18n::LanguageMode::En,
+                    };
+                    let _ = handle.update(cx, |_, _, cx| {
+                        view.update(cx, |this, cx| this.set_language(mode, cx));
+                    });
+                }
+
+                handle
+                    .update(cx, |_, window, cx| {
+                        window.resize(size(px(w), px(h)));
+                        #[cfg(target_os = "linux")]
+                        position_x11_window(window, w, h);
+                        view.update(cx, |this, cx| {
+                            this.set_appearance(appearance, cx);
+                            this.motion = false;
+                            this.open_detail(game_index, cx);
+                            this.detail_tab = tab;
+                            this.detail_synopsis_expanded = synopsis_expanded;
+                            this.detail_scroll.set_offset(point(px(0.), px(0.)));
+                            this.sync_detail_palette(game_index, false, cx);
+                            cx.notify();
+                        });
+                        let _ = window.draw(cx);
+                    })
+                    .unwrap();
+
+                cx.background_executor()
+                    .timer(Duration::from_millis(900))
+                    .await;
+                handle
+                    .update(cx, |_, window, cx| {
+                        view.update(cx, |this, cx| {
+                            this.detail_palette_from = this.detail_palette_to;
+                            cx.notify();
+                        });
+                        let _ = window.draw(cx);
+                    })
+                    .unwrap();
+                cx.background_executor()
+                    .timer(Duration::from_millis(300))
+                    .await;
+                handle
+                    .update(cx, |_, window, cx| {
+                        save_window_capture(window, &out.join(file));
+                        let vp = window.viewport_size();
+                        let (play_b, cover_b) = view.read_with(cx, |this, _| {
+                            (this.detail_play_bounds.get(), this.detail_cover_bounds.get())
+                        });
+                        let rect = |b: Option<Bounds<Pixels>>| {
+                            b.map(|r| {
+                                serde_json::json!({
+                                    "x": f32::from(r.origin.x),
+                                    "y": f32::from(r.origin.y),
+                                    "w": f32::from(r.size.width),
+                                    "h": f32::from(r.size.height),
+                                })
+                            })
+                        };
+                        metrics.push(serde_json::json!({
+                            "file": file,
+                            "game_index": game_index,
+                            "window_w": w,
+                            "window_h": h,
+                            "viewport_w": f32::from(vp.width),
+                            "viewport_h": f32::from(vp.height),
+                            "tab": shot["tab"].as_str().unwrap_or("overview"),
+                            "appearance": shot["appearance"].as_str().unwrap_or("dark"),
+                            "play_bounds": rect(play_b),
+                            "cover_bounds": rect(cover_b),
+                        }));
+                    })
+                    .unwrap();
+            }
+        }
+        std::fs::write(
+            out.join("metrics.json"),
+            serde_json::to_string_pretty(&metrics).unwrap(),
+        )
+        .expect("write capture metrics.json");
+        cx.update(|cx| cx.quit());
+    })
+    .detach();
+}
+
 /// Value following `flag`, if the flag is present. `None` when absent, `Err`
 /// when the flag has no value (so the caller can print usage).
 fn cli_value<'a>(arguments: &'a [String], flag: &str) -> Result<Option<&'a str>, ()> {
@@ -886,6 +1250,8 @@ pub(crate) fn bind_shortcuts(cx: &mut App) {
         KeyBinding::new(platform::SHORTCUTS[6], FocusSearch, None),
         KeyBinding::new(platform::SHORTCUTS[7], CloseWindow, None),
         KeyBinding::new(platform::SHORTCUTS[8], NavigateBack, None),
+        KeyBinding::new(platform::DETAIL_PREV_SHORTCUT, DetailPrevGame, None),
+        KeyBinding::new(platform::DETAIL_NEXT_SHORTCUT, DetailNextGame, None),
     ]);
 }
 
@@ -1130,7 +1496,11 @@ fn main() {
             }
             #[cfg(feature = "visual-test")]
             if std::env::var_os("WHISKY_DEMO_CAPTURE").is_some() {
-                capture_preview(_handle, _view, cx);
+                capture_preview(_handle, _view.clone(), cx);
+            }
+            #[cfg(feature = "visual-test")]
+            if std::env::var_os("WHISKY_DETAIL_CAPTURE").is_some() {
+                capture_detail(_handle, _view, cx);
             }
         });
 }

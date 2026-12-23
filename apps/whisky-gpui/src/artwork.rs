@@ -27,6 +27,11 @@ pub(crate) const BLUR_LEVELS: u8 = 5;
 const BLUR_EDGE: u32 = 384;
 /// `fast_blur` sigma per level at `BLUR_EDGE` resolution.
 const BLUR_SIGMAS: [f32; BLUR_LEVELS as usize - 1] = [1.4, 2.8, 5.0, 8.0];
+/// Dedicated ultra-soft ambient blur tier for the immersive detail backdrop so
+/// faces and text are completely unrecognizable while keeping organic color fields.
+pub(crate) const DETAIL_AMBIENT_BLUR: u8 = BLUR_LEVELS;
+const DETAIL_BLUR_EDGE: u32 = 96;
+const DETAIL_BLUR_SIGMA: f32 = 14.0;
 
 /// The level a stored number selects, clamped to the supported range.
 pub(crate) fn blur_level(value: f64) -> u8 {
@@ -39,6 +44,9 @@ pub(crate) fn blur_level(value: f64) -> u8 {
 
 /// Sigma applied at decode resolution; level 0 draws the sharp image.
 fn blur_sigma(level: u8) -> Option<f32> {
+    if level == DETAIL_AMBIENT_BLUR {
+        return Some(DETAIL_BLUR_SIGMA);
+    }
     level
         .checked_sub(1)
         .and_then(|index| BLUR_SIGMAS.get(usize::from(index)))
@@ -604,7 +612,9 @@ fn probe_jpeg_dimensions_fallback(path: &Path) -> Option<(u32, u32)> {
 }
 
 fn effective_decode_edge(edge: u32, blur: u8) -> u32 {
-    if blur_sigma(blur).is_some() {
+    if blur == DETAIL_AMBIENT_BLUR {
+        edge.min(DETAIL_BLUR_EDGE)
+    } else if blur_sigma(blur).is_some() {
         edge.min(BLUR_EDGE)
     } else {
         edge
@@ -699,6 +709,54 @@ fn decode(path: &Path, edge: u32, blur: u8) -> Option<Arc<RenderImage>> {
     }
     #[cfg(not(target_os = "macos"))]
     decode_software(path, effective_edge, blur)
+}
+
+/// Decodes a small BGRA8 thumbnail for cover palette extraction, reusing the
+/// platform-aware decode pipeline (ImageIO fast downscale on macOS, `image`
+/// crate on Linux, EXIF orientation, and `MAX_SOURCE_BYTES` limits).
+pub(crate) fn decode_thumbnail_bgra(path: &Path, edge: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let image = decode(path, edge, 0)?;
+    let size = image.size(0);
+    let width = u32::try_from(size.width.0).ok()?;
+    let height = u32::try_from(size.height.0).ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    let bytes = image.as_bytes(0)?;
+    if bytes.len() < expected {
+        return None;
+    }
+    Some((width, height, bytes[..expected].to_vec()))
+}
+
+/// Probes EXIF-oriented natural dimensions without decoding full pixel buffers.
+/// Returns `None` for formats not supported by the `image` crate (such as HEIC
+/// on macOS), allowing callers to fall back to decoded thumbnail dimensions.
+pub(crate) fn probe_image_dimensions(path: &Path) -> Option<(u32, u32)> {
+    let file = std::fs::File::open(path).ok()?;
+    let reader = std::io::BufReader::with_capacity(16 * 1024, file);
+    let mut reader = image::ImageReader::new(reader).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    if !size_allowed(decoder.total_bytes(), width, height) {
+        return None;
+    }
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    match orientation {
+        image::metadata::Orientation::Rotate90
+        | image::metadata::Orientation::Rotate270
+        | image::metadata::Orientation::Rotate90FlipH
+        | image::metadata::Orientation::Rotate270FlipH => Some((height, width)),
+        _ => Some((width, height)),
+    }
 }
 
 fn render_image_bytes(image: &RenderImage) -> usize {
@@ -856,6 +914,29 @@ impl ArtworkCache {
         }
         self.fingerprints.insert(path.to_path_buf(), (now, fp));
         fp
+    }
+
+    /// Returns natural dimensions of an already-decoded unblurred image for
+    /// `original`, avoiding disk I/O when opening a cover from the library.
+    pub(crate) fn cached_dimensions(&self, original: &Path) -> Option<(u32, u32)> {
+        let keys = self.slot_index.get(original)?;
+        for key in keys {
+            if key.blur != 0 {
+                continue;
+            }
+            if let Some(entry) = self.entries.get(key)
+                && entry.finished
+                && let Some(image) = entry.image.as_ref()
+            {
+                let size = image.size(0);
+                let w = u32::try_from(size.width.0).ok()?;
+                let h = u32::try_from(size.height.0).ok()?;
+                if w > 0 && h > 0 {
+                    return Some((w, h));
+                }
+            }
+        }
+        None
     }
 
     /// Fast O(1) zero-allocation cache hit check without eviction work.
@@ -1629,9 +1710,7 @@ impl IntoElement for Artwork {
                         f32::from(bounds.size.height),
                         window.scale_factor(),
                     );
-                    if blur > 0 {
-                        edge = edge.min(BLUR_EDGE);
-                    }
+                    edge = effective_decode_edge(edge, blur);
                     if !is_visible {
                         // Never invoke `resolver` (which triggers heavy Metal/ncnn cover upscaling)
                         // for off-screen prefetch cards; decode the original via ImageIO so cards
@@ -1700,9 +1779,10 @@ impl IntoElement for Artwork {
 #[cfg(test)]
 mod tests {
     use super::{
-        ArtworkCache, BLUR_EDGE, BLUR_LEVELS, CACHE_BYTES, CACHE_ENTRIES, Entry, ImageFormatHint,
-        JpegDimProbe, Key, MAX_QUEUED, MAX_SOURCE_BYTES, blur_level, decode, effective_decode_edge,
-        eviction_keys, probe_jpeg_dimensions_fallback, probe_jpeg_dimensions_prefix,
+        ArtworkCache, BLUR_EDGE, BLUR_LEVELS, CACHE_BYTES, CACHE_ENTRIES, DETAIL_AMBIENT_BLUR,
+        DETAIL_BLUR_EDGE, DETAIL_BLUR_SIGMA, Entry, ImageFormatHint, JpegDimProbe, Key, MAX_QUEUED,
+        MAX_SOURCE_BYTES, blur_level, blur_sigma, decode, effective_decode_edge, eviction_keys,
+        probe_image_dimensions, probe_jpeg_dimensions_fallback, probe_jpeg_dimensions_prefix,
         render_image_bytes, should_use_imageio, size_allowed, sniff_image_format, target_edge,
         visible,
     };
@@ -2513,6 +2593,26 @@ mod tests {
             probe_jpeg_dimensions_fallback(&big_hdr_path),
             Some((640, 480))
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn detail_ambient_blur_and_dimension_probe_work() {
+        assert_eq!(blur_sigma(DETAIL_AMBIENT_BLUR), Some(DETAIL_BLUR_SIGMA));
+        assert_eq!(effective_decode_edge(1024, DETAIL_AMBIENT_BLUR), DETAIL_BLUR_EDGE);
+        assert_eq!(effective_decode_edge(64, DETAIL_AMBIENT_BLUR), 64);
+        assert_eq!(blur_level(99.), BLUR_LEVELS - 1);
+
+        let dir = temp_dir("dim-probe");
+        let portrait = dir.join("portrait.png");
+        let landscape = dir.join("landscape.png");
+        let square = dir.join("square.png");
+        write_png(&portrait, 200, 300, image::Rgba([20, 40, 80, 255]));
+        write_png(&landscape, 640, 360, image::Rgba([80, 40, 20, 255]));
+        write_png(&square, 256, 256, image::Rgba([40, 80, 40, 255]));
+        assert_eq!(probe_image_dimensions(&portrait), Some((200, 300)));
+        assert_eq!(probe_image_dimensions(&landscape), Some((640, 360)));
+        assert_eq!(probe_image_dimensions(&square), Some((256, 256)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

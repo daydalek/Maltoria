@@ -59,6 +59,26 @@ pub(crate) const BACK_SHORTCUT_LABEL: &str = "⌘[";
 #[cfg(not(target_os = "macos"))]
 pub(crate) const BACK_SHORTCUT_LABEL: &str = "Alt+←";
 
+#[cfg(target_os = "macos")]
+pub(crate) const DETAIL_PREV_SHORTCUT: &str = "cmd-alt-left";
+#[cfg(not(target_os = "macos"))]
+pub(crate) const DETAIL_PREV_SHORTCUT: &str = "ctrl-alt-left";
+
+#[cfg(target_os = "macos")]
+pub(crate) const DETAIL_NEXT_SHORTCUT: &str = "cmd-alt-right";
+#[cfg(not(target_os = "macos"))]
+pub(crate) const DETAIL_NEXT_SHORTCUT: &str = "ctrl-alt-right";
+
+#[cfg(target_os = "macos")]
+pub(crate) const PREV_GAME_SHORTCUT_LABEL: &str = "⌥⌘←";
+#[cfg(not(target_os = "macos"))]
+pub(crate) const PREV_GAME_SHORTCUT_LABEL: &str = "Ctrl+Alt+←";
+
+#[cfg(target_os = "macos")]
+pub(crate) const NEXT_GAME_SHORTCUT_LABEL: &str = "⌥⌘→";
+#[cfg(not(target_os = "macos"))]
+pub(crate) const NEXT_GAME_SHORTCUT_LABEL: &str = "Ctrl+Alt+→";
+
 #[allow(dead_code)]
 pub(crate) fn motion_menu() -> &'static str {
     let p = &crate::i18n::s().platform;

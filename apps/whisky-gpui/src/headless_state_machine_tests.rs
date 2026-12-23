@@ -4448,3 +4448,626 @@ fn save_management_sheet_opens_and_dismisses_for_a_library_game(cx: &mut gpui_ki
     cx.simulate_keystrokes(window.into(), "escape");
     window.update(cx, |this, _, _| assert!(this.preview.sheet.is_none())).unwrap();
 }
+
+#[gpui_kit::test]
+fn immersive_detail_navigation_tabs_and_child_sheet_return(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|app| {
+        gpui_kit::init(app);
+        crate::bind_shortcuts(app);
+    });
+    let (_events_tx, events_rx) = smol::channel::unbounded();
+    let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
+    let app_handle = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| {
+            let mut app = crate::state::WhiskyApp::new_with_bridge(
+                window,
+                cx,
+                bridge,
+                events_rx,
+                false,
+            );
+            app.preview.sort = 1; // Name sort so Alpha precedes Beta deterministically.
+            app.apply_bridge_event(
+                crate::bridge::BridgeEvent::Containers(vec![crate::bridge::dto::Container {
+                    path: "/bottles/alpha".into(),
+                    name: "Alpha".into(),
+                    available: true,
+                }]),
+                cx,
+            );
+            let rich: crate::bridge::dto::EntryDto = serde_json::from_value(serde_json::json!({
+                "id": "entry:rich",
+                "name": "Alpha Rich Work",
+                "executable": "/games/alpha/game.exe",
+                "configured": true,
+                "tags": ["VN", "Favorite"],
+                "metadata": {
+                    "title": "Alpha Rich Work",
+                    "originalTitle": "アルファ作品",
+                    "developer": "Key",
+                    "releaseDate": "2020-06-29",
+                    "summary": "A rich synopsis with [b]markup[/b] to verify editorial rendering.",
+                    "notes": "Personal playthrough note.",
+                    "characters": [
+                        {
+                            "id": "c1",
+                            "name": "Heroine One",
+                            "originalName": "ヒロイン一",
+                            "role": "main",
+                            "voiceActor": "CV A",
+                            "summary": "Lead character bio."
+                        },
+                        {
+                            "id": "c2",
+                            "name": "Heroine Two",
+                            "role": "side",
+                            "summary": "Supporting character bio."
+                        }
+                    ],
+                    "provenance": {
+                        "summary": {"source": "bangumi"}
+                    }
+                }
+            }))
+            .unwrap();
+            let sparse: crate::bridge::dto::EntryDto = serde_json::from_value(serde_json::json!({
+                "id": "entry:sparse",
+                "name": "Beta Sparse Work",
+                "executable": "/games/beta/game.exe",
+                "configured": true,
+            }))
+            .unwrap();
+            app.apply_bridge_event(
+                crate::bridge::BridgeEvent::Entries {
+                    container: "/bottles/alpha".into(),
+                    entries: vec![rich, sparse],
+                },
+                cx,
+            );
+            if let Some(game) = app.bottle_entries.get_mut("/bottles/alpha").and_then(|v| v.get_mut(0)) {
+                let today = chrono::Local::now().date_naive();
+                game.daily_play_time.insert(today.to_string(), 3600.0);
+                game.daily_play_time
+                    .insert((today - chrono::Duration::days(2)).to_string(), 1800.0);
+                game.play_time = Some(5400);
+            }
+            app.entries = crate::library_view::merge_bottles(&app.bottles, &app.bottle_entries);
+            app
+        });
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+
+    let draw = |cx: &mut gpui_kit::TestAppContext| {
+        cx.update_window(app_handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+    };
+    let read_app = |cx: &mut gpui_kit::TestAppContext,
+                    f: fn(&crate::state::WhiskyApp, &gpui_kit::App)| {
+        app_handle
+            .read_with(cx, |root, cx| {
+                let app = root
+                    .view()
+                    .clone()
+                    .downcast::<crate::state::WhiskyApp>()
+                    .unwrap()
+                    .read(cx);
+                f(app, cx);
+            })
+            .unwrap();
+    };
+    let update_app = |cx: &mut gpui_kit::TestAppContext,
+                      f: fn(&mut crate::state::WhiskyApp, &mut gpui_kit::Window, &mut gpui_kit::Context<crate::state::WhiskyApp>)| {
+        app_handle
+            .update(cx, |root, window, cx| {
+                let view = root
+                    .view()
+                    .clone()
+                    .downcast::<crate::state::WhiskyApp>()
+                    .unwrap();
+                view.update(cx, |app, cx| f(app, window, cx));
+            })
+            .unwrap();
+    };
+
+    draw(cx);
+
+    // 1. Open rich game (index 0) and verify Overview defaults + Dark/Light rendering.
+    update_app(cx, |app, _, cx| {
+        assert_eq!(app.detail_sibling_games(cx), vec![0, 1]);
+        app.set_appearance(crate::theme::AppearanceMode::Dark, cx);
+        app.open_detail(0, cx);
+    });
+    draw(cx);
+    read_app(cx, |app, _| {
+        assert!(app.detail_open);
+        assert_eq!(app.detail, Some(0));
+        assert_eq!(app.detail_tab, crate::state::DetailTab::Overview);
+    });
+    update_app(cx, |app, _, cx| {
+        app.set_appearance(crate::theme::AppearanceMode::Light, cx);
+    });
+    draw(cx);
+    update_app(cx, |app, _, cx| {
+        app.set_appearance(crate::theme::AppearanceMode::Dark, cx);
+    });
+    draw(cx);
+
+    // 2. Switch across Characters (with selected showcase) and Runtime tabs.
+    update_app(cx, |app, _, cx| {
+        app.detail_tab = crate::state::DetailTab::Characters;
+        app.detail_character = Some("c1".into());
+        cx.notify();
+    });
+    draw(cx);
+    update_app(cx, |app, _, cx| {
+        app.detail_tab = crate::state::DetailTab::Runtime;
+        cx.notify();
+    });
+    draw(cx);
+
+    // 3. NavigateBack clears detail_character first and keeps detail_open == true.
+    update_app(cx, |app, _, cx| {
+        app.detail_tab = crate::state::DetailTab::Characters;
+        app.detail_character = Some("c1".into());
+        cx.notify();
+    });
+    draw(cx);
+    press_key(cx, app_handle.into(), crate::platform::SHORTCUTS[8]);
+    read_app(cx, |app, _| {
+        assert!(app.detail_open, "NavigateBack with character open must stay in detail view");
+        assert!(app.detail_character.is_none(), "NavigateBack must clear selected character");
+    });
+
+    // 4. DetailNextGame advances to sparse game (1), resets character & falls back to Overview.
+    update_app(cx, |app, _, cx| {
+        app.detail_tab = crate::state::DetailTab::Characters;
+        app.detail_character = Some("c2".into());
+        cx.notify();
+    });
+    draw(cx);
+    press_key(cx, app_handle.into(), crate::platform::DETAIL_NEXT_SHORTCUT);
+    draw(cx);
+    read_app(cx, |app, _| {
+        assert_eq!(app.detail, Some(1));
+        assert!(app.detail_character.is_none());
+        assert_eq!(
+            app.detail_tab,
+            crate::state::DetailTab::Overview,
+            "stepping to a game without characters must fall back from Characters tab to Overview"
+        );
+    });
+    // Stepping past end clamps at index 1.
+    press_key(cx, app_handle.into(), crate::platform::DETAIL_NEXT_SHORTCUT);
+    read_app(cx, |app, _| assert_eq!(app.detail, Some(1)));
+    // Stepping back returns to index 0.
+    press_key(cx, app_handle.into(), crate::platform::DETAIL_PREV_SHORTCUT);
+    draw(cx);
+    read_app(cx, |app, _| assert_eq!(app.detail, Some(0)));
+
+    // 5. Game-scoped child sheet keeps detail_open alive behind it; Escape unwinds one layer at a time.
+    update_app(cx, |app, _, cx| {
+        app.open_preview_sheet(crate::state::PreviewSheet::RunSettings(0), cx);
+    });
+    draw(cx);
+    read_app(cx, |app, _| {
+        assert!(matches!(
+            app.preview.sheet,
+            Some(crate::state::PreviewSheet::RunSettings(0))
+        ));
+        assert!(app.detail_open, "RunSettings must keep detail view open underneath");
+    });
+    press_key(cx, app_handle.into(), "escape");
+    draw(cx);
+    read_app(cx, |app, _| {
+        assert!(app.preview.sheet.is_none(), "first Escape closes child sheet");
+        assert!(app.detail_open, "first Escape returns to detail view");
+    });
+    press_key(cx, app_handle.into(), "escape");
+    draw(cx);
+    read_app(cx, |app, _| {
+        assert!(!app.detail_open, "second Escape closes detail view");
+    });
+
+    // 6. Opening detail from a focused library card and pressing NavigateBack restores focus.
+    let search_focus = app_handle
+        .read_with(cx, |root, cx| {
+            use gpui_kit::Focusable as _;
+            root.view()
+                .clone()
+                .downcast::<crate::state::WhiskyApp>()
+                .unwrap()
+                .read(cx)
+                .search
+                .read(cx)
+                .focus_handle(cx)
+        })
+        .unwrap();
+    cx.update_window(app_handle.into(), |_, window, cx| {
+        window.focus(&search_focus, cx);
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+    press_key(cx, app_handle.into(), "tab");
+    let card_focus = cx
+        .update_window(app_handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.focused(cx)
+        })
+        .unwrap();
+    assert!(card_focus.is_some());
+    press_key(cx, app_handle.into(), "enter");
+    draw(cx);
+    read_app(cx, |app, _| assert!(app.detail_open));
+    press_key(cx, app_handle.into(), crate::platform::SHORTCUTS[8]);
+    let restored_focus = cx
+        .update_window(app_handle.into(), |_, window, cx| window.focused(cx))
+        .unwrap();
+    read_app(cx, |app, _| assert!(!app.detail_open));
+    assert_eq!(
+        restored_focus, card_focus,
+        "NavigateBack from detail view must restore focus to originating card"
+    );
+}
+
+#[gpui_kit::test]
+fn immersive_detail_equal_area_layout_stability_and_synopsis_toggle(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    cx.update(|app| {
+        gpui_kit::init(app);
+        crate::bind_shortcuts(app);
+    });
+
+    let dir = std::env::temp_dir().join(format!(
+        "maltoria-detail-layout-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let write_test_png = |name: &str, w: u32, h: u32, color: [u8; 4]| {
+        let path = dir.join(name);
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba(color));
+        img.save(&path).unwrap();
+        path
+    };
+    let landscape_path = write_test_png("01-landscape.png", 640, 360, [92, 168, 240, 255]);
+    let portrait_path = write_test_png("02-portrait.png", 400, 600, [238, 174, 198, 255]);
+    let square_path = write_test_png("03-square.png", 500, 500, [62, 128, 86, 255]);
+    let mono_path = write_test_png("04-mono.png", 450, 600, [132, 132, 132, 255]);
+
+    let long_synopsis = (1..=6)
+        .map(|p| {
+            format!(
+                "Paragraph {p}: A quiet coastal town wakes up under drifting summer clouds while the protagonists search for fragments of a forgotten melody across old train stations and cedar shrines."
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+
+    let (_events_tx, events_rx) = smol::channel::unbounded();
+    let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
+    let app_handle = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| {
+            let mut app = crate::state::WhiskyApp::new_with_bridge(
+                window,
+                cx,
+                bridge,
+                events_rx,
+                false,
+            );
+            app.preview.sort = 1; // Name sort so 01..05 order deterministically.
+            app.apply_bridge_event(
+                crate::bridge::BridgeEvent::Containers(vec![crate::bridge::dto::Container {
+                    path: "/bottles/alpha".into(),
+                    name: "Alpha".into(),
+                    available: true,
+                }]),
+                cx,
+            );
+            let specs = [
+                ("g1", "01 Landscape", Some(landscape_path.clone()), true),
+                ("g2", "02 Portrait", Some(portrait_path.clone()), false),
+                ("g3", "03 Square", Some(square_path.clone()), false),
+                ("g4", "04 Monochrome", Some(mono_path.clone()), false),
+                ("g5", "05 Missing", None, false),
+            ];
+            let entries: Vec<crate::bridge::dto::EntryDto> = specs
+                .iter()
+                .map(|(id, name, _, _)| {
+                    serde_json::from_value(serde_json::json!({
+                        "id": format!("entry:{id}"),
+                        "name": name,
+                        "executable": format!("/games/{id}/game.exe"),
+                        "configured": true,
+                        "tags": ["VN", "Drama"],
+                        "metadata": {
+                            "title": name,
+                            "summary": long_synopsis,
+                            "characters": [
+                                { "id": "c1", "name": "Lead", "role": "main" }
+                            ]
+                        }
+                    }))
+                    .unwrap()
+                })
+                .collect();
+            app.apply_bridge_event(
+                crate::bridge::BridgeEvent::Entries {
+                    container: "/bottles/alpha".into(),
+                    entries,
+                },
+                cx,
+            );
+            if let Some(games) = app.bottle_entries.get_mut("/bottles/alpha") {
+                for (game, (_, _, art_path, landscape)) in games.iter_mut().zip(specs.iter()) {
+                    game.art = art_path.clone();
+                    game.landscape = *landscape;
+                    if *landscape {
+                        // Keep the leading sort key; exercise a tall identity and overflowing
+                        // credits next to a short title that has no alternate title.
+                        game.title.push_str(&" 夏の日の物語".repeat(12));
+                        game.original_title = Some("The Last Song of the Longest Summer ".repeat(4));
+                        game.studio = Some("A Rather Long Developer Name ".repeat(5));
+                        game.release = Some("2026-12-01".into());
+                    }
+                }
+            }
+            app.entries = crate::library_view::merge_bottles(&app.bottles, &app.bottle_entries);
+            app
+        });
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+
+    let draw = |cx: &mut gpui_kit::TestAppContext| {
+        cx.update_window(app_handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+    };
+    let read_app = |cx: &mut gpui_kit::TestAppContext,
+                    f: &mut dyn FnMut(&crate::state::WhiskyApp, &gpui_kit::App)| {
+        app_handle
+            .read_with(cx, |root, cx| {
+                let app = root
+                    .view()
+                    .clone()
+                    .downcast::<crate::state::WhiskyApp>()
+                    .unwrap()
+                    .read(cx);
+                f(app, cx);
+            })
+            .unwrap();
+    };
+    let update_app = |cx: &mut gpui_kit::TestAppContext,
+                      f: &mut dyn FnMut(
+        &mut crate::state::WhiskyApp,
+        &mut gpui_kit::Window,
+        &mut gpui_kit::Context<crate::state::WhiskyApp>,
+    )| {
+        app_handle
+            .update(cx, |root, window, cx| {
+                let view = root
+                    .view()
+                    .clone()
+                    .downcast::<crate::state::WhiskyApp>()
+                    .unwrap();
+                view.update(cx, |app, cx| f(app, window, cx));
+            })
+            .unwrap();
+    };
+
+    cx.simulate_window_resize(
+        app_handle.into(),
+        gpui_kit::size(gpui_kit::px(1440.), gpui_kit::px(900.)),
+    );
+    // Seed exact analysis caches synchronously via background_executor parking after open/step.
+    let mut play_ys: Vec<f32> = Vec::new();
+    let mut cover_sizes: Vec<(f32, f32)> = Vec::new();
+
+    update_app(cx, &mut |app, _, cx| app.open_detail(0, cx));
+    // Measure pre-load frame.
+    draw(cx);
+    read_app(cx, &mut |app, _| {
+        let b = app
+            .detail_play_bounds
+            .get()
+            .expect("detail-play bounds recorded pre-load");
+        play_ys.push(f32::from(b.origin.y));
+    });
+
+    #[cfg(debug_assertions)]
+    let assert_identity = |cx: &mut gpui_kit::TestAppContext| {
+        let hero = gpui_kit::VisualTestContext::from_window(app_handle.into(), cx)
+            .debug_bounds("detail-hero-identity")
+            .expect("visible hero identity");
+        read_app(cx, &mut |app, _| {
+            let cover = app.detail_cover_bounds.get().unwrap();
+            let play = app.detail_play_bounds.get().unwrap();
+            let gap = f32::from(hero.origin.y - cover.bottom());
+            assert!((6.0..=16.0).contains(&gap), "detached cover and identity: {gap}px");
+            assert!(hero.bottom() <= play.origin.y, "Play overlaps identity: {hero:?}, {play:?}");
+            let centered = (f32::from(cover.origin.x) + f32::from(cover.size.width) * 0.5)
+                - (f32::from(hero.origin.x) + f32::from(hero.size.width) * 0.5);
+            assert!(centered.abs() <= 1.5, "identity left column center drift: {centered}px");
+        });
+    };
+
+    for idx in 0..5 {
+        if idx > 0 {
+            update_app(cx, &mut |app, _, cx| {
+                assert!(app.step_detail_game(1, cx));
+            });
+            // Pre-load frame right after stepping.
+            draw(cx);
+            read_app(cx, &mut |app, _| {
+                let b = app.detail_play_bounds.get().unwrap();
+                play_ys.push(f32::from(b.origin.y));
+            });
+        }
+        // Let background palette/dimension analysis settle and redraw.
+        cx.run_until_parked();
+        draw(cx);
+        read_app(cx, &mut |app, _| {
+            let play = app.detail_play_bounds.get().unwrap();
+            let cover = app.detail_cover_bounds.get().unwrap();
+            play_ys.push(f32::from(play.origin.y));
+            cover_sizes.push((f32::from(cover.size.width), f32::from(cover.size.height)));
+            assert!(f32::from(play.origin.y) >= 0.0);
+            assert!(f32::from(play.bottom()) <= 900.0);
+            assert!(f32::from(cover.bottom()) <= 900.0);
+        });
+        #[cfg(debug_assertions)]
+        assert_identity(cx);
+    }
+
+    // Switch across all three tabs on the last game; Play Y must stay invariant.
+    for tab in [
+        crate::state::DetailTab::Characters,
+        crate::state::DetailTab::Runtime,
+        crate::state::DetailTab::Overview,
+    ] {
+        update_app(cx, &mut |app, _, cx| {
+            app.detail_tab = tab;
+            cx.notify();
+        });
+        draw(cx);
+        read_app(cx, &mut |app, _| {
+            let play = app.detail_play_bounds.get().unwrap();
+            play_ys.push(f32::from(play.origin.y));
+        });
+    }
+
+    let min_y = play_ys.iter().copied().fold(f32::INFINITY, f32::min);
+    let max_y = play_ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        max_y - min_y <= 2.0,
+        "Play button Y shifted by {:.2}px across covers/loads/tabs: {play_ys:?}",
+        max_y - min_y
+    );
+
+    // Check equal-area orientations: landscape wide, portrait tall, square balanced.
+    assert!(cover_sizes[0].0 > cover_sizes[0].1, "landscape cover should be wide: {:?}", cover_sizes[0]);
+    assert!(cover_sizes[1].1 > cover_sizes[1].0, "portrait cover should be tall: {:?}", cover_sizes[1]);
+    assert!(
+        (cover_sizes[2].0 - cover_sizes[2].1).abs() <= 2.0,
+        "square cover should be balanced: {:?}",
+        cover_sizes[2]
+    );
+    assert!(cover_sizes[3].1 > cover_sizes[3].0, "mono 3:4 cover should be tall: {:?}", cover_sizes[3]);
+
+    // Synopsis expand toggles and resets on game step.
+    update_app(cx, &mut |app, _, cx| {
+        assert!(!app.detail_synopsis_expanded);
+        app.detail_synopsis_expanded = true;
+        cx.notify();
+    });
+    draw(cx);
+    read_app(cx, &mut |app, _| assert!(app.detail_synopsis_expanded));
+    update_app(cx, &mut |app, _, cx| {
+        assert!(app.step_detail_game(-1, cx));
+    });
+    read_app(cx, &mut |app, _| assert!(!app.detail_synopsis_expanded));
+
+    // Verify compact (1024×680) and minimum (800×580) windows keep controls inside viewport.
+    for (w, h) in [(1024., 680.), (800., 580.)] {
+        cx.simulate_window_resize(
+            app_handle.into(),
+            gpui_kit::size(gpui_kit::px(w), gpui_kit::px(h)),
+        );
+        draw(cx);
+        #[cfg(debug_assertions)]
+        assert_identity(cx);
+        read_app(cx, &mut |app, _| {
+            let play = app.detail_play_bounds.get().unwrap();
+            let cover = app.detail_cover_bounds.get().unwrap();
+            assert!(
+                f32::from(play.origin.y) >= 0.0 && f32::from(play.bottom()) <= h + 0.5,
+                "play button out of bounds at {w}×{h}: {play:?}"
+            );
+            assert!(
+                f32::from(cover.origin.y) >= 0.0 && f32::from(cover.right()) <= w + 0.5,
+                "cover out of bounds at {w}×{h}: {cover:?}"
+            );
+        });
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Compare the real rendered controls, not just the queue's phase or primary_action().
+// The three synthetic states are the same account-free fixtures as the native capture.
+#[cfg(all(feature = "visual-test", debug_assertions))]
+#[gpui_kit::test]
+fn immersive_archive_hero_distinguishes_cloud_local_and_launcher(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use crate::state::{DetailTab, PreviewPage, PreviewSheet};
+    let handle = engine_window(cx);
+    let draw = |cx: &mut gpui_kit::TestAppContext| {
+        cx.update_window(handle.into(), |_, window, app| window.draw(app).clear(app)).unwrap();
+    };
+    let visible = |cx: &mut gpui_kit::TestAppContext, name: &'static str| {
+        gpui_kit::VisualTestContext::from_window(handle.into(), cx).debug_bounds(name).is_some()
+    };
+    handle.update(cx, |app, _, _| {
+        app.motion = false;
+        app.onboarding = None;
+        app.settings = false;
+        app.preview.page = PreviewPage::Library;
+    }).unwrap();
+    cx.simulate_window_resize(handle.into(), gpui_kit::size(gpui_kit::px(1440.), gpui_kit::px(900.)));
+
+    for stage in 0..=2 {
+        handle.update(cx, |app, _, cx| {
+            app.capture_cloud_detail(stage, cx);
+            // A previously running local game may have left this tab selected.
+            app.detail_tab = DetailTab::Runtime;
+            cx.notify();
+        }).unwrap();
+        draw(cx);
+        assert!(visible(cx, "detail-cloud-badge"), "cloud badge missing in stage {stage}");
+        assert_eq!(visible(cx, "detail-cloud-action"), stage < 2, "wrong bind/download control");
+        assert_eq!(visible(cx, "detail-cloud-task"), stage == 2, "wrong progress control");
+        for local_only in ["detail-tab-runtime", "detail-run-settings", "detail-saves", "detail-cloud-archive"] {
+            assert!(!visible(cx, local_only), "{local_only} unexpectedly rendered on cloud work");
+        }
+    }
+
+    handle.update(cx, |app, _, cx| {
+        app.clear_capture_cloud_detail();
+        app.demo = false;
+        let mut game = demo_data().remove(0);
+        game.id = "local-test".into();
+        game.container = "/synthetic/test-bottle".into();
+        game.is_launcher = false;
+        app.entries = vec![game];
+        app.open_detail(0, cx);
+    }).unwrap();
+    draw(cx);
+    assert!(!visible(cx, "detail-cloud-badge"));
+    assert!(visible(cx, "detail-tab-runtime"));
+    assert!(visible(cx, "detail-cloud-archive"));
+
+    let at = gpui_kit::VisualTestContext::from_window(handle.into(), cx)
+        .debug_bounds("detail-saves").expect("missing local save action").center();
+    gpui_kit::VisualTestContext::from_window(handle.into(), cx).simulate_click(at, Default::default());
+    handle.update(cx, |app, _, _| {
+        assert!(matches!(&app.preview.sheet, Some(PreviewSheet::Saves(key))
+            if key.id == "local-test" && key.container == "/synthetic/test-bottle"));
+    }).unwrap();
+
+    handle.update(cx, |app, _, cx| {
+        app.preview_dismiss(cx);
+        app.entries[0].is_launcher = true;
+        app.open_detail(0, cx);
+    }).unwrap();
+    draw(cx);
+    assert!(visible(cx, "detail-saves"), "launcher should retain per-entry saves");
+    assert!(!visible(cx, "detail-cloud-archive"), "launcher must not bind game packages");
+}
