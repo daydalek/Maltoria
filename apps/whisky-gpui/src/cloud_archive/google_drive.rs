@@ -359,7 +359,9 @@ impl GoogleArchiveConsent {
                 ],
                 &before_attempt,
             )?;
-            let account = account_id(http.as_ref(), &token.access, &before_attempt)?;
+            let account = super::download_retry::retry_source_op_default(cancel, || {
+                account_id(http.as_ref(), &token.access, &before_attempt)
+            })?;
             if let Intent::SignIn(Some(group)) = &self.intent
                 && group.account() != account
             {
@@ -385,7 +387,9 @@ impl GoogleArchiveConsent {
                 lease,
                 http,
             };
-            let objects = selected_metadata(&ids, cancel, |id| source.metadata(id))?;
+            let objects = selected_metadata(&ids, cancel, |id| {
+                super::download_retry::retry_source_op_default(cancel, || source.metadata(id))
+            })?;
             source.lease.check()?;
             if let Intent::SignIn(Some(group)) = self.intent && !group.matches(&objects) {
                 return Err(changed());
@@ -734,12 +738,15 @@ impl GoogleArchiveSource {
         if group.0.len() > 1 {
             self.access(None)?;
         }
-        selected_metadata(&group.0, &AtomicBool::new(false), |pinned| {
-            let current = self.refresh(pinned)?;
-            if pinned.name != current.name || !super::same_version(pinned, &current) {
-                return Err(changed());
-            }
-            Ok(())
+        let cancel = AtomicBool::new(false);
+        selected_metadata(&group.0, &cancel, |pinned| {
+            super::download_retry::retry_source_op_default(&cancel, || {
+                let current = self.refresh(pinned)?;
+                if pinned.name != current.name || !super::same_version(pinned, &current) {
+                    return Err(changed());
+                }
+                Ok(())
+            })
         })?;
         self.lease.check()
     }
@@ -1074,6 +1081,7 @@ mod tests {
         SplitDifferentFolders,
         SplitNoParent,
         OrdinaryHasParent,
+        TransientMetadata,
     }
     struct Fixture {
         mode: Mutex<Mode>,
@@ -1127,7 +1135,14 @@ mod tests {
                     let id = p.strip_prefix("/drive/v3/files/").unwrap();
                     assert!(matches!(id, "part-02" | "part-01"));
                     if range.is_none() {
-                        self.metadata_reads.fetch_add(1, Ordering::Relaxed);
+                        let reads = self.metadata_reads.fetch_add(1, Ordering::Relaxed) + 1;
+                        if mode == Mode::TransientMetadata && reads == 1 {
+                            return Ok(HttpReply {
+                                status: 503,
+                                content_range: None,
+                                body: Vec::new(),
+                            });
+                        }
                     }
                     match range {
                         None => {
@@ -1283,6 +1298,19 @@ mod tests {
                 .is_err()
         );
     }
+    #[test]
+    fn picker_metadata_retries_a_transient_provider_failure() {
+        let _guard = TEST_CONNECTION.lock().unwrap();
+        let fake = Arc::new(Fixture::new());
+        *fake.mode.lock().unwrap() = Mode::TransientMetadata;
+        let (_, selected) = complete_picker(fake.clone());
+        assert_eq!(selected.len(), 2);
+        assert!(
+            fake.metadata_reads.load(Ordering::Relaxed) >= 3,
+            "post-picker metadata must retry the transient failure"
+        );
+    }
+
     #[test]
     fn actual_picker_ingress_keeps_multiple_selected_ids_and_checks_ranges() {
         let _guard = TEST_CONNECTION.lock().unwrap();

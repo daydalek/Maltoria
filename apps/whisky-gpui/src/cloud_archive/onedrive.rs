@@ -284,10 +284,11 @@ impl OneDriveArchive {
         if !safe_id(&drive) {
             return Err(invalid("invalid OneDrive archive drive"));
         }
-        let root: Item = decode(transport.graph_get(
-            &format!("{GRAPH}/drives/{drive}/root?$select=id,name,folder"),
-            MAX_RESPONSE,
-        )?)?;
+        let cancel = AtomicBool::new(false);
+        let root_url = format!("{GRAPH}/drives/{drive}/root?$select=id,name,folder");
+        let root: Item = super::download_retry::retry_source_op_default(&cancel, || {
+            decode(transport.graph_get(&root_url, MAX_RESPONSE)?)
+        })?;
         if !safe_id(&root.id) || !root.folder.as_ref().is_some_and(|v| v.is_object()) {
             return Err(invalid("invalid OneDrive archive root"));
         }
@@ -313,6 +314,11 @@ impl OneDriveArchive {
     /// List only the explicitly opened folder's immediate children. Shortcuts
     /// and shared-drive targets are never traversed.
     pub(crate) fn list(&self, folder: Option<&str>) -> io::Result<Vec<OneDriveEntry>> {
+        let cancel = AtomicBool::new(false);
+        super::download_retry::retry_source_op_default(&cancel, || self.list_once(folder))
+    }
+
+    fn list_once(&self, folder: Option<&str>) -> io::Result<Vec<OneDriveEntry>> {
         let parent = folder.unwrap_or(&self.root);
         let root = format!("{}/children", self.url(parent)?);
         let mut next = format!("{root}?$top=200&$select={ITEM_FIELDS}");
@@ -389,7 +395,10 @@ impl OneDriveArchive {
         {
             return Err(invalid("invalid OneDrive archive selection"));
         }
-        ids.iter().map(|id| self.bind_one(id, folder)).collect()
+        let cancel = AtomicBool::new(false);
+        super::download_retry::retry_source_op_default(&cancel, || {
+            ids.iter().map(|id| self.bind_one(id, folder)).collect()
+        })
     }
 
     fn bind_one(&self, id: &str, expected_folder: &str) -> io::Result<RemoteObject> {
@@ -632,6 +641,8 @@ mod tests {
         part2_reads: usize,
         part2_moves_on_read: Option<usize>,
         standalone_moved: bool,
+        graph_calls: usize,
+        transient_graph: usize,
     }
 
     #[derive(Clone, Default)]
@@ -659,6 +670,17 @@ mod tests {
             let target = url.strip_prefix(&format!("{GRAPH}/drives/drive/")).unwrap();
             let (path, params) = target.split_once('?').unwrap_or((target, ""));
             let mut state = self.0.lock().unwrap();
+            state.graph_calls += 1;
+            if state.transient_graph > 0 {
+                state.transient_graph -= 1;
+                return Ok(ArchiveHttpResponse {
+                    retry_after: None,
+                    status: 503,
+                    body: Vec::new(),
+                    location: None,
+                    content_range: None,
+                });
+            }
             let folder = json!({"id":"folder","name":"Archives", "folder":{},
                 "parentReference":{"driveId":"drive","id":"root1"}});
             let archive1 = item("part1", "game.7z.001", "folder");
@@ -738,6 +760,30 @@ mod tests {
         let error = reader.read_range(&bound, 0..2).unwrap_err();
         assert_eq!(queue::source_failure(&error), Phase::DownloadFailed(DownloadFailure::Provider));
         assert_eq!(fake.0.lock().unwrap().redirects, 2);
+    }
+
+    #[test]
+    fn picker_list_and_bind_retry_a_transient_graph_failure() {
+        let fake = Fake::default();
+        fake.0.lock().unwrap().transient_graph = 1;
+        let reader = OneDriveArchive::with_transport(Box::new(fake.clone())).unwrap();
+        assert_eq!(fake.0.lock().unwrap().graph_calls, 2);
+
+        fake.0.lock().unwrap().transient_graph = 1;
+        let before = fake.0.lock().unwrap().graph_calls;
+        let root = reader.list(None).unwrap();
+        assert!(root[0].folder);
+        assert!(fake.0.lock().unwrap().graph_calls > before + 1);
+
+        fake.0.lock().unwrap().transient_graph = 1;
+        let bound = reader.bind_files(Some("folder"), &["part1".into()]).unwrap();
+        assert_eq!(bound[0].item, "part1");
+
+        // Download refresh stays single-shot; the transfer wrapper owns retries.
+        fake.0.lock().unwrap().transient_graph = 1;
+        let before = fake.0.lock().unwrap().graph_calls;
+        assert!(reader.refresh(&bound[0]).is_err());
+        assert_eq!(fake.0.lock().unwrap().graph_calls, before + 1);
     }
 
     #[test]

@@ -1,12 +1,16 @@
 //! Capped exponential backoff with full jitter for archive range downloads.
 //!
-//! Archive transport reads are single-shot. This module owns the retry budget:
-//! connection drops, selected transient HTTP statuses, and RateLimited waits
-//! that fit inside a safe auto-retry ceiling. Longer provider cooldowns stay
-//! user-visible via [`super::queue::DownloadFailure::RateLimited`].
+//! Archive transport reads are single-shot. This module owns the retry budget
+//! for transfer and for non-download archive operations: connection drops,
+//! selected transient HTTP statuses, and RateLimited waits that fit inside a
+//! safe auto-retry ceiling. Longer provider cooldowns stay user-visible via
+//! [`super::queue::DownloadFailure::RateLimited`].
 
-use super::queue::{DownloadFailure, Phase};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use super::queue::{self, DownloadFailure, Phase};
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 /// Attempts after the first try. Three retries → four total tries.
 pub(crate) const MAX_TRANSIENT_RETRIES: u32 = 3;
@@ -82,21 +86,137 @@ pub(crate) fn retry_action(
             RetryAction::Wait(backoff_delay(policy, attempt, jitter01))
         }
         Phase::DownloadFailed(DownloadFailure::RateLimited { retry_after }) => {
-            let remaining = retry_after.saturating_sub(now_unix);
-            if remaining == 0 {
-                return RetryAction::Wait(Duration::ZERO);
-            }
-            let wait = Duration::from_secs(remaining);
-            if wait > policy.max_auto_retry_after {
-                // Do not retry before the server deadline.
-                RetryAction::GiveUp
-            } else {
-                // Honor the provider delay exactly. No jitter on Retry-After.
-                RetryAction::Wait(wait)
-            }
+            retry_persisted_cooldown(retry_after, now_unix, policy)
         }
         _ => RetryAction::GiveUp,
     }
+}
+
+/// In-process wait until a precise cooldown deadline. Never shortens the
+/// advertised delay, and never jitters it.
+pub(crate) fn retry_deadline_action(
+    deadline: SystemTime,
+    retryable: bool,
+    policy: &DownloadRetryPolicy,
+    attempt: u32,
+    now: SystemTime,
+) -> RetryAction {
+    if attempt >= policy.max_retries || !retryable {
+        return RetryAction::GiveUp;
+    }
+    let remaining = deadline.duration_since(now).unwrap_or(Duration::ZERO);
+    if remaining > policy.max_auto_retry_after {
+        RetryAction::GiveUp
+    } else {
+        RetryAction::Wait(remaining)
+    }
+}
+
+fn retry_persisted_cooldown(
+    retry_after: u64,
+    now_unix: u64,
+    policy: &DownloadRetryPolicy,
+) -> RetryAction {
+    let remaining = retry_after.saturating_sub(now_unix);
+    if remaining == 0 {
+        return RetryAction::Wait(Duration::ZERO);
+    }
+    let wait = Duration::from_secs(remaining);
+    if wait > policy.max_auto_retry_after {
+        RetryAction::GiveUp
+    } else {
+        RetryAction::Wait(wait)
+    }
+}
+
+const CANCEL_POLL_STEP: Duration = Duration::from_millis(50);
+
+pub(crate) fn sleep_cancellable(total: Duration, cancel: &AtomicBool) -> bool {
+    let deadline = std::time::Instant::now() + total;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return true;
+        };
+        if remaining.is_zero() {
+            return true;
+        }
+        std::thread::sleep(remaining.min(CANCEL_POLL_STEP));
+    }
+}
+
+pub(crate) fn retry_source_op<T>(
+    cancel: &AtomicBool,
+    policy: DownloadRetryPolicy,
+    mut jitter: impl FnMut() -> f64,
+    mut on_retry: impl FnMut(u32, &str, Duration),
+    mut now: impl FnMut() -> SystemTime,
+    mut op: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let mut attempt = 0u32;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(err) => {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                let phase = queue::source_failure(&err);
+                let retryable = super::download_issue_retryable(&err)
+                    || (matches!(
+                        phase,
+                        Phase::DownloadFailed(DownloadFailure::Connection)
+                    ) && super::download_issue_phase(&err).is_none());
+                let action = if let Some(deadline) = super::download_issue_deadline(&err) {
+                    retry_deadline_action(deadline, retryable, &policy, attempt, now())
+                } else {
+                    retry_action(
+                        phase,
+                        retryable,
+                        &policy,
+                        attempt,
+                        queue::unix_now(),
+                        jitter(),
+                    )
+                };
+                match action {
+                    RetryAction::GiveUp => return Err(super::download_issue(phase)),
+                    RetryAction::Wait(wait) => {
+                        on_retry(attempt + 1, retry_reason(phase), wait);
+                        attempt += 1;
+                        if !sleep_cancellable(wait, cancel) {
+                            return Err(std::io::ErrorKind::Interrupted.into());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn retry_source_op_default<T>(
+    cancel: &AtomicBool,
+    op: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    retry_source_op(
+        cancel,
+        DownloadRetryPolicy::default(),
+        unit_jitter,
+        |attempt, reason, wait| {
+            eprintln!(
+                "[cloud-archive] transient {reason} retry {attempt}/{}; backing off {:.3}s",
+                MAX_TRANSIENT_RETRIES,
+                wait.as_secs_f64()
+            );
+        },
+        SystemTime::now,
+        op,
+    )
 }
 
 pub(crate) fn retry_reason(phase: Phase) -> &'static str {
@@ -253,6 +373,40 @@ mod tests {
                 3,
                 now,
                 1.0
+            ),
+            RetryAction::GiveUp
+        );
+    }
+
+    #[test]
+    fn precise_cooldown_survives_a_second_boundary() {
+        let policy = DownloadRetryPolicy::default();
+        let failed_at = UNIX_EPOCH + Duration::from_millis(100_900);
+        let deadline = failed_at + Duration::from_secs(5);
+        let decided_at = UNIX_EPOCH + Duration::from_secs(101);
+        // Integer stamps would report 4s remaining and retry before 105.9s.
+        assert_eq!(
+            retry_deadline_action(deadline, true, &policy, 0, decided_at),
+            RetryAction::Wait(Duration::from_millis(4_900))
+        );
+        assert_eq!(crate::cloud_archive::unix_secs_ceil(deadline), 106);
+        assert_eq!(
+            retry_deadline_action(
+                deadline,
+                true,
+                &policy,
+                0,
+                deadline + Duration::from_millis(1)
+            ),
+            RetryAction::Wait(Duration::ZERO)
+        );
+        assert_eq!(
+            retry_deadline_action(
+                failed_at + Duration::from_secs(90),
+                true,
+                &policy,
+                0,
+                failed_at
             ),
             RetryAction::GiveUp
         );

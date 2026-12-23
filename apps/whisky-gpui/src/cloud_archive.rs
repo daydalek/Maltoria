@@ -14,6 +14,7 @@ use std::{
         Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
@@ -34,6 +35,8 @@ pub(crate) struct DownloadIssue {
     pub phase: queue::Phase,
     /// Transfer may auto-retry this source failure. UI phase stays separate.
     pub retryable: bool,
+    /// Precise in-process cooldown. The persisted phase stamp is rounded up.
+    pub retry_not_before: Option<SystemTime>,
 }
 
 impl std::fmt::Display for DownloadIssue {
@@ -47,13 +50,19 @@ pub(crate) fn download_issue(phase: queue::Phase) -> io::Error {
     io::Error::other(DownloadIssue {
         phase,
         retryable: false,
+        retry_not_before: None,
     })
 }
 
 fn download_issue_retry(phase: queue::Phase) -> io::Error {
+    download_issue_retry_at(phase, None)
+}
+
+fn download_issue_retry_at(phase: queue::Phase, retry_not_before: Option<SystemTime>) -> io::Error {
     io::Error::other(DownloadIssue {
         phase,
         retryable: true,
+        retry_not_before,
     })
 }
 
@@ -71,23 +80,49 @@ pub(crate) fn download_issue_retryable(error: &io::Error) -> bool {
         .is_some_and(|issue| issue.retryable)
 }
 
+pub(crate) fn download_issue_deadline(error: &io::Error) -> Option<SystemTime> {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<DownloadIssue>())
+        .and_then(|issue| issue.retry_not_before)
+}
+
+/// Round a wall-clock instant up to the next whole second so a persisted
+/// cooldown cannot expire before the precise in-process deadline.
+pub(crate) fn unix_secs_ceil(time: SystemTime) -> u64 {
+    let elapsed = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    elapsed
+        .as_secs()
+        .saturating_add(u64::from(elapsed.subsec_nanos() > 0))
+}
+
 pub(crate) fn provider_http_error(status: u16, retry_after: Option<u64>) -> Option<io::Error> {
+    provider_http_error_at(status, retry_after, SystemTime::now())
+}
+
+pub(crate) fn provider_http_error_at(
+    status: u16,
+    retry_after: Option<u64>,
+    now: SystemTime,
+) -> Option<io::Error> {
     use queue::{DownloadFailure as Failure, Phase};
     match status {
         404 | 410 => Some(download_issue(Phase::SourceChanged)),
         429 | 503 if status == 429 || retry_after.is_some() => {
-            // Absolute cooldown stamp. Transfer auto-retries only when the
-            // remaining wait fits download_retry::MAX_AUTO_RETRY_AFTER; longer
-            // delays stay user-visible (30s fallback when the header is absent).
-            Some(download_issue_retry(Phase::DownloadFailed(
-                Failure::RateLimited {
-                    retry_after: queue::unix_now().saturating_add(
-                        retry_after
-                            .filter(|delay| *delay != u64::MAX)
-                            .unwrap_or(30),
-                    ),
-                },
-            )))
+            // Keep the precise deadline for in-process waits. Persist a
+            // ceiling stamp so UI / job wakeup cannot retry early.
+            let delay = retry_after
+                .filter(|delay| *delay != u64::MAX)
+                .unwrap_or(30);
+            let deadline = now
+                .checked_add(Duration::from_secs(delay))
+                .unwrap_or(now);
+            Some(download_issue_retry_at(
+                Phase::DownloadFailed(Failure::RateLimited {
+                    retry_after: unix_secs_ceil(deadline),
+                }),
+                Some(deadline),
+            ))
         }
         408 => Some(download_issue_retry(Phase::DownloadFailed(
             Failure::Connection,
@@ -2226,6 +2261,23 @@ struct PartialState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rate_limit_stamp_rounds_up_past_the_precise_deadline() {
+        let now = UNIX_EPOCH + Duration::from_millis(100_900);
+        let error = provider_http_error_at(429, Some(5), now).unwrap();
+        let deadline = download_issue_deadline(&error).unwrap();
+        assert_eq!(deadline, now + Duration::from_secs(5));
+        let queue::Phase::DownloadFailed(queue::DownloadFailure::RateLimited { retry_after }) =
+            download_issue_phase(&error).unwrap()
+        else {
+            panic!("expected persisted cooldown");
+        };
+        assert_eq!(retry_after, 106);
+        assert!(retry_after > unix_secs_ceil(deadline).saturating_sub(1));
+        assert!(!queue::Phase::DownloadFailed(queue::DownloadFailure::RateLimited { retry_after })
+            .download_retry_allowed(105));
+    }
 
     #[test]
     fn fifty_gb_range_offsets_are_not_truncated(){
