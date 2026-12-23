@@ -73,7 +73,7 @@ trait Vault {
 
 struct System;
 #[cfg(target_os = "macos")]
-fn keychain_item(service: &str, account: &str) -> security_framework::passwords::PasswordOptions {
+pub(crate) fn keychain_item(service: &str, account: &str) -> security_framework::passwords::PasswordOptions {
     let mut item =
         security_framework::passwords::PasswordOptions::new_generic_password(service, account);
     // Never match a synchronizable iCloud Keychain item, including on remove.
@@ -115,6 +115,22 @@ fn os_secret_tool(
     account: &str,
     input: Option<&[u8]>,
 ) -> Result<Option<Vec<u8>>, Error> {
+    let label = if service == SERVICE {
+        "--label=Maltoria Google Drive desktop client"
+    } else {
+        "--label=Maltoria cloud sign-in"
+    };
+    os_secret_tool_named(action, service, account, input, label)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn os_secret_tool_named(
+    action: &str,
+    service: &str,
+    account: &str,
+    input: Option<&[u8]>,
+    label: &'static str,
+) -> Result<Option<Vec<u8>>, Error> {
     use std::io::Write;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
@@ -141,11 +157,7 @@ fn os_secret_tool(
     }
     cmd.arg(action);
     if action == "store" {
-        cmd.arg(if service == SERVICE {
-            "--label=Maltoria Google Drive desktop client"
-        } else {
-            "--label=Maltoria cloud sign-in"
-        });
+        cmd.arg(label);
     }
     cmd.args(["service", service, "account", account]);
     cmd.stdin(if input.is_some() {
@@ -534,9 +546,9 @@ fn unmark(dir: &Path, p: &Path, uid: u32) -> std::io::Result<()> {
     File::open(dir)?.sync_all()
 }
 #[cfg(not(test))]
-fn writer_lock(at: &Path, uid: u32) -> std::io::Result<File> {
+pub(crate) fn writer_lock(at: &Path, uid: u32, namespace: &str) -> std::io::Result<File> {
     use std::os::unix::fs::MetadataExt;
-    let dir = private_dir(at, &format!("maltoria-oauth-{uid}"), uid)?;
+    let dir = private_dir(at, &format!("maltoria-{namespace}-{uid}"), uid)?;
     let writer = File::options()
         .write(true)
         .read(true)
@@ -581,7 +593,7 @@ macro_rules! journal_methods {
 pub(crate) fn init_grant_store() {
     // One writer across launches, even if the second copy uses another
     // TMPDIR. Secondary copies remain session-only and cannot erase grants.
-    if let Ok(lock) = writer_lock(Path::new("/tmp"), unsafe { libc::geteuid() }) {
+    if let Ok(lock) = writer_lock(Path::new("/tmp"), unsafe { libc::geteuid() }, "oauth") {
         persist::install_vault(Box::new(GrantVault { _writer: lock }));
     }
 }

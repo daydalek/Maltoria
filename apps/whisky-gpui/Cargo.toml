@@ -16,7 +16,8 @@ smol = "=2.0.2"
 url = "=2.5.8"
 whisky-bridge = { path = "../../crates/whisky-bridge" }
 maltoria-saves = { path = "../../crates/maltoria-saves" }
-uuid = { version = "=1.28.0", features = ["v4"] }
+uuid = { version = "=1.28.0", features = ["v4", "serde"] }
+zeroize = "=1.9.0"
 
 [build-dependencies]
 toml = "=1.1.8"

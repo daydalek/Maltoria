@@ -8018,6 +8018,7 @@ dependencies = [
  "uuid",
  "whisky-bridge",
  "x11rb",
+ "zeroize",
 ]
 
 [[package]]

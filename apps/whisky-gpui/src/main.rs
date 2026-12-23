@@ -11,6 +11,7 @@ use gpui_kit::{prelude::*, *};
 
 mod app_icon;
 mod app_update;
+mod archive_password_vault;
 mod artwork;
 mod bangumi_token;
 mod bridge;
