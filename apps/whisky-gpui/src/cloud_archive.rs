@@ -114,14 +114,17 @@ pub(crate) fn provider_http_error_at(
             let delay = retry_after
                 .filter(|delay| *delay != u64::MAX)
                 .unwrap_or(30);
-            let deadline = now
-                .checked_add(Duration::from_secs(delay))
-                .unwrap_or(now);
+            // Overflow must not collapse to `now` (zero wait / immediate retry).
+            let deadline = now.checked_add(Duration::from_secs(delay));
+            let persisted = deadline.map_or_else(
+                || unix_secs_ceil(now).saturating_add(delay),
+                unix_secs_ceil,
+            );
             Some(download_issue_retry_at(
                 Phase::DownloadFailed(Failure::RateLimited {
-                    retry_after: unix_secs_ceil(deadline),
+                    retry_after: persisted,
                 }),
-                Some(deadline),
+                deadline,
             ))
         }
         408 => Some(download_issue_retry(Phase::DownloadFailed(
@@ -2277,6 +2280,31 @@ mod tests {
         assert!(retry_after > unix_secs_ceil(deadline).saturating_sub(1));
         assert!(!queue::Phase::DownloadFailed(queue::DownloadFailure::RateLimited { retry_after })
             .download_retry_allowed(105));
+    }
+
+    #[test]
+    fn overflowing_retry_after_does_not_collapse_to_immediate_retry() {
+        let now = UNIX_EPOCH + Duration::from_secs(10);
+        // Non-sentinel delay that still overflows SystemTime::checked_add.
+        let error = provider_http_error_at(429, Some(u64::MAX - 1), now).unwrap();
+        assert!(download_issue_deadline(&error).is_none());
+        let queue::Phase::DownloadFailed(queue::DownloadFailure::RateLimited { retry_after }) =
+            download_issue_phase(&error).unwrap()
+        else {
+            panic!("expected persisted cooldown");
+        };
+        assert_eq!(retry_after, u64::MAX);
+        assert_eq!(
+            download_retry::retry_action(
+                queue::Phase::DownloadFailed(queue::DownloadFailure::RateLimited { retry_after }),
+                true,
+                &download_retry::DownloadRetryPolicy::default(),
+                0,
+                unix_secs_ceil(now),
+                1.0,
+            ),
+            download_retry::RetryAction::GiveUp
+        );
     }
 
     #[test]

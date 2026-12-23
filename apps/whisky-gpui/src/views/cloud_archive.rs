@@ -2302,7 +2302,7 @@ impl WhiskyApp {
         let query = folders.last().cloned();
         self.archive_auth_job(
             Provider::OneDrive, cx,
-            move |_| source.list(query.as_deref()),
+            move |cancel| source.list(query.as_deref(), &cancel),
             move |this, result, _| {
                 let v = this.cloud_archive_view.as_mut().unwrap();
                 if let (Some(one), Ok(entries)) = (&mut v.one, result) {
@@ -2349,8 +2349,8 @@ impl WhiskyApp {
         let selected_folder = one.folders.last().cloned();
         self.archive_auth_job(
             Provider::OneDrive, cx,
-            move |_| {
-                let objects = source.bind_files(selected_folder.as_deref(), &ids)?;
+            move |cancel| {
+                let objects = source.bind_files(selected_folder.as_deref(), &ids, &cancel)?;
                 Ok((archive::BindingPreview::from_onedrive_folder(objects)?, source))
             },
             |this, result, _| match result {

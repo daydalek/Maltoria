@@ -185,7 +185,9 @@ pub(crate) fn retry_source_op<T>(
                     )
                 };
                 match action {
-                    RetryAction::GiveUp => return Err(super::download_issue(phase)),
+                    // Preserve ErrorKind and custom payloads for picker/auth
+                    // callers. Download transfer maps failures at its boundary.
+                    RetryAction::GiveUp => return Err(err),
                     RetryAction::Wait(wait) => {
                         on_retry(attempt + 1, retry_reason(phase), wait);
                         attempt += 1;
@@ -376,6 +378,25 @@ mod tests {
             ),
             RetryAction::GiveUp
         );
+    }
+
+    #[test]
+    fn give_up_preserves_permission_and_reauthorization_errors() {
+        let cancel = AtomicBool::new(false);
+        let denied = retry_source_op_default(&cancel, || -> std::io::Result<()> {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        })
+        .unwrap_err();
+        assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(crate::cloud_archive::download_issue_phase(&denied).is_none());
+
+        let reauth = retry_source_op_default(&cancel, || -> std::io::Result<()> {
+            Err(maltoria_saves::remote::cloud::persist::reauthorize())
+        })
+        .unwrap_err();
+        assert!(maltoria_saves::remote::cloud::persist::needs_reauthorization(&reauth));
+        assert_eq!(reauth.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(crate::cloud_archive::download_issue_phase(&reauth).is_none());
     }
 
     #[test]

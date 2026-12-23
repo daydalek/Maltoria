@@ -396,6 +396,15 @@ pub(super) fn render_part_breakdown(
 
 use archive::download_retry::retry_source_op_default;
 
+/// Map a source failure into a download job phase while keeping cancellation.
+fn map_download_source_error(err: io::Error) -> io::Error {
+    if err.kind() == io::ErrorKind::Interrupted {
+        err
+    } else {
+        archive::download_issue(queue::source_failure(&err))
+    }
+}
+
 pub(super) struct CancellableSource<'a> {
     pub(super) source: &'a dyn ArchiveSource,
     pub(super) cancel: &'a AtomicBool,
@@ -403,9 +412,11 @@ pub(super) struct CancellableSource<'a> {
 impl ArchiveSource for CancellableSource<'_> {
     fn refresh(&self, object: &archive::RemoteObject) -> io::Result<archive::RemoteObject> {
         retry_source_op_default(self.cancel, || self.source.refresh(object))
+            .map_err(map_download_source_error)
     }
     fn read_range(&self, object: &archive::RemoteObject, range: std::ops::Range<u64>) -> io::Result<Vec<u8>> {
         retry_source_op_default(self.cancel, || self.source.read_range(object, range.clone()))
+            .map_err(map_download_source_error)
     }
 }
 impl WhiskyApp {
@@ -590,8 +601,12 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(persistent_attempts, 4);
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(archive::download_issue_phase(&err).is_none());
         assert_eq!(
-            archive::download_issue_phase(&err),
+            archive::download_issue_phase(&super::map_download_source_error(io::Error::from(
+                io::ErrorKind::TimedOut
+            ))),
             Some(queue::Phase::DownloadFailed(queue::DownloadFailure::Connection))
         );
 
@@ -631,10 +646,8 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(malformed_attempts, 1);
-        assert_eq!(
-            archive::download_issue_phase(&malformed),
-            Some(queue::Phase::DownloadFailed(queue::DownloadFailure::Provider))
-        );
+        assert_eq!(malformed.kind(), io::ErrorKind::InvalidData);
+        assert!(archive::download_issue_phase(&malformed).is_none());
 
         let mut permanent_attempts = 0u32;
         let permanent = retry_source_op(
@@ -671,7 +684,8 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(auth_attempts, 1);
-        assert_eq!(archive::download_issue_phase(&auth_err), Some(queue::Phase::NeedsLogin));
+        assert_eq!(auth_err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(archive::download_issue_phase(&auth_err).is_none());
     }
 
     #[test]
@@ -701,8 +715,9 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(requests, 4);
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
         assert_eq!(
-            archive::download_issue_phase(&err),
+            archive::download_issue_phase(&super::map_download_source_error(err)),
             Some(queue::Phase::DownloadFailed(queue::DownloadFailure::Connection))
         );
     }

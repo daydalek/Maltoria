@@ -571,7 +571,7 @@ impl WhiskyApp {
             self.archive_auth_job(
                 Provider::OneDrive,
                 cx,
-                move |_| Ok((source.list(None)?, source)),
+                move |cancel| Ok((source.list(None, &cancel)?, source)),
                 move |this, result, _| {
                     let v = this.cloud_archive_view.as_mut().unwrap();
                     match result {
