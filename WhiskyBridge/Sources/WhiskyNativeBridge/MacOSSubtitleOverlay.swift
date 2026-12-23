@@ -735,6 +735,12 @@ final class MacOSSubtitleOverlay: NSObject, NSWindowDelegate {
 
         source?.stringValue = String((display["source"]?.string ?? "").prefix(4_096))
         translation?.stringValue = String((display["translation"]?.string ?? "").prefix(4_096))
+        // Retain the non-activating panel and its calibrated frame between lines.
+        // In edit mode the outline must remain available to move and resize.
+        let waitingForDialogue = settings.clickThrough && !settings.showSource && settings.showTranslation
+            && settings.maxEntries == 1
+            && (translation?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        panel?.alphaValue = waitingForDialogue ? 0 : 1
         source?.isHidden = !settings.showSource
         translation?.isHidden = !settings.showTranslation || translation?.stringValue.isEmpty == true
         let message: String = switch display["status"]?.string {

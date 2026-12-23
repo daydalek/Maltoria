@@ -68,6 +68,36 @@ import WhiskyBridgeProtocol
     #expect(!overlay.isVisible)
 }
 
+@Test @MainActor func lockedSingleTranslationRevealsGameBetweenLines() throws {
+    let domain = "com.daydalek.Maltoria.overlay.dialogue.test.\(UUID().uuidString)"
+    defer { UserDefaults(suiteName: domain)?.removePersistentDomain(forName: domain) }
+    let overlay = MacOSSubtitleOverlay(domain: domain)
+    defer {
+        overlay.hide()
+        overlay.invalidate()
+    }
+    _ = try overlay.call("translation.overlay.configure", params: [
+        "visible": .bool(true), "showSource": .bool(false), "showTranslation": .bool(true),
+        "clickThrough": .bool(true), "maxEntries": .integer(1)
+    ])
+    let panel = try #require(overlay.panelForTesting)
+    #expect(panel.alphaValue == 0)
+    for status in ["pending", "failed", "cancelled"] {
+        overlay.update(.object(["status": .string(status), "translation": .string("　\n")]))
+        #expect(panel.alphaValue == 0)
+        #expect(panel.ignoresMouseEvents)
+        #expect(overlay.isVisible)
+    }
+    overlay.update(.object(["status": .string("completed"), "translation": .string("訳文")]))
+    #expect(panel.alphaValue == 1)
+    overlay.update(.object(["status": .string("pending")]))
+    #expect(panel.alphaValue == 0)
+    _ = try overlay.call("translation.overlay.configure", params: ["maxEntries": .integer(2)])
+    #expect(panel.alphaValue == 1)
+    _ = try overlay.call("translation.overlay.configure", params: ["maxEntries": .integer(1), "clickThrough": .bool(false)])
+    #expect(panel.alphaValue == 1)
+}
+
 @Test @MainActor func captureHUDPanelConfigurationAndServiceMethodGating() async throws {
     let domain = "com.daydalek.Maltoria.hud.test.\(UUID().uuidString)"
     defer { UserDefaults(suiteName: domain)?.removePersistentDomain(forName: domain) }

@@ -125,6 +125,12 @@ impl OverlayController {
             subtitle.translation = "A subtitle above the game — translation ready.".into();
             subtitle.status = "completed".into();
         }
+        if waiting_for_dialogue_translation(&settings, &subtitle.translation) {
+            // Never leave an invisible window intercepting the game's mouse events,
+            // even on compositors that do not support click-through.
+            self.close(cx);
+            return;
+        }
         if self.window.is_none() && !self.failed {
             let screen = cx
                 .primary_display()
@@ -223,6 +229,14 @@ fn initial_bounds(settings: &OverlaySettings, screen: Bounds<Pixels>) -> Bounds<
         .unwrap_or(bottom - height - 40.))
     .clamp(top, bottom - height);
     Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
+}
+
+fn waiting_for_dialogue_translation(settings: &OverlaySettings, translation: &str) -> bool {
+    settings.click_through
+        && !settings.show_source
+        && settings.show_translation
+        && settings.max_entries == 1
+        && translation.trim().is_empty()
 }
 
 fn status_text(subtitle: &Subtitle) -> String {
@@ -644,6 +658,30 @@ mod tests {
     use super::{Frame, Gesture, initial_bounds, moved_frame, status_text};
     use crate::capture::{OverlaySettings, Subtitle};
     use gpui_kit::{Bounds, point, px, size};
+
+    #[test]
+    fn locked_single_translation_reveals_the_game_until_there_is_text() {
+        use super::waiting_for_dialogue_translation as waiting;
+        let settings = OverlaySettings {
+            show_source: false,
+            ..OverlaySettings::default()
+        };
+        assert!(waiting(&settings, ""));
+        assert!(waiting(&settings, "　\n"));
+        assert!(!waiting(&settings, " 訳文 "));
+        assert!(!waiting(
+            &OverlaySettings { click_through: false, ..settings.clone() },
+            ""
+        ));
+        assert!(!waiting(
+            &OverlaySettings { max_entries: 2, ..settings.clone() },
+            ""
+        ));
+        assert!(!waiting(
+            &OverlaySettings { show_source: true, ..settings },
+            ""
+        ));
+    }
 
     #[test]
     fn macos_status_rules_and_empty_text() {
