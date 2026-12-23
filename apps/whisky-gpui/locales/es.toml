@@ -2912,3 +2912,10 @@ extraction_cleanup_empty = "No se encontraron restos de extracción."
 extraction_cleanup_done = "Se eliminaron {count} elemento(s), liberando {size}."
 extraction_cleanup_unverified = "Se conservaron algunos archivos de extracción porque no se pudo verificar su procedencia."
 extraction_cleanup_failed = "No se pudieron limpiar los restos de extracción."
+
+[archive_password_settings]
+title = "Contraseñas de archivos comprimidos"
+hint = "Las contraseñas que decidas recordar permanecen en este dispositivo. Al olvidar una contraseña, solo se elimina su copia guardada."
+manage = "Gestionar contraseñas guardadas"
+confirm_forget = "¿Olvidar esta contraseña guardada?"
+unavailable = "No se han podido consultar o actualizar las contraseñas guardadas. Desbloquea el almacén seguro del dispositivo y vuelve a intentarlo."

@@ -1,5 +1,6 @@
 //! View layer: shared form widgets, menus, scrolling, and the page modules.
 
+mod archive_password_settings;
 pub(crate) mod bottle;
 pub(crate) mod capture;
 pub(crate) mod cloud_archive;

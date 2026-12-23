@@ -2912,3 +2912,10 @@ extraction_cleanup_empty = "没有发现可清理的解压残留。"
 extraction_cleanup_done = "已清理 {count} 项解压残留，释放 {size}。"
 extraction_cleanup_unverified = "部分解压文件的归属无法确认，已保留。"
 extraction_cleanup_failed = "无法清理部分解压残留。"
+
+[archive_password_settings]
+title = "解压密码"
+hint = "选择记住的密码仅保存在本设备。忘记密码只会移除已保存的副本。"
+manage = "管理已保存的密码"
+confirm_forget = "要忘记这个已保存的密码吗？"
+unavailable = "无法读取或更新已保存的密码。请解锁系统凭据库后重试。"

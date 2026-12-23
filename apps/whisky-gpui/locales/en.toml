@@ -2912,3 +2912,10 @@ extraction_cleanup_empty = "No leftover extraction files found."
 extraction_cleanup_done = "Removed {count} leftover item(s), freeing {size}."
 extraction_cleanup_unverified = "Some extraction files were kept because their ownership could not be verified."
 extraction_cleanup_failed = "Could not clear leftover extraction files."
+
+[archive_password_settings]
+title = "Archive passwords"
+hint = "Passwords you choose to remember stay on this device. Forgetting a password removes only its saved copy."
+manage = "Manage saved passwords"
+confirm_forget = "Forget this saved password?"
+unavailable = "Could not access or update saved passwords. Unlock your device’s secure storage and try again."

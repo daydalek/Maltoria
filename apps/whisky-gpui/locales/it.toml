@@ -2912,3 +2912,10 @@ extraction_cleanup_empty = "Nessun residuo di estrazione trovato."
 extraction_cleanup_done = "Rimossi {count} elementi, liberati {size}."
 extraction_cleanup_unverified = "Alcuni file di estrazione sono stati conservati perché non è stato possibile verificarne la provenienza."
 extraction_cleanup_failed = "Impossibile pulire i residui di estrazione."
+
+[archive_password_settings]
+title = "Password degli archivi"
+hint = "Le password che scegli di ricordare restano su questo dispositivo. Dimenticare una password rimuove solo la copia salvata."
+manage = "Gestisci password salvate"
+confirm_forget = "Dimenticare questa password salvata?"
+unavailable = "Impossibile accedere alle password salvate o aggiornarle. Sblocca l’archivio sicuro del dispositivo e riprova."

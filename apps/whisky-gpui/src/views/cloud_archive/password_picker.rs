@@ -30,6 +30,30 @@ impl Picker {
         matches!(self.entries, Entries::Ready(_))
     }
 
+    fn fill(&mut self, id: Uuid, field: &Entity<InputState>, window: &mut Window, cx: &mut App) {
+        let Entries::Ready(entries) = &self.entries else {
+            return;
+        };
+        let Some(prefix) = password_input::committed_archive_password(field, window, cx) else {
+            return;
+        };
+        let Some(entry) = entries
+            .iter()
+            .find(|e| e.id == id && e.matches_prefix(&prefix))
+        else {
+            return;
+        };
+        field.update(cx, |s, cx| {
+            s.set_value(entry.password().to_owned(), window, cx)
+        });
+        self.entries = Entries::Closed;
+        self.confirm_forget = None;
+    }
+
+    pub(super) fn set_remember(&mut self, consent: bool) {
+        self.remember = consent;
+    }
+
     pub(super) fn submit(&mut self, group: usize, name: &str) {
         if std::mem::take(&mut self.remember) {
             self.opt_ins.insert(group, name.to_owned());
@@ -81,6 +105,15 @@ pub(super) fn save_verified(
 }
 
 impl WhiskyApp {
+    /// A deletion in Settings also invalidates outstanding load tickets here.
+    /// Keep the password the user already typed and any explicit save consent.
+    pub(crate) fn invalidate_archive_password_picker(&mut self) {
+        if let Some(v) = self.cloud_archive_view.as_mut() {
+            v.passwords.picker.entries = Entries::Closed;
+            v.passwords.picker.confirm_forget = None;
+        }
+    }
+
     fn password_prompt_view(&mut self, field: &Entity<InputState>) -> Option<&mut ArchiveView> {
         if self.preview.sheet != Some(PreviewSheet::CloudArchive) {
             return None;
@@ -147,23 +180,7 @@ impl WhiskyApp {
         let Some(v) = self.password_prompt_view(field) else {
             return;
         };
-        let Entries::Ready(entries) = &v.passwords.picker.entries else {
-            return;
-        };
-        let Some(prefix) = password_input::committed_archive_password(field, window, cx) else {
-            return;
-        };
-        let Some(entry) = entries
-            .iter()
-            .find(|e| e.id == id && e.matches_prefix(&prefix))
-        else {
-            return;
-        };
-        field.update(cx, |s, cx| {
-            s.set_value(entry.password().to_owned(), window, cx)
-        });
-        v.passwords.picker.entries = Entries::Closed;
-        v.passwords.picker.confirm_forget = None;
+        v.passwords.picker.fill(id, field, window, cx);
         cx.notify();
     }
 
@@ -187,7 +204,7 @@ impl WhiskyApp {
                         .checked(picker.remember)
                         .on_change(cx.listener(move |this, on, _, cx| {
                             if let Some(v) = this.password_prompt_view(&remember_field) {
-                                v.passwords.picker.remember = *on;
+                                v.passwords.picker.set_remember(*on);
                                 cx.notify();
                             }
                         })),
@@ -311,5 +328,57 @@ impl WhiskyApp {
                 )
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Entries, Entry, Picker, password_input, test_app_window};
+    use gpui_kit::{EntityInputHandler, TestAppContext};
+
+    #[gpui_kit::test]
+    fn archive_password_picker_only_fills_one_explicitly_selected_match(cx: &mut TestAppContext) {
+        let w = test_app_window(cx);
+        w.update(cx, |_, window, cx| {
+            let field = password_input::new_field(window, cx);
+            let chosen = Entry::fixture("游戏乙", "夏日Ｂ  ");
+            let other = Entry::fixture("游戏甲", "夏日Ａ");
+            let chosen_id = chosen.id;
+            let mut picker = Picker {
+                entries: Entries::Ready(vec![other, chosen]),
+                ..Picker::default()
+            };
+            // A stale click while composing cannot replace a live candidate.
+            field.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "xia", None, window, cx)
+            });
+            picker.fill(chosen_id, &field, window, cx);
+            assert!(password_input::is_composing(&field, window, cx) && picker.showing_entries());
+            field.update(cx, |input, cx| {
+                input.replace_text_in_range(None, "冬", window, cx)
+            });
+            picker.fill(chosen_id, &field, window, cx);
+            assert!(field.read(cx).value().as_ref() == "冬" && picker.showing_entries());
+            field.update(cx, |input, cx| input.set_value("夏日", window, cx));
+            picker.fill(chosen_id, &field, window, cx);
+            assert!(field.read(cx).value().as_ref() == "夏日Ｂ  ");
+            assert!(field.read(cx).presentation().is_masked());
+            assert!(!picker.showing_entries() && picker.opt_ins.is_empty());
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn archive_password_remember_is_explicit_per_group_and_forgets_rejections() {
+        let mut picker = Picker::default();
+        picker.submit(0, "first");
+        assert!(picker.opt_ins.is_empty());
+        picker.remember = true;
+        picker.submit(0, "first");
+        assert_eq!(picker.opt_ins.get(&0).map(String::as_str), Some("first"));
+        picker.submit(1, "second");
+        assert_eq!(picker.opt_ins.len(), 1);
+        picker.discard_rejected(0);
+        assert!(picker.opt_ins.is_empty());
     }
 }

@@ -2,6 +2,7 @@
 //! coordinator. The provider serves only locally generated fixture bytes.
 use super::{archive,ArchiveSource,ArchiveView,Binding,Provider,binding_store,data_root,test_app_window,OpenOutcome,Phase,Uuid};
 use sha2::{Digest,Sha256};
+use crate::archive_password_vault as vault;
 use std::{fs,io,path::{Path,PathBuf},sync::{Arc,atomic::Ordering}};
 use gpui_kit::TestAppContext;
 use std::{
@@ -85,8 +86,8 @@ fn packaged_decoder_retries_each_protected_group_without_downloading_again(cx: &
 
     // Two independent volume groups with distinct passwords, including a
     // non-executable test payload named game.exe. No user files or real games.
-    const A: &str = "fixture-a-password";
-    const B: &str = "fixture-b-password";
+    const A: &str = "虚构测试密钥甲：夏日";
+    const B: &str = "虚构测试密钥乙：星空";
     let first = protected_archive(&helper, &fixture_dir, "alpha.7z", "game.exe", b"MZfixture only", A);
     let second = protected_archive(&helper, &fixture_dir, "beta.7z", "story.dat", b"test data", B);
     let objects = [("alpha.7z", &first), ("beta.7z", &second)].into_iter().map(|(name, bytes)| {
@@ -136,34 +137,45 @@ fn packaged_decoder_retries_each_protected_group_without_downloading_again(cx: &
     let request_count = source.requests.load(Ordering::SeqCst);
     assert!(request_count >= 2 && downloaded.len() == 2);
     crate::saves::await_save_worker(cx, w, |app| app.cloud_archive_view.as_ref().unwrap().busy());
-    w.update(cx, |app, _, cx| {
+    w.update(cx, |app, window, cx| {
         let view = app.cloud_archive_view.as_ref().unwrap();
         let (_, group, name) = view.passwords.waiting.as_ref().expect("retry same group");
         assert_eq!(*group, first_group);
         assert_eq!(*name, first_name);
         assert_eq!(cached_bytes(view), downloaded);
         assert!(view.prepared.is_none() && view.committed.is_none());
-        app.accept_archive_password(match name.as_str() {
-            "alpha.7z" => A.into(),
-            "beta.7z" => B.into(),
+        let value = match name.as_str() {
+            "alpha.7z" => A,
+            "beta.7z" => B,
             _ => panic!("expected one of the fixture archive names"),
-        }, cx);
+        };
+        // Opt in only for the first correct submission. Later groups retain
+        // the default, and staging (not a field change) is the save boundary.
+        app.cloud_archive_view.as_mut().unwrap().passwords.picker.set_remember(true);
+        let field = app.archive_password_field(window, cx).expect("real archive password field");
+        field.update(cx, |input, cx| input.set_value(value, window, cx));
+        super::password_input::submit(app, &field, window, cx);
     }).unwrap();
     crate::saves::await_save_worker(cx, w, |app| app.cloud_archive_view.as_ref().unwrap().busy());
-    w.update(cx, |app, _, cx| {
+    w.update(cx, |app, window, cx| {
         let view = app.cloud_archive_view.as_ref().unwrap();
         // Correct credentials for one group must carry through its retry, but
         // must not get sent by accident to another independent group.
         let (_, group, name) = view.passwords.waiting.as_ref().expect("password for second group");
         assert_ne!(*group, first_group);
         assert_ne!(*name, first_name);
+        assert!(!vault::load().unwrap().iter().any(|entry| matches!(entry.password(), A | B)));
+
         assert_eq!(cached_bytes(view), downloaded);
         assert!(view.prepared.is_none() && view.committed.is_none());
-        app.accept_archive_password(match name.as_str() {
-            "alpha.7z" => A.into(),
-            "beta.7z" => B.into(),
+        let value = match name.as_str() {
+            "alpha.7z" => A,
+            "beta.7z" => B,
             _ => panic!("expected one of the fixture archive names"),
-        }, cx);
+        };
+        let field = app.archive_password_field(window, cx).expect("real archive password field");
+        field.update(cx, |input, cx| input.set_value(value, window, cx));
+        super::password_input::submit(app, &field, window, cx);
     }).unwrap();
     crate::saves::await_save_worker(cx, w, |app| app.cloud_archive_view.as_ref().unwrap().busy());
     w.update(cx, |app, _, _| {
@@ -176,4 +188,13 @@ fn packaged_decoder_retries_each_protected_group_without_downloading_again(cx: &
         let stage = view.prepared.as_ref().expect("ready for manual entrypoint choice");
         assert_eq!(stage.entrypoints(), &[PathBuf::from("game.exe")]);
     }).unwrap();
+    let (saved, unsaved) = if first_name == "alpha.7z" { (A, B) } else { (B, A) };
+    crate::saves::await_save_worker(cx, w, |_| {
+        !vault::load().unwrap().iter().any(|entry| entry.password() == saved)
+    });
+    let entries = vault::load().unwrap();
+    let chosen = entries.iter().find(|entry| entry.password() == saved).unwrap();
+    assert_eq!(chosen.label, first_name);
+    assert!(!entries.iter().any(|entry| entry.password() == unsaved));
+    vault::forget(chosen.id).unwrap();
 }

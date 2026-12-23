@@ -2912,3 +2912,10 @@ extraction_cleanup_empty = "Keine Entpackungsreste gefunden."
 extraction_cleanup_done = "{count} Restobjekt(e) entfernt, {size} freigegeben."
 extraction_cleanup_unverified = "Einige Entpackdateien wurden beibehalten, da ihre Zugehörigkeit nicht bestätigt werden konnte."
 extraction_cleanup_failed = "Entpackungsreste konnten nicht vollständig gelöscht werden."
+
+[archive_password_settings]
+title = "Archivpasswörter"
+hint = "Passwörter, die du speichern möchtest, bleiben auf diesem Gerät. Beim Entfernen eines Passworts wird nur die gespeicherte Kopie gelöscht."
+manage = "Gespeicherte Passwörter verwalten"
+confirm_forget = "Dieses gespeicherte Passwort entfernen?"
+unavailable = "Die gespeicherten Passwörter konnten nicht gelesen oder geändert werden. Entsperre den sicheren Speicher deines Geräts und versuche es erneut."

@@ -5660,6 +5660,9 @@ impl WhiskyApp {
         if !self.request_archive_leave(ArchiveExit::Settings, cx) || (cfg!(target_os = "linux") && !self.dismiss_for_navigation()) {
             return;
         }
+        if !self.cloud_accounts_open() {
+            self.reset_archive_password_settings();
+        }
         #[cfg(target_os = "linux")]
         {
             self.capture.panel_open = false;

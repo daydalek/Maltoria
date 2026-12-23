@@ -44,6 +44,7 @@ const ROLES: [Role; 4] = [
 
 #[derive(Default)]
 pub(crate) struct CloudAccounts {
+    pub(super) archive_passwords: super::archive_password_settings::ArchivePasswordSettings,
     prefs: Option<CloudPreferences>,
     pref_pending: bool,
     load: Option<Uuid>,
@@ -140,6 +141,7 @@ impl WhiskyApp {
     }
 
     pub(crate) fn close_cloud_accounts(&mut self) {
+        self.reset_archive_password_settings();
         if let Some((_, _, stop)) = self.cloud_accounts.operation.take() {
             stop.cancel();
         }
@@ -589,6 +591,7 @@ impl WhiskyApp {
         } else {
             content.push(Spinner::new().into_any_element());
         }
+        content.push(self.archive_password_settings_card(cx));
         content
     }
 

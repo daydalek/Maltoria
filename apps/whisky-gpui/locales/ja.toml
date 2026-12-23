@@ -2912,3 +2912,10 @@ extraction_cleanup_empty = "削除できる展開残余ファイルはありま�
 extraction_cleanup_done = "{count} 件の残余を削除し、{size} を解放しました。"
 extraction_cleanup_unverified = "一部の展開ファイルは所有元を確認できなかったため、削除せずに残しました。"
 extraction_cleanup_failed = "展開残余ファイルを削除できませんでした。"
+
+[archive_password_settings]
+title = "解凍パスワード"
+hint = "保存を選択したパスワードはこの端末にのみ保存されます。削除しても、保存されたコピー以外には影響しません。"
+manage = "保存したパスワードを管理"
+confirm_forget = "この保存済みパスワードを削除しますか？"
+unavailable = "保存したパスワードを読み込み、または更新できませんでした。端末のセキュアストレージをロック解除して再試行してください。"

@@ -2912,3 +2912,10 @@ extraction_cleanup_empty = "Aucun reste d’extraction à nettoyer."
 extraction_cleanup_done = "{count} élément(s) supprimé(s), {size} libérés."
 extraction_cleanup_unverified = "Certains fichiers d’extraction ont été conservés, leur origine n’ayant pas pu être vérifiée."
 extraction_cleanup_failed = "Impossible de nettoyer les restes d’extraction."
+
+[archive_password_settings]
+title = "Mots de passe d’archives"
+hint = "Les mots de passe que vous choisissez de mémoriser restent sur cet appareil. Oublier un mot de passe supprime uniquement sa copie enregistrée."
+manage = "Gérer les mots de passe enregistrés"
+confirm_forget = "Oublier ce mot de passe enregistré ?"
+unavailable = "Impossible d’accéder aux mots de passe enregistrés ou de les modifier. Déverrouillez le stockage sécurisé de cet appareil et réessayez."

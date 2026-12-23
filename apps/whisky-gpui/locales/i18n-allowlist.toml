@@ -122,6 +122,9 @@ reason = "parameter-only template; same word order in every locale"
 [identical."bottle.winetricks_ellipsis"]
 reason = "product name"
 
+[identical."cloud_archive.vault_candidate"]
+reason = "archive label plus a fixed-length secret mask; both are locale-independent"
+
 [identical."dialogs.path_to_game_exe"]
 reason = "placeholder path literal"
 
