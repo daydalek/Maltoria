@@ -4777,6 +4777,14 @@ fn immersive_detail_equal_area_layout_stability_and_synopsis_toggle(
                 for (game, (_, _, art_path, landscape)) in games.iter_mut().zip(specs.iter()) {
                     game.art = art_path.clone();
                     game.landscape = *landscape;
+                    if *landscape {
+                        // Keep the leading sort key; exercise a tall identity and overflowing
+                        // credits next to a short title that has no alternate title.
+                        game.title.push_str(&" 夏の日の物語".repeat(12));
+                        game.original_title = Some("The Last Song of the Longest Summer ".repeat(4));
+                        game.studio = Some("A Rather Long Developer Name ".repeat(5));
+                        game.release = Some("2026-12-01".into());
+                    }
                 }
             }
             app.entries = crate::library_view::merge_bottles(&app.bottles, &app.bottle_entries);
@@ -4842,6 +4850,23 @@ fn immersive_detail_equal_area_layout_stability_and_synopsis_toggle(
         play_ys.push(f32::from(b.origin.y));
     });
 
+    #[cfg(debug_assertions)]
+    let assert_identity = |cx: &mut gpui_kit::TestAppContext| {
+        let hero = gpui_kit::VisualTestContext::from_window(app_handle.into(), cx)
+            .debug_bounds("detail-hero-identity")
+            .expect("visible hero identity");
+        read_app(cx, &mut |app, _| {
+            let cover = app.detail_cover_bounds.get().unwrap();
+            let play = app.detail_play_bounds.get().unwrap();
+            let gap = f32::from(hero.origin.y - cover.bottom());
+            assert!((6.0..=16.0).contains(&gap), "detached cover and identity: {gap}px");
+            assert!(hero.bottom() <= play.origin.y, "Play overlaps identity: {hero:?}, {play:?}");
+            let centered = (f32::from(cover.origin.x) + f32::from(cover.size.width) * 0.5)
+                - (f32::from(hero.origin.x) + f32::from(hero.size.width) * 0.5);
+            assert!(centered.abs() <= 1.5, "identity left column center drift: {centered}px");
+        });
+    };
+
     for idx in 0..5 {
         if idx > 0 {
             update_app(cx, &mut |app, _, cx| {
@@ -4866,6 +4891,8 @@ fn immersive_detail_equal_area_layout_stability_and_synopsis_toggle(
             assert!(f32::from(play.bottom()) <= 900.0);
             assert!(f32::from(cover.bottom()) <= 900.0);
         });
+        #[cfg(debug_assertions)]
+        assert_identity(cx);
     }
 
     // Switch across all three tabs on the last game; Play Y must stay invariant.
@@ -4923,6 +4950,8 @@ fn immersive_detail_equal_area_layout_stability_and_synopsis_toggle(
             gpui_kit::size(gpui_kit::px(w), gpui_kit::px(h)),
         );
         draw(cx);
+        #[cfg(debug_assertions)]
+        assert_identity(cx);
         read_app(cx, &mut |app, _| {
             let play = app.detail_play_bounds.get().unwrap();
             let cover = app.detail_cover_bounds.get().unwrap();

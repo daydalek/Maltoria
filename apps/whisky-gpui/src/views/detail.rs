@@ -323,7 +323,8 @@ struct DetailLayout {
     stage_h: f32,
     cover_w: f32,
     cover_h: f32,
-    cover_bottom_bias: f32,
+    identity_h: f32,
+    art_to_title_gap: f32,
     stage_gap: f32,
     action_w: f32,
     action_gap: f32,
@@ -373,7 +374,11 @@ fn compute_detail_layout(
     let sec_cta_h = lerp_f32(32.0, 36.0, h_t).round();
     let rail_row_h = lerp_f32(30.0, 35.0, h_t).round();
     let action_gap = lerp_f32(8.0, 10.0, h_t).round();
-    let stage_gap = lerp_f32(16.0, 24.0, h_t).round();
+    let stage_gap = lerp_f32(10.0, 16.0, h_t).round();
+    let art_to_title_gap = lerp_f32(8.0, 14.0, h_t).round();
+    // Two title lines, one alternate title and the compact metadata line. This
+    // is a budget, not a mandatory text height: sparse titles stay with their art.
+    let identity_h = lerp_f32(102.0, 120.0, h_t).round();
 
     let actions_h = if demo {
         cta_h
@@ -391,10 +396,11 @@ fn compute_detail_layout(
     let target_stage_w = lerp_f32(276.0, 400.0, w_t);
     let stage_w = target_stage_w.min(stage_w_by_w);
 
-    let max_stage_h = (content_h - actions_h_budget - stage_gap - 12.0).max(160.0);
+    let max_stage_h =
+        (content_h - actions_h_budget - stage_gap - identity_h - art_to_title_gap - 8.0).max(160.0);
     let stage_h = (stage_w * 0.925).min(max_stage_h).clamp(160.0, 370.0);
 
-    let left_total_h = stage_h + stage_gap + actions_h;
+    let left_total_h = stage_h + art_to_title_gap + identity_h + stage_gap + actions_h;
     let left_scrolls = left_total_h > content_h + 1.0;
     let optical_lift = if !left_scrolls && content_h > left_total_h + 40.0 {
         ((content_h - left_total_h) * 0.14).min(18.0)
@@ -424,7 +430,6 @@ fn compute_detail_layout(
     let scale = 1.0_f32.min(stage_w / raw_w).min(stage_h / raw_h);
     let cover_w = (raw_w * scale).max(1.0);
     let cover_h = (raw_h * scale).max(1.0);
-    let cover_bottom_bias = ((stage_h - cover_h) * 0.08).clamp(0.0, 10.0);
 
     DetailLayout {
         pad_x,
@@ -436,7 +441,8 @@ fn compute_detail_layout(
         stage_h,
         cover_w,
         cover_h,
-        cover_bottom_bias,
+        identity_h,
+        art_to_title_gap,
         stage_gap,
         action_w,
         action_gap,
@@ -668,9 +674,9 @@ impl WhiskyApp {
             button = button
                 .bg(rgb(active_rgb))
                 .border_color(rgba(tokens.cta_border))
-                .text_color(rgb(0xffffff))
+                .text_color(rgb(0x321a10))
                 .cursor_pointer()
-                .hover(move |s| s.bg(rgb(hover_rgb)).text_color(rgb(0xffffff)))
+                .hover(move |s| s.bg(rgb(hover_rgb)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.demo {
                         this.show_notice(crate::state::demo_notice(), cx);
@@ -694,7 +700,7 @@ impl WhiskyApp {
                 .child(label);
         }
         let mut focusable = button.key_focus(id).tab_stop(enabled && !busy);
-        if enabled && !busy {
+        if enabled && !busy && theme::is_dark() {
             focusable = focusable.light_ring();
         }
         focusable
@@ -728,7 +734,7 @@ impl WhiskyApp {
         let active_palette: CoverPalette = self
             .detail_palette_from
             .lerp(self.detail_palette_to, palette_t);
-        let tokens = DetailSurfaceTokens::from_palette(active_palette);
+        let tokens = DetailSurfaceTokens::from_palette(active_palette, theme::is_dark());
 
         let artwork = self.artwork(index);
         let backdrop_art = if self.flag("backdrop-fill") {
@@ -991,15 +997,61 @@ impl WhiskyApp {
                 )
         };
 
-        // Transparent unified cover stage — no background, border, or frame.
-        let cover_stage = col()
+        // Center the visible art and identity together. Unused height from a
+        // wide cover is shared above and below the pair, not all above the art.
+        // Controls occupy the next, independent slot whichever cover is loaded.
+        let identity = col()
+            .debug_selector(|| "detail-hero-identity".into())
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .flex_shrink_0()
+            .gap(px(3.))
+            .child(
+                div()
+                    .id(("detail-hero-title", index))
+                    .w_full()
+                    .text_center()
+                    .typ(if height < 680. {
+                        theme::TypeRole::HeadlineLarge
+                    } else {
+                        theme::TypeRole::DisplayMedium
+                    })
+                    .font_weight(FontWeight::BOLD)
+                    .line_height(relative(1.16))
+                    .line_clamp(2)
+                    .text_color(rgb(tokens.text))
+                    .tooltip(text_tip(g.title.clone()))
+                    .child(g.title.clone()),
+            )
+            .when_some(
+                g.original_title.as_deref().filter(|orig| !orig.is_empty() && *orig != g.title),
+                |d, orig| {
+                    d.child(
+                        div()
+                            .id(("detail-hero-subtitle", index))
+                            .w_full()
+                            .text_center()
+                            .typ(theme::TypeRole::BodyLarge)
+                            .line_height(relative(1.25))
+                            .truncate()
+                            .text_color(rgb(tokens.muted))
+                            .tooltip(text_tip(orig.to_owned()))
+                            .child(orig.to_owned()),
+                    )
+                },
+            )
+            .child(self.detail_meta_line(index, g, tokens, cx));
+
+        let hero = col()
             .w(px(layout.stage_w))
-            .h(px(layout.stage_h))
+            .h(px(layout.stage_h + layout.identity_h + layout.art_to_title_gap))
             .flex_shrink_0()
             .items_center()
-            .justify_end()
-            .pb(px(layout.cover_bottom_bias))
-            .child(cover_box);
+            .justify_center()
+            .gap(px(layout.art_to_title_gap))
+            .child(cover_box)
+            .child(identity);
 
         // Centered action block laid out independently of actual cover height.
         let play_control = self
@@ -1137,7 +1189,7 @@ impl WhiskyApp {
             .flex_shrink_0()
             .items_center()
             .pt(px((1. - progress) * 14.))
-            .child(cover_stage)
+            .child(hero)
             .child(actions_block);
 
         let left_rail = if layout.left_scrolls {
@@ -1163,39 +1215,6 @@ impl WhiskyApp {
                 .child(left_inner)
                 .into_any_element()
         };
-
-        // Right column editorial header (directly on the atmospheric canvas).
-        let meta_line = self.detail_meta_line(index, g, tokens, cx);
-        let header = col()
-            .w_full()
-            .max_w(px(layout.right_prose_max_w))
-            .flex_shrink_0()
-            .gap(px(theme::SPACE_SM))
-            .child(
-                div()
-                    .typ(theme::TypeRole::DisplayLarge)
-                    .font_weight(FontWeight::BOLD)
-                    .line_height(relative(1.16))
-                    .line_clamp(2)
-                    .text_color(rgb(tokens.text))
-                    .child(g.title.clone()),
-            )
-            .when_some(
-                g.original_title
-                    .as_deref()
-                    .filter(|orig| *orig != g.title)
-                    .map(ToOwned::to_owned),
-                |d, orig| {
-                    d.child(
-                        div()
-                            .typ_leading(theme::TypeRole::BodyLarge)
-                            .truncate()
-                            .text_color(rgb(tokens.muted))
-                            .child(orig),
-                    )
-                },
-            )
-            .child(div().pt(px(theme::SPACE_XXS)).child(meta_line));
 
         // Segmented tab bar.
         let tab_bar = row()
@@ -1291,13 +1310,12 @@ impl WhiskyApp {
             .flex_1()
             .min_w_0()
             .h_full()
-            .pt(px((1. - progress) * 24.))
+            .pt(px(layout.art_to_title_gap + (1. - progress) * 24.))
             .gap(px(if height < 680. {
                 theme::SPACE_XL
             } else {
                 theme::SPACE_2XL
             }))
-            .child(header)
             .child(tab_bar)
             .child(
                 div().relative().flex_1().min_h_0().w_full().child(
@@ -1402,7 +1420,8 @@ impl WhiskyApp {
                     }
                 }),
             )
-            .bg(rgba(fade_rgb(0x000000, progress * 0.42)))
+            // Fade the themed page directly over the library; a black scrim
+            // between two light surfaces causes a visible dark dip.
             .child(page.opacity(progress));
 
         if self.detail_open {
@@ -1515,7 +1534,17 @@ impl WhiskyApp {
                 );
             }
         }
-        let mut meta_line = row().flex_wrap().items_center().gap(px(theme::SPACE_MD));
+        // Center short credits. For an unusually long studio, series or
+        // translated badge the complete line can scroll without moving Play.
+        let mut meta_line = row()
+            .id(("detail-meta-line", index))
+            .w_full()
+            .min_w_0()
+            .whitespace_nowrap()
+            .overflow_x_scroll()
+            .items_center()
+            .gap(px(theme::SPACE_SM))
+            .child(div().flex_1());
         for (mi, item) in meta_items.into_iter().enumerate() {
             if mi > 0 {
                 meta_line = meta_line.child(
@@ -1526,7 +1555,7 @@ impl WhiskyApp {
                         .child("·"),
                 );
             }
-            meta_line = meta_line.child(item);
+            meta_line = meta_line.child(div().flex_shrink_0().child(item));
         }
         if let Some(state) = self.runtime_state(index) {
             if state == RuntimeState::Running {
@@ -1541,7 +1570,7 @@ impl WhiskyApp {
                 ));
             }
         }
-        meta_line.into_any_element()
+        meta_line.child(div().flex_1()).into_any_element()
     }
 
     fn detail_overview_tab(
@@ -1566,7 +1595,7 @@ impl WhiskyApp {
             .w_full()
             .flex_shrink_0()
             .gap(px(theme::SPACE_2XL))
-            // Activity & Rating glass strip
+            // Activity and rating are controls rather than a second enclosing card.
             .when(!self.demo, |d| {
                 d.child(
                     row()
@@ -1577,12 +1606,8 @@ impl WhiskyApp {
                         .items_center()
                         .justify_between()
                         .gap(px(theme::SPACE_2XL))
-                        .px(px(theme::SPACE_2XL))
-                        .py(px(theme::SPACE_XL))
-                        .rounded(px(RADIUS_LG))
-                        .bg(rgba(tokens.glass_bg))
-                        .border_1()
-                        .border_color(rgba(tokens.glass_border))
+                        .px(px(theme::SPACE_SM))
+                        .py(px(theme::SPACE_SM))
                         .child(
                             row()
                                 .flex_wrap()
@@ -1669,7 +1694,10 @@ impl WhiskyApp {
                     cleaned
                 };
                 d.child(
-                    glass_card(tokens)
+                    col()
+                        .flex_shrink_0()
+                        .rounded(px(RADIUS_LG))
+                        .bg(rgba(tokens.glass_bg))
                         .w_full()
                         .max_w(px(layout.right_prose_max_w))
                         .gap(px(theme::SPACE_LG))
@@ -1818,11 +1846,12 @@ impl WhiskyApp {
             // Characters horizontal preview strip
             .when(has_characters, |d| {
                 d.child(
-                    glass_card(tokens)
+                    col()
+                        .flex_shrink_0()
                         .w_full()
                         .max_w(px(layout.right_chars_max_w))
                         .gap(px(theme::SPACE_XL))
-                        .p(px(theme::SPACE_3XL))
+                        .px(px(theme::SPACE_SM))
                         .child(
                             row()
                                 .justify_between()
@@ -1995,11 +2024,12 @@ impl WhiskyApp {
                 )
             })
             .child(
-                glass_card(tokens)
+                col()
+                    .flex_shrink_0()
                     .w_full()
                     .max_w(px(layout.right_chars_max_w))
                     .gap(px(theme::SPACE_2XL))
-                    .p(px(theme::SPACE_3XL))
+                    .px(px(theme::SPACE_SM))
                     .child(
                         row()
                             .justify_between()
@@ -3780,6 +3810,8 @@ mod detail_layout_tests {
                 assert_eq!(l.stage_w, baseline.stage_w);
                 assert_eq!(l.stage_h, baseline.stage_h);
                 assert_eq!(l.stage_gap, baseline.stage_gap);
+                assert_eq!(l.art_to_title_gap, baseline.art_to_title_gap);
+                assert_eq!(l.identity_h, baseline.identity_h);
                 assert_eq!(l.action_w, baseline.action_w);
                 assert_eq!(l.actions_h, baseline.actions_h);
                 assert_eq!(l.left_total_h, baseline.left_total_h);

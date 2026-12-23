@@ -61,9 +61,8 @@ pub(crate) struct CoverAnalysis {
 }
 
 /// Adaptive backdrop, glass, border, and foreground tokens derived from a
-/// [`CoverPalette`]. The immersive detail canvas is intentionally independent
-/// of the system Light/Dark mode so every artwork establishes a calm, cohesive
-/// atmospheric color field without flipping foreground polarity.
+/// [`CoverPalette`]. The selected Maltoria appearance owns the paper/ink
+/// contrast; artwork only adds a restrained hue to that material.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DetailSurfaceTokens {
     pub(crate) bg_base: u32,
@@ -105,142 +104,106 @@ pub(crate) struct DetailSurfaceTokens {
 }
 
 impl DetailSurfaceTokens {
-    /// Builds theme-independent contrast-safe atmospheric tokens for `palette`.
-    pub(crate) fn from_palette(palette: CoverPalette) -> Self {
-        let primary_lch = rgb_to_oklch(palette.primary);
-        let secondary_lch = rgb_to_oklch(palette.secondary);
-        let glow_lch = rgb_to_oklch(palette.glow);
-        let accent_lch = rgb_to_oklch(palette.accent);
+    /// Tint the original light and dark materials, without letting an unusually
+    /// dark, bright, or saturated cover switch the appearance of the page.
+    pub(crate) fn from_palette(palette: CoverPalette, dark: bool) -> Self {
+        let primary = rgb_to_oklch(palette.primary);
+        let secondary = rgb_to_oklch(palette.secondary);
+        let glow = rgb_to_oklch(palette.glow);
+        let accent = rgb_to_oklch(palette.accent);
+        let warm_cta_contrast = primary.c > 0.04 && hue_distance_deg(primary.h, 52.0) <= 38.0;
 
-        // Detect warm orange/amber covers that could blend with the brand Play CTA.
-        let warm_cta_contrast =
-            primary_lch.c > 0.04 && hue_distance_deg(primary_lch.h, 52.0) <= 38.0;
-
-        let lum_lift = (palette.source_luminance - 0.30).clamp(0.0, 0.55) * 0.14;
-        let bright_t = ((palette.source_luminance - 0.40) / 0.45).clamp(0.0, 1.0);
-        let field_t = ((palette.source_luminance - 0.35) / 0.50).clamp(0.0, 1.0);
-
-        let primary_c = if primary_lch.c < 0.025 {
-            0.0
-        } else {
-            primary_lch.c.clamp(0.035, 0.105)
+        // A shared paper/charcoal undertone keeps different parts of one page
+        // related. Only chromatic covers reach the chroma ceiling; greys stay grey.
+        let material = if dark { 0x17171e } else { 0xf8f7fa };
+        let tint = |ink: Oklch, low, high, max_chroma| {
+            let rgb = oklch_to_rgb(Oklch {
+                l: ink.l.clamp(low, high),
+                c: ink.c.min(max_chroma),
+                h: ink.h,
+            });
+            mix_rgb(rgb, material, if dark { 0.33 } else { 0.43 })
         };
-        let secondary_c = if secondary_lch.c < 0.025 {
-            0.0
+        let (p, s, g) = if dark {
+            (
+                tint(primary, 0.23, 0.32, 0.095),
+                tint(secondary, 0.19, 0.27, 0.085),
+                tint(glow, 0.31, 0.42, 0.10),
+            )
         } else {
-            secondary_lch.c.clamp(0.03, 0.095)
+            (
+                tint(primary, 0.88, 0.94, 0.060),
+                tint(secondary, 0.86, 0.92, 0.055),
+                tint(glow, 0.90, 0.95, 0.065),
+            )
         };
-        let glow_c = if glow_lch.c < 0.025 {
-            0.0
+        let accent_fg = if accent.c < 0.03 {
+            if dark { 0xffb57a } else { 0x854310 }
         } else {
-            glow_lch.c.clamp(0.04, 0.12)
+            oklch_to_rgb(Oklch {
+                l: if dark {
+                    accent.l.clamp(0.78, 0.86)
+                } else {
+                    accent.l.clamp(0.39, 0.425)
+                },
+                c: accent.c.clamp(0.075, 0.135),
+                h: accent.h,
+            })
         };
-
-        let primary_l = (0.30 + lum_lift).clamp(0.30, 0.42);
-        let secondary_l = (primary_l - 0.09).clamp(0.22, 0.32);
-        let glow_l = (primary_l + 0.06).clamp(0.34, 0.46);
-
-        let primary_bg = cap_oklch_luminance(
-            oklch_to_rgb(Oklch {
-                l: primary_l,
-                c: primary_c,
-                h: primary_lch.h,
-            }),
-            0.072,
-        );
-        let secondary_bg = cap_oklch_luminance(
-            oklch_to_rgb(Oklch {
-                l: secondary_l,
-                c: secondary_c,
-                h: secondary_lch.h,
-            }),
-            0.056,
-        );
-        let glow_bg = cap_oklch_luminance(
-            oklch_to_rgb(Oklch {
-                l: glow_l,
-                c: glow_c,
-                h: glow_lch.h,
-            }),
-            0.090,
-        );
-
-        let bg_base = cap_oklch_luminance(mix_rgb(secondary_bg, 0x0d0f15, 0.35), 0.038);
-        let deep_secondary = cap_oklch_luminance(mix_rgb(secondary_bg, 0x0b0d14, 0.42), 0.032);
-
-        let blur_art_opacity = (0.28 - bright_t * 0.18).clamp(0.10, 0.28);
-        let field_alpha = (0.80 + field_t * 0.10).clamp(0.80, 0.90);
-        let glow_alpha = (0.22 - bright_t * 0.06).clamp(0.16, 0.22);
-        let veil_alpha = (0.24 + field_t * 0.10).clamp(0.24, 0.34);
-
-        let mut tokens = Self {
-            bg_base,
-            grad_primary: fade_rgb(primary_bg, field_alpha),
-            grad_secondary: fade_rgb(secondary_bg, field_alpha),
-            cover_glow: fade_rgb(glow_bg, glow_alpha),
-            reading_veil: fade_rgb(deep_secondary, veil_alpha),
-            blur_art_opacity,
-            glass_bg: fade_rgb(deep_secondary, 0.30),
-            glass_elevated_bg: fade_rgb(deep_secondary, 0.44),
-            glass_border: 0xffffff1a,
-            glass_hover: 0xffffff14,
-            glass_active: 0xffffff22,
-            control_bg: fade_rgb(deep_secondary, 0.34),
-            control_border: 0xffffff24,
-            control_hover: 0xffffff22,
-            tab_active_bg: 0xffffff26,
-            tab_active_border: 0xffffff38,
-            tab_active_text: 0xffffff,
-            cover_border: 0xffffff26,
-            hairline: 0xffffff16,
-            text: 0xfafafd,
-            body: 0xeaecf3,
-            muted: 0xd4d7e2,
-            accent_fg: 0xffba73,
-            accent_chip_bg: 0,
-            accent_chip_border: 0,
-            accent_chip_hover: 0,
-            badge_bg: 0xffffff18,
-            star_empty: 0xffffff3a,
-            portrait_bg: fade_rgb(deep_secondary, 0.44),
-            role_chip_bg: 0x0d0f16c8,
-            role_chip_text: 0xffb466,
-            warning_fg: 0xffcb66,
-            live_bg: 0x0b0d14a6,
-            live_dot: 0x56df96,
-            cta_border: if warm_cta_contrast {
-                0xffffff5c
-            } else {
-                0xffffff24
+        // The field sits over the optional blurred image. Even a pure-white
+        // image on dark (or pure-black on light) cannot dictate text polarity.
+        let text = if dark { 0xf6f5fa } else { 0x1b1a20 };
+        Self {
+            bg_base: material,
+            grad_primary: fade_rgb(p, 0.88),
+            grad_secondary: fade_rgb(s, 0.88),
+            cover_glow: fade_rgb(g, 0.24),
+            reading_veil: fade_rgb(material, 0.16),
+            blur_art_opacity: if dark { 0.18 - 0.08 * palette.source_luminance } else { 0.14 },
+            glass_bg: if dark { 0x0b0c1238 } else { 0xffffff66 },
+            glass_elevated_bg: if dark { 0x10121a6b } else { 0xffffff99 },
+            glass_border: if dark { 0xffffff10 } else { 0x1816210d },
+            glass_hover: if dark { 0xffffff10 } else { 0x18162109 },
+            glass_active: if dark { 0xffffff19 } else { 0x18162110 },
+            control_bg: if dark { 0x10121c70 } else { 0xffffff91 },
+            control_border: if dark { 0xffffff22 } else { 0x16141e1a },
+            control_hover: if dark { 0xffffff18 } else { 0xffffffcc },
+            tab_active_bg: if dark { 0xffffff20 } else { 0x1b1a2012 },
+            tab_active_border: if dark { 0xffffff30 } else { 0x1b1a201e },
+            tab_active_text: text,
+            cover_border: if dark { 0xffffff26 } else { 0x16141e1a },
+            hairline: if dark { 0xffffff12 } else { 0x16141e10 },
+            text,
+            body: if dark { 0xe4e1eb } else { 0x3b3844 },
+            muted: if dark { 0xc6c3d0 } else { 0x55525f },
+            accent_fg,
+            accent_chip_bg: fade_rgb(accent_fg, 0.09),
+            accent_chip_border: fade_rgb(accent_fg, 0.22),
+            accent_chip_hover: fade_rgb(accent_fg, 0.14),
+            badge_bg: if dark { 0xffffff12 } else { 0x16141e0c },
+            star_empty: if dark { 0xffffff50 } else { 0x16141e46 },
+            portrait_bg: if dark { 0x0b0c1280 } else { 0x16141e0a },
+            // These labels sit directly on artwork, not on the theme canvas.
+            role_chip_bg: 0x0d0f16d9,
+            role_chip_text: 0xffc891,
+            warning_fg: if dark { 0xffcb66 } else { 0x774005 },
+            live_bg: if dark { 0x0b0d14a6 } else { 0xf8fcf9cf },
+            live_dot: if dark { 0x56df96 } else { 0x226143 },
+            cta_border: match (dark, warm_cta_contrast) {
+                (true, true) => 0xffffff5c,
+                (true, false) => 0xffffff24,
+                (false, true) => 0x65320d65,
+                (false, false) => 0x00000018,
             },
             warm_cta_contrast,
-        };
-
-        // Guard accent_fg against the brightest possible composited backdrop.
-        let worst_cover_bg = composite_surface_rgb(tokens, 0xffffff, 0.0, 0.0, 1.0, None);
-        let worst_read_bg = composite_surface_rgb(tokens, 0xffffff, 0.0, 1.0, 0.0, None);
-        let worst_y = relative_luminance(worst_cover_bg).max(relative_luminance(worst_read_bg));
-        let base_accent = if accent_lch.c >= 0.03 {
-            oklch_to_rgb(Oklch {
-                l: accent_lch.l.clamp(0.80, 0.88),
-                c: accent_lch.c.clamp(0.09, 0.14),
-                h: accent_lch.h,
-            })
-        } else {
-            0xffba73
-        };
-        let accent_fg = ensure_contrast_against(base_accent, worst_y, 4.7);
-        tokens.accent_fg = accent_fg;
-        tokens.accent_chip_bg = fade_rgb(accent_fg, 0.18);
-        tokens.accent_chip_border = fade_rgb(accent_fg, 0.36);
-        tokens.accent_chip_hover = fade_rgb(accent_fg, 0.28);
-        tokens
+        }
     }
 }
 
 /// Composites the exact 5-layer atmospheric backdrop stack (plus optional
 /// translucent reading card) used in `views/detail.rs`.
-pub(crate) fn composite_surface_rgb(
+#[cfg(test)]
+fn composite_surface_rgb(
     tokens: DetailSurfaceTokens,
     art_pixel_rgb: u32,
     grad_t: f32,
@@ -714,74 +677,12 @@ fn oklch_to_rgb(lch: Oklch) -> u32 {
     oklab_to_rgb(lch.to_oklab())
 }
 
+#[cfg(test)]
 fn relative_luminance(rgb: u32) -> f32 {
     let r = srgb_to_linear(((rgb >> 16) & 0xff) as f32 / 255.0);
     let g = srgb_to_linear(((rgb >> 8) & 0xff) as f32 / 255.0);
     let b = srgb_to_linear((rgb & 0xff) as f32 / 255.0);
     0.2126 * r + 0.7152 * g + 0.0722 * b
-}
-
-/// Steps OKLab lightness downward while preserving hue and proportional chroma
-/// until relative luminance is at or below `max_y`.
-fn cap_oklch_luminance(rgb: u32, max_y: f32) -> u32 {
-    if relative_luminance(rgb) <= max_y {
-        return rgb;
-    }
-    let lch = rgb_to_oklch(rgb);
-    let mut lo = 0.0_f32;
-    let mut hi = lch.l;
-    let mut best = 0x000000u32;
-    for _ in 0..12 {
-        let mid = (lo + hi) * 0.5;
-        let c_scale = if lch.l > 1e-4 {
-            (mid / lch.l).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let candidate = oklch_to_rgb(Oklch {
-            l: mid,
-            c: lch.c * c_scale,
-            h: lch.h,
-        });
-        if relative_luminance(candidate) <= max_y {
-            best = candidate;
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    best
-}
-
-/// Raises OKLab lightness if needed so `fg` achieves at least `min_ratio`
-/// contrast against a surface of relative luminance `bg_y`.
-fn ensure_contrast_against(fg: u32, bg_y: f32, min_ratio: f32) -> u32 {
-    let ratio = |color: u32| {
-        let y = relative_luminance(color);
-        (y.max(bg_y) + 0.05) / (y.min(bg_y) + 0.05)
-    };
-    if ratio(fg) >= min_ratio {
-        return fg;
-    }
-    let lch = rgb_to_oklch(fg);
-    let mut lo = lch.l;
-    let mut hi = 0.99_f32;
-    let mut best = 0xfafafdu32;
-    for _ in 0..12 {
-        let mid = (lo + hi) * 0.5;
-        let candidate = oklch_to_rgb(Oklch {
-            l: mid,
-            c: lch.c,
-            h: lch.h,
-        });
-        if ratio(candidate) >= min_ratio {
-            best = candidate;
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-    }
-    best
 }
 
 #[cfg(test)]
@@ -809,8 +710,8 @@ mod tests {
         (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
     }
 
-    fn assert_tokens_accessible(label: &str, palette: CoverPalette) {
-        let tokens = DetailSurfaceTokens::from_palette(palette);
+    fn assert_tokens_accessible(label: &str, palette: CoverPalette, dark: bool) {
+        let tokens = DetailSurfaceTokens::from_palette(palette, dark);
         for art_rgb in [0xffffffu32, 0x000000u32, palette.primary] {
             for grad_t in [0.0_f32, 0.5, 1.0] {
                 for (reading_f, glow_f) in [(0.0_f32, 1.0_f32), (0.0, 0.0), (1.0, 0.0)] {
@@ -844,6 +745,27 @@ mod tests {
                             "{label}: accent contrast {accent_cr:.2} < 4.5 (accent=#{:06x} art=#{art_rgb:06x} t={grad_t} r={reading_f} g={glow_f} glass={glass:?} surface=#{surface:06x})",
                             tokens.accent_fg
                         );
+                        // These controls can sit on the bare field or on a
+                        // reading card. Test their actual translucent fills.
+                        let on_fill = |foreground, fill: u32| {
+                            let bg = mix_rgb(surface, fill >> 8, (fill & 0xff) as f32 / 255.0);
+                            contrast_ratio(foreground, bg)
+                        };
+                        for (name, foreground, fill) in [
+                            ("accent chip", tokens.accent_fg, tokens.accent_chip_bg),
+                            ("hovered accent chip", tokens.accent_fg, tokens.accent_chip_hover),
+                            ("live badge", tokens.live_dot, tokens.live_bg),
+                            ("tab", tokens.tab_active_text, tokens.tab_active_bg),
+                            ("control", tokens.body, tokens.control_bg),
+                            ("hovered control", tokens.body, tokens.control_hover),
+                            ("badge", tokens.muted, tokens.badge_bg),
+                        ] {
+                            let ratio = on_fill(foreground, fill);
+                            assert!(
+                                ratio >= 4.5,
+                                "{label} (dark={dark}) {name}: {ratio:.2} for #{foreground:06x} on #{surface:06x} + {fill:08x}"
+                            );
+                        }
                     }
                 }
             }
@@ -928,7 +850,7 @@ mod tests {
             hue_distance_deg(lch.h, 355.0) < 45.0,
             "expected sakura hue, got {lch:?}"
         );
-        let tokens = DetailSurfaceTokens::from_palette(palette);
+        let tokens = DetailSurfaceTokens::from_palette(palette, true);
         assert!(rgb_to_oklch(tokens.grad_primary >> 8).c >= 0.03);
     }
 
@@ -942,7 +864,7 @@ mod tests {
             }
         });
         let palette = extract_palette_from_bgra(48, 48, &bgra);
-        let tokens = DetailSurfaceTokens::from_palette(palette);
+        let tokens = DetailSurfaceTokens::from_palette(palette, true);
         assert!(
             tokens.warm_cta_contrast,
             "warm sunset should request CTA contrast rim"
@@ -959,13 +881,13 @@ mod tests {
         let mono_palette = extract_palette_from_bgra(32, 32, &mono);
         assert!(rgb_to_oklch(mono_palette.primary).c < 0.015);
         assert!(mono_palette.source_luminance < 0.35);
-        let mono_tokens = DetailSurfaceTokens::from_palette(mono_palette);
+        let mono_tokens = DetailSurfaceTokens::from_palette(mono_palette, true);
         assert!(rgb_to_oklch(mono_tokens.grad_primary >> 8).c < 0.015);
 
         let white = make_bgra(32, 32, |_, _| (255, 255, 255, 255));
         let white_palette = extract_palette_from_bgra(32, 32, &white);
         assert!(white_palette.source_luminance > 0.95);
-        let white_tokens = DetailSurfaceTokens::from_palette(white_palette);
+        let white_tokens = DetailSurfaceTokens::from_palette(white_palette, true);
         assert!(white_tokens.blur_art_opacity <= 0.12);
         assert!(rgb_to_oklch(white_tokens.grad_primary >> 8).c < 0.015);
 
@@ -1017,13 +939,45 @@ mod tests {
             }
         });
         let palette = extract_palette_from_bgra(48, 48, &bgra);
-        let tokens = DetailSurfaceTokens::from_palette(palette);
+        let tokens = DetailSurfaceTokens::from_palette(palette, true);
         let grad_lch = rgb_to_oklch(tokens.grad_primary >> 8);
-        assert!(grad_lch.c >= 0.03, "expected calm moss chroma, got {grad_lch:?}");
+        assert!(grad_lch.c >= 0.025, "expected calm moss chroma, got {grad_lch:?}");
         assert!(
             hue_distance_deg(grad_lch.h, 150.0) < 40.0,
             "expected green hue, got {grad_lch:?}"
         );
+    }
+
+    #[test]
+    fn cover_tint_respects_the_selected_appearance() {
+        // Exactly the same artwork (including virtual zero/partial/final
+        // crossfade frames) must switch with the user's theme, not its hue.
+        let vivid = CoverPalette {
+            primary: 0x3867dc,
+            secondary: 0x267ab2,
+            glow: 0x529ec8,
+            accent: 0x2876ca,
+            source_luminance: 0.6,
+        };
+        for t in [0.0, 0.5, 1.0] {
+            let p = CoverPalette::neutral().lerp(vivid, t);
+            let light = DetailSurfaceTokens::from_palette(p, false);
+            let dark = DetailSurfaceTokens::from_palette(p, true);
+            let canvas = |tokens| composite_surface_rgb(tokens, 0x808080, 0.25, 0.0, 0.5, None);
+            let light_rgb = canvas(light);
+            let dark_rgb = canvas(dark);
+            assert!(relative_luminance(light_rgb) > 0.65);
+            assert!(relative_luminance(dark_rgb) < 0.08);
+            assert!(relative_luminance(light.text) < relative_luminance(light_rgb));
+            assert!(relative_luminance(dark.text) > relative_luminance(dark_rgb));
+            if t == 1.0 {
+                for canvas in [light_rgb, dark_rgb] {
+                    let lch = rgb_to_oklch(canvas);
+                    assert!((0.017..0.085).contains(&lch.c), "subtle but visible tint: {lch:?}");
+                    assert!(hue_distance_deg(lch.h, rgb_to_oklch(vivid.primary).h) < 42.0);
+                }
+            }
+        }
     }
 
     #[test]
@@ -1157,7 +1111,9 @@ mod tests {
         ];
 
         for (label, palette) in covers {
-            assert_tokens_accessible(label, palette);
+            for dark in [true, false] {
+                assert_tokens_accessible(label, palette, dark);
+            }
         }
 
         // Verify mid-transition palette interpolation never dips below contrast thresholds.
@@ -1166,7 +1122,9 @@ mod tests {
             let (la, a) = covers[i];
             let (lb, b) = covers[j];
             for t in [0.25_f32, 0.5, 0.75] {
-                assert_tokens_accessible(&format!("{la}->{lb}@{t}"), a.lerp(b, t));
+                for dark in [true, false] {
+                    assert_tokens_accessible(&format!("{la}->{lb}@{t}"), a.lerp(b, t), dark);
+                }
             }
         }
     }
