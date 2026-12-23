@@ -141,7 +141,13 @@ public final class ResumableDownloader: @unchecked Sendable {
                 let unit = nextJitterUnit()
                 let delay: TimeInterval
                 if let parsedRetryAfter {
-                    delay = min(max(parsedRetryAfter, 0), retryPolicy.maxRetryDelay)
+                    let serverWait = max(parsedRetryAfter, 0)
+                    // A cooldown longer than the auto-wait ceiling must surface
+                    // to the caller; retrying early would ignore Retry-After.
+                    guard serverWait <= retryPolicy.maxRetryDelay else {
+                        throw error
+                    }
+                    delay = serverWait
                 } else {
                     delay = retryPolicy.delay(beforeRetry: consecutiveFailures, jitterUnit: unit)
                 }

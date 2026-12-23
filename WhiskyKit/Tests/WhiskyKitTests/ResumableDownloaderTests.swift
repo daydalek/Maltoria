@@ -347,31 +347,54 @@ final class ResumableDownloaderTests: XCTestCase {
         XCTAssertEqual(HTTPStubProtocol.requests.count, 1, "permanent errors must not be retried")
     }
 
-    func testRetryAfterHeaderClampsAndIsHonored() async throws {
+    func testRetryAfterHeaderIsHonoredAsAFloor() async throws {
         let payload = Self.makePayload(length: 32 * 1_024)
         Self.installRangeServer(payload: payload) { requestNumber, _ in
             guard requestNumber == 1 else { return nil }
             return HTTPStubProtocol.StubResponse(
                 statusCode: 429,
-                headers: ["Retry-After": "0"]
+                headers: ["Retry-After": "0.04"]
             )
         }
-        // maxRetryDelay is tiny; Retry-After 0 must not hang.
-        try await makeDownloader(maxAttempts: 3, initialRetryDelay: 0.02, maxRetryDelay: 0.05)
+        let started = Date()
+        try await makeDownloader(maxAttempts: 3, initialRetryDelay: 0.01, maxRetryDelay: 0.2)
             .download(from: sourceURL, to: destination)
         XCTAssertEqual(try Data(contentsOf: destination), payload)
         XCTAssertEqual(HTTPStubProtocol.requests.count, 2)
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(started), 0.04)
+    }
+
+    func testLongRetryAfterDefersInsteadOfRetryingEarly() async throws {
+        Self.installRangeServer(payload: Data()) { _, _ in
+            HTTPStubProtocol.StubResponse(
+                statusCode: 429,
+                headers: ["Retry-After": "2"]
+            )
+        }
+        do {
+            try await makeDownloader(maxAttempts: 3, initialRetryDelay: 0.02, maxRetryDelay: 0.05)
+                .download(from: sourceURL, to: destination)
+            XCTFail("a Retry-After beyond the auto-wait ceiling should surface")
+        } catch {
+            XCTAssertEqual(error as? ResumableDownloadError, .httpStatus(429, retryAfter: 2))
+        }
+        XCTAssertEqual(HTTPStubProtocol.requests.count, 1, "must not retry before the server delay")
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: destination.path) == false,
+            "failed download must not publish a destination file"
+        )
     }
 
     func testForwardProgressResetsConsecutiveFailureBudget() async throws {
         let payload = Self.makePayload(length: 128 * 1_024)
-        // Three interrupted attempts each make forward progress, then a final
-        // success. With maxAttempts=2, a streak counter that did not reset on
-        // progress would abort before the fourth request.
+        let chunk = 16 * 1_024
+        // Three short interruptions each keep a prefix, then a final success.
+        // With maxAttempts=2, a streak counter that did not reset on progress
+        // would abort before the fourth request. Leave bytes for that request.
         Self.installRangeServer(payload: payload) { requestNumber, request in
             if requestNumber <= 3 {
                 var stub = Self.serve(payload: payload, etag: "\"etag-1\"", request: request)
-                stub.deliverOnly = requestNumber * 24 * 1_024
+                stub.deliverOnly = chunk
                 return stub
             }
             return nil
@@ -380,6 +403,10 @@ final class ResumableDownloaderTests: XCTestCase {
             .download(from: sourceURL, to: destination)
         XCTAssertEqual(try Data(contentsOf: destination), payload)
         XCTAssertEqual(HTTPStubProtocol.requests.count, 4)
+        XCTAssertNil(rangeHeader(ofRequest: 0))
+        XCTAssertEqual(rangeHeader(ofRequest: 1), "bytes=\(chunk)-")
+        XCTAssertEqual(rangeHeader(ofRequest: 2), "bytes=\(chunk * 2)-")
+        XCTAssertEqual(rangeHeader(ofRequest: 3), "bytes=\(chunk * 3)-")
     }
 
     func testCancellationDuringBackoffPreservesPartialAndThrowsCancellation() async throws {
@@ -508,8 +535,8 @@ final class ResumableDownloaderTests: XCTestCase {
         let policy = ResumableDownloadRetryPolicy(maxAttempts: 4, initialRetryDelay: 1, maxRetryDelay: 30)
         XCTAssertEqual(
             policy.delay(beforeRetry: 1, retryAfterHeader: "90", now: now, jitterUnit: 1),
-            30,
-            "Retry-After must clamp to maxRetryDelay"
+            90,
+            "Retry-After is a floor and must not be shortened"
         )
         XCTAssertEqual(
             policy.delay(beforeRetry: 1, retryAfterHeader: nil, now: now, jitterUnit: 1),

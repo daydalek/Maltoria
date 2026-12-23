@@ -1,9 +1,9 @@
 //! Capped exponential backoff with full jitter for archive range downloads.
 //!
-//! Transport layers (`retry_graph_get`) already absorb short 429/503 bursts.
-//! This module owns the next budget: connection drops, remaining 5xx, and
-//! RateLimited waits that fit inside a safe auto-retry ceiling. Longer
-//! provider cooldowns stay user-visible via [`super::queue::DownloadFailure::RateLimited`].
+//! Archive transport reads are single-shot. This module owns the retry budget:
+//! connection drops, selected transient HTTP statuses, and RateLimited waits
+//! that fit inside a safe auto-retry ceiling. Longer provider cooldowns stay
+//! user-visible via [`super::queue::DownloadFailure::RateLimited`].
 
 use super::queue::{DownloadFailure, Phase};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -60,41 +60,20 @@ pub(crate) fn backoff_delay(policy: &DownloadRetryPolicy, attempt: u32, jitter01
     Duration::from_nanos(nanos).min(exp)
 }
 
-/// Parse a Retry-After header value: delta-seconds or IMF-fixdate HTTP-date.
-/// Returns a relative wait from `now`, clamped to `max`. Malformed / huge /
-/// past dates yield `None` so callers fall back to exponential backoff.
-pub(crate) fn parse_retry_after(
-    value: &str,
-    now: SystemTime,
-    max: Duration,
-) -> Option<Duration> {
-    let value = value.trim();
-    if value.is_empty() {
-        return None;
-    }
-    if let Ok(seconds) = value.parse::<u64>() {
-        if seconds == u64::MAX {
-            return None;
-        }
-        return Some(Duration::from_secs(seconds).min(max));
-    }
-    let deadline = parse_imf_fixdate(value)?;
-    let wait = deadline.duration_since(now).ok()?;
-    if wait.is_zero() {
-        return None;
-    }
-    Some(wait.min(max))
-}
-
 /// Decide whether a source failure should be retried inside the transfer loop.
+///
+/// `retryable` is explicit eligibility. The UI `Phase` / `DownloadFailure`
+/// label is not enough: generic Provider also covers permanent or malformed
+/// responses.
 pub(crate) fn retry_action(
     phase: Phase,
+    retryable: bool,
     policy: &DownloadRetryPolicy,
     attempt: u32,
     now_unix: u64,
     jitter01: f64,
 ) -> RetryAction {
-    if attempt >= policy.max_retries {
+    if attempt >= policy.max_retries || !retryable {
         return RetryAction::GiveUp;
     }
     match phase {
@@ -109,10 +88,10 @@ pub(crate) fn retry_action(
             }
             let wait = Duration::from_secs(remaining);
             if wait > policy.max_auto_retry_after {
+                // Do not retry before the server deadline.
                 RetryAction::GiveUp
             } else {
-                // Honor the provider delay exactly (already absolute). No extra
-                // jitter: Retry-After is a floor, and workers share the stamp.
+                // Honor the provider delay exactly. No jitter on Retry-After.
                 RetryAction::Wait(wait)
             }
         }
@@ -131,14 +110,12 @@ pub(crate) fn retry_reason(phase: Phase) -> &'static str {
 
 /// Non-crypto unit jitter in `[0, 1)`.
 pub(crate) fn unit_jitter() -> f64 {
-    // SplitMix64 over a changing seed so parallel workers diverge quickly.
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
     let tid = std::thread::current().id();
     let tid_bits = {
-        // thread::ThreadId has no public integer; hash via format is fine here.
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         tid.hash(&mut h);
@@ -149,65 +126,6 @@ pub(crate) fn unit_jitter() -> f64 {
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^= z >> 31;
     (z >> 11) as f64 / ((1u64 << 53) as f64)
-}
-
-/// IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) → `SystemTime`.
-fn parse_imf_fixdate(value: &str) -> Option<SystemTime> {
-    let rest = value.split_once(',')?.1.trim();
-    let mut parts = rest.split_whitespace();
-    let day: u32 = parts.next()?.parse().ok()?;
-    let month = month_num(parts.next()?)?;
-    let year: i32 = parts.next()?.parse().ok()?;
-    let time = parts.next()?;
-    let tz = parts.next()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    if !tz.eq_ignore_ascii_case("GMT") && !tz.eq_ignore_ascii_case("UTC") {
-        return None;
-    }
-    let mut hm = time.split(':');
-    let hour: u32 = hm.next()?.parse().ok()?;
-    let min: u32 = hm.next()?.parse().ok()?;
-    let sec: u32 = hm.next()?.parse().ok()?;
-    if hm.next().is_some() || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
-        return None;
-    }
-    let unix = civil_to_unix(year, month, day, hour, min, sec)?;
-    Some(UNIX_EPOCH + Duration::from_secs(unix))
-}
-
-fn month_num(name: &str) -> Option<u32> {
-    Some(match name {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    })
-}
-
-/// Howard Hinnant's civil-from-days inverse → Unix seconds.
-fn civil_to_unix(y: i32, m: u32, d: u32, hh: u32, mm: u32, ss: u32) -> Option<u64> {
-    let y = y - if m <= 2 { 1 } else { 0 };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u32;
-    let m = m as i32;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d as i32 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy as u32;
-    let days = (era as i64) * 146_097 + doe as i64 - 719_468;
-    let secs = days
-        .checked_mul(86_400)?
-        .checked_add(hh as i64 * 3_600 + mm as i64 * 60 + ss as i64)?;
-    u64::try_from(secs).ok()
 }
 
 #[cfg(test)]
@@ -246,42 +164,13 @@ mod tests {
     }
 
     #[test]
-    fn retry_after_delta_seconds_and_http_date_clamp() {
-        let now = UNIX_EPOCH + Duration::from_secs(1_000_000);
-        let max = Duration::from_secs(30);
-        assert_eq!(
-            parse_retry_after("12", now, max),
-            Some(Duration::from_secs(12))
-        );
-        assert_eq!(
-            parse_retry_after("9999", now, max),
-            Some(Duration::from_secs(30))
-        );
-        assert_eq!(parse_retry_after("inf", now, max), None);
-        // 1_000_015 − 1_000_000 = 15s
-        assert_eq!(
-            parse_retry_after("Mon, 12 Jan 1970 13:46:55 GMT", now, max),
-            Some(Duration::from_secs(15))
-        );
-        // Far-future date clamps.
-        assert_eq!(
-            parse_retry_after("Wed, 01 Jan 2020 00:00:00 GMT", now, max),
-            Some(Duration::from_secs(30))
-        );
-        // Past date → None.
-        assert_eq!(
-            parse_retry_after("Thu, 01 Jan 1970 00:00:00 GMT", now, max),
-            None
-        );
-    }
-
-    #[test]
     fn classifies_transient_versus_permanent() {
         let policy = DownloadRetryPolicy::default();
         let now = 1_000u64;
         assert_eq!(
             retry_action(
                 Phase::DownloadFailed(DownloadFailure::Connection),
+                true,
                 &policy,
                 0,
                 now,
@@ -292,6 +181,7 @@ mod tests {
         assert_eq!(
             retry_action(
                 Phase::DownloadFailed(DownloadFailure::Provider),
+                true,
                 &policy,
                 1,
                 now,
@@ -301,9 +191,21 @@ mod tests {
         );
         assert_eq!(
             retry_action(
+                Phase::DownloadFailed(DownloadFailure::Provider),
+                false,
+                &policy,
+                0,
+                now,
+                1.0
+            ),
+            RetryAction::GiveUp
+        );
+        assert_eq!(
+            retry_action(
                 Phase::DownloadFailed(DownloadFailure::RateLimited {
                     retry_after: now + 10
                 }),
+                true,
                 &policy,
                 0,
                 now,
@@ -316,6 +218,7 @@ mod tests {
                 Phase::DownloadFailed(DownloadFailure::RateLimited {
                     retry_after: now + 90
                 }),
+                true,
                 &policy,
                 0,
                 now,
@@ -324,16 +227,17 @@ mod tests {
             RetryAction::GiveUp
         );
         assert_eq!(
-            retry_action(Phase::NeedsLogin, &policy, 0, now, 1.0),
+            retry_action(Phase::NeedsLogin, true, &policy, 0, now, 1.0),
             RetryAction::GiveUp
         );
         assert_eq!(
-            retry_action(Phase::SourceChanged, &policy, 0, now, 1.0),
+            retry_action(Phase::SourceChanged, true, &policy, 0, now, 1.0),
             RetryAction::GiveUp
         );
         assert_eq!(
             retry_action(
                 Phase::DownloadFailed(DownloadFailure::Integrity),
+                true,
                 &policy,
                 0,
                 now,
@@ -344,6 +248,7 @@ mod tests {
         assert_eq!(
             retry_action(
                 Phase::DownloadFailed(DownloadFailure::Connection),
+                true,
                 &policy,
                 3,
                 now,

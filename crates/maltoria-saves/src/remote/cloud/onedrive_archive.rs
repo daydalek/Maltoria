@@ -116,7 +116,7 @@ impl ArchiveSession {
         if url.host_str() != Some("graph.microsoft.com") || !url.path().starts_with(&prefix) {
             return Err(bad("unexpected OneDrive archive API origin"));
         }
-        let result = self.0.request("GET", &url, &[], None, cap, None)?;
+        let result = self.0.request_once("GET", &url, &[], None, cap, None)?;
         Ok(response(result, None))
     }
 

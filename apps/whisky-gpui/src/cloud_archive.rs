@@ -30,7 +30,11 @@ const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024 * 1024;
 pub(crate) const PART_CONCURRENCY: usize = 3;
 
 #[derive(Debug)]
-pub(crate) struct DownloadIssue(pub(crate) queue::Phase);
+pub(crate) struct DownloadIssue {
+    pub phase: queue::Phase,
+    /// Transfer may auto-retry this source failure. UI phase stays separate.
+    pub retryable: bool,
+}
 
 impl std::fmt::Display for DownloadIssue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -40,30 +44,60 @@ impl std::fmt::Display for DownloadIssue {
 impl std::error::Error for DownloadIssue {}
 
 pub(crate) fn download_issue(phase: queue::Phase) -> io::Error {
-    io::Error::other(DownloadIssue(phase))
+    io::Error::other(DownloadIssue {
+        phase,
+        retryable: false,
+    })
+}
+
+fn download_issue_retry(phase: queue::Phase) -> io::Error {
+    io::Error::other(DownloadIssue {
+        phase,
+        retryable: true,
+    })
 }
 
 pub(crate) fn download_issue_phase(error: &io::Error) -> Option<queue::Phase> {
-    error.get_ref()?.downcast_ref::<DownloadIssue>().map(|issue| issue.0)
+    error
+        .get_ref()?
+        .downcast_ref::<DownloadIssue>()
+        .map(|issue| issue.phase)
+}
+
+pub(crate) fn download_issue_retryable(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<DownloadIssue>())
+        .is_some_and(|issue| issue.retryable)
 }
 
 pub(crate) fn provider_http_error(status: u16, retry_after: Option<u64>) -> Option<io::Error> {
     use queue::{DownloadFailure as Failure, Phase};
-    let phase = match status {
-        404 | 410 => Phase::SourceChanged,
+    match status {
+        404 | 410 => Some(download_issue(Phase::SourceChanged)),
         429 | 503 if status == 429 || retry_after.is_some() => {
             // Absolute cooldown stamp. Transfer auto-retries only when the
             // remaining wait fits download_retry::MAX_AUTO_RETRY_AFTER; longer
             // delays stay user-visible (30s fallback when the header is absent).
-            Phase::DownloadFailed(Failure::RateLimited {
-                retry_after: queue::unix_now().saturating_add(retry_after.filter(|delay| *delay != u64::MAX).unwrap_or(30)),
-            })
+            Some(download_issue_retry(Phase::DownloadFailed(
+                Failure::RateLimited {
+                    retry_after: queue::unix_now().saturating_add(
+                        retry_after
+                            .filter(|delay| *delay != u64::MAX)
+                            .unwrap_or(30),
+                    ),
+                },
+            )))
         }
-        408 => Phase::DownloadFailed(Failure::Connection),
-        500..=599 => Phase::DownloadFailed(Failure::Provider),
-        _ => return None,
-    };
-    Some(download_issue(phase))
+        408 => Some(download_issue_retry(Phase::DownloadFailed(
+            Failure::Connection,
+        ))),
+        500 | 502 | 503 | 504 => Some(download_issue_retry(Phase::DownloadFailed(
+            Failure::Provider,
+        ))),
+        500..=599 => Some(download_issue(Phase::DownloadFailed(Failure::Provider))),
+        _ => None,
+    }
 }
 
 fn invalid(message: &'static str) -> io::Error {

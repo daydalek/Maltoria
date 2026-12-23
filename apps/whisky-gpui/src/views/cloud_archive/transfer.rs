@@ -432,7 +432,19 @@ fn retry_source_op<T>(
                     return Err(io::ErrorKind::Interrupted.into());
                 }
                 let phase = queue::source_failure(&err);
-                match retry_action(phase, &policy, attempt, queue::unix_now(), jitter()) {
+                let retryable = archive::download_issue_retryable(&err)
+                    || (matches!(
+                        phase,
+                        queue::Phase::DownloadFailed(queue::DownloadFailure::Connection)
+                    ) && archive::download_issue_phase(&err).is_none());
+                match retry_action(
+                    phase,
+                    retryable,
+                    &policy,
+                    attempt,
+                    queue::unix_now(),
+                    jitter(),
+                ) {
                     RetryAction::GiveUp => return Err(archive::download_issue(phase)),
                     RetryAction::Wait(wait) => {
                         on_retry(attempt + 1, retry_reason(phase), wait);
@@ -682,6 +694,47 @@ mod tests {
             Some(queue::Phase::DownloadFailed(queue::DownloadFailure::Provider))
         );
 
+        let mut malformed_attempts = 0u32;
+        let malformed = retry_source_op(
+            &cancel,
+            policy,
+            || 1.0,
+            |_, _, _| {},
+            || -> io::Result<()> {
+                malformed_attempts += 1;
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "OneDrive archive response did not match the requested range",
+                ))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(malformed_attempts, 1);
+        assert_eq!(
+            archive::download_issue_phase(&malformed),
+            Some(queue::Phase::DownloadFailed(queue::DownloadFailure::Provider))
+        );
+
+        let mut permanent_attempts = 0u32;
+        let permanent = retry_source_op(
+            &cancel,
+            policy,
+            || 1.0,
+            |_, _, _| {},
+            || -> io::Result<()> {
+                permanent_attempts += 1;
+                Err(archive::download_issue(queue::Phase::DownloadFailed(
+                    queue::DownloadFailure::Provider,
+                )))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(permanent_attempts, 1);
+        assert_eq!(
+            archive::download_issue_phase(&permanent),
+            Some(queue::Phase::DownloadFailed(queue::DownloadFailure::Provider))
+        );
+
         let mut auth_attempts = 0u32;
         let auth_err = retry_source_op(
             &cancel,
@@ -696,6 +749,38 @@ mod tests {
         .unwrap_err();
         assert_eq!(auth_attempts, 1);
         assert_eq!(archive::download_issue_phase(&auth_err), Some(queue::Phase::NeedsLogin));
+    }
+
+    #[test]
+    fn transfer_owns_single_retry_budget_for_transient_requests() {
+        use super::{AtomicBool, io, queue, retry_source_op};
+        use archive::download_retry::DownloadRetryPolicy;
+        // Archive transport is single-shot. One wrapped source call equals one
+        // underlying request, so four connection failures consume the transfer
+        // budget once rather than multiplying an inner retry loop.
+        let cancel = AtomicBool::new(false);
+        let policy = DownloadRetryPolicy {
+            initial_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(4),
+            ..DownloadRetryPolicy::default()
+        };
+        let mut requests = 0u32;
+        let err = retry_source_op(
+            &cancel,
+            policy,
+            || 1.0,
+            |_, _, _| {},
+            || -> io::Result<()> {
+                requests += 1;
+                Err(io::Error::from(io::ErrorKind::ConnectionReset))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(requests, 4);
+        assert_eq!(
+            archive::download_issue_phase(&err),
+            Some(queue::Phase::DownloadFailed(queue::DownloadFailure::Connection))
+        );
     }
 
     #[test]
@@ -714,12 +799,12 @@ mod tests {
         let ok = retry_source_op(
             &cancel,
             policy,
-            || 1.0,
+            || 0.0,
             |_, _, wait| waited = wait,
             || {
                 short_attempts += 1;
                 if short_attempts == 1 {
-                    Err(archive::provider_http_error(429, Some(0)).unwrap())
+                    Err(archive::provider_http_error(429, Some(1)).unwrap())
                 } else {
                     Ok(())
                 }
@@ -728,7 +813,10 @@ mod tests {
         .unwrap();
         assert_eq!(ok, ());
         assert_eq!(short_attempts, 2);
-        assert!(waited <= Duration::from_secs(2));
+        assert!(
+            waited >= Duration::from_secs(1),
+            "Retry-After is a floor even when jitter is zero, waited {waited:?}"
+        );
 
         let mut long_attempts = 0u32;
         let err = retry_source_op(

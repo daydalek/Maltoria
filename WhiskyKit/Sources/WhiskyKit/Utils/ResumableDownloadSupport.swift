@@ -95,7 +95,9 @@ public struct ResumableDownloadRetryPolicy: Sendable {
     ) -> TimeInterval {
         if let header = retryAfterHeader,
            let explicit = Self.parseRetryAfter(header, now: now) {
-            return min(max(explicit, 0), maxRetryDelay)
+            // Retry-After is a floor. Callers that cannot wait this long should
+            // defer rather than retry early.
+            return max(explicit, 0)
         }
         return delay(beforeRetry: retry, jitterUnit: jitterUnit)
     }
