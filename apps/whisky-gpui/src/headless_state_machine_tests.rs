@@ -5042,7 +5042,7 @@ fn immersive_archive_hero_distinguishes_cloud_local_and_launcher(
     handle.update(cx, |app, _, cx| {
         app.clear_capture_cloud_detail();
         app.demo = false;
-        let mut game = demo_data().remove(0);
+        let mut game = demo_data()[0].clone();
         game.id = "local-test".into();
         game.container = "/synthetic/test-bottle".into();
         game.is_launcher = false;
