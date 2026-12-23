@@ -340,6 +340,120 @@ pub fn cleanup_leftover_extractions(
     Ok(report)
 }
 
+// Managed decoding keeps the private input stage unpublished. Dropping it retires
+// only the entries we created, whether the operation succeeded or needs a retry.
+pub(super) struct ManagedVolumes {
+    stage: super::Stage,
+    volumes: File,
+    entry: String,
+    inputs: Vec<(String, Fingerprint)>,
+    path: PathBuf,
+}
+impl ManagedVolumes {
+    pub(super) fn prepare(
+        base: &Path, entry: String, mut parts: Vec<Volume>,
+        cancel: &AtomicBool, budget: &mut impl StagingBudget,
+    ) -> io::Result<Self> {
+        let (stage, volumes, _, inputs, _) =
+            stage_verified_parts(base, &entry, &mut parts, cancel, budget)?;
+        let path = base.join(stage.path_leaf()).join(VOLUMES).join(&entry);
+        Ok(Self { stage, volumes, entry, inputs, path })
+    }
+    pub(super) fn path(&self) -> io::Result<&Path> {
+        self.stage.verify()?;
+        let live = scan::openat(&self.stage.fd, VOLUMES, libc::O_DIRECTORY)?;
+        let names = scan::names_native(&live, self.inputs.len())?;
+        if id(&live.metadata()?) != id(&self.volumes.metadata()?) || names.len() != self.inputs.len()
+            || !self.inputs.iter().any(|(name,_)| name == &self.entry) {
+            return Err(invalid("private input directory changed"));
+        }
+        for (name,stamp) in &self.inputs {
+            let fd = scan::openat(&live, name, libc::O_RDONLY)?;
+            if Fingerprint::from(&fd.metadata()?) != *stamp {
+                return Err(invalid("private input volume changed"));
+            }
+        }
+        Ok(&self.path)
+    }
+}
+
+type InputStage = (super::Stage, File, File, Vec<(String, Fingerprint)>, (u64,u64));
+fn stage_verified_parts(
+    app_data: &Path, entry: &str, parts: &mut [Volume],
+    cancel: &AtomicBool, budget: &mut impl StagingBudget,
+) -> io::Result<InputStage> {
+        stopped(cancel)?;
+        let data = Root::open(app_data)?;
+        let dm = data.fd.metadata()?;
+        if data.path != app_data
+            || dm.uid() != unsafe { libc::geteuid() }
+            || dm.mode() & 0o077 != 0
+            || remote_component(app_data)
+        {
+            return Err(invalid(
+                "external extraction requires private local application data",
+            ));
+        }
+        if parts.is_empty() || parts.len() > 128 || !parts.iter().any(|part| part.name == entry) {
+            return Err(invalid("missing verified external archive group"));
+        }
+        let mut names = BTreeSet::new();
+        let mut payload = 0u64;
+        for part in parts.iter() {
+            let m = part.reader.metadata()?;
+            if !safe_component(&part.name)
+                || !names.insert(folded_path(&part.name))
+                || !m.is_file()
+                || m.nlink() != 1
+                || m.len() != part.len
+                || part.len == 0
+                || part.sha256.len() != 64
+            {
+                return Err(invalid("invalid external volume"));
+            }
+            payload = payload
+                .checked_add(part.len)
+                .filter(|n| *n <= 128 << 30)
+                .ok_or_else(|| invalid("external staging size limit"))?;
+        }
+        // Reserve the app-controlled volume copies, not any future writes by
+        // the external extractor. Account for the workspace and its two dirs.
+        let clone_only = preflight(&data, payload, parts.len() + 3, budget, true)?;
+        stopped(cancel)?;
+        // The existing exact-inventory stage aborts without touching foreign files.
+        // Publish the user-visible workspace only after every copied byte verifies.
+        let mut staging = super::Stage::new(data)?;
+        let volumes = mkdir_at(&staging.fd, VOLUMES)?;
+        staging.track(VOLUMES, &volumes)?;
+        let output = mkdir_at(&staging.fd, OUTPUT)?;
+        staging.track(OUTPUT, &output)?;
+        let mut inputs = Vec::new();
+        let mut buf = vec![0; 256 * 1024];
+        for p in parts.iter_mut() {
+            stopped(cancel)?;
+            let before = Fingerprint::from(&p.reader.metadata()?);
+            budget.begin_file(if clone_only { 0 } else { p.len })?;
+            stopped(cancel)?;
+            let path = format!("{VOLUMES}/{}", p.name);
+            let (mut dest, cloned) = create_volume(&mut staging, &path, &volumes, p, clone_only)?;
+            let copied = verify_volume(p, &mut dest, cloned, &mut buf, cancel);
+            // Clones are already tracked and must not change during verification.
+            if !cloned {
+                staging.track(&path, &dest)?;
+            }
+            let stamp = copied?;
+            let source = p.reader.metadata()?;
+            if source.len() != p.len || source.nlink() != 1 || before != Fingerprint::from(&source) {
+                return Err(invalid("verified archive source changed"));
+            }
+            budget.finish_file()?;
+            inputs.push((p.name.clone(), stamp));
+        }
+        stopped(cancel)?;
+        staging.verify()?;
+        Ok((staging, volumes, output, inputs, id(&dm)))
+}
+
 pub struct Workspace {
     attempt: Uuid,
     nonce: Uuid,
@@ -519,78 +633,11 @@ impl Workspace {
         cancel: &AtomicBool,
         budget: &mut impl StagingBudget,
     ) -> io::Result<Self> {
-        stopped(cancel)?;
-        let data = Root::open(app_data)?;
-        let dm = data.fd.metadata()?;
-        if data.path != app_data
-            || dm.uid() != unsafe { libc::geteuid() }
-            || dm.mode() & 0o077 != 0
-            || remote_component(app_data)
-        {
-            return Err(invalid(
-                "external extraction requires private local application data",
-            ));
-        }
-        if parts.is_empty() || parts.len() > 128 || !parts.iter().any(|part| part.name == entry) {
-            return Err(invalid("missing verified external archive group"));
-        }
-        let mut names = BTreeSet::new();
-        let mut payload = 0u64;
-        for part in &parts {
-            let m = part.reader.metadata()?;
-            if !safe_component(&part.name)
-                || !names.insert(folded_path(&part.name))
-                || !m.is_file()
-                || m.nlink() != 1
-                || m.len() != part.len
-                || part.len == 0
-                || part.sha256.len() != 64
-            {
-                return Err(invalid("invalid external volume"));
-            }
-            payload = payload
-                .checked_add(part.len)
-                .filter(|n| *n <= 128 << 30)
-                .ok_or_else(|| invalid("external staging size limit"))?;
-        }
-        // Reserve the app-controlled volume copies, not any future writes by
-        // the external extractor. Account for the workspace and its two dirs.
-        let clone_only = preflight(&data, payload, parts.len() + 3, budget, true)?;
-        stopped(cancel)?;
+        let (staging, volumes, output, inputs, parent_id) =
+            stage_verified_parts(app_data, &entry, &mut parts, cancel, budget)?;
         let nonce = Uuid::new_v4();
         let name = format!("extract-{attempt}-{nonce}");
-        // The existing exact-inventory stage aborts without touching foreign files.
-        // Publish the user-visible workspace only after every copied byte verifies.
-        let mut staging = super::Stage::new(data)?;
-        let volumes = mkdir_at(&staging.fd, VOLUMES)?;
-        staging.track(VOLUMES, &volumes)?;
-        let output = mkdir_at(&staging.fd, OUTPUT)?;
-        staging.track(OUTPUT, &output)?;
-        let mut inputs = Vec::new();
-        let mut buf = vec![0; 256 * 1024];
-        for p in parts.iter_mut() {
-            stopped(cancel)?;
-            let before = Fingerprint::from(&p.reader.metadata()?);
-            budget.begin_file(if clone_only { 0 } else { p.len })?;
-            stopped(cancel)?;
-            let path = format!("{VOLUMES}/{}", p.name);
-            let (mut dest, cloned) = create_volume(&mut staging, &path, &volumes, p, clone_only)?;
-            let copied = verify_volume(p, &mut dest, cloned, &mut buf, cancel);
-            // Clones are already tracked and must not change during verification.
-            if !cloned {
-                staging.track(&path, &dest)?;
-            }
-            let stamp = copied?;
-            let source = p.reader.metadata()?;
-            if source.len() != p.len || source.nlink() != 1 || before != Fingerprint::from(&source) {
-                return Err(invalid("verified archive source changed"));
-            }
-            budget.finish_file()?;
-            inputs.push((p.name.clone(), stamp));
-        }
-        stopped(cancel)?;
-        staging.verify()?;
-        let data = Root::open_expected(app_data, Some(id(&dm)))?;
+        let data = Root::open_expected(app_data, Some(parent_id))?;
         let path = data.path.join(&name);
         let fd = staging.fd.try_clone()?;
         let orig = staging.path_leaf();

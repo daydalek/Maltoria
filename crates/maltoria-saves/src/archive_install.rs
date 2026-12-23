@@ -1,6 +1,7 @@
 //! Staged import for a local game ZIP or an explicitly selected extracted folder.
 //! This module never launches a game, updates the app's library, or removes inputs.
 pub mod external;
+pub mod managed;
 mod input;
 mod reflink;
 pub mod local_removal;
@@ -39,6 +40,7 @@ const MAX_PATH_BYTES: usize = 16 << 20;
 #[derive(Clone, Copy)]
 enum Origin {
     Zip(usize, usize),
+    Managed(usize,usize),
     Directory,
 }
 struct Node {
@@ -627,8 +629,18 @@ fn stage_entries(
     stopped(cancel)?;
     let mut stage = Stage::new(root)?;
     let mut entrypoints = Vec::new();
-    // Lexically sorted normalized paths place a directory before its children.
-    for node in manifest.by_fold.values() {
+    // Managed solid archives emit files in archive index order. Create
+    // directories first (stable lexicographic order), then stream those files.
+    let managed=manifest.by_fold.values().any(|n|matches!(n.origin,Some(Origin::Managed(_, _))));
+    let ordered=managed.then(||{
+        let mut nodes:Vec<_>=manifest.by_fold.values().collect();
+        nodes.sort_by_key(|n|match n.origin{Some(Origin::Managed(g,i))=>(1,g,i),_=>(0,0,0)});
+        nodes
+    });
+    let nodes:Box<dyn Iterator<Item=&Node>+'_>=match ordered.as_ref(){
+        Some(v)=>Box::new(v.iter().copied()),None=>Box::new(manifest.by_fold.values()),
+    };
+    for node in nodes {
         stopped(cancel)?;
         let (parent, leaf) = parent_of(&stage.fd, &node.path)?;
         if node.origin.is_some() {
