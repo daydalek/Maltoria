@@ -419,6 +419,14 @@ pub(crate) fn apply_overlay_action(s: &mut OverlaySettings, action: &str) {
         "clickThrough" => s.click_through = !s.click_through,
         "showSource" => s.show_source = !s.show_source,
         "showTranslation" => s.show_translation = !s.show_translation,
+        "dialogueTranslation" | "dialogueBilingual" => {
+            // A display-only preset. Preserve the user's calibrated geometry,
+            // font, opacity, colors and platform-specific click-through state.
+            s.visible = true;
+            s.show_source = action == "dialogueBilingual";
+            s.show_translation = true;
+            s.max_entries = 1;
+        }
         "maxEntries-" => s.max_entries = s.max_entries.saturating_sub(1).max(1),
         "maxEntries+" => s.max_entries = (s.max_entries + 1).min(10),
         "font-" => s.font_size -= 1.0,
@@ -2739,6 +2747,47 @@ mod tests {
             invalid_source.source_text_color = bad.into();
             assert!(!invalid_source.validate());
         }
+    }
+
+    #[test]
+    fn dialogue_presets_keep_calibrated_overlay_appearance_and_position() {
+        let original = OverlaySettings {
+            click_through: false,
+            show_source: true,
+            show_translation: false,
+            max_entries: 5,
+            font_size: 31.0,
+            opacity: 0.96,
+            width: 1040.0,
+            height: 220.0,
+            x: Some(140.0),
+            y: Some(250.0),
+            text_color: "#FDE047".into(),
+            source_text_color: "#BAE6FD".into(),
+            ..OverlaySettings::default()
+        };
+        let mut overlay = original.clone();
+        apply_overlay_action(&mut overlay, "dialogueTranslation");
+        let expected = OverlaySettings {
+            visible: true,
+            show_source: false,
+            show_translation: true,
+            max_entries: 1,
+            ..original.clone()
+        };
+        assert_eq!(overlay, expected);
+        assert!(overlay.validate());
+        apply_overlay_action(&mut overlay, "dialogueTranslation");
+        assert_eq!(overlay, expected);
+        apply_overlay_action(&mut overlay, "dialogueBilingual");
+        assert_eq!(
+            overlay,
+            OverlaySettings {
+                show_source: true,
+                ..expected
+            }
+        );
+        assert!(overlay.validate());
     }
 
     #[gpui_kit::test]

@@ -1222,6 +1222,29 @@ impl WhiskyApp {
                             .gap(px(theme::SPACE_SM))
                             .flex_wrap()
                             .child(overlay_toggle_pill(
+                                "dialogueTranslation",
+                                crate::i18n::s().capture.dialogue_translation,
+                                s.visible && !s.show_source && s.show_translation && s.max_entries == 1,
+                                overlay_disabled,
+                                cx,
+                            ))
+                            .child(overlay_toggle_pill(
+                                "dialogueBilingual",
+                                crate::i18n::s().capture.dialogue_bilingual,
+                                s.visible && s.show_source && s.show_translation && s.max_entries == 1,
+                                overlay_disabled,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        muted(crate::i18n::s().capture.dialogue_preset_tip)
+                            .typ(theme::TypeRole::LabelLarge),
+                    )
+                    .child(
+                        row()
+                            .gap(px(theme::SPACE_SM))
+                            .flex_wrap()
+                            .child(overlay_toggle_pill(
                                 "visible",
                                 crate::i18n::s().capture.show_overlay,
                                 s.visible,
