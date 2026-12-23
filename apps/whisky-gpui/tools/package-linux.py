@@ -240,6 +240,12 @@ def main():
     if args.lunahook_artifacts is not None:
         subprocess.run(['python3', ROOT / 'scripts/stage-lunahook-payload.py', '--artifacts',
                         args.lunahook_artifacts.resolve(strict=True), '--output', output / 'bin/LunaHook'], check=True)
+    subprocess.run(['python3', ROOT / 'scripts/distribution/stage-sevenzip.py', '--platform', 'linux',
+                    '--arch', architecture, '--bundle', output], check=True)
+    sevenzip = output / 'bin/7zz'
+    if elf_machine(sevenzip) != next(iter(machines)):
+        raise ValueError('7-Zip helper ELF architecture differs from application')
+    system.update(dependencies(sevenzip))
     copy_sources(output, target)
     copy_upscaler_resources(args.upscaler, output)
     (output / 'README.txt').write_text(
@@ -252,11 +258,12 @@ def main():
         'Application sources and locked Rust source archives are in share/whisky/sources.\n'
         'Pinned Real-CUGAN and ncnn source archives are in share/whisky/sources/upscalers.\n'
         'Dependency declarations and supplied license texts are in share/whisky/dependencies.json and share/licenses.\n'
-        'Copied ELF programs and Swift libraries have modified RUNPATH values using $ORIGIN-relative directories.\n'
+        'The separate, unmodified 7zz tool is accompanied by its source and licenses in share/licenses/whisky/7zip.\n'
+        'Other copied ELF programs and Swift libraries have modified RUNPATH values using $ORIGIN-relative directories.\n'
         'Original binary/runtime hashes and modified file hashes are recorded in manifest.json.\n'
         'Settings can download and update the separately published Linux Wine runtime.\n'
         'Wine execution requires an x86_64 runtime and compatible host libraries and kernel.\n')
-    executables = {output / 'Maltoria', helper} | {output / 'bin' / name for name in PRODUCTS}
+    executables = {output / 'Maltoria', helper, sevenzip} | {output / 'bin' / name for name in PRODUCTS}
     output.chmod(0o755)
     for path in output.rglob('*'):
         path.chmod(0o755 if path.is_dir() or path in executables else 0o644)

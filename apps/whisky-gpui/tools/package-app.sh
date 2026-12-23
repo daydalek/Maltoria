@@ -158,6 +158,11 @@ if [[ -d "${REPO_ROOT}/ThirdParty" ]]; then
     cp -R "${REPO_ROOT}/ThirdParty/"* "${CONTENTS}/Resources/ThirdParty/"
 fi
 
+# 7-Zip runs as a separate executable. Stage verified inputs (including the
+# corresponding source) before signing the nested tool and then the outer app.
+python3 "${REPO_ROOT}/scripts/distribution/stage-sevenzip.py" --platform macos \
+    --arch "${MACOS_ARCH}" --bundle "${APP_DIR}"
+
 # LunaHook capture payload: the bridge resolves LunaHook/<arch> beside its own
 # executable (Contents/Resources/LunaHook). Release builds must provide the
 # NativeLunaHook CI artifacts; local builds may omit them and capture reports
@@ -221,7 +226,7 @@ iconutil -c icns "${ICONSET_BUILD}" -o "${CONTENTS}/Resources/AppIcon.icns"
 rm -rf "$(dirname "${ICONSET_BUILD}")"
 
 # Sign embedded executables, then the main app with entitlements.
-for file in "${CONTENTS}/MacOS/whisky-gpui" "${CONTENTS}/Resources/whisky-bridge" "${CONTENTS}/Resources/cabextract" "${CONTENTS}/Resources/realcugan-helper"; do
+for file in "${CONTENTS}/Helpers/7zz" "${CONTENTS}/MacOS/whisky-gpui" "${CONTENTS}/Resources/whisky-bridge" "${CONTENTS}/Resources/cabextract" "${CONTENTS}/Resources/realcugan-helper"; do
     if [[ -f "$file" ]]; then
         codesign --force --sign - "$file"
     fi

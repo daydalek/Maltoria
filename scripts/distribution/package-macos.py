@@ -65,8 +65,15 @@ def verify_app(app: Path, version: str) -> None:
         if not res_path.exists():
             raise FileNotFoundError(f"Missing required resource in app bundle: {res}")
 
+    for name in ('License.txt', 'copying.txt', 'unRarLicense.txt', '7z2606-src.tar.xz'):
+        if not (app / 'Contents/Resources/ThirdParty/7zip' / name).is_file():
+            raise FileNotFoundError(f'Missing 7-Zip license/source: {name}')
+    if not os.access(app / 'Contents/Helpers/7zz', os.X_OK):
+        raise ValueError('Missing executable 7-Zip helper')
+
     mach_o_binaries = [
         executable,
+        app / 'Contents/Helpers/7zz',
         app / 'Contents/Resources/whisky-bridge',
         app / 'Contents/Resources/cabextract',
     ]

@@ -89,7 +89,10 @@ def verify(bundle):
             raise ValueError('Bundle hash mismatch: ' + name)
         if stat.S_IMODE(path.stat().st_mode) != expected['mode']:
             raise ValueError('Bundle mode mismatch: ' + name)
-    for name in PRODUCTS:
+    for filename in ('License.txt', 'copying.txt', 'unRarLicense.txt', '7z2606-src.tar.xz'):
+        if not (bundle / 'share/licenses/whisky/7zip' / filename).is_file():
+            raise ValueError(f'Missing 7-Zip license/source: {filename}')
+    for name in (*PRODUCTS, '7zz'):
         path = bundle / 'bin' / name
         with path.open('rb') as stream:
             header = stream.read(20)
@@ -314,6 +317,13 @@ def portable_libraries(bundle):
             provenance[str(source)] = digest(source)
             queue.append(target)
     for path in visited:
+        # Upstream's 7zz only links our documented system libraries. Preserve
+        # its exact release bytes in all containers instead of patching RPATH.
+        if path == bundle / 'bin/7zz':
+            if any(not any(name.startswith(p) for p in DEPENDENCIES['hostLibraries'])
+                   for name in linked_libraries(path)):
+                raise ValueError('7zz acquired a non-system dependency; revisit packaging')
+            continue
         relative = os.path.relpath(destination, path.parent)
         swift = os.path.relpath(bundle / 'lib/swift', path.parent)
         run('patchelf', '--set-rpath', '$ORIGIN:$ORIGIN/' + relative + ':$ORIGIN/' + swift, path)

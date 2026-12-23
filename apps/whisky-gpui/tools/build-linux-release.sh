@@ -10,6 +10,7 @@ mkdir -p "$cache"
 cache="$(cd -- "$cache" && pwd)"
 export CC="${CC:-$(command -v clang-21 || command -v clang)}"
 export CXX="${CXX:-$(command -v clang++-21 || command -v clang++)}"
+export MALTORIA_7ZIP_CACHE="${MALTORIA_7ZIP_CACHE:-$cache/sevenzip-cache}"
 export RUSTC_WRAPPER=
 # Linux and macOS have distinct lock graphs; keep the checkout read-only.
 python3 - "$repo_root" "$output" "$cache" <<'PY'

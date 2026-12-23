@@ -156,3 +156,34 @@ macOS 继续 ad-hoc ZIP；当前 CI 暂缓公证。
 独立的手动/标签构建执行共享核心、Swift bridge 和 Release 客户端单元测试；
 由 Portability 调用时复用该工作流已有的测试分支，避免重复执行。
 `linux-vX.Y.Z` 的发布阶段校验源码 commit、干净源码状态和三种资产摘要，创建新的 prerelease。
+
+
+### Bundled archive extractor (desktop packages)
+
+Maltoria ships the separate official 7-Zip 26.06 CLI; users need no system 7-Zip
+and the running app never has to download this helper. The build downloads just
+the target's binary release archive (both macOS archives for universal2) and the
+exact corresponding source archive. Release filenames and SHA-256 digests are
+pinned in `scripts/distribution/stage-sevenzip.py`. Digests are checked even on
+cache hits. To stage the helper offline, set `WHISKY_BUILD_OFFLINE=1` and place
+the unmodified [official release assets](https://github.com/ip7z/7zip/releases/tag/26.06)
+in the appropriate cache below, using their original filenames:
+- Common: `7z2606-src.tar.xz`.
+- macOS: `7z2606-mac.tar.xz` for arm64, `7z2606-mac-x64.tar.xz` for Intel.
+- Linux: `7z2606-linux-x64.tar.xz` or `7z2606-linux-arm64.tar.xz`, matching the GPUI ELF.
+
+- **Native builds:** Set `MALTORIA_7ZIP_CACHE` to the directory containing the files.
+  Without an override, macOS uses `${XDG_CACHE_HOME:-$HOME/.cache}/maltoria-build/sevenzip`.
+  Linux uses `sevenzip-cache/` inside `WHISKY_LINUX_BUILD_CACHE`, or inside the
+  Linux release output directory if that variable is unset.
+- **Linux Docker executor:** The host's `MALTORIA_7ZIP_CACHE` is **not** mounted
+  or forwarded. From the repository root, prefill
+  `build/distribution-cache/docker/<target>/compile/sevenzip-cache/` on the host,
+  using `whisky-linux-amd64` or `whisky-linux-arm64` for `<target>`. The build
+  mounts this at `/cache/compile/sevenzip-cache/` and forwards `WHISKY_BUILD_OFFLINE=1`.
+  Other build dependencies and the Docker image must be available separately.
+
+A missing offline input or checksum mismatch stops the package build; it never substitutes an
+arbitrary system executable. Updating the pin requires reviewing upstream
+license changes, refreshing all platform/source digests and notices, and
+checking both native macOS slices, the universal2 signature and release Linux ELFs.

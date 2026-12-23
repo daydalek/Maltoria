@@ -54,6 +54,20 @@ whereas the desktop GPUI application (`apps/whisky-gpui`) uses Rust +
 
 ## Bundled tools and their source
 
+- **7-Zip 26.06 (7zz)** — Copyright © 1999–2026 Igor Pavlov and the contributors
+  listed in the distribution. Maltoria invokes the independent official command-line
+  program as a subprocess; it does not link the RAR implementation into the application.
+  Most of the program is LGPL-2.1-or-later; other parts are BSD-2-Clause or BSD-3-Clause,
+  and the unRAR-derived parts have the upstream unRAR restriction. In particular, the
+  unRAR sources may not be used to re-create the proprietary RAR compression algorithm.
+  The helper is not relicensed under Maltoria's GPL. Its complete binary notice
+  (`License.txt`), LGPL text (`copying.txt`), unRAR terms (`unRarLicense.txt`) and
+  matching official source (`7z2606-src.tar.xz`, including build instructions)
+  accompany every packaged copy: `Contents/Resources/ThirdParty/7zip/` on macOS or
+  `share/licenses/whisky/7zip/` in the Linux payload. The Linux ELF is the unmodified
+  release binary. macOS uses the official native slices, combined for universal2 and
+  ad-hoc signed as nested code. [Official release and sources](https://github.com/ip7z/7zip/releases/tag/26.06).
+
 - **Winetricks 20260125** — <https://github.com/Winetricks/winetricks/tree/20260125>.
   LGPL-2.1-or-later; full text in `Winetricks-LGPL-2.1.txt`. The distributed
   `winetricks` script is its source and preserves the complete author copyright

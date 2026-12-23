@@ -338,6 +338,8 @@ def plan(args):
                '--env', 'GIT_CONFIG_COUNT=2', '--env', 'GIT_CONFIG_KEY_0=safe.directory',
                '--env', 'GIT_CONFIG_VALUE_0=/workspace', '--env', 'GIT_CONFIG_KEY_1=safe.directory',
                '--env', 'GIT_CONFIG_VALUE_1=/wine']
+        if is_app and os.environ.get('WHISKY_BUILD_OFFLINE') == '1':
+            run += ['--env', 'WHISKY_BUILD_OFFLINE=1']
         if is_wine:
             run += ['--mount', mount(repo, '/wine', readonly=True)]
         if is_app and lunahook_dir is not None:

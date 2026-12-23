@@ -31,10 +31,14 @@ class PackageTests(unittest.TestCase):
         header[:6] = b'\x7fELF\x02\x01'
         self.arch = 'aarch64' if platform.machine() in ('aarch64', 'arm64') else 'x86_64'
         struct.pack_into('<H', header, 18, formats.ARCHITECTURES[self.arch][2])
-        for name in formats.PRODUCTS:
+        for name in (*formats.PRODUCTS, '7zz'):
             path = self.bundle / 'bin' / name
             path.write_bytes(header)
             path.chmod(0o755)
+        docs = self.bundle / 'share/licenses/whisky/7zip'
+        docs.mkdir(parents=True)
+        for name in ('License.txt', 'copying.txt', 'unRarLicense.txt', '7z2606-src.tar.xz'):
+            (docs / name).write_bytes(b'fixture')
         helper = self.bundle / 'bin/realcugan-ncnn-vulkan'
         helper.write_bytes(header)
         helper.chmod(0o755)
@@ -105,7 +109,7 @@ class PackageTests(unittest.TestCase):
                          'Requires Ubuntu native packaging tools and image loaders')
     def test_real_deb_and_rpm_preserve_payload_with_permissive_umask(self):
         (self.bundle / 'lib/swift').mkdir(parents=True)
-        for name in formats.PRODUCTS:
+        for name in (*formats.PRODUCTS, '7zz'):
             shutil.copyfile('/bin/true', self.bundle / 'bin' / name)
         helper = self.bundle / 'bin/realcugan-ncnn-vulkan'
         shutil.copyfile('/bin/true', helper)

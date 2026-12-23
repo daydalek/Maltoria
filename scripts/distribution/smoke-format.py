@@ -146,6 +146,10 @@ def main():
         for relative, expected in manifest['files'].items():
             with (bundle / relative).open('rb') as stream:
                 assert hashlib.sha256(stream.read()).hexdigest() == expected['sha256'], relative
+        # Exercise the actual installed executable, not a similarly named PATH tool.
+        archive_info = subprocess.check_output([bundle / 'bin/7zz', 'i'], text=True, timeout=15)
+        assert '7-Zip (z) 26.06' in archive_info
+        report['checks'].append('bundled-sevenzip-cli')
         helper = bundle / 'bin/realcugan-ncnn-vulkan'
         upscaler = json.loads((bundle / 'share/whisky/upscalers/manifest.json').read_text())
         assert helper.is_file() and os.access(helper, os.X_OK)
