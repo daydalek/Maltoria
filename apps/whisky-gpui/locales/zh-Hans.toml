@@ -581,6 +581,7 @@ detail_launch_executable = "启动程序"
 detail_quick_actions = "快捷操作"
 detail_recent_14_days = "近 14 天"
 detail_status_idle = "就绪"
+detail_read_more = "展开全文"
 [bottle]
 open_c_drive = "打开 C: 盘"
 terminal = "终端"

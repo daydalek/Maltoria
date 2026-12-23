@@ -581,6 +581,7 @@ detail_launch_executable = "Executable"
 detail_quick_actions = "Quick Actions"
 detail_recent_14_days = "Last 14 Days"
 detail_status_idle = "Ready"
+detail_read_more = "Read Full Synopsis"
 [bottle]
 open_c_drive = "Open C: Drive"
 terminal = "Terminal"

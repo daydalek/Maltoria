@@ -1265,13 +1265,18 @@ pub(crate) struct WhiskyApp {
     pub(crate) detail_return_focus: Option<gpui_kit::FocusHandle>,
     pub(crate) detail_character: Option<String>,
     pub(crate) detail_tags_expanded: bool,
+    pub(crate) detail_synopsis_expanded: bool,
     pub(crate) detail_tab: DetailTab,
     pub(crate) detail_palettes:
-        HashMap<std::path::PathBuf, (u64, u128, crate::detail_palette::CoverPalette)>,
+        HashMap<std::path::PathBuf, (u64, u128, crate::detail_palette::CoverAnalysis)>,
     pub(crate) detail_palette_inflight: std::collections::HashSet<std::path::PathBuf>,
     pub(crate) detail_palette_from: crate::detail_palette::CoverPalette,
     pub(crate) detail_palette_to: crate::detail_palette::CoverPalette,
     pub(crate) detail_palette_gen: u64,
+    #[cfg(any(test, feature = "visual-test"))]
+    pub(crate) detail_play_bounds: std::cell::Cell<Option<Bounds<Pixels>>>,
+    #[cfg(any(test, feature = "visual-test"))]
+    pub(crate) detail_cover_bounds: std::cell::Cell<Option<Bounds<Pixels>>>,
     pub(crate) appearance: crate::theme::AppearanceMode,
     pub(crate) language: crate::i18n::LanguageMode,
     pub(crate) rendered_locale: crate::i18n::Locale,
@@ -1643,12 +1648,17 @@ impl WhiskyApp {
             detail_return_focus: None,
             detail_character: None,
             detail_tags_expanded: false,
+            detail_synopsis_expanded: false,
             detail_tab: DetailTab::Overview,
             detail_palettes: HashMap::new(),
             detail_palette_inflight: std::collections::HashSet::new(),
             detail_palette_from: crate::detail_palette::CoverPalette::neutral(),
             detail_palette_to: crate::detail_palette::CoverPalette::neutral(),
             detail_palette_gen: 0,
+            #[cfg(any(test, feature = "visual-test"))]
+            detail_play_bounds: std::cell::Cell::new(None),
+            #[cfg(any(test, feature = "visual-test"))]
+            detail_cover_bounds: std::cell::Cell::new(None),
             appearance,
             language,
             rendered_locale,
@@ -4539,6 +4549,7 @@ impl WhiskyApp {
             self.detail_scroll.set_offset(point(px(0.), px(0.)));
             self.detail_character = None;
             self.detail_tab = DetailTab::Overview;
+            self.detail_synopsis_expanded = false;
         }
         self.detail = Some(index);
         self.detail_open = true;
@@ -4599,6 +4610,7 @@ impl WhiskyApp {
         self.detail_scroll.set_offset(point(px(0.), px(0.)));
         self.detail_character = None;
         self.detail_tags_expanded = false;
+        self.detail_synopsis_expanded = false;
         let has_characters = self
             .game(next_index)
             .and_then(|g| g.metadata.as_ref())
@@ -4630,6 +4642,18 @@ impl WhiskyApp {
         }
     }
 
+    pub(crate) fn detail_cover_dimensions(&self, index: usize, cx: &App) -> Option<(u32, u32)> {
+        let path = self.artwork(index)?;
+        if let Some((_, _, analysis)) = self.detail_palettes.get(&path)
+            && let Some(dims) = analysis.dimensions
+            && dims.0 > 0
+            && dims.1 > 0
+        {
+            return Some(dims);
+        }
+        self.artwork_cache.read(cx).cached_dimensions(&path)
+    }
+
     pub(crate) fn sync_detail_palette(
         &mut self,
         index: usize,
@@ -4649,10 +4673,10 @@ impl WhiskyApp {
             return;
         };
         let fp = crate::detail_palette::file_fingerprint(&path);
-        if let Some((len, modified_ns, palette)) = self.detail_palettes.get(&path)
+        if let Some((len, modified_ns, analysis)) = self.detail_palettes.get(&path)
             && (*len, *modified_ns) == fp
         {
-            let cached = *palette;
+            let cached = analysis.palette;
             if animate {
                 self.detail_palette_from = self.detail_palette_to;
                 self.detail_palette_to = cached;
@@ -4674,14 +4698,18 @@ impl WhiskyApp {
         cx.spawn(async move |this, cx| {
             let extracted = cx
                 .background_spawn(async move {
-                    crate::detail_palette::extract_palette_from_path(&path_bg)
+                    crate::detail_palette::extract_cover_analysis_from_path(&path_bg)
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.detail_palette_inflight.remove(&path);
-                let palette = extracted.unwrap_or(neutral);
+                let analysis = extracted.unwrap_or(crate::detail_palette::CoverAnalysis {
+                    palette: neutral,
+                    dimensions: None,
+                });
+                let palette = analysis.palette;
                 app.detail_palettes
-                    .insert(path.clone(), (fp.0, fp.1, palette));
+                    .insert(path.clone(), (fp.0, fp.1, analysis));
                 let still_matches = app
                     .detail
                     .and_then(|idx| app.artwork(idx))

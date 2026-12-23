@@ -581,6 +581,7 @@ detail_launch_executable = "Ausführbare Datei"
 detail_quick_actions = "Schnellaktionen"
 detail_recent_14_days = "Letzte 14 Tage"
 detail_status_idle = "Bereit"
+detail_read_more = "Vollständig lesen"
 [bottle]
 open_c_drive = "Laufwerk C: öffnen"
 terminal = "Terminal"

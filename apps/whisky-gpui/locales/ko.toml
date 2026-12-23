@@ -581,6 +581,7 @@ detail_launch_executable = "실행 파일"
 detail_quick_actions = "빠른 작업"
 detail_recent_14_days = "최근 14일"
 detail_status_idle = "준비됨"
+detail_read_more = "전문 보기"
 [bottle]
 open_c_drive = "C: 드라이브 열기"
 terminal = "터미널"

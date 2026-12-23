@@ -4680,3 +4680,262 @@ fn immersive_detail_navigation_tabs_and_child_sheet_return(cx: &mut gpui_kit::Te
     );
 }
 
+#[gpui_kit::test]
+fn immersive_detail_equal_area_layout_stability_and_synopsis_toggle(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    cx.update(|app| {
+        gpui_kit::init(app);
+        crate::bind_shortcuts(app);
+    });
+
+    let dir = std::env::temp_dir().join(format!(
+        "maltoria-detail-layout-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let write_test_png = |name: &str, w: u32, h: u32, color: [u8; 4]| {
+        let path = dir.join(name);
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba(color));
+        img.save(&path).unwrap();
+        path
+    };
+    let landscape_path = write_test_png("01-landscape.png", 640, 360, [92, 168, 240, 255]);
+    let portrait_path = write_test_png("02-portrait.png", 400, 600, [238, 174, 198, 255]);
+    let square_path = write_test_png("03-square.png", 500, 500, [62, 128, 86, 255]);
+    let mono_path = write_test_png("04-mono.png", 450, 600, [132, 132, 132, 255]);
+
+    let long_synopsis = (1..=6)
+        .map(|p| {
+            format!(
+                "Paragraph {p}: A quiet coastal town wakes up under drifting summer clouds while the protagonists search for fragments of a forgotten melody across old train stations and cedar shrines."
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+
+    let (_events_tx, events_rx) = smol::channel::unbounded();
+    let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
+    let app_handle = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| {
+            let mut app = crate::state::WhiskyApp::new_with_bridge(
+                window,
+                cx,
+                bridge,
+                events_rx,
+                false,
+            );
+            app.preview.sort = 1; // Name sort so 01..05 order deterministically.
+            app.apply_bridge_event(
+                crate::bridge::BridgeEvent::Containers(vec![crate::bridge::dto::Container {
+                    path: "/bottles/alpha".into(),
+                    name: "Alpha".into(),
+                    available: true,
+                }]),
+                cx,
+            );
+            let specs = [
+                ("g1", "01 Landscape", Some(landscape_path.clone()), true),
+                ("g2", "02 Portrait", Some(portrait_path.clone()), false),
+                ("g3", "03 Square", Some(square_path.clone()), false),
+                ("g4", "04 Monochrome", Some(mono_path.clone()), false),
+                ("g5", "05 Missing", None, false),
+            ];
+            let entries: Vec<crate::bridge::dto::EntryDto> = specs
+                .iter()
+                .map(|(id, name, _, _)| {
+                    serde_json::from_value(serde_json::json!({
+                        "id": format!("entry:{id}"),
+                        "name": name,
+                        "executable": format!("/games/{id}/game.exe"),
+                        "configured": true,
+                        "tags": ["VN", "Drama"],
+                        "metadata": {
+                            "title": name,
+                            "summary": long_synopsis,
+                            "characters": [
+                                { "id": "c1", "name": "Lead", "role": "main" }
+                            ]
+                        }
+                    }))
+                    .unwrap()
+                })
+                .collect();
+            app.apply_bridge_event(
+                crate::bridge::BridgeEvent::Entries {
+                    container: "/bottles/alpha".into(),
+                    entries,
+                },
+                cx,
+            );
+            if let Some(games) = app.bottle_entries.get_mut("/bottles/alpha") {
+                for (game, (_, _, art_path, landscape)) in games.iter_mut().zip(specs.iter()) {
+                    game.art = art_path.clone();
+                    game.landscape = *landscape;
+                }
+            }
+            app.entries = crate::library_view::merge_bottles(&app.bottles, &app.bottle_entries);
+            app
+        });
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+
+    let draw = |cx: &mut gpui_kit::TestAppContext| {
+        cx.update_window(app_handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+    };
+    let read_app = |cx: &mut gpui_kit::TestAppContext,
+                    f: &mut dyn FnMut(&crate::state::WhiskyApp, &gpui_kit::App)| {
+        app_handle
+            .read_with(cx, |root, cx| {
+                let app = root
+                    .view()
+                    .clone()
+                    .downcast::<crate::state::WhiskyApp>()
+                    .unwrap()
+                    .read(cx);
+                f(app, cx);
+            })
+            .unwrap();
+    };
+    let update_app = |cx: &mut gpui_kit::TestAppContext,
+                      f: &mut dyn FnMut(
+        &mut crate::state::WhiskyApp,
+        &mut gpui_kit::Window,
+        &mut gpui_kit::Context<crate::state::WhiskyApp>,
+    )| {
+        app_handle
+            .update(cx, |root, window, cx| {
+                let view = root
+                    .view()
+                    .clone()
+                    .downcast::<crate::state::WhiskyApp>()
+                    .unwrap();
+                view.update(cx, |app, cx| f(app, window, cx));
+            })
+            .unwrap();
+    };
+
+    cx.simulate_window_resize(
+        app_handle.into(),
+        gpui_kit::size(gpui_kit::px(1440.), gpui_kit::px(900.)),
+    );
+    // Seed exact analysis caches synchronously via background_executor parking after open/step.
+    let mut play_ys: Vec<f32> = Vec::new();
+    let mut cover_sizes: Vec<(f32, f32)> = Vec::new();
+
+    update_app(cx, &mut |app, _, cx| app.open_detail(0, cx));
+    // Measure pre-load frame.
+    draw(cx);
+    read_app(cx, &mut |app, _| {
+        let b = app
+            .detail_play_bounds
+            .get()
+            .expect("detail-play bounds recorded pre-load");
+        play_ys.push(f32::from(b.origin.y));
+    });
+
+    for idx in 0..5 {
+        if idx > 0 {
+            update_app(cx, &mut |app, _, cx| {
+                assert!(app.step_detail_game(1, cx));
+            });
+            // Pre-load frame right after stepping.
+            draw(cx);
+            read_app(cx, &mut |app, _| {
+                let b = app.detail_play_bounds.get().unwrap();
+                play_ys.push(f32::from(b.origin.y));
+            });
+        }
+        // Let background palette/dimension analysis settle and redraw.
+        cx.run_until_parked();
+        draw(cx);
+        read_app(cx, &mut |app, _| {
+            let play = app.detail_play_bounds.get().unwrap();
+            let cover = app.detail_cover_bounds.get().unwrap();
+            play_ys.push(f32::from(play.origin.y));
+            cover_sizes.push((f32::from(cover.size.width), f32::from(cover.size.height)));
+            assert!(f32::from(play.origin.y) >= 0.0);
+            assert!(f32::from(play.bottom()) <= 900.0);
+            assert!(f32::from(cover.bottom()) <= 900.0);
+        });
+    }
+
+    // Switch across all three tabs on the last game; Play Y must stay invariant.
+    for tab in [
+        crate::state::DetailTab::Characters,
+        crate::state::DetailTab::Runtime,
+        crate::state::DetailTab::Overview,
+    ] {
+        update_app(cx, &mut |app, _, cx| {
+            app.detail_tab = tab;
+            cx.notify();
+        });
+        draw(cx);
+        read_app(cx, &mut |app, _| {
+            let play = app.detail_play_bounds.get().unwrap();
+            play_ys.push(f32::from(play.origin.y));
+        });
+    }
+
+    let min_y = play_ys.iter().copied().fold(f32::INFINITY, f32::min);
+    let max_y = play_ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        max_y - min_y <= 2.0,
+        "Play button Y shifted by {:.2}px across covers/loads/tabs: {play_ys:?}",
+        max_y - min_y
+    );
+
+    // Check equal-area orientations: landscape wide, portrait tall, square balanced.
+    assert!(cover_sizes[0].0 > cover_sizes[0].1, "landscape cover should be wide: {:?}", cover_sizes[0]);
+    assert!(cover_sizes[1].1 > cover_sizes[1].0, "portrait cover should be tall: {:?}", cover_sizes[1]);
+    assert!(
+        (cover_sizes[2].0 - cover_sizes[2].1).abs() <= 2.0,
+        "square cover should be balanced: {:?}",
+        cover_sizes[2]
+    );
+    assert!(cover_sizes[3].1 > cover_sizes[3].0, "mono 3:4 cover should be tall: {:?}", cover_sizes[3]);
+
+    // Synopsis expand toggles and resets on game step.
+    update_app(cx, &mut |app, _, cx| {
+        assert!(!app.detail_synopsis_expanded);
+        app.detail_synopsis_expanded = true;
+        cx.notify();
+    });
+    draw(cx);
+    read_app(cx, &mut |app, _| assert!(app.detail_synopsis_expanded));
+    update_app(cx, &mut |app, _, cx| {
+        assert!(app.step_detail_game(-1, cx));
+    });
+    read_app(cx, &mut |app, _| assert!(!app.detail_synopsis_expanded));
+
+    // Verify compact (1024×680) and minimum (800×580) windows keep controls inside viewport.
+    for (w, h) in [(1024., 680.), (800., 580.)] {
+        cx.simulate_window_resize(
+            app_handle.into(),
+            gpui_kit::size(gpui_kit::px(w), gpui_kit::px(h)),
+        );
+        draw(cx);
+        read_app(cx, &mut |app, _| {
+            let play = app.detail_play_bounds.get().unwrap();
+            let cover = app.detail_cover_bounds.get().unwrap();
+            assert!(
+                f32::from(play.origin.y) >= 0.0 && f32::from(play.bottom()) <= h + 0.5,
+                "play button out of bounds at {w}×{h}: {play:?}"
+            );
+            assert!(
+                f32::from(cover.origin.y) >= 0.0 && f32::from(cover.right()) <= w + 0.5,
+                "cover out of bounds at {w}×{h}: {cover:?}"
+            );
+        });
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

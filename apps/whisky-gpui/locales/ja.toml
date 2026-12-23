@@ -581,6 +581,7 @@ detail_launch_executable = "実行ファイル"
 detail_quick_actions = "クイック操作"
 detail_recent_14_days = "直近 14 日間"
 detail_status_idle = "待機中"
+detail_read_more = "全文を読む"
 [bottle]
 open_c_drive = "C: ドライブを開く"
 terminal = "ターミナル"

@@ -581,6 +581,7 @@ detail_launch_executable = "Исполняемый файл"
 detail_quick_actions = "Быстрые действия"
 detail_recent_14_days = "Последние 14 дней"
 detail_status_idle = "Готово"
+detail_read_more = "Читать полностью"
 [bottle]
 open_c_drive = "Открыть диск C:"
 terminal = "Терминал"
