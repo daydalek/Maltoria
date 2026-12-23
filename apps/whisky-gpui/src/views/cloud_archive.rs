@@ -14,6 +14,8 @@ pub(crate) use durable::phase_label as download_phase_label;
 mod library;
 mod migration;
 mod managed;
+mod password_input;
+mod password_picker;
 #[cfg(test)]
 mod managed_acceptance;
 mod presentation;
@@ -2993,6 +2995,9 @@ impl WhiskyApp {
 
     pub(crate) fn cloud_archive_sheet(&mut self, window:&mut Window,cx: &mut Context<Self>) -> AnyElement {
         let field=self.archive_password_field(window,cx);
+        let prefix = field.as_ref()
+            .filter(|_| self.cloud_archive_view.as_ref().is_some_and(|v| v.passwords.picker.showing_entries()))
+            .and_then(|f| password_input::committed_archive_password(f, window, cx));
         let Some(v) = self.cloud_archive_view.as_ref() else {
             return col().into_any_element();
         };
@@ -3583,12 +3588,12 @@ impl WhiskyApp {
                     if let (Some(field),Some((_,_,name)))=(&field,&v.passwords.waiting) {
                         let field=field.clone();
                         action_card=action_card.child(muted(t.managed_password(name))).child(muted(t.managed_password_prompt))
-                            .child(Input::new(&field))
+                            .child(password_input::control(&field))
+                            .child(self.archive_password_controls(v, &field, prefix.as_deref(), cx))
                             .child(Button::new("archive-use-password").primary().label(t.managed_prepare)
-                                .disabled(busy).on_click(cx.listener(move|this,_,_,cx|{
-                                    if this.cloud_archive_view.as_ref().and_then(|v|v.passwords.field.as_ref()).is_some_and(|f|f==&field) {
-                                        let value=field.read(cx).value().to_string(); this.accept_archive_password(value,cx);
-                                    }
+                                .disabled(busy || password_input::is_composing(&field,window,cx))
+                                .on_click(cx.listener(move|this,_,window,cx|{
+                                    password_input::submit(this,&field,window,cx)
                                 })));
                     } else if !outside && (group.is_some() || v.batch.is_none()) {
                         action_card = action_card.child(
@@ -3990,6 +3995,9 @@ impl WhiskyApp {
             );
         }
 
+        if v.passwords.picker.save_failed {
+            root = root.child(muted(t.vault_save_failed));
+        }
         if let Some(notice) = v.result && v.activity.is_none() {
             let (label, is_error, is_ok) = match notice {
                 Notice::PasswordRequired=>(t.managed_password_prompt,false,false),

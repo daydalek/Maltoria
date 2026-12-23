@@ -26,9 +26,14 @@ pub struct VerifiedGroup {
     pub entry: String,
     pub parts: Vec<external::Volume>,
 }
-/// Never displayed, persisted or cloned. Supplied only by the user.
+/// Session-owned decoding input. Never formatted or cloned by the decoder.
 pub struct SessionSecret(Vec<u8>);
 impl SessionSecret {
+    /// Borrow the exact submitted text for an explicitly requested credential-store save.
+    /// Only called after this password's entire extraction has verified.
+    pub fn validated_text(&self) -> &str {
+        std::str::from_utf8(&self.0).expect("session secret originated as UTF-8 text")
+    }
     pub fn new(s: String) -> io::Result<Self> {
         let secret = Self(s.into_bytes());
         if secret.0.is_empty()

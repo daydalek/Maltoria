@@ -1,0 +1,315 @@
+//! An explicitly opened, device-local picker. Picking fills the current field;
+//! only the normal submit action is allowed to hand one password to the decoder.
+use super::*;
+use crate::archive_password_vault::{self as vault, Entry};
+use archive_install::managed::SessionSecret;
+use gpui_kit::component::switch::Switch;
+use std::collections::BTreeMap;
+
+#[derive(Default)]
+enum Entries {
+    #[default]
+    Closed,
+    Loading(Uuid),
+    Ready(Vec<Entry>),
+    Unavailable,
+}
+
+#[derive(Default)]
+pub(super) struct Picker {
+    entries: Entries,
+    confirm_forget: Option<Uuid>,
+    remember: bool,
+    // Never store another copy of a secret while waiting. The decoder owns it.
+    opt_ins: BTreeMap<usize, String>,
+    pub(super) save_failed: bool,
+}
+
+impl Picker {
+    pub(super) fn showing_entries(&self) -> bool {
+        matches!(self.entries, Entries::Ready(_))
+    }
+
+    pub(super) fn submit(&mut self, group: usize, name: &str) {
+        if std::mem::take(&mut self.remember) {
+            self.opt_ins.insert(group, name.to_owned());
+        } else {
+            self.opt_ins.remove(&group);
+        }
+        self.entries = Entries::Closed;
+        self.confirm_forget = None;
+    }
+
+    pub(super) fn discard_rejected(&mut self, group: usize) {
+        self.opt_ins.remove(&group);
+    }
+}
+
+/// This runs only after every selected group has passed the decoder and staging
+/// checks and the caller has rechecked ownership/generation. Saving is optional:
+/// a failure here never blocks installing an already verified game.
+pub(super) fn save_verified(
+    view: &mut ArchiveView,
+    mut verified: BTreeMap<usize, SessionSecret>,
+    cx: &mut Context<WhiskyApp>,
+) {
+    let selected: Vec<_> = std::mem::take(&mut view.passwords.picker.opt_ins)
+        .into_iter()
+        .filter_map(|(group, label)| verified.remove(&group).map(|secret| (label, secret)))
+        .collect();
+    if selected.is_empty() {
+        return;
+    }
+    let id = view.id;
+    let task = cx.background_executor().spawn(async move {
+        let mut failed = false;
+        for (label, secret) in selected {
+            failed |= vault::remember(&label, secret.validated_text()).is_err();
+        }
+        failed
+    });
+    cx.spawn(async move |this, cx| {
+        let failed = task.await;
+        let _ = this.update(cx, |this, cx| {
+            if let Some(v) = this.cloud_archive_view.as_mut().filter(|v| v.id == id) {
+                v.passwords.picker.save_failed = failed;
+                cx.notify();
+            }
+        });
+    })
+    .detach();
+}
+
+impl WhiskyApp {
+    fn password_prompt_view(&mut self, field: &Entity<InputState>) -> Option<&mut ArchiveView> {
+        if self.preview.sheet != Some(PreviewSheet::CloudArchive) {
+            return None;
+        }
+        self.cloud_archive_view.as_mut().filter(|v| {
+            !v.busy() && v.passwords.waiting.is_some() && v.passwords.field.as_ref() == Some(field)
+        })
+    }
+
+    fn fetch_archive_passwords(
+        &mut self,
+        field: Entity<InputState>,
+        forget: Option<Uuid>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(v) = self.password_prompt_view(&field) else {
+            return;
+        };
+        let picker = &mut v.passwords.picker;
+        if matches!(picker.entries, Entries::Loading(_)) {
+            return;
+        }
+        if let Some(id) = forget {
+            if picker.confirm_forget != Some(id)
+                || !matches!(&picker.entries, Entries::Ready(entries) if entries.iter().any(|e| e.id == id))
+            {
+                return;
+            }
+        }
+        let ticket = Uuid::new_v4();
+        picker.entries = Entries::Loading(ticket);
+        picker.confirm_forget = None;
+        let task = cx.background_executor().spawn(async move {
+            if let Some(id) = forget {
+                vault::forget(id)?;
+            }
+            vault::load()
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(v) = this.password_prompt_view(&field)
+                    && matches!(v.passwords.picker.entries, Entries::Loading(got) if got == ticket)
+                {
+                    v.passwords.picker.entries = match result {
+                        Ok(entries) => Entries::Ready(entries),
+                        Err(_) => Entries::Unavailable,
+                    };
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn fill_archive_password(
+        &mut self,
+        id: Uuid,
+        field: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(v) = self.password_prompt_view(field) else {
+            return;
+        };
+        let Entries::Ready(entries) = &v.passwords.picker.entries else {
+            return;
+        };
+        let Some(prefix) = password_input::committed_archive_password(field, window, cx) else {
+            return;
+        };
+        let Some(entry) = entries
+            .iter()
+            .find(|e| e.id == id && e.matches_prefix(&prefix))
+        else {
+            return;
+        };
+        field.update(cx, |s, cx| {
+            s.set_value(entry.password().to_owned(), window, cx)
+        });
+        v.passwords.picker.entries = Entries::Closed;
+        v.passwords.picker.confirm_forget = None;
+        cx.notify();
+    }
+
+    pub(super) fn archive_password_controls(
+        &self,
+        v: &ArchiveView,
+        field: &Entity<InputState>,
+        prefix: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let t = &s().cloud_archive;
+        let picker = &v.passwords.picker;
+        let remember_field = field.clone();
+        let mut card = col().gap(px(theme::SPACE_XS)).child(
+            row()
+                .justify_between()
+                .items_center()
+                .child(muted(t.vault_remember))
+                .child(
+                    Switch::new("archive-password-remember")
+                        .checked(picker.remember)
+                        .on_change(cx.listener(move |this, on, _, cx| {
+                            if let Some(v) = this.password_prompt_view(&remember_field) {
+                                v.passwords.picker.remember = *on;
+                                cx.notify();
+                            }
+                        })),
+                ),
+        );
+        let opener = field.clone();
+        match &picker.entries {
+            Entries::Closed | Entries::Unavailable => {
+                if matches!(picker.entries, Entries::Unavailable) {
+                    card = card.child(muted(t.vault_unavailable));
+                }
+                card.child(
+                    Button::new("archive-saved-passwords")
+                        .small()
+                        .ghost()
+                        .label(t.vault_open)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.fetch_archive_passwords(opener.clone(), None, cx)
+                        })),
+                )
+            }
+            Entries::Loading(_) => card.child(muted(s().common.loading)),
+            Entries::Ready(entries) => {
+                card = card.child(
+                    row()
+                        .justify_between()
+                        .items_center()
+                        .child(muted(t.vault_open))
+                        .child(
+                            Button::new("archive-passwords-close")
+                                .small()
+                                .ghost()
+                                .label(s().common.close)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(v) = this.password_prompt_view(&opener) {
+                                        v.passwords.picker.entries = Entries::Closed;
+                                        v.passwords.picker.confirm_forget = None;
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                );
+                // A marked IME composition is not a prefix. Do not show stale
+                // suggestions or use a composed syllable until it is committed.
+                let Some(prefix) = prefix else {
+                    return card;
+                };
+                let mut list = col().gap(px(theme::SPACE_XS));
+                let mut found = false;
+                for (i, e) in entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.matches_prefix(prefix))
+                {
+                    found = true;
+                    let id = e.id;
+                    let select = field.clone();
+                    let remove = field.clone();
+                    let mut line = row().items_center().gap(px(theme::SPACE_XS)).child(
+                        Button::new(("archive-password-choice", i))
+                            .small()
+                            .ghost()
+                            .label(t.vault_candidate(&e.label))
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.fill_archive_password(id, &select, w, cx)
+                            })),
+                    );
+                    if picker.confirm_forget == Some(id) {
+                        let cancel = field.clone();
+                        line = line
+                            .child(
+                                Button::new(("archive-password-cancel-delete", i))
+                                    .small()
+                                    .ghost()
+                                    .label(s().common.cancel)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(v) = this.password_prompt_view(&cancel) {
+                                            v.passwords.picker.confirm_forget = None;
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new(("archive-password-confirm-delete", i))
+                                    .small()
+                                    .danger()
+                                    .label(s().common.delete)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.fetch_archive_passwords(remove.clone(), Some(id), cx)
+                                    })),
+                            );
+                    } else {
+                        line = line.child(
+                            Button::new(("archive-password-forget", i))
+                                .small()
+                                .ghost()
+                                .label(t.vault_forget)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(v) = this.password_prompt_view(&remove) {
+                                        v.passwords.picker.confirm_forget = Some(id);
+                                        cx.notify();
+                                    }
+                                })),
+                        );
+                    }
+                    list = list.child(line);
+                }
+                if !found {
+                    return card.child(muted(if entries.is_empty() {
+                        t.vault_empty
+                    } else {
+                        t.vault_no_match
+                    }));
+                }
+                card.child(
+                    div()
+                        .id("archive-password-list")
+                        .max_h(px(180.))
+                        .overflow_y_scroll()
+                        .child(list),
+                )
+            }
+        }
+    }
+}

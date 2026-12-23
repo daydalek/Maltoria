@@ -10,10 +10,12 @@ pub(super) struct Passwords {
     pub(super) waiting: Option<(extraction::Scope,usize,String)>,
     pub(super) field: Option<Entity<InputState>>,
     known: BTreeMap<usize,SessionSecret>,
+    pub(super) picker: password_picker::Picker,
 }
 impl Passwords {
     pub(super) fn forget(&mut self) {
         self.known.clear();
+        self.picker = Default::default();
         self.field=None;
         self.generation=Uuid::new_v4();
     }
@@ -38,15 +40,16 @@ impl WhiskyApp {
         let v=self.cloud_archive_view.as_mut()?;
         let (scope,_,_)=v.passwords.waiting.as_ref()?;
         if Some(scope)!=extraction::Scope::current(v).as_ref(){v.passwords=Passwords::default();return None;}
-        Some(v.passwords.field.get_or_insert_with(||cx.new(|cx|InputState::new(window,cx).masked(true))).clone())
+        Some(v.passwords.field.get_or_insert_with(||super::password_input::new_field(window,cx)).clone())
     }
     pub(super) fn accept_archive_password(&mut self,password:String,cx:&mut Context<Self>){
         let Some(v)=self.cloud_archive_view.as_mut().filter(|v|!v.busy())else{return};
-        let Some((scope,group,_))=v.passwords.waiting.as_ref()else{return;};
+        let Some((scope,group,name))=v.passwords.waiting.as_ref()else{return;};
         if Some(scope)!=extraction::Scope::current(v).as_ref()||!extraction::Scope::still_bound(v){
             v.passwords=Passwords::default();v.result=Some(Notice::SourceChanged);cx.notify();return;
         }
         let Ok(secret)=SessionSecret::new(password)else{v.result=Some(Notice::PasswordRetry);cx.notify();return;};
+        v.passwords.picker.submit(*group, name);
         v.passwords.known.insert(*group,secret);
         v.passwords.waiting=None;
         v.passwords.field=None;
@@ -86,9 +89,14 @@ impl WhiskyApp {
             }
             let Ok((result,approved,mut secrets))=result else{v.result=Some(Notice::ManagedInvalid);return;};
             v.result=Some(match result{
-                Ok(stage)=>{v.prepared=Some(stage);v.prepared_approval=Some(approved);v.prepared_output=None;Notice::BeforeInstall},
+                Ok(stage)=>{
+                    if generation == v.passwords.generation {
+                        password_picker::save_verified(v, secrets, cx);
+                    }
+                    v.prepared=Some(stage);v.prepared_approval=Some(approved);v.prepared_output=None;Notice::BeforeInstall},
                 Err((Some(i),e @ (ManagedIssue::PasswordRequired|ManagedIssue::PasswordOrDamaged))) if i<names.len()=>{
                     secrets.remove(&i);
+                    v.passwords.picker.discard_rejected(i);
                     if generation==v.passwords.generation {v.passwords.known=secrets;}
                     v.passwords.waiting=Some((scope,i,names[i].clone()));
                     if matches!(e,ManagedIssue::PasswordOrDamaged){Notice::PasswordRetry}else{Notice::PasswordRequired}
