@@ -2,6 +2,7 @@
 
 pub(crate) mod bottle;
 pub(crate) mod capture;
+pub(crate) mod detail;
 pub(crate) mod dialogs;
 pub(crate) mod guided_install;
 pub(crate) mod immersive;

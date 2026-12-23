@@ -17,6 +17,7 @@ mod bridge;
 mod capture;
 mod config;
 mod desktop_open;
+mod detail_palette;
 mod guided_install;
 mod host;
 mod i18n;
@@ -70,6 +71,8 @@ gpui_kit::actions!(
         DismissPreview,
         CloseWindow,
         NavigateBack,
+        DetailPrevGame,
+        DetailNextGame,
         QuitPreview,
         ToggleMotion,
         RefreshLibrary,
@@ -145,8 +148,13 @@ impl Render for WhiskyApp {
         } else {
             self.library_page(width, window, cx)
         };
+        let detail_timing = self.timing(DETAIL_MS, cx).easing(if self.detail_open {
+            crate::theme::easing_emphasized_decelerate()
+        } else {
+            crate::theme::easing_emphasized_accelerate()
+        });
         let presence = Presence::new("detail-presence", self.detail_open)
-            .transition(self.timing(DETAIL_MS, cx))
+            .transition(detail_timing)
             .sample(window, cx);
         let notification = Presence::new("notice-presence", self.notice.is_some())
             .transition(self.timing(NOTICE_MS, cx))
@@ -282,15 +290,27 @@ impl Render for WhiskyApp {
             .on_action(cx.listener(|_, _: &CloseWindow, window, _| {
                 window.remove_window();
             }))
-            .on_action(cx.listener(|this, _: &NavigateBack, _, cx| {
+            .on_action(cx.listener(|this, _: &NavigateBack, window, cx| {
                 if this.preview.sheet.is_some() && !this.preview.sheet_history.is_empty() {
                     this.preview.sheet = this.preview.sheet_history.pop();
                     cx.notify();
-                } else if this.detail_open && this.detail_character.is_some() {
+                } else if this.detail_open && this.preview.sheet.is_none() && this.detail_character.is_some() {
                     this.detail_character = None;
                     cx.notify();
+                } else if this.detail_open && this.preview.sheet.is_none() {
+                    this.close_detail(window, cx);
                 } else if this.can_navigate_back() {
                     this.navigate_back(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DetailPrevGame, _, cx| {
+                if this.detail_open && this.preview.sheet.is_none() && this.launch_chooser.is_none() {
+                    this.step_detail_game(-1, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DetailNextGame, _, cx| {
+                if this.detail_open && this.preview.sheet.is_none() && this.launch_chooser.is_none() {
+                    this.step_detail_game(1, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &DismissPreview, window, cx| {
@@ -343,6 +363,10 @@ impl Render for WhiskyApp {
                 } else if this.preview.sheet.is_some() {
                     this.preview_dismiss(cx);
                     this.restore_preview_sheet_focus(window, cx);
+                    if this.detail_open {
+                        this.detail_open_generation =
+                            this.detail_open_generation.wrapping_add(1);
+                    }
                     return;
                 } else if this.detail_open {
                     this.close_detail(window, cx);
@@ -409,7 +433,15 @@ impl Render for WhiskyApp {
             );
         if presence.should_render() {
             if let Some(index) = self.detail {
-                root = root.child(self.detail_panel(index, presence.progress, ww, wh, window, cx));
+                root = root.child(self.detail_panel(
+                    index,
+                    presence.progress,
+                    ww,
+                    wh,
+                    fullscreen,
+                    window,
+                    cx,
+                ));
             }
         }
         if self.preview.sheet.is_none() && self.launch_chooser.is_none() {
@@ -852,6 +884,8 @@ pub(crate) fn bind_shortcuts(cx: &mut App) {
         KeyBinding::new(platform::SHORTCUTS[6], FocusSearch, None),
         KeyBinding::new(platform::SHORTCUTS[7], CloseWindow, None),
         KeyBinding::new(platform::SHORTCUTS[8], NavigateBack, None),
+        KeyBinding::new(platform::DETAIL_PREV_SHORTCUT, DetailPrevGame, None),
+        KeyBinding::new(platform::DETAIL_NEXT_SHORTCUT, DetailNextGame, None),
     ]);
 }
 

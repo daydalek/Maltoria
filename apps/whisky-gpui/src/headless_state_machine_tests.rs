@@ -4417,3 +4417,266 @@ fn modals_occlude_background_scroll_and_scroll_their_own_lists(
     );
     assert_eq!(bg_library.offset().y, lib_before);
 }
+
+#[gpui_kit::test]
+fn immersive_detail_navigation_tabs_and_child_sheet_return(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|app| {
+        gpui_kit::init(app);
+        crate::bind_shortcuts(app);
+    });
+    let (_events_tx, events_rx) = smol::channel::unbounded();
+    let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
+    let app_handle = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| {
+            let mut app = crate::state::WhiskyApp::new_with_bridge(
+                window,
+                cx,
+                bridge,
+                events_rx,
+                false,
+            );
+            app.preview.sort = 1; // Name sort so Alpha precedes Beta deterministically.
+            app.apply_bridge_event(
+                crate::bridge::BridgeEvent::Containers(vec![crate::bridge::dto::Container {
+                    path: "/bottles/alpha".into(),
+                    name: "Alpha".into(),
+                    available: true,
+                }]),
+                cx,
+            );
+            let rich: crate::bridge::dto::EntryDto = serde_json::from_value(serde_json::json!({
+                "id": "entry:rich",
+                "name": "Alpha Rich Work",
+                "executable": "/games/alpha/game.exe",
+                "configured": true,
+                "tags": ["VN", "Favorite"],
+                "metadata": {
+                    "title": "Alpha Rich Work",
+                    "originalTitle": "アルファ作品",
+                    "developer": "Key",
+                    "releaseDate": "2020-06-29",
+                    "summary": "A rich synopsis with [b]markup[/b] to verify editorial rendering.",
+                    "notes": "Personal playthrough note.",
+                    "characters": [
+                        {
+                            "id": "c1",
+                            "name": "Heroine One",
+                            "originalName": "ヒロイン一",
+                            "role": "main",
+                            "voiceActor": "CV A",
+                            "summary": "Lead character bio."
+                        },
+                        {
+                            "id": "c2",
+                            "name": "Heroine Two",
+                            "role": "side",
+                            "summary": "Supporting character bio."
+                        }
+                    ],
+                    "provenance": {
+                        "summary": {"source": "bangumi"}
+                    }
+                }
+            }))
+            .unwrap();
+            let sparse: crate::bridge::dto::EntryDto = serde_json::from_value(serde_json::json!({
+                "id": "entry:sparse",
+                "name": "Beta Sparse Work",
+                "executable": "/games/beta/game.exe",
+                "configured": true,
+            }))
+            .unwrap();
+            app.apply_bridge_event(
+                crate::bridge::BridgeEvent::Entries {
+                    container: "/bottles/alpha".into(),
+                    entries: vec![rich, sparse],
+                },
+                cx,
+            );
+            if let Some(game) = app.bottle_entries.get_mut("/bottles/alpha").and_then(|v| v.get_mut(0)) {
+                let today = chrono::Local::now().date_naive();
+                game.daily_play_time.insert(today.to_string(), 3600.0);
+                game.daily_play_time
+                    .insert((today - chrono::Duration::days(2)).to_string(), 1800.0);
+                game.play_time = Some(5400);
+            }
+            app.entries = crate::library_view::merge_bottles(&app.bottles, &app.bottle_entries);
+            app
+        });
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+
+    let draw = |cx: &mut gpui_kit::TestAppContext| {
+        cx.update_window(app_handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+    };
+    let read_app = |cx: &mut gpui_kit::TestAppContext,
+                    f: fn(&crate::state::WhiskyApp, &gpui_kit::App)| {
+        app_handle
+            .read_with(cx, |root, cx| {
+                let app = root
+                    .view()
+                    .clone()
+                    .downcast::<crate::state::WhiskyApp>()
+                    .unwrap()
+                    .read(cx);
+                f(app, cx);
+            })
+            .unwrap();
+    };
+    let update_app = |cx: &mut gpui_kit::TestAppContext,
+                      f: fn(&mut crate::state::WhiskyApp, &mut gpui_kit::Window, &mut gpui_kit::Context<crate::state::WhiskyApp>)| {
+        app_handle
+            .update(cx, |root, window, cx| {
+                let view = root
+                    .view()
+                    .clone()
+                    .downcast::<crate::state::WhiskyApp>()
+                    .unwrap();
+                view.update(cx, |app, cx| f(app, window, cx));
+            })
+            .unwrap();
+    };
+
+    draw(cx);
+
+    // 1. Open rich game (index 0) and verify Overview defaults + Dark/Light rendering.
+    update_app(cx, |app, _, cx| {
+        assert_eq!(app.detail_sibling_games(cx), vec![0, 1]);
+        app.set_appearance(crate::theme::AppearanceMode::Dark, cx);
+        app.open_detail(0, cx);
+    });
+    draw(cx);
+    read_app(cx, |app, _| {
+        assert!(app.detail_open);
+        assert_eq!(app.detail, Some(0));
+        assert_eq!(app.detail_tab, crate::state::DetailTab::Overview);
+    });
+    update_app(cx, |app, _, cx| {
+        app.set_appearance(crate::theme::AppearanceMode::Light, cx);
+    });
+    draw(cx);
+    update_app(cx, |app, _, cx| {
+        app.set_appearance(crate::theme::AppearanceMode::Dark, cx);
+    });
+    draw(cx);
+
+    // 2. Switch across Characters (with selected showcase) and Runtime tabs.
+    update_app(cx, |app, _, cx| {
+        app.detail_tab = crate::state::DetailTab::Characters;
+        app.detail_character = Some("c1".into());
+        cx.notify();
+    });
+    draw(cx);
+    update_app(cx, |app, _, cx| {
+        app.detail_tab = crate::state::DetailTab::Runtime;
+        cx.notify();
+    });
+    draw(cx);
+
+    // 3. NavigateBack clears detail_character first and keeps detail_open == true.
+    update_app(cx, |app, _, cx| {
+        app.detail_tab = crate::state::DetailTab::Characters;
+        app.detail_character = Some("c1".into());
+        cx.notify();
+    });
+    draw(cx);
+    press_key(cx, app_handle.into(), crate::platform::SHORTCUTS[8]);
+    read_app(cx, |app, _| {
+        assert!(app.detail_open, "NavigateBack with character open must stay in detail view");
+        assert!(app.detail_character.is_none(), "NavigateBack must clear selected character");
+    });
+
+    // 4. DetailNextGame advances to sparse game (1), resets character & falls back to Overview.
+    update_app(cx, |app, _, cx| {
+        app.detail_tab = crate::state::DetailTab::Characters;
+        app.detail_character = Some("c2".into());
+        cx.notify();
+    });
+    draw(cx);
+    press_key(cx, app_handle.into(), crate::platform::DETAIL_NEXT_SHORTCUT);
+    draw(cx);
+    read_app(cx, |app, _| {
+        assert_eq!(app.detail, Some(1));
+        assert!(app.detail_character.is_none());
+        assert_eq!(
+            app.detail_tab,
+            crate::state::DetailTab::Overview,
+            "stepping to a game without characters must fall back from Characters tab to Overview"
+        );
+    });
+    // Stepping past end clamps at index 1.
+    press_key(cx, app_handle.into(), crate::platform::DETAIL_NEXT_SHORTCUT);
+    read_app(cx, |app, _| assert_eq!(app.detail, Some(1)));
+    // Stepping back returns to index 0.
+    press_key(cx, app_handle.into(), crate::platform::DETAIL_PREV_SHORTCUT);
+    draw(cx);
+    read_app(cx, |app, _| assert_eq!(app.detail, Some(0)));
+
+    // 5. Game-scoped child sheet keeps detail_open alive behind it; Escape unwinds one layer at a time.
+    update_app(cx, |app, _, cx| {
+        app.open_preview_sheet(crate::state::PreviewSheet::RunSettings(0), cx);
+    });
+    draw(cx);
+    read_app(cx, |app, _| {
+        assert!(matches!(
+            app.preview.sheet,
+            Some(crate::state::PreviewSheet::RunSettings(0))
+        ));
+        assert!(app.detail_open, "RunSettings must keep detail view open underneath");
+    });
+    press_key(cx, app_handle.into(), "escape");
+    draw(cx);
+    read_app(cx, |app, _| {
+        assert!(app.preview.sheet.is_none(), "first Escape closes child sheet");
+        assert!(app.detail_open, "first Escape returns to detail view");
+    });
+    press_key(cx, app_handle.into(), "escape");
+    draw(cx);
+    read_app(cx, |app, _| {
+        assert!(!app.detail_open, "second Escape closes detail view");
+    });
+
+    // 6. Opening detail from a focused library card and pressing NavigateBack restores focus.
+    let search_focus = app_handle
+        .read_with(cx, |root, cx| {
+            use gpui_kit::Focusable as _;
+            root.view()
+                .clone()
+                .downcast::<crate::state::WhiskyApp>()
+                .unwrap()
+                .read(cx)
+                .search
+                .read(cx)
+                .focus_handle(cx)
+        })
+        .unwrap();
+    cx.update_window(app_handle.into(), |_, window, cx| {
+        window.focus(&search_focus, cx);
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+    press_key(cx, app_handle.into(), "tab");
+    let card_focus = cx
+        .update_window(app_handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.focused(cx)
+        })
+        .unwrap();
+    assert!(card_focus.is_some());
+    press_key(cx, app_handle.into(), "enter");
+    draw(cx);
+    read_app(cx, |app, _| assert!(app.detail_open));
+    press_key(cx, app_handle.into(), crate::platform::SHORTCUTS[8]);
+    let restored_focus = cx
+        .update_window(app_handle.into(), |_, window, cx| window.focused(cx))
+        .unwrap();
+    read_app(cx, |app, _| assert!(!app.detail_open));
+    assert_eq!(
+        restored_focus, card_focus,
+        "NavigateBack from detail view must restore focus to originating card"
+    );
+}
+

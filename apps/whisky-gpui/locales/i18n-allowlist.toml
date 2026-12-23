@@ -84,7 +84,7 @@ reason = "native language name, shown as-is in every locale"
 [hardcoded."views/dialogs.rs::한국어"]
 reason = "native language name, shown as-is in every locale"
 
-[hardcoded."views/library.rs::CV"]
+[hardcoded."views/detail.rs::CV"]
 reason = "voice-actor label glyph (industry abbreviation)"
 
 [hardcoded."views/translation.rs::日本語 (ja)"]

@@ -279,6 +279,28 @@ pub(crate) enum PreviewSheet {
     ManageTags,
 }
 
+/// Active tab inside the full-window immersive game detail view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DetailTab {
+    #[default]
+    Overview,
+    Characters,
+    Runtime,
+}
+
+/// Game-scoped child sheets that float above the detail view without closing it.
+fn keeps_detail_open(sheet: PreviewSheet) -> bool {
+    matches!(
+        sheet,
+        PreviewSheet::RunSettings(_)
+            | PreviewSheet::GameInfo(_)
+            | PreviewSheet::GameTags(_)
+            | PreviewSheet::ManageTags
+            | PreviewSheet::MoveEntry(_)
+            | PreviewSheet::Executable
+    )
+}
+
 /// One `entry.move` request while its target picker is open.
 pub(crate) struct MoveEntryState {
     pub(crate) title: String,
@@ -1243,6 +1265,13 @@ pub(crate) struct WhiskyApp {
     pub(crate) detail_return_focus: Option<gpui_kit::FocusHandle>,
     pub(crate) detail_character: Option<String>,
     pub(crate) detail_tags_expanded: bool,
+    pub(crate) detail_tab: DetailTab,
+    pub(crate) detail_palettes:
+        HashMap<std::path::PathBuf, (u64, u128, crate::detail_palette::CoverPalette)>,
+    pub(crate) detail_palette_inflight: std::collections::HashSet<std::path::PathBuf>,
+    pub(crate) detail_palette_from: crate::detail_palette::CoverPalette,
+    pub(crate) detail_palette_to: crate::detail_palette::CoverPalette,
+    pub(crate) detail_palette_gen: u64,
     pub(crate) appearance: crate::theme::AppearanceMode,
     pub(crate) language: crate::i18n::LanguageMode,
     pub(crate) rendered_locale: crate::i18n::Locale,
@@ -1614,6 +1643,12 @@ impl WhiskyApp {
             detail_return_focus: None,
             detail_character: None,
             detail_tags_expanded: false,
+            detail_tab: DetailTab::Overview,
+            detail_palettes: HashMap::new(),
+            detail_palette_inflight: std::collections::HashSet::new(),
+            detail_palette_from: crate::detail_palette::CoverPalette::neutral(),
+            detail_palette_to: crate::detail_palette::CoverPalette::neutral(),
+            detail_palette_gen: 0,
             appearance,
             language,
             rendered_locale,
@@ -4499,9 +4534,11 @@ impl WhiskyApp {
 
     pub(crate) fn open_detail(&mut self, index: usize, cx: &mut Context<Self>) {
         self.preview.sheet = None;
-        if self.detail != Some(index) {
+        let switching = self.detail != Some(index) || !self.detail_open;
+        if switching {
             self.detail_scroll.set_offset(point(px(0.), px(0.)));
             self.detail_character = None;
+            self.detail_tab = DetailTab::Overview;
         }
         self.detail = Some(index);
         self.detail_open = true;
@@ -4509,6 +4546,12 @@ impl WhiskyApp {
         self.detail_open_generation = self.detail_open_generation.wrapping_add(1);
         self.hovered = None;
         self.notice = None;
+        self.sync_detail_palette(index, false, cx);
+        self.maybe_auto_sync_bangumi(index);
+        cx.notify();
+    }
+
+    fn maybe_auto_sync_bangumi(&mut self, index: usize) {
         if !self.demo
             && self.flag("bangumi-auto-sync")
             && self.bangumi_token.can_auto_sync()
@@ -4532,7 +4575,126 @@ impl WhiskyApp {
                 );
             }
         }
+    }
+
+    pub(crate) fn detail_sibling_games(&self, cx: &App) -> Vec<usize> {
+        self.ordered(cx)
+    }
+
+    pub(crate) fn step_detail_game(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
+        let Some(current) = self.detail else {
+            return false;
+        };
+        let siblings = self.detail_sibling_games(cx);
+        let Some(pos) = siblings.iter().position(|&idx| idx == current) else {
+            return false;
+        };
+        let max_pos = siblings.len().saturating_sub(1) as isize;
+        let next_pos = (pos as isize + delta).clamp(0, max_pos) as usize;
+        if next_pos == pos {
+            return false;
+        }
+        let next_index = siblings[next_pos];
+        self.detail = Some(next_index);
+        self.detail_scroll.set_offset(point(px(0.), px(0.)));
+        self.detail_character = None;
+        self.detail_tags_expanded = false;
+        let has_characters = self
+            .game(next_index)
+            .and_then(|g| g.metadata.as_ref())
+            .and_then(|m| m.characters.as_ref())
+            .is_some_and(|chars| !chars.is_empty());
+        if self.detail_tab == DetailTab::Characters && !has_characters {
+            self.detail_tab = DetailTab::Overview;
+        }
+        self.sync_detail_palette(next_index, true, cx);
+        self.maybe_auto_sync_bangumi(next_index);
         cx.notify();
+        true
+    }
+
+    pub(crate) fn detail_back_destination_label(&self) -> String {
+        let lib = &crate::i18n::s().library;
+        match self.preview.page {
+            PreviewPage::Bottle => {
+                let name = self.bottle_name();
+                if name.is_empty() {
+                    lib.title.to_owned()
+                } else {
+                    name.to_owned()
+                }
+            }
+            PreviewPage::Launchers => lib.launchers.to_owned(),
+            PreviewPage::Statistics => lib.statistics.to_owned(),
+            _ => lib.title.to_owned(),
+        }
+    }
+
+    pub(crate) fn sync_detail_palette(
+        &mut self,
+        index: usize,
+        animate: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let neutral = crate::detail_palette::CoverPalette::neutral();
+        let Some(path) = self.artwork(index) else {
+            if animate && self.detail_palette_to != neutral {
+                self.detail_palette_from = self.detail_palette_to;
+                self.detail_palette_to = neutral;
+                self.detail_palette_gen = self.detail_palette_gen.wrapping_add(1);
+            } else {
+                self.detail_palette_from = neutral;
+                self.detail_palette_to = neutral;
+            }
+            return;
+        };
+        let fp = crate::detail_palette::file_fingerprint(&path);
+        if let Some((len, modified_ns, palette)) = self.detail_palettes.get(&path)
+            && (*len, *modified_ns) == fp
+        {
+            let cached = *palette;
+            if animate {
+                self.detail_palette_from = self.detail_palette_to;
+                self.detail_palette_to = cached;
+                self.detail_palette_gen = self.detail_palette_gen.wrapping_add(1);
+            } else {
+                self.detail_palette_from = cached;
+                self.detail_palette_to = cached;
+            }
+            return;
+        }
+        if !animate {
+            self.detail_palette_from = neutral;
+            self.detail_palette_to = neutral;
+        }
+        if !self.detail_palette_inflight.insert(path.clone()) {
+            return;
+        }
+        let path_bg = path.clone();
+        cx.spawn(async move |this, cx| {
+            let extracted = cx
+                .background_spawn(async move {
+                    crate::detail_palette::extract_palette_from_path(&path_bg)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.detail_palette_inflight.remove(&path);
+                let palette = extracted.unwrap_or(neutral);
+                app.detail_palettes
+                    .insert(path.clone(), (fp.0, fp.1, palette));
+                let still_matches = app
+                    .detail
+                    .and_then(|idx| app.artwork(idx))
+                    .is_some_and(|current| current == path);
+                if still_matches {
+                    app.detail_palette_from = app.detail_palette_to;
+                    app.detail_palette_to = palette;
+                    app.detail_palette_gen = app.detail_palette_gen.wrapping_add(1);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn close_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5479,6 +5641,7 @@ impl WhiskyApp {
         #[cfg(target_os = "linux")]
         {
             self.settings = false;
+            self.detail_open = false;
             self.translation_page.active = false;
             self.capture.panel_open = true;
         }
@@ -11449,14 +11612,16 @@ impl WhiskyApp {
     }
     pub(crate) fn open_preview_sheet(&mut self, sheet: PreviewSheet, cx: &mut Context<Self>) {
         let was_sheet_open = self.preview.sheet.is_some();
-        let closing_detail = self.detail_open;
+        let closing_detail = self.detail_open && !keeps_detail_open(sheet);
         if let Some(previous) = self.preview.sheet {
             self.preview.sheet_history.push(previous);
         } else {
             self.preview.sheet_history.clear();
         }
         self.preview.sheet = Some(sheet);
-        self.detail_open = false;
+        if closing_detail {
+            self.detail_open = false;
+        }
         self.hovered = None;
         self.preview_sheet_generation = self.preview_sheet_generation.wrapping_add(1);
         if closing_detail {

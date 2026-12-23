@@ -701,6 +701,25 @@ fn decode(path: &Path, edge: u32, blur: u8) -> Option<Arc<RenderImage>> {
     decode_software(path, effective_edge, blur)
 }
 
+/// Decodes a small BGRA8 thumbnail for cover palette extraction, reusing the
+/// platform-aware decode pipeline (ImageIO fast downscale on macOS, `image`
+/// crate on Linux, EXIF orientation, and `MAX_SOURCE_BYTES` limits).
+pub(crate) fn decode_thumbnail_bgra(path: &Path, edge: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let image = decode(path, edge, 0)?;
+    let size = image.size(0);
+    let width = u32::try_from(size.width.0).ok()?;
+    let height = u32::try_from(size.height.0).ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    let bytes = image.as_bytes(0)?;
+    if bytes.len() < expected {
+        return None;
+    }
+    Some((width, height, bytes[..expected].to_vec()))
+}
+
 fn render_image_bytes(image: &RenderImage) -> usize {
     let size = image.size(0);
     size.width.0.max(0) as usize * size.height.0.max(0) as usize * 4
