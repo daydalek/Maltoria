@@ -1586,7 +1586,12 @@ fn parse_transfer_with_range(
     if !success {
         match exit {
             Some(28) => return Err(io::ErrorKind::TimedOut.into()),
-            Some(5 | 6 | 7 | 18 | 52 | 55 | 56) => return Err(io::ErrorKind::ConnectionAborted.into()),
+            // Route changes can interrupt HTTP/2 framing or streams (16, 92),
+            // TLS negotiation (35), HTTP/3 or QUIC (95, 96), or a proxy
+            // handshake (97). Certificate verification (60) stays terminal.
+            Some(5 | 6 | 7 | 16 | 18 | 35 | 52 | 55 | 56 | 92 | 95 | 96 | 97) => {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
             _ => (),
         }
     }
@@ -1890,6 +1895,20 @@ mod tests {
             assert_eq!(error.get_ref().unwrap().downcast_ref::<TokenUnavailable>().unwrap().retry_after, Some(75));
         }
     }
+    #[test]
+    fn route_change_discards_partial_bytes_and_reports_connection_loss() {
+        for exit in [16, 35, 92, 95, 96, 97] {
+            for data in [b"\n000".as_slice(), b"HTTP/2 206\r\n\r\npartial\n206"] {
+                let err = parse_transfer(data, 64, false, Some(exit)).err().unwrap();
+                assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted, "curl {exit}");
+            }
+        }
+        for exit in [60, 77, 90] {
+            let err = parse_transfer(b"\n000", 64, false, Some(exit)).err().unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
     #[test]
     fn errors_are_not_success_and_binary_body_is_bounded() {
         let busy = parse_transfer(

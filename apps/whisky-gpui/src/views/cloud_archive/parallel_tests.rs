@@ -28,7 +28,7 @@ struct Source {
     started: AtomicUsize,
     release: AtomicBool,
     pass_first: AtomicBool,
-    fail_tail: AtomicBool,
+    tail_failures: AtomicUsize,
     last_requested: AtomicU64,
     shared: Arc<Concurrency>,
     bytes: Vec<u8>,
@@ -43,7 +43,7 @@ impl Source {
             started: AtomicUsize::new(0),
             release: AtomicBool::new(false),
             pass_first: AtomicBool::new(false),
-            fail_tail: AtomicBool::new(false),
+            tail_failures: AtomicUsize::new(0),
             last_requested: AtomicU64::new(0),
             shared,
             bytes,
@@ -65,7 +65,8 @@ impl ArchiveSource for Source {
             std::thread::sleep(Duration::from_millis(2));
         }
         self.shared.live.fetch_sub(1, Ordering::SeqCst);
-        if !ready() || (range.start > 0 && self.fail_tail.load(Ordering::Acquire)) {
+        if !ready() || (range.start > 0 && self.tail_failures
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_ok()) {
             return Err(io::ErrorKind::TimedOut.into());
         }
         Ok(self.bytes[range.start as usize..range.end as usize].to_vec())
@@ -314,6 +315,28 @@ fn two_live_task_cards_report_speed_and_group_eta_after_one_checkpoint(cx: &mut 
 }
 
 #[gpui_kit::test]
+fn worker_retries_only_the_interrupted_tail_after_a_route_switch(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let w = test_app_window(cx);
+    let data = data_root().unwrap();
+    let container = data.join(format!("recovery-{}", Uuid::new_v4()));
+    fs::create_dir(&container).unwrap();
+    let chunk = 4 * 1024 * 1024;
+    let mut bytes = SAMPLE.to_vec();
+    bytes.resize(chunk + 11, 0xab);
+    let source = Source::with_bytes(Default::default(), bytes);
+    source.tail_failures.store(4, Ordering::Release);
+    source.release.store(true, Ordering::Release);
+    let (key, _) = w.update(cx, |app, _, cx|
+        queue_test_work(app, "Fixture recovery", container, source.clone(), cx)
+    ).unwrap();
+    crate::saves::await_save_worker(cx, w, |app| app.download_registry.is_active());
+    assert_eq!(queue::load(&data, &key).unwrap().unwrap().phase, queue::Phase::AwaitingReview);
+    assert_eq!(source.started.load(Ordering::Acquire), 6);
+    assert_eq!(source.last_requested.load(Ordering::Acquire), chunk as u64);
+}
+
+#[gpui_kit::test]
 fn actual_failed_worker_keeps_checkpoint_and_requires_user_retry(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let w = test_app_window(cx);
@@ -325,7 +348,7 @@ fn actual_failed_worker_keeps_checkpoint_and_requires_user_retry(cx: &mut TestAp
     bytes.resize(chunk + 11, 0xab);
     let source = Source::with_bytes(Default::default(), bytes);
     source.pass_first.store(true, Ordering::Release);
-    source.fail_tail.store(true, Ordering::Release);
+    source.tail_failures.store(usize::MAX, Ordering::Release);
     let (key, token) = w.update(cx, |app, _, cx|
         queue_test_work(app, "Fixture timeout", container, source.clone(), cx)
     ).unwrap();
@@ -347,11 +370,11 @@ fn actual_failed_worker_keeps_checkpoint_and_requires_user_retry(cx: &mut TestAp
         assert_eq!(archive_stage(app, &key), DownloadStage::Failed(failed));
         assert!(!app.cloud_library.startup_queue.iter().any(|p| p.key == key));
     }).unwrap();
-    source.fail_tail.store(false, Ordering::Release);
+    source.tail_failures.store(0, Ordering::Release);
     archive::download_with_progress(&data.join("downloads"), &job.binding, source.as_ref(),
         &AtomicBool::new(false), |_| {}).unwrap();
-    // 1st chunk (1) + failed tail initial attempt (1) + 3 backoff retries (3) + manual resume (1).
-    assert_eq!(source.started.load(Ordering::Acquire), 6);
+    // 1st chunk (1) + failed tail initial attempt (1) + 6 backoff retries (6) + manual resume (1).
+    assert_eq!(source.started.load(Ordering::Acquire), 9);
     assert_eq!(source.last_requested.load(Ordering::Acquire), chunk as u64);
 }
 

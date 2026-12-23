@@ -197,14 +197,14 @@ pub(super) fn checked_range_len(range: &Range<u64>, length: u64) -> Option<usize
         .then(|| usize::try_from(count).ok())
         .flatten()
 }
-pub(super) fn range_response_matches(
+fn validate_range_response(
     status: u16,
     content_range: Option<&str>,
     body_len: usize,
     range: &Range<u64>,
     total: u64,
     allow_full_200: bool,
-) -> bool {
+) -> io::Result<()> {
     let expected = format!("bytes {}-{}/{total}", range.start, range.end - 1);
     let extent_ok = match status {
         206 => content_range == Some(expected.as_str()),
@@ -213,7 +213,16 @@ pub(super) fn range_response_matches(
         }
         _ => false,
     };
-    extent_ok && (body_len as u64) == (range.end - range.start)
+    let expected_len = range.end - range.start;
+    if !extent_ok || body_len as u64 > expected_len {
+        return Err(invalid("archive response does not match the requested range"));
+    }
+    // A stream can close cleanly without Content-Length. Only retry a
+    // short body when the response identifies the exact requested extent.
+    if (body_len as u64) < expected_len {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(())
 }
 fn remote_leaf(s: &str) -> bool {
     s.len() <= 200
@@ -2305,6 +2314,15 @@ mod tests {
             ),
             download_retry::RetryAction::GiveUp
         );
+    }
+
+    #[test]
+    fn only_short_bodies_with_the_requested_extent_are_connection_failures() {
+        let check = |header, len| validate_range_response(206, Some(header), len, &(4..8), 10, false);
+        assert_eq!(check("bytes 4-7/10", 2).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(check("bytes 0-3/10", 2).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(check("bytes 4-7/10", 5).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        check("bytes 4-7/10", 4).unwrap();
     }
 
     #[test]

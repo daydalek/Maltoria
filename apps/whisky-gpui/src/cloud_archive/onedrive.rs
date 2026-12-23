@@ -616,18 +616,14 @@ impl ArchiveSource for OneDriveArchive {
         {
             return Err(error);
         }
-        if !super::range_response_matches(
+        super::validate_range_response(
             response.status,
             response.content_range.as_deref(),
             response.body.len(),
             &range,
             object.length,
             false,
-        ) {
-            return Err(invalid(
-                "OneDrive archive response did not match the requested range",
-            ));
-        }
+        )?;
         Ok(response.body)
     }
 }

@@ -394,7 +394,7 @@ pub(super) fn render_part_breakdown(
     panel
 }
 
-use archive::download_retry::retry_source_op_default;
+use archive::download_retry::retry_transfer_op;
 
 /// Map a source failure into a download job phase while keeping cancellation.
 fn map_download_source_error(err: io::Error) -> io::Error {
@@ -411,11 +411,11 @@ pub(super) struct CancellableSource<'a> {
 }
 impl ArchiveSource for CancellableSource<'_> {
     fn refresh(&self, object: &archive::RemoteObject) -> io::Result<archive::RemoteObject> {
-        retry_source_op_default(self.cancel, || self.source.refresh(object))
+        retry_transfer_op(self.cancel, || self.source.refresh(object))
             .map_err(map_download_source_error)
     }
     fn read_range(&self, object: &archive::RemoteObject, range: std::ops::Range<u64>) -> io::Result<Vec<u8>> {
-        retry_source_op_default(self.cancel, || self.source.read_range(object, range.clone()))
+        retry_transfer_op(self.cancel, || self.source.read_range(object, range.clone()))
             .map_err(map_download_source_error)
     }
 }
@@ -689,11 +689,11 @@ mod tests {
     }
 
     #[test]
-    fn transfer_owns_single_retry_budget_for_transient_requests() {
+    fn default_source_owns_single_retry_budget_for_transient_requests() {
         use super::{AtomicBool, io, queue};
         use archive::download_retry::{retry_source_op, DownloadRetryPolicy};
         // Archive transport is single-shot. One wrapped source call equals one
-        // underlying request, so four connection failures consume the transfer
+        // underlying request, so four connection failures consume the default
         // budget once rather than multiplying an inner retry loop.
         let cancel = AtomicBool::new(false);
         let policy = DownloadRetryPolicy {

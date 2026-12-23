@@ -1,4 +1,4 @@
-//! Capped exponential backoff with full jitter for archive range downloads.
+//! Capped exponential backoff with jitter for archive range downloads.
 //!
 //! Archive transport reads are single-shot. This module owns the retry budget
 //! for transfer and for non-download archive operations: connection drops,
@@ -12,7 +12,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-/// Attempts after the first try. Three retries → four total tries.
+/// Default for interactive operations such as browsing and binding.
 pub(crate) const MAX_TRANSIENT_RETRIES: u32 = 3;
 pub(crate) const INITIAL_DELAY: Duration = Duration::from_secs(1);
 pub(crate) const MAX_DELAY: Duration = Duration::from_secs(30);
@@ -172,6 +172,12 @@ pub(crate) fn retry_source_op<T>(
                         phase,
                         Phase::DownloadFailed(DownloadFailure::Connection)
                     ) && super::download_issue_phase(&err).is_none());
+                // The extended route-switch budget does not extend throttling.
+                if matches!(phase, Phase::DownloadFailed(DownloadFailure::RateLimited { .. }))
+                    && attempt >= MAX_TRANSIENT_RETRIES
+                {
+                    return Err(err);
+                }
                 let action = if let Some(deadline) = super::download_issue_deadline(&err) {
                     retry_deadline_action(deadline, retryable, &policy, attempt, now())
                 } else {
@@ -205,14 +211,43 @@ pub(crate) fn retry_source_op_default<T>(
     cancel: &AtomicBool,
     op: impl FnMut() -> std::io::Result<T>,
 ) -> std::io::Result<T> {
+    retry_logged(cancel, DownloadRetryPolicy::default(), unit_jitter, op)
+}
+
+// Keep active transfers alive through a route switch. Sampling the upper
+// half of each backoff gives 30.5–61 seconds of total sleep on fast failures.
+fn transfer_policy() -> DownloadRetryPolicy {
+    DownloadRetryPolicy {
+        max_retries: 6,
+        ..DownloadRetryPolicy::default()
+    }
+}
+
+pub(crate) fn retry_transfer_op<T>(
+    cancel: &AtomicBool,
+    op: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let policy = transfer_policy();
+    // Keep worker tests within the GPUI harness timeout without skipping retries.
+    #[cfg(test)]
+    let policy = DownloadRetryPolicy { max_delay: Duration::from_millis(10), ..policy };
+    retry_logged(cancel, policy, || 0.5 + unit_jitter() * 0.5, op)
+}
+
+fn retry_logged<T>(
+    cancel: &AtomicBool,
+    policy: DownloadRetryPolicy,
+    jitter: impl FnMut() -> f64,
+    op: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
     retry_source_op(
         cancel,
-        DownloadRetryPolicy::default(),
-        unit_jitter,
+        policy,
+        jitter,
         |attempt, reason, wait| {
             eprintln!(
                 "[cloud-archive] transient {reason} retry {attempt}/{}; backing off {:.3}s",
-                MAX_TRANSIENT_RETRIES,
+                policy.max_retries,
                 wait.as_secs_f64()
             );
         },
@@ -254,6 +289,36 @@ pub(crate) fn unit_jitter() -> f64 {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn transfer_survives_a_route_switch_past_the_interactive_budget() {
+        let policy = transfer_policy();
+        let minimum: Duration = (0..policy.max_retries)
+            .map(|attempt| backoff_delay(&policy, attempt, 0.5))
+            .sum();
+        assert!(minimum >= Duration::from_secs(30));
+        let mut calls = 0;
+        let bytes = retry_source_op(
+            &AtomicBool::new(false),
+            DownloadRetryPolicy { initial_delay: Duration::ZERO, ..policy },
+            || 0.5,
+            |_, _, _| {},
+            SystemTime::now,
+            || {
+                calls += 1;
+                match calls {
+                    1..=4 => Err(std::io::ErrorKind::ConnectionAborted.into()),
+                    5 => Err(super::super::provider_http_error(502, None).unwrap()),
+                    6 => super::super::validate_range_response(
+                        206, Some("bytes 0-7/8"), 3, &(0..8), 8, false,
+                    ).map(|_| b"partial!"),
+                    _ => Ok(b"complete"),
+                }
+            },
+        ).unwrap();
+        assert_eq!(bytes, b"complete");
+        assert_eq!(calls, 7);
+    }
 
     #[test]
     fn exponential_backoff_grows_and_caps() {

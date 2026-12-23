@@ -950,18 +950,14 @@ impl ArchiveSource for GoogleArchiveSource {
         if !matches!(response.status, 200 | 206) {
             return Err(http_error(response.status));
         }
-        if !super::range_response_matches(
+        super::validate_range_response(
             response.status,
             response.content_range.as_deref(),
             response.body.len(),
             &range,
             object.length,
             true,
-        ) {
-            return Err(bad(
-                "Google archive response does not match the requested range",
-            ));
-        }
+        )?;
         // files.get downloads the current blob. A write could race the metadata
         // check at the start; the manifest's full SHA-256 MUST be verified over the
         // assembled file before any extraction or installation.
