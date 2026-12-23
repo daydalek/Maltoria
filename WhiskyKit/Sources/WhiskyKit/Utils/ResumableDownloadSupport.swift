@@ -18,6 +18,34 @@
 
 import Foundation
 
+/// Produces a unit sample in `[0, 1]` for full-jitter backoff. Tests inject a
+/// fixed sequence so delays stay deterministic.
+public protocol RetryJitterSource: Sendable {
+    mutating func nextUnit() -> Double
+}
+
+/// Default non-crypto jitter for production downloads.
+public struct SystemRetryJitter: RetryJitterSource {
+    public init() {}
+    public mutating func nextUnit() -> Double { Double.random(in: 0 ... 1) }
+}
+
+/// Fixed jitter sequence for unit tests.
+public struct FixedRetryJitter: RetryJitterSource {
+    private var values: [Double]
+    private var index = 0
+
+    public init(_ values: [Double]) {
+        self.values = values.isEmpty ? [1] : values
+    }
+
+    public mutating func nextUnit() -> Double {
+        let value = values[index % values.count]
+        index += 1
+        return min(max(value, 0), 1)
+    }
+}
+
 /// Retry policy for ``ResumableDownloader``: how many attempts to make and how
 /// long to back off between them.
 public struct ResumableDownloadRetryPolicy: Sendable {
@@ -31,18 +59,70 @@ public struct ResumableDownloadRetryPolicy: Sendable {
     /// cadence instead of growing without bound.
     public var maxRetryDelay: TimeInterval
 
-    public init(maxAttempts: Int = 4, initialRetryDelay: TimeInterval = 1, maxRetryDelay: TimeInterval = 15) {
+    public init(maxAttempts: Int = 4, initialRetryDelay: TimeInterval = 1, maxRetryDelay: TimeInterval = 30) {
         self.maxAttempts = max(1, maxAttempts)
         self.initialRetryDelay = max(0, initialRetryDelay)
         self.maxRetryDelay = max(self.initialRetryDelay, maxRetryDelay)
     }
 
-    /// The backoff before retry number `retry` (1-based): the initial delay
-    /// doubled per retry, capped at ``maxRetryDelay``.
-    func delay(beforeRetry retry: Int) -> TimeInterval {
-        // Cap the exponent so the shift can't overflow for absurd retry counts.
+    /// Capped exponential base before jitter: `min(max, initial * 2^(retry-1))`.
+    public func baseDelay(beforeRetry retry: Int) -> TimeInterval {
         let exponent = min(max(retry - 1, 0), 32)
         return min(initialRetryDelay * pow(2, Double(exponent)), maxRetryDelay)
+    }
+
+    /// Full jitter over `[0, base]`. Prefer this for concurrent downloads so
+    /// workers do not retry in lockstep.
+    public func delay(beforeRetry retry: Int, jitterUnit: Double) -> TimeInterval {
+        let base = baseDelay(beforeRetry: retry)
+        let unit = min(max(jitterUnit, 0), 1)
+        return base * unit
+    }
+
+    /// Back-compat helper used by older call sites / tests: full jitter with a
+    /// fresh random unit sample (production default without an injected source).
+    func delay(beforeRetry retry: Int) -> TimeInterval {
+        delay(beforeRetry: retry, jitterUnit: Double.random(in: 0 ... 1))
+    }
+
+    /// Resolve the wait before a retry: honor Retry-After (clamped) when present,
+    /// otherwise use jittered exponential backoff.
+    public func delay(
+        beforeRetry retry: Int,
+        retryAfterHeader: String?,
+        now: Date = Date(),
+        jitterUnit: Double
+    ) -> TimeInterval {
+        if let header = retryAfterHeader,
+           let explicit = Self.parseRetryAfter(header, now: now) {
+            return min(max(explicit, 0), maxRetryDelay)
+        }
+        return delay(beforeRetry: retry, jitterUnit: jitterUnit)
+    }
+
+    /// Delta-seconds or IMF-fixdate HTTP-date → relative seconds from `now`.
+    public static func parseRetryAfter(_ header: String?, now: Date = Date()) -> TimeInterval? {
+        guard let header = header?.trimmingCharacters(in: .whitespacesAndNewlines), !header.isEmpty else {
+            return nil
+        }
+        if let seconds = TimeInterval(header), seconds.isFinite, seconds >= 0 {
+            return seconds
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE',' dd MMM yyyy HH':'mm':'ss 'GMT'"
+        if let date = formatter.date(from: header) {
+            let delta = date.timeIntervalSince(now)
+            return delta > 0 ? delta : nil
+        }
+        // Also accept the `zzz` form some servers emit.
+        formatter.dateFormat = "EEE',' dd MMM yyyy HH':'mm':'ss zzz"
+        if let date = formatter.date(from: header) {
+            let delta = date.timeIntervalSince(now)
+            return delta > 0 ? delta : nil
+        }
+        return nil
     }
 }
 
@@ -65,7 +145,8 @@ public struct ResumableDownloadProgress: Sendable, Equatable {
 public enum ResumableDownloadError: LocalizedError, Equatable {
     /// The server answered with a status code outside the download protocol
     /// (not 200/206/416). Retried automatically only for transient codes.
-    case httpStatus(Int)
+    /// `retryAfter` carries a parsed Retry-After delay when the response had one.
+    case httpStatus(Int, retryAfter: TimeInterval?)
 
     /// The response was not an HTTP response, or the connection closed before
     /// headers arrived.
@@ -82,7 +163,7 @@ public enum ResumableDownloadError: LocalizedError, Equatable {
 
     public var errorDescription: String? {
         switch self {
-        case let .httpStatus(code):
+        case let .httpStatus(code, _):
             String(format: String(localized: "setup.whiskywine.error.httpError"), code)
         case .invalidResponse, .truncatedTransfer, .staleResume:
             String(localized: "setup.whiskywine.error.interrupted")

@@ -17,6 +17,7 @@ use std::{
 };
 use uuid::Uuid;
 
+pub(crate) mod download_retry;
 pub(crate) mod google_drive;
 pub(crate) mod onedrive;
 pub(crate) mod ownership;
@@ -51,8 +52,9 @@ pub(crate) fn provider_http_error(status: u16, retry_after: Option<u64>) -> Opti
     let phase = match status {
         404 | 410 => Phase::SourceChanged,
         429 | 503 if status == 429 || retry_after.is_some() => {
-            // No sleep and no silent retry at task level. The user can act
-            // after the provider's advertised delay, or a 30s fallback.
+            // Absolute cooldown stamp. Transfer auto-retries only when the
+            // remaining wait fits download_retry::MAX_AUTO_RETRY_AFTER; longer
+            // delays stay user-visible (30s fallback when the header is absent).
             Phase::DownloadFailed(Failure::RateLimited {
                 retry_after: queue::unix_now().saturating_add(retry_after.filter(|delay| *delay != u64::MAX).unwrap_or(30)),
             })

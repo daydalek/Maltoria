@@ -257,7 +257,7 @@ extension MacOSApplicationServices {
                 let total = update.expectedBytes ?? 0
                 Task { @MainActor in progress(received, total) }
             })
-        } catch let ResumableDownloadError.httpStatus(code) {
+        } catch let ResumableDownloadError.httpStatus(code, _) {
             throw BridgeFailure("download_failed", "Wine runtime download returned HTTP \(code)")
         }
         let size = Int64((try? destination.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
@@ -541,7 +541,7 @@ extension MacOSApplicationServices {
                 let total = update.expectedBytes ?? 0
                 Task { @MainActor in progress(received, total) }
             })
-        } catch let ResumableDownloadError.httpStatus(code) {
+        } catch let ResumableDownloadError.httpStatus(code, _) {
             throw BridgeFailure("download_failed", "\(label) download returned HTTP \(code)")
         }
         let size = Int64((try? destination.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)

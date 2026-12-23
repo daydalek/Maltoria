@@ -36,21 +36,26 @@ private let logger = Logger(subsystem: Bundle.whiskyBundleIdentifier, category: 
 /// before extracting, and discards the file via ``discardArtifacts(at:)`` on a
 /// mismatch).
 public final class ResumableDownloader: @unchecked Sendable {
-    // Both stored properties are set at init and never mutated afterwards
-    // (the session configuration is treated as frozen), hence @unchecked.
+    // Stored properties are set at init; jitter is mutated only on the
+    // download path under the lock, hence @unchecked.
     private let sessionConfiguration: URLSessionConfiguration
     private let retryPolicy: ResumableDownloadRetryPolicy
+    private let jitterLock = NSLock()
+    private var jitter: any RetryJitterSource
 
     /// - Parameters:
     ///   - sessionConfiguration: Configuration for the URLSession each attempt
     ///     runs on. Must not be mutated after being handed over.
     ///   - retryPolicy: Attempt budget and backoff for transient failures.
+    ///   - jitter: Unit jitter source for full-jitter backoff (injectable in tests).
     public init(
         sessionConfiguration: URLSessionConfiguration = .ephemeral,
-        retryPolicy: ResumableDownloadRetryPolicy = ResumableDownloadRetryPolicy()
+        retryPolicy: ResumableDownloadRetryPolicy = ResumableDownloadRetryPolicy(),
+        jitter: any RetryJitterSource = SystemRetryJitter()
     ) {
         self.sessionConfiguration = sessionConfiguration
         self.retryPolicy = retryPolicy
+        self.jitter = jitter
     }
 
     // MARK: - On-disk layout
@@ -102,27 +107,55 @@ public final class ResumableDownloader: @unchecked Sendable {
         progress: @escaping @Sendable (ResumableDownloadProgress) -> Void = { _ in }
     ) async throws {
         try NetworkSettings.requireNetwork()
-        var attempt = 1
+        // Consecutive transient failures. Meaningful forward progress on an
+        // attempt resets this so a multi-GB transfer is not aborted by a few
+        // isolated drops spread across the whole download — still bounded by
+        // maxAttempts as a hard consecutive cap.
+        var consecutiveFailures = 0
+        var highWaterMark = Self.fileSize(at: Self.partialURL(for: destination)) ?? 0
         while true {
             do {
-                try await performAttempt(url: url, destination: destination, onEvent: onEvent, progress: progress)
+                try await performAttempt(
+                    url: url, destination: destination, onEvent: onEvent, progress: progress
+                )
                 return
             } catch {
                 // A cancelled URLSession task surfaces as URLError.cancelled;
                 // report it as task cancellation, never as a download failure.
                 try Task.checkCancellation()
-                guard Self.isTransient(error), attempt < retryPolicy.maxAttempts else {
+                let partialNow = Self.fileSize(at: Self.partialURL(for: destination)) ?? 0
+                if partialNow > highWaterMark {
+                    // Forward progress: keep the bytes and start a fresh streak so
+                    // isolated drops across a long transfer do not burn the budget.
+                    highWaterMark = partialNow
+                    consecutiveFailures = 0
+                }
+                consecutiveFailures += 1
+                guard Self.isTransient(error), consecutiveFailures < retryPolicy.maxAttempts else {
                     throw error
                 }
-                let delay = retryPolicy.delay(beforeRetry: attempt)
-                let message = "Attempt \(attempt) of \(retryPolicy.maxAttempts) failed"
+                let parsedRetryAfter = (error as? ResumableDownloadError).flatMap { err -> TimeInterval? in
+                    if case let .httpStatus(_, delay) = err { return delay }
+                    return nil
+                }
+                let unit = nextJitterUnit()
+                let delay: TimeInterval
+                if let parsedRetryAfter {
+                    delay = min(max(parsedRetryAfter, 0), retryPolicy.maxRetryDelay)
+                } else {
+                    delay = retryPolicy.delay(beforeRetry: consecutiveFailures, jitterUnit: unit)
+                }
+                let message = "Attempt \(consecutiveFailures) of \(retryPolicy.maxAttempts) failed"
                     + " (\(error.localizedDescription)); retrying in \(String(format: "%.1f", delay))s"
                 logger.warning("\(message)")
                 onEvent(message)
                 try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                attempt += 1
             }
         }
+    }
+
+    private func nextJitterUnit() -> Double {
+        jitterLock.withLock { jitter.nextUnit() }
     }
 
     /// Whether `error` is worth retrying without user involvement: dropped or
@@ -132,8 +165,9 @@ public final class ResumableDownloader: @unchecked Sendable {
         switch error {
         case let downloadError as ResumableDownloadError:
             switch downloadError {
-            case let .httpStatus(code):
-                code == 408 || code == 429 || (500 ... 599).contains(code)
+            case let .httpStatus(code, _):
+                code == 408 || code == 429 || code == 500 || code == 502
+                    || code == 503 || code == 504
             case .truncatedTransfer, .staleResume:
                 true
             case .invalidResponse:
@@ -266,7 +300,10 @@ public final class ResumableDownloader: @unchecked Sendable {
                     throw ResumableDownloadError.staleResume
                 case let .failure(code):
                     task.cancel()
-                    throw ResumableDownloadError.httpStatus(code)
+                    let retryAfter = ResumableDownloadRetryPolicy.parseRetryAfter(
+                        http.value(forHTTPHeaderField: "Retry-After")
+                    )
+                    throw ResumableDownloadError.httpStatus(code, retryAfter: retryAfter)
                 }
                 // Record resume state as soon as headers arrive, so a partial
                 // left by a crash or quit is resumable on the next launch.

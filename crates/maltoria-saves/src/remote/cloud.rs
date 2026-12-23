@@ -10,7 +10,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use url::Url;
 use uuid::Uuid;
@@ -1388,6 +1388,10 @@ fn parse_transfer(
     parse_transfer_with_range(data, cap, success, exit).map(|(response, _)| response)
 }
 
+/// Upper bound for a single transport-layer Retry-After wait. Longer delays
+/// bubble out so the archive transfer / UI layer can decide.
+const GRAPH_RETRY_AFTER_CAP_SECS: u64 = 6;
+
 // curl --fail may omit error headers. Treat Retry-After only as a delay;
 // never use response headers to select a destination.
 fn http_retry_after(bytes: &[u8], status: u16) -> Option<u64> {
@@ -1409,30 +1413,123 @@ fn http_retry_after(bytes: &[u8], status: u16) -> Option<u64> {
         let mut vals = lines
             .filter_map(|l| l.split_once(':'))
             .filter(|(n, _)| n.eq_ignore_ascii_case("retry-after"));
-        let delay = vals.next()?.1.trim().parse().unwrap_or(u64::MAX);
-        return Some(if vals.next().is_none() {
-            delay
-        } else {
-            u64::MAX
-        });
+        let raw = vals.next()?.1.trim();
+        if vals.next().is_some() {
+            // Ambiguous duplicate headers → refuse to guess a delay.
+            return Some(u64::MAX);
+        }
+        return Some(parse_retry_after_value(raw, SystemTime::now()).unwrap_or(u64::MAX));
     }
     None
 }
 
-fn retry_graph_get(mut attempt: impl FnMut() -> io::Result<Response>) -> io::Result<Response> {
+/// Delta-seconds or IMF-fixdate → relative seconds. `None` / overflow → caller
+/// treats as unusable (`u64::MAX`).
+fn parse_retry_after_value(raw: &str, now: SystemTime) -> Option<u64> {
+    if let Ok(seconds) = raw.parse::<u64>() {
+        return (seconds != u64::MAX).then_some(seconds);
+    }
+    let deadline = parse_imf_fixdate(raw)?;
+    deadline.duration_since(now).ok().map(|d| d.as_secs())
+}
+
+fn parse_imf_fixdate(value: &str) -> Option<SystemTime> {
+    let rest = value.split_once(',')?.1.trim();
+    let mut parts = rest.split_whitespace();
+    let day: u32 = parts.next()?.parse().ok()?;
+    let month = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i32 = parts.next()?.parse().ok()?;
+    let time = parts.next()?;
+    let tz = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if !tz.eq_ignore_ascii_case("GMT") && !tz.eq_ignore_ascii_case("UTC") {
+        return None;
+    }
+    let mut hm = time.split(':');
+    let hour: u32 = hm.next()?.parse().ok()?;
+    let min: u32 = hm.next()?.parse().ok()?;
+    let sec: u32 = hm.next()?.parse().ok()?;
+    if hm.next().is_some() || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u32;
+    let m = month as i32;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + day as i32 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy as u32;
+    let days = (era as i64) * 146_097 + doe as i64 - 719_468;
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour as i64 * 3_600 + min as i64 * 60 + sec as i64)?;
+    Some(UNIX_EPOCH + Duration::from_secs(u64::try_from(secs).ok()?))
+}
+
+/// Short transport budget for Graph / Drive GETs. Caps at three attempts and
+/// only auto-waits Retry-After ≤ 6s so the archive transfer layer keeps a
+/// separate, non-multiplied budget for longer cooldowns and connection drops.
+fn retry_graph_get(attempt: impl FnMut() -> io::Result<Response>) -> io::Result<Response> {
+    retry_graph_get_with_sleep(attempt, |delay| std::thread::sleep(delay))
+}
+
+fn retry_graph_get_with_sleep(
+    mut attempt: impl FnMut() -> io::Result<Response>,
+    mut sleep: impl FnMut(Duration),
+) -> io::Result<Response> {
     for idx in 0..=2 {
         let response = attempt()?;
         if !matches!(response.status, 429 | 503) || idx == 2 {
             return Ok(response);
         }
-        let delay = response.retry_after.unwrap_or(1 << idx);
-        // If Graph asks for a longer pause, return rather than retry early.
-        if delay > 6 {
+        let delay_secs = response.retry_after.unwrap_or(1 << idx);
+        // If the provider asks for a longer pause, return rather than retry early.
+        if delay_secs > GRAPH_RETRY_AFTER_CAP_SECS {
             return Ok(response);
         }
-        std::thread::sleep(Duration::from_secs(delay));
+        // Full jitter over `[0, delay]` so concurrent archive workers desync.
+        let wait = graph_retry_wait(delay_secs, transport_unit_jitter());
+        if !wait.is_zero() {
+            sleep(wait);
+        }
     }
     unreachable!()
+}
+
+fn graph_retry_wait(delay_secs: u64, jitter01: f64) -> Duration {
+    let cap = Duration::from_secs(delay_secs.min(GRAPH_RETRY_AFTER_CAP_SECS));
+    if cap.is_zero() {
+        return Duration::ZERO;
+    }
+    let nanos = (cap.as_secs_f64() * jitter01.clamp(0.0, 1.0) * 1_000_000_000.0).round() as u64;
+    Duration::from_nanos(nanos).min(cap)
+}
+
+fn transport_unit_jitter() -> f64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut z = nanos ^ 0xA076_1D64_78BD_642F;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    (z >> 11) as f64 / ((1u64 << 53) as f64)
 }
 
 fn parse_transfer_with_range(
@@ -1846,33 +1943,82 @@ mod tests {
     #[test]
     fn graph_read_retries_only_within_server_delay_budget() {
         let mut calls = 0;
-        let res = retry_graph_get(|| {
-            calls += 1;
-            Ok(Response {
-                status: if calls == 1 { 429 } else { 200 },
-                body: vec![],
-                location: None,
-                upload_range: None,
-                retry_after: Some(0),
-            })
-        })
+        let mut slept = Vec::new();
+        let res = retry_graph_get_with_sleep(
+            || {
+                calls += 1;
+                Ok(Response {
+                    status: if calls == 1 { 429 } else { 200 },
+                    body: vec![],
+                    location: None,
+                    upload_range: None,
+                    retry_after: Some(0),
+                })
+            },
+            |d| slept.push(d),
+        )
         .unwrap();
         assert_eq!((calls, res.status), (2, 200));
+        assert!(slept.iter().all(|d| d.is_zero()));
         assert_eq!(
             http_retry_after(b"HTTP/2 503\r\nRetry-After: 12\r\n\r\n", 503),
             Some(12)
         );
-        let res = retry_graph_get(|| {
-            Ok(Response {
-                status: 503,
-                body: vec![],
-                location: None,
-                upload_range: None,
-                retry_after: Some(90),
-            })
-        })
+        let res = retry_graph_get_with_sleep(
+            || {
+                Ok(Response {
+                    status: 503,
+                    body: vec![],
+                    location: None,
+                    upload_range: None,
+                    retry_after: Some(90),
+                })
+            },
+            |_| panic!("long Retry-After must not sleep at transport layer"),
+        )
         .unwrap();
         assert_eq!(res.status, 503);
+    }
+
+    #[test]
+    fn retry_after_parses_http_date_and_transport_jitter_stays_capped() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_000_000);
+        assert_eq!(
+            parse_retry_after_value("Mon, 12 Jan 1970 13:46:55 GMT", now),
+            Some(15)
+        );
+        assert_eq!(parse_retry_after_value("not-a-delay", now), None);
+        // Past HTTP-date is unusable → sentinel MAX (callers fall back).
+        assert_eq!(
+            http_retry_after(
+                b"HTTP/2 429\r\nRetry-After: Mon, 12 Jan 1970 13:46:55 GMT\r\n\r\n",
+                429
+            ),
+            Some(u64::MAX)
+        );
+        assert!(graph_retry_wait(4, 0.0).is_zero());
+        assert_eq!(graph_retry_wait(4, 1.0), Duration::from_secs(4));
+        assert_eq!(graph_retry_wait(90, 1.0), Duration::from_secs(6));
+        assert_ne!(graph_retry_wait(8, 0.25), graph_retry_wait(8, 0.75));
+
+        // Transport budget stays at three attempts; transfer owns further retries.
+        let mut calls = 0;
+        let mut sleeps = 0u32;
+        let res = retry_graph_get_with_sleep(
+            || {
+                calls += 1;
+                Ok(Response {
+                    status: 429,
+                    body: vec![],
+                    location: None,
+                    upload_range: None,
+                    retry_after: Some(1),
+                })
+            },
+            |_| sleeps += 1,
+        )
+        .unwrap();
+        assert_eq!((calls, sleeps, res.status), (3, 2, 429));
     }
 
     #[test]
