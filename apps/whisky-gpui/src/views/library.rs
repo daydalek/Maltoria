@@ -178,13 +178,6 @@ impl WhiskyApp {
                 .child(muted(crate::i18n::s().library.loading_library))
                 .into_any_element();
         }
-        let content = match self.mode {
-            1 => self.timeline(width, window, cx),
-            2 => self.classic(width, window, cx),
-            3 => self.immersive(width, window, cx),
-            crate::preferences::STAGGERED_MODE => self.staggered(width, window, cx),
-            _ => self.shelf(width, window, cx),
-        };
         const FILTER_BAR_HEIGHT: f32 = 44.;
         let target_frac = self.filter_bar_target_fraction();
         let dragging_pull = self.tag_bar_mode == crate::ui_state::TagBarMode::PullDown
@@ -202,6 +195,26 @@ impl WhiskyApp {
             cx,
         )
         .clamp(0.0, 1.0);
+        // Use the same live drawer height for layout and for the immersive
+        // viewport. Reading the previous scroll bounds here lags window resizes.
+        let drawer_h = if reveal_frac > 0.004 {
+            FILTER_BAR_HEIGHT * reveal_frac
+        } else {
+            0.
+        };
+        let content = match self.mode {
+            1 => self.timeline(width, window, cx),
+            2 => self.classic(width, window, cx),
+            3 => {
+                // Library always has one toolbar, whether above or beside the sidebar.
+                let viewport_h = f32::from(window.viewport_size().height)
+                    - crate::window_chrome::BAR_HEIGHT
+                    - drawer_h;
+                self.immersive(width, viewport_h, window, cx)
+            }
+            crate::preferences::STAGGERED_MODE => self.staggered(width, window, cx),
+            _ => self.shelf(width, window, cx),
+        };
         let hint_opacity = transition(
             ElementId::from("library-pull-hint-opacity"),
             if self.tag_bar_hint_peeking { 1_f32 } else { 0.0 },
@@ -261,12 +274,12 @@ impl WhiskyApp {
             .relative()
             .size_full()
             .child(pull_observer)
-            .when(reveal_frac > 0.004, |d| {
+            .when(drawer_h > 0., |d| {
                 d.child(
                     div()
                         .id("library-filter-drawer-clip")
                         .w_full()
-                        .h(px(FILTER_BAR_HEIGHT * reveal_frac))
+                        .h(px(drawer_h))
                         .flex_shrink_0()
                         .overflow_hidden()
                         .flex()

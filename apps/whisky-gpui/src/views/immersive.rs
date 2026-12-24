@@ -18,6 +18,9 @@ use crate::controls::TypeExt;
 /// Hero slide crossfade.
 const SLIDE_MS: u64 = 500;
 
+/// The first shelf's heading and a sliver of its covers are the scroll cue.
+const SHELF_PEEK: f32 = 56.;
+
 /// Light text on the artwork scrims; the hero is always dark, whatever the
 /// window theme resolves to.
 const HERO_TEXT: u32 = 0xf4f4f6;
@@ -32,6 +35,7 @@ impl WhiskyApp {
     pub(crate) fn immersive(
         &self,
         width: f32,
+        viewport_h: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -60,8 +64,10 @@ impl WhiskyApp {
         );
         let mut content = col().w_full().flex_shrink_0();
         if !featured.is_empty() {
-            content =
-                content.child(self.immersive_hero(width, &featured, current, window, cx));
+            // Preserve the old minimum so short windows can scroll to all controls.
+            let peek = if sections.is_empty() { 0. } else { SHELF_PEEK };
+            let hero_h = (viewport_h - peek).max(360.);
+            content = content.child(self.immersive_hero(width, hero_h, &featured, current, window, cx));
         }
         content = content.child(self.immersive_rows(width, &sections, window, cx));
         self.library_viewport(3, content, cx)
@@ -72,12 +78,12 @@ impl WhiskyApp {
     fn immersive_hero(
         &self,
         width: f32,
+        hero_h: f32,
         featured: &[usize],
         current: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let hero_h = (width * 0.5).clamp(360., 640.);
         let count = featured.len();
         let nav_opacity = transition(
             ElementId::from("immersive-nav"),
@@ -92,6 +98,7 @@ impl WhiskyApp {
         );
         let mut hero = div()
             .id("immersive-hero")
+            .debug_selector(|| "immersive-library-hero".into())
             .relative()
             .w_full()
             .h(px(hero_h))
@@ -314,12 +321,13 @@ impl WhiskyApp {
         let Some(game) = self.game(index) else {
             return div().into_any_element();
         };
+        let text_w = 620_f32.min(width * 0.5);
         let mut block = col()
             .absolute()
             .left(px(theme::SPACE_7XL))
             .top(px(theme::SPACE_5XL))
             .bottom(px(theme::SPACE_6XL + theme::SPACE_4XL))
-            .w(px(620_f32.min(width * 0.5)))
+            .w(px(text_w))
             .justify_end()
             .gap(px(theme::SPACE_LG))
             .opacity(alpha);
@@ -436,7 +444,9 @@ impl WhiskyApp {
             // optically centred in the hero instead of sinking to its bottom
             // edge.
             let inset = theme::SPACE_7XL;
-            let poster_h = (hero_h - inset * 2.).max(200.);
+            // A tall window must not grow the poster over the title and actions.
+            let room_w = (width - text_w - inset * 2. - theme::SPACE_2XL).max(0.);
+            let poster_h = (hero_h - inset * 2.).min(room_w * 1.5).max(0.);
             layer = layer.child(
                 div()
                     .absolute()

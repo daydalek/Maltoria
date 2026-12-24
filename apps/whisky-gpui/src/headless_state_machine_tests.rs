@@ -5052,6 +5052,51 @@ fn immersive_detail_equal_area_layout_stability_and_synopsis_toggle(
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Check the first shelf reveal in the actual Library → Immersive scroll
+/// viewport, including its height when the filter drawer takes up space.
+#[cfg(debug_assertions)]
+#[gpui_kit::test]
+fn immersive_hero_tracks_library_viewport(cx: &mut gpui_kit::TestAppContext) {
+    use crate::ui_state::TagBarMode;
+
+    let handle = engine_window(cx);
+    handle.update(cx, |app, _, cx| {
+        app.motion = false;
+        app.onboarding = None;
+        app.settings = false;
+        app.demo = true;
+        app.preview.page = crate::state::PreviewPage::Library;
+        app.set_mode(3, cx);
+    }).unwrap();
+
+    for (w, h, filter) in [
+        (1440., 900., TagBarMode::PullDown),
+        (1440., 1100., TagBarMode::PullDown),
+        (1024., 768., TagBarMode::AlwaysVisible),
+        (800., 580., TagBarMode::PullDown),
+    ] {
+        handle.update(cx, |app, _, cx| {
+            app.tag_bar_mode = filter;
+            cx.notify();
+        }).unwrap();
+        cx.simulate_window_resize(handle.into(), gpui_kit::size(gpui_kit::px(w), gpui_kit::px(h)));
+        cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear(cx)).unwrap();
+        let hero = gpui_kit::VisualTestContext::from_window(handle.into(), cx)
+            .debug_bounds("immersive-library-hero").expect("immersive library carousel");
+        handle.update(cx, |app, _, _| {
+            let scroll = &app.library_scroll[3];
+            let viewport = scroll.bounds();
+            assert!((f32::from(hero.origin.y - viewport.origin.y)).abs() < 1.);
+            let peek = f32::from(viewport.bottom() - hero.bottom());
+            assert!((55.0..=57.0).contains(&peek), "{w}×{h}: {peek}pt below hero");
+            assert!(scroll.max_offset().y > gpui_kit::px(0.), "shelves must still scroll");
+            if filter == TagBarMode::AlwaysVisible {
+                assert!(app.filter_bar_target_fraction() > 0., "exercise the open drawer");
+            }
+        }).unwrap();
+    }
+}
+
 // Compare the real rendered controls, not just the queue's phase or primary_action().
 // The three synthetic states are the same account-free fixtures as the native capture.
 #[cfg(all(feature = "visual-test", debug_assertions))]
