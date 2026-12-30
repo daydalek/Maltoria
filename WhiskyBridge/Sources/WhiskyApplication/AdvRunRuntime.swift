@@ -422,6 +422,7 @@ public struct AdvRunInstallation: Equatable, Sendable {
         else { return nil }
         return root
     }
+
     public let source: String
 
     public init(executableURL: URL, wineDistURL: URL?, wine64DistURL: URL? = nil, source: String) {
@@ -629,10 +630,12 @@ public enum AdvRunInstaller {
 
     public static func managedWine64(in root: URL, matching digest: String? = nil) -> URL? {
         guard let hash = installedManifest(in: root)?.wine64RuntimeSHA256,
-              digest == nil || hash == digest else { return nil }
+              digest == nil || hash == digest
+        else { return nil }
         let dir = root.appendingPathComponent(wine64DirectoryName, isDirectory: true)
         return missingWine64(in: dir) == nil ? dir : nil
     }
+
     public static let manifestFileName = "manifest.json"
 
     /// Verifies that a `wine11-sse-strip` directory contains all essential userland files.
@@ -1131,7 +1134,8 @@ public enum AdvRunCommandBuilder {
     ) -> [String] {
         var args: [String] = []
         let amd64 = installation.wine64DistURL != nil && ExecutionBackendPolicy.pe64Machine(at: executableURL) == 0x8664
-        if let wineDistURL = installation.sharedWineRoot ?? (amd64 ? installation.wine64DistURL : installation.wineDistURL) {
+        if let wineDistURL = installation
+            .sharedWineRoot ?? (amd64 ? installation.wine64DistURL : installation.wineDistURL) {
             args.append(contentsOf: ["--wine", wineDistURL.standardizedFileURL.path])
         }
         args.append(contentsOf: ["--data-dir", dataDir.path])
@@ -1196,12 +1200,22 @@ public enum AdvRunCommandBuilder {
         // adv-shell requires --program when --arguments is supplied. The guest
         // command line is one opaque Windows string, never runner switches.
         if !extraArguments.isEmpty {
-            args.append(contentsOf: ["--program", executableURL.standardizedFileURL.path, "--arguments", extraArguments])
+            args.append(contentsOf: [
+                "--program",
+                executableURL.standardizedFileURL.path,
+                "--arguments",
+                extraArguments
+            ])
         }
         #else
         if amd64 || installation.sharedWineRoot != nil {
             if !extraArguments.isEmpty {
-                args.append(contentsOf: ["--program", executableURL.standardizedFileURL.path, "--arguments", extraArguments])
+                args.append(contentsOf: [
+                    "--program",
+                    executableURL.standardizedFileURL.path,
+                    "--arguments",
+                    extraArguments
+                ])
             }
         } else {
             args.append(contentsOf: NativeEngineCommandBuilder.tokenize(extraArguments))

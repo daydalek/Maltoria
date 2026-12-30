@@ -122,10 +122,17 @@ final class AdvRunManifestFetchTests: XCTestCase {
         let base = "https://github.com/daydalek/hitode/releases/download/adv-run-v0.3.4/"
         let hash = String(repeating: "b", count: 64)
         func manifest(_ schema: Int, _ name: String?) -> AdvRunDistribution.ReleaseManifest {
-            .init(schemaVersion: schema, version: "0.3.4", tag: "adv-run-v0.3.4",
-                  cliDownloadURL: base + "Hitode-0.3.4-adv-run-macos-arm64.tar.gz", cliSHA256: hash,
-                  wineRuntimeDownloadURL: base + "wine11-sse-strip.tar.xz", wineRuntimeSHA256: hash,
-                  wine64RuntimeDownloadURL: name.map { base + $0 }, wine64RuntimeSHA256: hash)
+            .init(
+                schemaVersion: schema,
+                version: "0.3.4",
+                tag: "adv-run-v0.3.4",
+                cliDownloadURL: base + "Hitode-0.3.4-adv-run-macos-arm64.tar.gz",
+                cliSHA256: hash,
+                wineRuntimeDownloadURL: base + "wine11-sse-strip.tar.xz",
+                wineRuntimeSHA256: hash,
+                wine64RuntimeDownloadURL: name.map { base + $0 },
+                wine64RuntimeSHA256: hash
+            )
         }
         try AdvRunDistribution.validateManifest(manifest(2, "wine11-win64.tar.xz"))
         XCTAssertThrowsError(try AdvRunDistribution.validateManifest(manifest(1, "wine11-win64.tar.xz")))
@@ -142,8 +149,10 @@ final class AdvRunManifestFetchTests: XCTestCase {
         try stub.set(data: encodedManifest(version: "0.3.3"), v2Status: 404)
         let legacy = try await AdvRunDistribution.fetchCompatibleManifest(session: session, useCache: false)
         XCTAssertEqual(legacy.version, "0.3.3")
-        XCTAssertEqual(stub.requestedURLs().map { $0.deletingLastPathComponent().lastPathComponent },
-                       ["runtime-channel-v2", "runtime-channel"])
+        XCTAssertEqual(
+            stub.requestedURLs().map { $0.deletingLastPathComponent().lastPathComponent },
+            ["runtime-channel-v2", "runtime-channel"]
+        )
         stub.resetRequests()
         try stub.set(data: encodedManifest(version: "0.3.3"), v2Status: 503)
         do {

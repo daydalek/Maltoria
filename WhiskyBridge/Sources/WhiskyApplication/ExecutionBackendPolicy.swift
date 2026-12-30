@@ -71,10 +71,10 @@ public enum DefaultExecutionBackend: Equatable, Sendable {
     // The bridge may run with a separate preferences domain for testing.
     public static let preferencesDomain: String = {
         let args = CommandLine.arguments
-        guard let i = args.firstIndex(of: "--preferences-domain"), i + 1 < args.count else {
+        guard let index = args.firstIndex(of: "--preferences-domain"), index + 1 < args.count else {
             return "com.daydalek.Maltoria"
         }
-        return args[i + 1]
+        return args[index + 1]
     }()
     #endif
 
@@ -168,8 +168,14 @@ public enum ExecutionBackendPolicy {
     ) -> ExecutionBackendResolution {
         let machine = pe64Machine(at: executable)
         let enabled = machine == 0x8664 && win64Enabled()
-        return resolve(raw: raw, defaultBackend: defaultBackend, hasBeenRun: hasBeenRun,
-                       executableIs64Bit: machine != nil, advRunSupported: advRunSupported, win64Enabled: enabled)
+        return resolve(
+            raw: raw,
+            defaultBackend: defaultBackend,
+            hasBeenRun: hasBeenRun,
+            executableIs64Bit: machine != nil,
+            advRunSupported: advRunSupported,
+            win64Enabled: enabled
+        )
     }
 
     public static func resolve(
@@ -182,9 +188,13 @@ public enum ExecutionBackendPolicy {
     ) -> ExecutionBackendResolution {
         if isExplicit(raw) || hasBeenRun {
             let stored = ProgramSettingsCodec.resolvedExecutionBackend(from: raw)
-            if stored == .advRun && executableIs64Bit && !(advRunSupported && win64Enabled) {
-                return ExecutionBackendResolution(backend: .wine, nativeEngineID: nil,
-                                                  inherited: false, hitodeBitnessFallback: true)
+            if stored == .advRun, executableIs64Bit, !(advRunSupported && win64Enabled) {
+                return ExecutionBackendResolution(
+                    backend: .wine,
+                    nativeEngineID: nil,
+                    inherited: false,
+                    hitodeBitnessFallback: true
+                )
             }
             return ExecutionBackendResolution(
                 backend: stored,
@@ -210,7 +220,7 @@ public enum ExecutionBackendPolicy {
                     hitodeBitnessFallback: false
                 )
             }
-            if executableIs64Bit && !win64Enabled {
+            if executableIs64Bit, !win64Enabled {
                 return ExecutionBackendResolution(
                     backend: .wine,
                     nativeEngineID: nil,

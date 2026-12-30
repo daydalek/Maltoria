@@ -127,7 +127,7 @@ private func peImage(magic: UInt16, optionalHeaderSize: UInt16 = 2) -> Data {
     let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: url) }
     var image = peImage(magic: 0x020B)
-    for machine: UInt16 in [0x8664, 0xaa64, 0x0200, 0] {
+    for machine: UInt16 in [0x8664, 0xAA64, 0x0200, 0] {
         image[68] = UInt8(truncatingIfNeeded: machine)
         image[69] = UInt8(machine >> 8)
         try image.write(to: url)

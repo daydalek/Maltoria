@@ -62,6 +62,7 @@ public final class PreferencesService {
         result[HitodeDirectory.win64Key] = ""
         return result
     }()
+
     private static let pathKeys = ["defaultBottleLocation"]
     /// Numeric preferences. `libraryCoverWidth` is the cover size control: zero
     /// asks the shelf to divide the row, a value is the width every cover keeps.
@@ -207,7 +208,7 @@ public final class PreferencesService {
                         throw BridgeFailure("invalid_params", "Unsupported default execution backend")
                     }
                 }
-                if key == HitodeDirectory.key && !text.isEmpty {
+                if key == HitodeDirectory.key, !text.isEmpty {
                     _ = try HitodeDirectory.installation(at: text)
                 }
                 result[key] = text

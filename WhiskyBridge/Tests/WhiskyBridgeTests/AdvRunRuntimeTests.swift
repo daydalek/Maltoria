@@ -164,17 +164,31 @@ private func populateFakeWineDist(at stagingRoot: URL, marker: String = "v1") th
 
 @Test func managedWine64UpgradeReusesLegacyWineAndRollsBackIncompletePayload() throws {
     guard AdvRunPlatform.isSupported else { return }
-    let fm = FileManager.default
-    let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("adv-run")
-    defer { try? fm.removeItem(at: root.deletingLastPathComponent()) }
+    let files = FileManager.default
+    let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("adv-run")
+    defer { try? files.removeItem(at: root.deletingLastPathComponent()) }
     let old = AdvRunInstalledManifest(version: "0.3.3", cliSHA256: "a", wineRuntimeSHA256: "b")
-    let dual = AdvRunInstalledManifest(version: "0.3.4", cliSHA256: "c", wineRuntimeSHA256: "b", wine64RuntimeSHA256: "d")
+    let dual = AdvRunInstalledManifest(
+        version: "0.3.4",
+        cliSHA256: "c",
+        wineRuntimeSHA256: "b",
+        wine64RuntimeSHA256: "d"
+    )
     func cli(_ bin: URL) throws { try makeExecutable(at: bin.appendingPathComponent("adv-run")) }
-    try AdvRunInstaller.stageAndActivate(managedRoot: root, manifest: old, populateCLI: cli,
-                                         populateWine: { try populateFakeWineDist(at: $0) })
+    try AdvRunInstaller.stageAndActivate(
+        managedRoot: root,
+        manifest: old,
+        populateCLI: cli,
+        populateWine: { try populateFakeWineDist(at: $0) }
+    )
     #expect(throws: AdvRunInstaller.InstallError.self) {
-        try AdvRunInstaller.stageAndActivate(managedRoot: root, manifest: dual, populateCLI: cli,
-                                             populateWine: nil, populateWine64: { _ in })
+        try AdvRunInstaller.stageAndActivate(
+            managedRoot: root,
+            manifest: dual,
+            populateCLI: cli,
+            populateWine: nil,
+            populateWine64: { _ in }
+        )
     }
     #expect(AdvRunInstaller.installedManifest(in: root) == old)
     let installed = try AdvRunInstaller.stageAndActivate(
@@ -185,7 +199,7 @@ private func populateFakeWineDist(at stagingRoot: URL, marker: String = "v1") th
                 "lib/wine/x86_64-windows/win32u.dll", "share/hitode/win64-dist.json"
             ] {
                 let url = staging.appendingPathComponent("wine64-dist/\(file)")
-                try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try files.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try Data("fixture".utf8).write(to: url)
             }
         }

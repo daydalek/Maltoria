@@ -360,44 +360,14 @@ extension MacOSApplicationServices {
                 ).localizedDescription
             )
         }
-        let force: Bool = params["force"].map {
-            if case .bool(true) = $0 {
-                true
-            } else {
-                false
-            }
-        } ?? false
+        let force = params["force"]?.bool == true
 
         return try jobs.start(name: "setup.advrun.install") { progress in
             progress(.object(["stage": .string("checking")]))
-            let manifest: AdvRunDistribution.ReleaseManifest
-            let cliURL: URL
-            let wineURL: URL
-            do {
-                manifest = try await AdvRunDistribution.fetchCompatibleManifest(
-                    useCache: false, beta: ProcessInfo.processInfo.environment["MALTORIA_HITODE_BETA"] == "1"
-                )
-                cliURL = try AdvRunDistribution.cliDownloadURL(for: manifest)
-                wineURL = try AdvRunDistribution.wineRuntimeDownloadURL(for: manifest)
-            } catch let error as AdvRunDistribution.ManifestError {
-                switch error {
-                case .notConfigured:
-                    throw BridgeFailure("release_unavailable", error.localizedDescription)
-                case .httpStatus(404):
-                    throw BridgeFailure("release_unavailable", error.localizedDescription)
-                case .httpStatus, .invalidManifest:
-                    throw BridgeFailure("download_failed", error.localizedDescription)
-                }
-            }
-
-            guard let cliSHA256 = manifest.cliSHA256,
-                  let wineSHA256 = manifest.wineRuntimeSHA256
-            else {
-                throw BridgeFailure(
-                    "download_failed",
-                    AdvRunDistribution.ManifestError.invalidManifest.localizedDescription
-                )
-            }
+            let archives = try await Self.advRunArchives()
+            let manifest = archives.manifest
+            let cliSHA256 = archives.cliHash
+            let wineSHA256 = archives.wineHash
 
             let managedRoot = AdvRunRuntimeLocator.defaultInstallRoot()
             let existing = AdvRunInstaller.installedManifest(in: managedRoot)
@@ -420,7 +390,7 @@ extension MacOSApplicationServices {
             }
 
             let cliArchive = try await Self.fetchVerifiedAdvRunArchive(
-                url: cliURL,
+                url: archives.cliURL,
                 filename: AdvRunDistribution.cliArchiveName(version: manifest.version),
                 expectedSHA256: cliSHA256,
                 label: "Hitode CLI",
@@ -437,7 +407,7 @@ extension MacOSApplicationServices {
                 nil
             } else {
                 try await Self.fetchVerifiedAdvRunArchive(
-                    url: wineURL,
+                    url: archives.wineURL,
                     filename: AdvRunDistribution.wineRuntimeAssetName,
                     expectedSHA256: wineSHA256,
                     label: "Hitode Wine 11 runtime",
@@ -447,16 +417,17 @@ extension MacOSApplicationServices {
                 )
             }
 
-            let wine64Archive: URL?
-            if let hash = wine64Hash, let url = manifest.wine64RuntimeDownloadURL.flatMap(URL.init(string:)),
-               force || AdvRunInstaller.managedWine64(in: managedRoot, matching: hash) == nil {
-                wine64Archive = try await Self.fetchVerifiedAdvRunArchive(
+            let wine64Archive: URL? = if let hash = wine64Hash,
+                                         let url = manifest.wine64RuntimeDownloadURL.flatMap(URL.init(string:)),
+                                         force || AdvRunInstaller
+                                         .managedWine64(in: managedRoot, matching: hash) == nil {
+                try await Self.fetchVerifiedAdvRunArchive(
                     url: url, filename: AdvRunDistribution.wine64RuntimeAssetName, expectedSHA256: hash,
                     label: "Hitode Wine64", downloadStage: "downloading_wine",
                     verifyStage: "verifying_wine", progress: progress
                 )
             } else {
-                wine64Archive = nil
+                nil
             }
             try Task.checkCancellation()
             progress(.object(["stage": .string("installing")]))
@@ -496,6 +467,39 @@ extension MacOSApplicationServices {
             }.value
 
             return Self.advRunStatusValue(Self.currentAdvRunStatus())
+        }
+    }
+
+    private struct AdvRunArchives: Sendable {
+        let manifest: AdvRunDistribution.ReleaseManifest
+        let cliURL: URL
+        let wineURL: URL
+        let cliHash: String
+        let wineHash: String
+    }
+
+    private nonisolated static func advRunArchives() async throws -> AdvRunArchives {
+        do {
+            let manifest = try await AdvRunDistribution.fetchCompatibleManifest(
+                useCache: false, beta: ProcessInfo.processInfo.environment["MALTORIA_HITODE_BETA"] == "1"
+            )
+            guard let cliHash = manifest.cliSHA256, let wineHash = manifest.wineRuntimeSHA256 else {
+                throw AdvRunDistribution.ManifestError.invalidManifest
+            }
+            return try AdvRunArchives(
+                manifest: manifest,
+                cliURL: AdvRunDistribution.cliDownloadURL(for: manifest),
+                wineURL: AdvRunDistribution.wineRuntimeDownloadURL(for: manifest),
+                cliHash: cliHash,
+                wineHash: wineHash
+            )
+        } catch let error as AdvRunDistribution.ManifestError {
+            switch error {
+            case .notConfigured, .httpStatus(404):
+                throw BridgeFailure("release_unavailable", error.localizedDescription)
+            case .httpStatus, .invalidManifest:
+                throw BridgeFailure("download_failed", error.localizedDescription)
+            }
         }
     }
 

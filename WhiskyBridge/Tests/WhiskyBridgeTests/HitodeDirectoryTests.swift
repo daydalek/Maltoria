@@ -1,3 +1,21 @@
+//
+//  HitodeDirectoryTests.swift
+//  WhiskyBridgeTests
+//
+//  This file is part of Whisky.
+//
+//  Whisky is free software: you can redistribute it and/or modify it under the terms
+//  of the GNU General Public License as published by the Free Software Foundation,
+//  either version 3 of the License, or (at your option) any later version.
+//
+//  Whisky is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+//  without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//  See the GNU General Public License for more details.
+//
+//  You should have received a copy of the GNU General Public License along with Whisky.
+//  If not, see https://www.gnu.org/licenses/.
+//
+
 import Foundation
 import Testing
 @testable import WhiskyApplication
@@ -6,25 +24,25 @@ import WhiskyBridgeProtocol
 @MainActor
 struct HitodeDirectoryTests {
     private func fixture(_ root: URL, binary: String, wineRoot: String) throws -> (URL, URL) {
-        let fm = FileManager.default
+        let files = FileManager.default
         let executable = root.appendingPathComponent(binary)
-        try fm.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try files.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
         // Synthetic host header; validation must never execute a selected file.
         var header = Data(repeating: 0, count: 64)
         #if os(macOS)
-        header.replaceSubrange(0..<8, with: [0xcf, 0xfa, 0xed, 0xfe, 12, 0, 0, 1])
+        header.replaceSubrange(0 ..< 8, with: [0xCF, 0xFA, 0xED, 0xFE, 12, 0, 0, 1])
         header[12] = 2
         #else
-        header.replaceSubrange(0..<7, with: [0x7f, 69, 76, 70, 2, 1, 1])
+        header.replaceSubrange(0 ..< 7, with: [0x7F, 69, 76, 70, 2, 1, 1])
         header[16] = 3
-        header[18] = 0xb7
+        header[18] = 0xB7
         #endif
         try header.write(to: executable)
-        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
         let wine = root.appendingPathComponent(wineRoot)
         for relative in AdvRunInstaller.requiredWineFiles {
             let marker = wine.appendingPathComponent(relative)
-            try fm.createDirectory(at: marker.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try files.createDirectory(at: marker.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data("fixture".utf8).write(to: marker)
         }
         return (executable, wine)
@@ -34,7 +52,11 @@ struct HitodeDirectoryTests {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let gameRuntime = root.appendingPathComponent("My Local Hitode")
-        let (exe, wine) = try fixture(gameRuntime, binary: "target/release/adv-run", wineRoot: "target/wine/wine11-sse-strip")
+        let (exe, wine) = try fixture(
+            gameRuntime,
+            binary: "target/release/adv-run",
+            wineRoot: "target/wine/wine11-sse-strip"
+        )
         let file = root.appendingPathComponent("prefs.plist")
         let prefs = PreferencesService(fileURL: file, defaultBottleDirectory: root)
         let set = "setup.advrun.setDirectory"
@@ -49,7 +71,10 @@ struct HitodeDirectoryTests {
         let wine64 = gameRuntime.appendingPathComponent("wine64-dist")
         for name in HitodeDirectory.requiredWine64Files + ["bin/wineserver"] {
             let file = wine64.appendingPathComponent(name)
-            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(
+                at: file.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
             try Data().write(to: file)
         }
         let enabled = try HitodeDirectory.call(set, params: toggle, preferences: prefs)
@@ -57,20 +82,26 @@ struct HitodeDirectoryTests {
         let reopened = PreferencesService(fileURL: file, defaultBottleDirectory: root)
         let selected = try #require(try HitodeDirectory.selectedInstallation(preferences: reopened))
         let guest = root.appendingPathComponent("test.exe")
-        var pe = Data(repeating: 0, count: 128)
-        pe[0] = 77
-        pe[1] = 90
-        pe[60] = 64
-        pe[64] = 80
-        pe[65] = 69
-        pe[68] = 0x64
-        pe[69] = 0x86
-        pe[84] = 2
-        pe[88] = 11
-        pe[89] = 2
-        try pe.write(to: guest)
-        let args = AdvRunCommandBuilder.arguments(installation: selected, settings: AdvRunSettings(),
-            programLocale: "en", dataDir: root, executableURL: guest, extraArguments: "--backend interpreter")
+        var image = Data(repeating: 0, count: 128)
+        image[0] = 77
+        image[1] = 90
+        image[60] = 64
+        image[64] = 80
+        image[65] = 69
+        image[68] = 0x64
+        image[69] = 0x86
+        image[84] = 2
+        image[88] = 11
+        image[89] = 2
+        try image.write(to: guest)
+        let args = AdvRunCommandBuilder.arguments(
+            installation: selected,
+            settings: AdvRunSettings(),
+            programLocale: "en",
+            dataDir: root,
+            executableURL: guest,
+            extraArguments: "--backend interpreter"
+        )
         #expect(args.contains(wine64.path))
         #expect(args.suffix(2) == ["--arguments", "--backend interpreter"])
         #expect(!args.contains("--backend"))
@@ -99,14 +130,21 @@ struct HitodeDirectoryTests {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let (exe, wine) = try fixture(root, binary: "bin/adv-run", wineRoot: "wine11-sse-strip")
-        let prefs = PreferencesService(fileURL: root.appendingPathComponent("prefs.plist"), defaultBottleDirectory: root)
-        _ = try HitodeDirectory.call("setup.advrun.setDirectory", params: ["path": .string(root.path)], preferences: prefs)
+        let prefs = PreferencesService(
+            fileURL: root.appendingPathComponent("prefs.plist"),
+            defaultBottleDirectory: root
+        )
+        _ = try HitodeDirectory.call(
+            "setup.advrun.setDirectory",
+            params: ["path": .string(root.path)],
+            preferences: prefs
+        )
         let original = try Data(contentsOf: exe)
         var wrong = original
         #if os(macOS)
         wrong[4] = 7
         #else
-        wrong[18] = 0x3e
+        wrong[18] = 0x3E
         #endif
         try wrong.write(to: exe)
         #expect(throws: BridgeFailure.self) { try HitodeDirectory.selectedInstallation(preferences: prefs) }
@@ -127,23 +165,65 @@ struct HitodeDirectoryTests {
         let exe = URL(fileURLWithPath: "/games/A Game/game.exe")
         let wine = URL(fileURLWithPath: "/runtime/wine11-sse-strip")
         let data = URL(fileURLWithPath: "/bottle/AdvRun Data/test")
-        let runtime = AdvRunInstallation(executableURL: URL(fileURLWithPath: "/runner"), wineDistURL: wine, source: "custom")
-        let guest = #"-lang "Test Name" --frames 8 C:\Example"#  // Must not become adv-run switches.
+        let runtime = AdvRunInstallation(
+            executableURL: URL(fileURLWithPath: "/runner"),
+            wineDistURL: wine,
+            source: "custom"
+        )
+        let guest = #"-lang "Test Name" --frames 8 C:\Example"# // Must not become adv-run switches.
         var settings = AdvRunSettings(upscaler: "anime4k", scaling: "integer")
-        let args = AdvRunCommandBuilder.arguments(installation: runtime, settings: settings, programLocale: "",
-                                                   dataDir: data, executableURL: exe, extraArguments: guest)
-        #expect(args == ["--wine", wine.path, "--data-dir", data.path, "--compile", "speed", "--audio",
-                         "--exe", exe.path, "--program", exe.path, "--arguments", guest])
+        let args = AdvRunCommandBuilder.arguments(
+            installation: runtime,
+            settings: settings,
+            programLocale: "",
+            dataDir: data,
+            executableURL: exe,
+            extraArguments: guest
+        )
+        #expect(args == [
+            "--wine",
+            wine.path,
+            "--data-dir",
+            data.path,
+            "--compile",
+            "speed",
+            "--audio",
+            "--exe",
+            exe.path,
+            "--program",
+            exe.path,
+            "--arguments",
+            guest
+        ])
         settings.compileStrategy = "fast"
-        let plain = AdvRunCommandBuilder.arguments(installation: runtime, settings: settings, programLocale: "",
-                                                    dataDir: data, executableURL: exe, extraArguments: "")
-        #expect(plain == ["--wine", wine.path, "--data-dir", data.path, "--compile", "fast", "--audio", "--exe", exe.path])
-        #expect(throws: BridgeFailure.self) { try AdvRunSettings.parse(json: ["windowWidth": .integer(8193)]) }
-        #expect(try AdvRunSettings.parse(json: ["windowWidth": .integer(8192)]).windowWidth == 8192)
+        let plain = AdvRunCommandBuilder.arguments(
+            installation: runtime,
+            settings: settings,
+            programLocale: "",
+            dataDir: data,
+            executableURL: exe,
+            extraArguments: ""
+        )
+        #expect(plain == [
+            "--wine",
+            wine.path,
+            "--data-dir",
+            data.path,
+            "--compile",
+            "fast",
+            "--audio",
+            "--exe",
+            exe.path
+        ])
+        #expect(throws: BridgeFailure.self) { try AdvRunSettings.parse(json: ["windowWidth": .integer(8_193)]) }
+        #expect(try AdvRunSettings.parse(json: ["windowWidth": .integer(8_192)]).windowWidth == 8_192)
     }
 
     @Test func linuxBridgeOnlyAdvertisesManualOperationsOnARM64() {
-        let prefs = PreferencesService(fileURL: URL(fileURLWithPath: "/unused"), defaultBottleDirectory: URL(fileURLWithPath: "/"))
+        let prefs = PreferencesService(
+            fileURL: URL(fileURLWithPath: "/unused"),
+            defaultBottleDirectory: URL(fileURLWithPath: "/")
+        )
         let service = LinuxApplicationServices(preferences: prefs)
         #if arch(arm64)
         #expect(service.methods.contains("setup.advrun.setDirectory"))

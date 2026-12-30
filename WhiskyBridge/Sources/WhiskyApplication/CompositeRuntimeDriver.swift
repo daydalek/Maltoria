@@ -184,9 +184,12 @@ public final class CompositeRuntimeDriver: LibraryRuntimeDriver {
             )
         }
 
-        if installation.wine64DistURL != nil && !HitodeDirectory.win64Enabled() {
-            installation = AdvRunInstallation(executableURL: installation.executableURL,
-                                              wineDistURL: installation.wineDistURL, source: installation.source)
+        if installation.wine64DistURL != nil, !HitodeDirectory.win64Enabled() {
+            installation = AdvRunInstallation(
+                executableURL: installation.executableURL,
+                wineDistURL: installation.wineDistURL,
+                source: installation.source
+            )
         }
         let gameDirectory = request.entry.gameDirectoryURL ?? executableURL.deletingLastPathComponent()
         let defaultDataDirectory = AdvRunCommandBuilder.defaultDataDirectory(
