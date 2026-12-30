@@ -465,6 +465,8 @@ impl WhiskyApp {
                 self.runtime_section(cx),
                 #[cfg(target_os = "macos")]
                 self.hitode_section(cx),
+                #[cfg(target_os = "linux")]
+                self.hitode_local_section(cx),
                 network,
                 #[cfg(not(target_os = "linux"))]
                 self.gptk_section(cx),
@@ -490,6 +492,8 @@ impl WhiskyApp {
                 self.runtime_section(cx),
                 #[cfg(target_os = "macos")]
                 self.hitode_section(cx),
+                #[cfg(target_os = "linux")]
+                self.hitode_local_section(cx),
                 #[cfg(not(target_os = "linux"))]
                 self.gptk_section(cx),
                 self.engines_section(cx),
@@ -1428,11 +1432,97 @@ impl WhiskyApp {
     }
 
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn hitode_local_section(&self, cx: &Context<Self>) -> AnyElement {
+        let strings = crate::i18n::s();
+        let s = &strings.settings;
+        let status = self.adv_run_status.as_ref();
+        let mut rows = Vec::new();
+        if !cfg!(target_arch = "aarch64") || status.is_some_and(|status| !status.supported) {
+            rows.push(self.info(strings.common.status, s.hitode_local_unsupported));
+            return self.section("hitode-runtime", s.hitode_runtime_title, rows, cx);
+        }
+
+        let saved = status.and_then(|status| status.custom_directory.as_deref());
+        let status_text = match status {
+            None => strings.common.unknown,
+            Some(status) if status.installed => strings.common.installed,
+            Some(_) if saved.is_some() => s.hitode_local_unavailable,
+            Some(_) => strings.common.not_installed,
+        };
+        rows.push(self.info(strings.common.status, status_text));
+        rows.push(self.info(s.hitode_source, if saved.is_some() {
+            s.hitode_local_source
+        } else {
+            s.hitode_local_default
+        }));
+        if let Some(path) = saved {
+            rows.push(self.info(s.hitode_local_directory, path.to_owned()));
+        }
+        if let Some(path) = status.and_then(|status| status.path.as_deref()) {
+            rows.push(self.info(s.hitode_location, path.to_owned()));
+        }
+        rows.push(muted(s.hitode_local_description)
+            .typ(theme::TypeRole::LabelLarge)
+            .into_any_element());
+        let unavailable = self.adv_run_busy
+            || !self.service_available("setup.advrun.setDirectory");
+        if let Some(status) = status.filter(|status| status.installed && saved.is_some()) {
+            let path = status.custom_directory.clone();
+            let enabled = status.win64;
+            rows.push(
+                row()
+                    .gap(px(theme::SPACE_XL))
+                    .child(div().flex_1().min_w_0()
+                        .child(s.hitode_win64_label)
+                        .child(muted(s.hitode_win64_hint).line_height(relative(1.4))))
+                    .child(Switch::new("hitode-win64")
+                        .accessibility_label(s.hitode_win64_label)
+                        .checked(enabled)
+                        .disabled(unavailable)
+                        .on_change(cx.listener(move |this, _, _, cx| {
+                            this.set_hitode_runtime_directory(path.clone(), Some(!enabled), cx);
+                        })))
+                    .into_any_element(),
+            );
+        }
+        rows.push(
+            row()
+                .gap(px(theme::SPACE_XL))
+                .flex_wrap()
+                .child(
+                    Button::new("hitode-select-directory")
+                        .label(s.hitode_local_choose)
+                        .disabled(unavailable || !self.service_available("system.choosePath"))
+                        .on_click(cx.listener(|this, _, _, cx| this.choose_hitode_runtime_directory(cx))),
+                )
+                .child(
+                    Button::new("hitode-reset-directory")
+                        .label(s.hitode_local_reset)
+                        .ghost()
+                        .disabled(unavailable || saved.is_none())
+                        .on_click(cx.listener(|this, _, _, cx| this.set_hitode_runtime_directory(None, None, cx))),
+                )
+                .child(
+                    Button::new("hitode-refresh")
+                        .label(strings.common.refresh)
+                        .ghost()
+                        .disabled(self.adv_run_busy || !self.service_available("setup.advrun.status"))
+                        .on_click(cx.listener(|this, _, _, cx| this.refresh_hitode_runtime(cx))),
+                )
+                .into_any_element()
+        );
+        self.section("hitode-runtime", s.hitode_runtime_title, rows, cx)
+    }
+
     #[cfg(target_os = "macos")]
     fn hitode_section(&self, cx: &Context<Self>) -> AnyElement {
         let strings = crate::i18n::s();
         let s = &strings.settings;
         let status = self.adv_run_status.as_ref();
+        if status.is_some_and(|status| status.custom_directory.is_some()) {
+            return self.hitode_local_section(cx);
+        }
         let mut rows = Vec::new();
 
         if self.adv_run_busy {
@@ -1514,6 +1604,24 @@ impl WhiskyApp {
         };
         rows.push(self.info(strings.common.status, status_text));
 
+        if let Some(status) = status.filter(|st| st.managed || !st.installed) {
+            let enabled = status.win64;
+            rows.push(
+                row()
+                    .gap(px(theme::SPACE_XL))
+                    .child(div().flex_1().min_w_0()
+                        .child(s.hitode_win64_label)
+                        .child(muted(s.hitode_managed_win64_hint).line_height(relative(1.4))))
+                    .child(Switch::new("hitode-managed-win64")
+                        .accessibility_label(s.hitode_win64_label)
+                        .checked(enabled)
+                        .disabled(self.adv_run_busy || !self.service_available("setup.advrun.setDirectory"))
+                        .on_change(cx.listener(move |this, _, _, cx| {
+                            this.set_hitode_runtime_directory(None, Some(!enabled), cx);
+                        })))
+                    .into_any_element(),
+            );
+        }
         if let Some(source) = status.and_then(|status| status.source.as_deref()) {
             let label = match source {
                 "env" => s.hitode_source_env,
@@ -1611,6 +1719,16 @@ impl WhiskyApp {
                         })),
                 );
             }
+        }
+        if self.service_available("setup.advrun.setDirectory") {
+            buttons = buttons.child(
+                Button::new("hitode-select-directory")
+                    .label(s.hitode_local_choose)
+                    .ghost()
+                    .disabled(self.adv_run_busy || !self.service_available("system.choosePath"))
+                    .on_click(cx.listener(|this, _, _, cx| this.choose_hitode_runtime_directory(cx))),
+            );
+            rows.push(muted(s.hitode_local_description).typ(theme::TypeRole::LabelLarge).into_any_element());
         }
         rows.push(buttons.into_any_element());
 

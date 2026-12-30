@@ -29,6 +29,7 @@ public final class MacOSApplicationServices: NativeApplicationServices {
     private let wineEnabled: Bool
     private let subtitleOverlay: MacOSSubtitleOverlay
     private let captureHUD: MacOSCaptureHUD
+    let hitodePreferences: PreferencesService
     let jobs: BridgeJobStore
     /// Registry of external Wine engines; injectable for isolated tests.
     let engineStore: WineEngineStore
@@ -41,7 +42,10 @@ public final class MacOSApplicationServices: NativeApplicationServices {
     private lazy var driver = CompositeRuntimeDriver(
         wineDriver: wineDriver,
         nativeEngines: nativeEngineStore,
-        logsDirectory: Wine.logsFolder
+        logsDirectory: Wine.logsFolder,
+        locateAdvRun: { [hitodePreferences] in
+            try HitodeDirectory.selectedInstallation(preferences: hitodePreferences) ?? AdvRunRuntimeLocator.locate()
+        }
     )
     /// Shared with `ApplicationService` so `runtime.*` requests take the same
     /// controller path as the SwiftUI app instead of a second instance.
@@ -87,6 +91,10 @@ public final class MacOSApplicationServices: NativeApplicationServices {
         nativeEngineStore: NativeEngineStore = NativeEngineStore(registryURL: HostPaths.registry())
     ) {
         WhiskyDataIdentity.configure("com.daydalek.Maltoria")
+        hitodePreferences = PreferencesService(
+            defaults: UserDefaults(suiteName: preferencesDomain) ?? .standard,
+            defaultBottleDirectory: HostPaths.registry().deletingLastPathComponent()
+        )
         self.wineEnabled = wineEnabled
         subtitleOverlay = MacOSSubtitleOverlay(domain: preferencesDomain)
         captureHUD = MacOSCaptureHUD(subtitleOverlay: subtitleOverlay)
@@ -135,7 +143,7 @@ public final class MacOSApplicationServices: NativeApplicationServices {
             "programs.settings.read", "programs.settings.set",
             "programs.history.read", "programs.history.delete",
             "programs.shortcut.create", "entry.move"
-        ] + (wineEnabled ? [
+        ] + (AdvRunPlatform.supportsLocalDirectory ? ["setup.advrun.setDirectory"] : []) + (wineEnabled ? [
             "bottle.create",
             "bottle.rename",
             "bottle.remove",

@@ -33,7 +33,18 @@ public enum AdvRunPlatform {
     public static let displayName = "Hitode (adv-run)"
     public static let capability = "adv_run.backend"
 
-    /// `adv-run` is strictly enabled on Apple Silicon macOS.
+    /// User-selected native installations on either ARM64 host.
+    public static var supportsLocalDirectory: Bool {
+        #if (os(Linux) || os(macOS)) && arch(arm64)
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    public static var canLaunch: Bool { isSupported || supportsLocalDirectory }
+
+    /// The managed distribution is only available on Apple Silicon macOS.
     public static var isSupported: Bool {
         #if os(macOS) && arch(arm64)
         return true
@@ -263,19 +274,19 @@ public struct AdvRunSettings: Codable, Equatable, Sendable {
         if let value = raw["scaling"] as? String, validScalings.contains(value) {
             result.scaling = value
         }
-        if let value = raw["windowWidth"] as? Int, (200 ... 16_384).contains(value) {
+        if let value = raw["windowWidth"] as? Int, (200 ... Self.maxWindowSize).contains(value) {
             result.windowWidth = value
         } else if let value = raw["windowWidth"] as? NSNumber {
             let intValue = value.intValue
-            if (200 ... 16_384).contains(intValue) {
+            if (200 ... Self.maxWindowSize).contains(intValue) {
                 result.windowWidth = intValue
             }
         }
-        if let value = raw["windowHeight"] as? Int, (200 ... 16_384).contains(value) {
+        if let value = raw["windowHeight"] as? Int, (200 ... Self.maxWindowSize).contains(value) {
             result.windowHeight = value
         } else if let value = raw["windowHeight"] as? NSNumber {
             let intValue = value.intValue
-            if (200 ... 16_384).contains(intValue) {
+            if (200 ... Self.maxWindowSize).contains(intValue) {
                 result.windowHeight = intValue
             }
         }
@@ -319,9 +330,17 @@ public struct AdvRunSettings: Codable, Equatable, Sendable {
         return flag
     }
 
+    private static let maxWindowSize: Int = {
+        #if os(Linux)
+        return 8_192
+        #else
+        return 16_384
+        #endif
+    }()
+
     private static func parseWindowDimension(_ object: [String: JSONValue], key: String) throws -> Int? {
         guard let value = object[key], value != .null else { return nil }
-        guard let dimension = value.integer, (200 ... 16_384).contains(dimension) else {
+        guard let dimension = value.integer, (200 ... Int64(Self.maxWindowSize)).contains(dimension) else {
             throw BridgeFailure("invalid_params", "Invalid advRunSettings.\(key)")
         }
         return Int(dimension)
@@ -392,11 +411,23 @@ public struct AdvRunSettings: Codable, Equatable, Sendable {
 public struct AdvRunInstallation: Equatable, Sendable {
     public let executableURL: URL
     public let wineDistURL: URL?
+    public let wine64DistURL: URL?
+    /// Keep single-architecture paths for old runners and disabled Win64.
+    public var sharedWineRoot: URL? {
+        guard let wineDistURL, let wine64DistURL else { return nil }
+        let root = wineDistURL.deletingLastPathComponent()
+        guard root.path == wine64DistURL.deletingLastPathComponent().path,
+              ["win32", "i386", "wine11-sse-strip"].contains(wineDistURL.lastPathComponent),
+              ["win64", "amd64", "x86_64", "wine64-dist"].contains(wine64DistURL.lastPathComponent)
+        else { return nil }
+        return root
+    }
     public let source: String
 
-    public init(executableURL: URL, wineDistURL: URL?, source: String) {
+    public init(executableURL: URL, wineDistURL: URL?, wine64DistURL: URL? = nil, source: String) {
         self.executableURL = executableURL
         self.wineDistURL = wineDistURL
+        self.wine64DistURL = wine64DistURL
         self.source = source
     }
 }
@@ -489,7 +520,9 @@ public enum AdvRunRuntimeLocator {
                 inRoot: root,
                 fileManager: fileManager
             )
-            return AdvRunInstallation(executableURL: bin, wineDistURL: wineDist, source: source)
+            let wine64 = envWineDist == nil && source == "application-support"
+                ? AdvRunInstaller.managedWine64(in: root) : nil
+            return AdvRunInstallation(executableURL: bin, wineDistURL: wineDist, wine64DistURL: wine64, source: source)
         }
         return nil
     }
@@ -529,17 +562,20 @@ public struct AdvRunInstalledManifest: Codable, Equatable, Sendable {
     public let tag: String?
     public let cliSHA256: String
     public let wineRuntimeSHA256: String?
+    public let wine64RuntimeSHA256: String?
 
     public init(
         version: String,
         tag: String? = nil,
         cliSHA256: String,
-        wineRuntimeSHA256: String? = nil
+        wineRuntimeSHA256: String? = nil,
+        wine64RuntimeSHA256: String? = nil
     ) {
         self.version = version
         self.tag = tag
         self.cliSHA256 = cliSHA256
         self.wineRuntimeSHA256 = wineRuntimeSHA256
+        self.wine64RuntimeSHA256 = wine64RuntimeSHA256
     }
 }
 
@@ -577,6 +613,26 @@ public enum AdvRunInstaller {
     ]
 
     public static let wineDistDirectoryName = "wine11-sse-strip"
+    public static let wine64DirectoryName = "wine64-dist"
+
+    private static func missingWine64(in dir: URL) -> String? {
+        let files = HitodeDirectory.requiredWine64Files + [
+            "lib/wine/x86_64-windows/kernel32.dll", "lib/wine/x86_64-windows/kernelbase.dll",
+            "lib/wine/x86_64-windows/win32u.dll", "share/hitode/win64-dist.json"
+        ]
+        return files.first { path in
+            let file = dir.appendingPathComponent(path)
+            return (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) != true
+                || !FileManager.default.isReadableFile(atPath: file.path)
+        }
+    }
+
+    public static func managedWine64(in root: URL, matching digest: String? = nil) -> URL? {
+        guard let hash = installedManifest(in: root)?.wine64RuntimeSHA256,
+              digest == nil || hash == digest else { return nil }
+        let dir = root.appendingPathComponent(wine64DirectoryName, isDirectory: true)
+        return missingWine64(in: dir) == nil ? dir : nil
+    }
     public static let manifestFileName = "manifest.json"
 
     /// Verifies that a `wine11-sse-strip` directory contains all essential userland files.
@@ -670,7 +726,8 @@ public enum AdvRunInstaller {
         managedRoot: URL = AdvRunRuntimeLocator.defaultInstallRoot(),
         remoteVersion: String,
         remoteCLISHA256: String,
-        remoteWineSHA256: String?
+        remoteWineSHA256: String?,
+        remoteWine64SHA256: String? = nil
     ) -> Bool {
         let managed = AdvRunRuntimeLocator.locate(environment: ["PATH": ""], managedRoot: managedRoot)
         guard let managed else { return false }
@@ -692,6 +749,9 @@ public enum AdvRunInstaller {
                 return true
             }
         }
+        if let remoteWine64SHA256, managedWine64(in: managedRoot, matching: remoteWine64SHA256) == nil {
+            return true
+        }
         if let wineDir = managed.wineDistURL {
             return !isWineDistComplete(at: wineDir)
         }
@@ -704,7 +764,8 @@ public enum AdvRunInstaller {
         managedRoot: URL = AdvRunRuntimeLocator.defaultInstallRoot(),
         remoteVersion: String,
         remoteCLISHA256: String,
-        remoteWineSHA256: String
+        remoteWineSHA256: String,
+        remoteWine64SHA256: String? = nil
     ) -> Bool {
         guard let managed = AdvRunRuntimeLocator.locate(environment: ["PATH": ""], managedRoot: managedRoot),
               managed.wineDistURL != nil,
@@ -715,6 +776,7 @@ public enum AdvRunInstaller {
         return compareVersions(localManifest.version, remoteVersion) != .orderedAscending
             && localManifest.cliSHA256 == remoteCLISHA256
             && canReuseWineDist(in: managedRoot, expectedSHA256: remoteWineSHA256)
+            && (remoteWine64SHA256 == nil || managedWine64(in: managedRoot, matching: remoteWine64SHA256) != nil)
     }
 
     /// Stages a new managed runtime next to `managedRoot`, validates both the `adv-run`
@@ -733,7 +795,8 @@ public enum AdvRunInstaller {
         managedRoot: URL = AdvRunRuntimeLocator.defaultInstallRoot(),
         manifest: AdvRunInstalledManifest,
         populateCLI: (URL) throws -> Void,
-        populateWine: ((URL) throws -> Void)?
+        populateWine: ((URL) throws -> Void)?,
+        populateWine64: ((URL) throws -> Void)? = nil
     ) throws -> AdvRunInstallation {
         guard AdvRunPlatform.isSupported else {
             throw InstallError.unsupportedPlatform
@@ -774,6 +837,20 @@ public enum AdvRunInstaller {
 
         if let missing = firstMissingWineFile(in: stagedWine) {
             throw InstallError.incompleteWineRuntime(missing: missing)
+        }
+
+        if let digest = manifest.wine64RuntimeSHA256 {
+            let dir = stagingRoot.appendingPathComponent(wine64DirectoryName, isDirectory: true)
+            if let populateWine64 {
+                try populateWine64(stagingRoot)
+            } else if let existing = managedWine64(in: managedRoot, matching: digest) {
+                try fileManager.copyItem(at: existing, to: dir)
+            } else {
+                throw InstallError.incompleteWineRuntime(missing: wine64DirectoryName)
+            }
+            if let missing = missingWine64(in: dir) {
+                throw InstallError.incompleteWineRuntime(missing: "\(wine64DirectoryName)/\(missing)")
+            }
         }
 
         let versionURL = stagingRoot.appendingPathComponent("version")
@@ -1012,10 +1089,10 @@ public enum AdvRunCommandBuilder {
         textLogURL: URL? = nil,
         baseEnvironment: [String: String] = ProcessInfo.processInfo.environment
     ) throws -> NativeEngineLaunchPlan {
-        guard AdvRunPlatform.isSupported else {
+        guard AdvRunPlatform.canLaunch else {
             throw BridgeFailure(
                 "capability_unavailable",
-                "Hitode (adv-run) is only available on Apple Silicon macOS."
+                "Hitode (adv-run) requires an ARM64 Linux or macOS host."
             )
         }
 
@@ -1026,22 +1103,53 @@ public enum AdvRunCommandBuilder {
         }
         try FileManager.default.createDirectory(at: resolvedDataDir, withIntermediateDirectories: true)
 
+        #if !os(Linux)
         let shaderCacheDir = resolvedDataDir.appendingPathComponent("shader-cache", isDirectory: true)
         try FileManager.default.createDirectory(at: shaderCacheDir, withIntermediateDirectories: true)
+        #endif
+        let args = arguments(
+            installation: installation, settings: settings, programLocale: programLocale, dataDir: resolvedDataDir,
+            executableURL: executableURL, extraArguments: extraArguments, textLogURL: textLogURL
+        )
 
+        var mergedEnv = baseEnvironment
+        for (key, value) in extraEnvironment {
+            mergedEnv[key] = value
+        }
+
+        return NativeEngineLaunchPlan(
+            executableURL: installation.executableURL.standardizedFileURL,
+            arguments: args,
+            workingDirectoryURL: gameDirectory.standardizedFileURL,
+            environment: mergedEnv
+        )
+    }
+
+    static func arguments(
+        installation: AdvRunInstallation, settings: AdvRunSettings, programLocale: String, dataDir: URL,
+        executableURL: URL, extraArguments: String, textLogURL: URL? = nil
+    ) -> [String] {
         var args: [String] = []
-        if let wineDistURL = installation.wineDistURL {
+        let amd64 = installation.wine64DistURL != nil && ExecutionBackendPolicy.pe64Machine(at: executableURL) == 0x8664
+        if let wineDistURL = installation.sharedWineRoot ?? (amd64 ? installation.wine64DistURL : installation.wineDistURL) {
             args.append(contentsOf: ["--wine", wineDistURL.standardizedFileURL.path])
         }
-        args.append(contentsOf: ["--data-dir", resolvedDataDir.path])
-        args.append(contentsOf: ["--d3d9-shader-cache", shaderCacheDir.path])
+        args.append(contentsOf: ["--data-dir", dataDir.path])
+        #if !os(Linux)
+        args.append(contentsOf: ["--d3d9-shader-cache", dataDir.appendingPathComponent("shader-cache").path])
+        #endif
 
         if settings.cpuBackend != "jit" {
             args.append(contentsOf: ["--backend", settings.cpuBackend])
         }
+        #if os(Linux)
+        // The Linux CLI's default is fast, while Maltoria's stored default is speed.
+        args.append(contentsOf: ["--compile", settings.compileStrategy])
+        #else
         if settings.compileStrategy != "speed" {
             args.append(contentsOf: ["--compile", settings.compileStrategy])
         }
+        #endif
 
         let effectiveCodepage = settings.resolvedCodepage(programLocale: programLocale)
         if effectiveCodepage != "auto" {
@@ -1084,19 +1192,22 @@ public enum AdvRunCommandBuilder {
         }
 
         args.append(contentsOf: ["--exe", executableURL.standardizedFileURL.path])
-        args.append(contentsOf: NativeEngineCommandBuilder.tokenize(extraArguments))
-
-        var mergedEnv = baseEnvironment
-        for (key, value) in extraEnvironment {
-            mergedEnv[key] = value
+        #if os(Linux)
+        // adv-shell requires --program when --arguments is supplied. The guest
+        // command line is one opaque Windows string, never runner switches.
+        if !extraArguments.isEmpty {
+            args.append(contentsOf: ["--program", executableURL.standardizedFileURL.path, "--arguments", extraArguments])
         }
-
-        return NativeEngineLaunchPlan(
-            executableURL: installation.executableURL.standardizedFileURL,
-            arguments: args,
-            workingDirectoryURL: gameDirectory.standardizedFileURL,
-            environment: mergedEnv
-        )
+        #else
+        if amd64 || installation.sharedWineRoot != nil {
+            if !extraArguments.isEmpty {
+                args.append(contentsOf: ["--program", executableURL.standardizedFileURL.path, "--arguments", extraArguments])
+            }
+        } else {
+            args.append(contentsOf: NativeEngineCommandBuilder.tokenize(extraArguments))
+        }
+        #endif
+        return args
     }
 
     private static func expandTilde(_ raw: String) -> String {

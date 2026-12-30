@@ -10,7 +10,7 @@ This document describes the current release paths for `daydalek/Maltoria` and it
 | macOS legacy stream | `daydalek/Maltoria` | `vn-vX.Y.Z`, `app-vX.Y.Z` | `Maltoria-X.Y.Z-arm64.zip` |
 | Whisky Linux GPUI | `daydalek/Maltoria` | `linux-vX.Y.Z` | deb, rpm and AppImage |
 | Wine Libraries | `daydalek/ge-proton-macos-wine` | `vX.Y.Z` | `Libraries.tar.gz` |
-| Hitode Runtime (`adv-run`) | `daydalek/hitode` | `adv-run-vX.Y.Z` | `Hitode-X.Y.Z-adv-run-macos-arm64.tar.gz`, `wine11-sse-strip.tar.xz` |
+| Hitode Runtime (`adv-run`) | `daydalek/hitode` | `adv-run-vX.Y.Z` | `Hitode-X.Y.Z-adv-run-macos-arm64.tar.gz`, `wine11-sse-strip.tar.xz`, `wine11-win64.tar.xz` |
 
 The app workflow publishes prereleases with ad-hoc signatures. Users download and replace the app manually. The current Wine runtime requires macOS 27+ on Apple Silicon with Rosetta 2; the app target itself has a macOS 15.0 deployment target.
 
@@ -135,13 +135,18 @@ The shared runtime installs at `~/Library/Application Support/com.daydalek.Malto
 
 ## Hitode (`adv-run`) runtime release
 
-The optional Apple Silicon macOS Hitode backend is built and published in [daydalek/hitode](https://github.com/daydalek/hitode) by `.github/workflows/adv-run-runtime.yml`. Pushing an `adv-run-vX.Y.Z` tag builds only the two archives Maltoria consumes:
+The optional Apple Silicon macOS Hitode backend is built and published in [daydalek/hitode](https://github.com/daydalek/hitode) by `.github/workflows/adv-run-runtime.yml`. Pushing an `adv-run-vX.Y.Z` tag builds:
 
 - `Hitode-X.Y.Z-adv-run-macos-arm64.tar.gz` — standalone Apple Silicon `adv-run` CLI (static FFmpeg, GPU + Media, ad-hoc signed with Hardened Runtime + `allow-jit`).
 - `wine11-sse-strip.tar.xz` — stripped i386 Wine 11.0 userland with Hitode and ported GE-Proton compatibility patches, prefix template, OpenAL Soft 1.19.1, and code identity tables.
+- `wine11-win64.tar.xz` — optional AMD64 modules under `wine64-dist/` with the Wine64 inventory.
 - `adv-run-manifest.json` and `SHA256SUMS.txt`.
 
-After publishing the GitHub Release, `tools/release/publish_adv_run_channel.py` validates the uploaded assets and SHA-256 digests and commits `adv-run-manifest.json` to the `runtime-channel` branch. Maltoria reads that static manifest, verifies SHA-256 before extraction, reuses an existing `wine11-sse-strip/` tree when `wineRuntimeSHA256` is unchanged, and installs atomically to `~/Library/Application Support/com.daydalek.Maltoria/Runtimes/adv-run/`.
+`tools/release/publish_adv_run_channel.py` verifies draft assets before publication and updates `runtime-channel-v2` for stable tags or `runtime-channel-beta` for prereleases. Set `MALTORIA_HITODE_BETA=1` in the bridge environment for beta tests. Preserve the v1 `runtime-channel` branch and its release assets for older clients. New clients fall back to v1 only on an HTTP 404 from stable v2. A newer installed version is never automatically downgraded.
+
+In Runtime settings, enable Windows x64 games and install/update Hitode to fetch Wine64. Both Wine archives are independently reusable by digest and staged together with the CLI before replacing `~/Library/Application Support/com.daydalek.Maltoria/Runtimes/adv-run/`. Disabling x64 keeps the installed files. Win64 uses the per-game `wine64-prefix` and does not share the Win32 registry or user directories. Keep existing saves in place.
+
+Run `HitodeIntegration.yml` with the exact Hitode tag and independently verified manifest SHA-256. Set repository variables `HITODE_TAG` and `HITODE_MANIFEST_SHA256` to enable weekly acceptance against a pinned release. App promotion and the app updater retain their existing asset contract.
 
 ## Pages and distribution URLs
 

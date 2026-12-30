@@ -27,6 +27,8 @@
 
 Linux arm64 保留后续目标。公众分发规划见 [DistributionStrategy.md](DistributionStrategy.md)。
 
+Linux ARM64 本地测试版可[手动选择 Hitode 目录](linux-hitode-testing.md)。公开 Linux 更新仅提供 x86_64 包，ARM64 测试版需自行重新构建。
+
 `doctor` 检查平台、基础工具与 Wine 配方；编译阶段继续检查开发库、SDK 和源码。
 macOS 签名类型、Wine 的 Rosetta 要求和产品最低系统版本分别以对应脚本/manifest 为准。
 当前菜单的 macOS 应用目标沿用 ad-hoc 预发布链路；Developer ID、公证和应用更新签名见分发规划。

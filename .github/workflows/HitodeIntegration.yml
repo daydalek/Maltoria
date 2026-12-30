@@ -1,0 +1,72 @@
+name: Hitode integration
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Hitode release tag (adv-run-vX.Y.Z or prerelease)
+        type: string
+        required: true
+      manifest_sha256:
+        description: Trusted SHA-256 of adv-run-manifest.json
+        type: string
+        required: true
+  schedule:
+    - cron: '37 5 * * 2'
+  pull_request:
+    paths:
+      - '**/*AdvRun*'
+      - '**/*Hitode*'
+      - '**/DistributionConfig.swift'
+      - '**/ExecutionBackendPolicy.swift'
+      - '**/CompositeRuntimeDriver.swift'
+      - '**/MacOSApplicationServices+Setup.swift'
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.event_name != 'schedule' || (vars.HITODE_TAG != '' && vars.HITODE_MANIFEST_SHA256 != '')
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      HITODE_TAG: ${{ inputs.tag || vars.HITODE_TAG }}
+      MANIFEST_SHA: ${{ inputs.manifest_sha256 || vars.HITODE_MANIFEST_SHA256 }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check both manifest versions and installation rollback
+        run: |
+          swift test --package-path WhiskyKit --filter AdvRunManifestFetchTests
+          swift test --package-path WhiskyBridge --filter 'AdvRun|Hitode|ExecutionBackendPolicy|managedWine64|stageAndActivate'
+      - name: Exercise a pinned release with both guest architectures
+        if: github.event_name != 'pull_request'
+        run: |
+          [[ "$HITODE_TAG" =~ ^adv-run-v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]
+          [[ "$MANIFEST_SHA" =~ ^[a-f0-9]{64}$ ]]
+          brew install mingw-w64
+          export HITODE_FIXTURE="$RUNNER_TEMP/runtime"
+          mkdir "$HITODE_FIXTURE"
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess
+          tag = os.environ["HITODE_TAG"]
+          root = pathlib.Path(os.environ["HITODE_FIXTURE"])
+          base = f"https://github.com/daydalek/hitode/releases/download/{tag}/"
+          def fetch(name, sha):
+              path = root / name
+              subprocess.run(["curl", "-fL", "--retry", "3", base + name, "-o", path], check=True)
+              if hashlib.sha256(path.read_bytes()).hexdigest() != sha:
+                  raise ValueError(name)
+              return path
+          metadata = json.loads(fetch("adv-run-manifest.json", os.environ["MANIFEST_SHA"]).read_bytes())
+          for name, key in [(f"Hitode-{tag[9:]}-adv-run-macos-arm64.tar.gz", "cliSHA256"),
+                            ("wine11-sse-strip.tar.xz", "wineRuntimeSHA256"),
+                            ("wine11-win64.tar.xz", "wine64RuntimeSHA256")]:
+              fetch(name, metadata[key])
+          for arch in ["i686", "x86_64"]:
+              entry = "_start" if arch == "i686" else "start"
+              subprocess.run([arch + "-w64-mingw32-gcc", "-x", "c", "-", "-nostdlib",
+                              "-Wl,--entry," + entry, "-o", root / (arch + ".exe"), "-lkernel32"],
+                             input="#include <windows.h>\nvoid start(void){ExitProcess(sizeof(void*)*8);}",
+                             text=True, check=True)
+          PY
+          swift test --package-path WhiskyBridge --filter hitodePackagedRuntime

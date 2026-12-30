@@ -67,13 +67,24 @@ public enum DefaultExecutionBackend: Equatable, Sendable {
         }
     }
 
+    #if os(macOS)
+    // The bridge may run with a separate preferences domain for testing.
+    public static let preferencesDomain: String = {
+        let args = CommandLine.arguments
+        guard let i = args.firstIndex(of: "--preferences-domain"), i + 1 < args.count else {
+            return "com.daydalek.Maltoria"
+        }
+        return args[i + 1]
+    }()
+    #endif
+
     /// The value stored for this process. Linux reads the XDG preferences
     /// file; macOS reads the Maltoria preferences suite.
     public static func current() -> Self {
         #if os(Linux)
         return load(fileAt: HostPaths.preferences())
         #else
-        let defaults = UserDefaults(suiteName: "com.daydalek.Maltoria") ?? .standard
+        let defaults = UserDefaults(suiteName: preferencesDomain) ?? .standard
         return parse(defaults.string(forKey: preferenceKey))
         #endif
     }
@@ -105,8 +116,7 @@ public struct ExecutionBackendResolution: Equatable, Sendable {
     /// program. A later default change still applies until the program runs
     /// or the user picks a backend.
     public var inherited: Bool
-    /// The default was Hitode and the executable is 64-bit, so the program
-    /// runs on Wine instead.
+    /// The selected Hitode configuration cannot launch this PE32+ image.
     public var hitodeBitnessFallback: Bool
 }
 
@@ -130,18 +140,36 @@ public enum ExecutionBackendPolicy {
 
     /// PE32+ (64-bit) images. Unreadable files and PE32 images are not 64-bit.
     public static func is64BitExecutable(at url: URL) -> Bool {
+        pe64Machine(at: url) != nil
+    }
+
+    // PE32+ describes the header layout. Only IMAGE_FILE_MACHINE_AMD64
+    // can use the experimental executor, never ARM64 or IA64.
+    static func pe64Machine(at url: URL) -> UInt16? {
         guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]),
               data.count >= 0x40,
               data[0] == 0x4D, data[1] == 0x5A
-        else { return false }
+        else { return nil }
         let peOffset = Int(readUInt32(data, 0x3C))
-        guard peOffset >= 0x40, data.count >= peOffset + 26 else { return false }
+        guard peOffset >= 0x40, data.count >= peOffset + 26 else { return nil }
         guard data[peOffset] == 0x50, data[peOffset + 1] == 0x45,
               data[peOffset + 2] == 0, data[peOffset + 3] == 0
-        else { return false }
+        else { return nil }
         let optionalSize = Int(readUInt16(data, peOffset + 20))
-        guard optionalSize >= 2 else { return false }
-        return readUInt16(data, peOffset + 24) == 0x020B
+        guard optionalSize >= 2 else { return nil }
+        guard readUInt16(data, peOffset + 24) == 0x020B else { return nil }
+        return readUInt16(data, peOffset + 4)
+    }
+
+    static func resolve(
+        raw: [String: Any], defaultBackend: DefaultExecutionBackend, hasBeenRun: Bool, executable: URL,
+        advRunSupported: Bool = AdvRunPlatform.canLaunch,
+        win64Enabled: () -> Bool = HitodeDirectory.win64Enabled
+    ) -> ExecutionBackendResolution {
+        let machine = pe64Machine(at: executable)
+        let enabled = machine == 0x8664 && win64Enabled()
+        return resolve(raw: raw, defaultBackend: defaultBackend, hasBeenRun: hasBeenRun,
+                       executableIs64Bit: machine != nil, advRunSupported: advRunSupported, win64Enabled: enabled)
     }
 
     public static func resolve(
@@ -149,11 +177,17 @@ public enum ExecutionBackendPolicy {
         defaultBackend: DefaultExecutionBackend,
         hasBeenRun: Bool,
         executableIs64Bit: Bool,
-        advRunSupported: Bool = AdvRunPlatform.isSupported
+        advRunSupported: Bool = AdvRunPlatform.canLaunch,
+        win64Enabled: Bool = false
     ) -> ExecutionBackendResolution {
         if isExplicit(raw) || hasBeenRun {
+            let stored = ProgramSettingsCodec.resolvedExecutionBackend(from: raw)
+            if stored == .advRun && executableIs64Bit && !(advRunSupported && win64Enabled) {
+                return ExecutionBackendResolution(backend: .wine, nativeEngineID: nil,
+                                                  inherited: false, hitodeBitnessFallback: true)
+            }
             return ExecutionBackendResolution(
-                backend: ProgramSettingsCodec.resolvedExecutionBackend(from: raw),
+                backend: stored,
                 nativeEngineID: storedEngineID(raw),
                 inherited: false,
                 hitodeBitnessFallback: false
@@ -176,7 +210,7 @@ public enum ExecutionBackendPolicy {
                     hitodeBitnessFallback: false
                 )
             }
-            if executableIs64Bit {
+            if executableIs64Bit && !win64Enabled {
                 return ExecutionBackendResolution(
                     backend: .wine,
                     nativeEngineID: nil,

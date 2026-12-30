@@ -69,7 +69,7 @@ public enum ProgramSettingsService {
                 containerURL: container,
                 metadataIdentity: metadataIdentity
             ),
-            executableIs64Bit: ExecutionBackendPolicy.is64BitExecutable(at: executable)
+            executable: executable
         )
         let backend = resolution.backend
         let advRunSettings = (raw["advRunSettings"] as? [String: Any]).map(AdvRunSettings.from(plist:))
@@ -181,7 +181,7 @@ public enum ProgramSettingsService {
                 containerURL: containerURL,
                 metadataIdentity: metadataIdentity
             ),
-            executableIs64Bit: ExecutionBackendPolicy.is64BitExecutable(at: executable)
+            executable: executable
         )
         let advRun = (raw["advRunSettings"] as? [String: Any]).map(AdvRunSettings.from(plist:)) ?? AdvRunSettings()
         return NativeLaunchSettings(

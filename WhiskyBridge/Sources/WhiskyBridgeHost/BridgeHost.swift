@@ -132,7 +132,7 @@ struct BridgeHost {
             fileURL: HostPaths.preferences(), defaultBottleDirectory: defaultBottleDirectory
         )
         #else
-        let preferencesDomain = argument("--preferences-domain") ?? "com.daydalek.Maltoria"
+        let preferencesDomain = DefaultExecutionBackend.preferencesDomain
         let defaultBottleDirectory = workspace.registry.deletingLastPathComponent()
             .appendingPathComponent("Bottles")
         let preferences = PreferencesService(
@@ -178,7 +178,10 @@ struct BridgeHost {
             CompositeRuntimeDriver(
                 wineDriver: $0,
                 nativeEngines: nativeEngines,
-                logsDirectory: logsDir
+                logsDirectory: logsDir,
+                locateAdvRun: {
+                    try HitodeDirectory.selectedInstallation(preferences: preferences)
+                }
             )
         }
         let wineRuntimeService = compositeDriver.map { driver in

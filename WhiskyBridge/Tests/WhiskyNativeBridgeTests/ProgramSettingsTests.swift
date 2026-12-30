@@ -93,6 +93,40 @@ private struct Fixture {
     )
 }
 
+@Test @MainActor func customHitodeDirectoryOverridesManagedStatusUntilCleared() async throws {
+    guard AdvRunPlatform.supportsLocalDirectory else { return }
+    let domain = "com.daydalek.Maltoria.tests.\(UUID().uuidString)"
+    defer { UserDefaults.standard.removePersistentDomain(forName: domain) }
+    let service = MacOSApplicationServices(wineEnabled: false, preferencesDomain: domain, jobs: BridgeJobStore())
+    let fixture = try Fixture()
+    defer { fixture.remove() }
+    let runner = fixture.root.appendingPathComponent("adv-run")
+    try FileManager.default.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: runner)
+    for name in AdvRunInstaller.requiredWineFiles + HitodeDirectory.requiredWine64Files {
+        let file = fixture.root.appendingPathComponent("wine").appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: file)
+    }
+    let method = "setup.advrun.setDirectory"
+    #expect(service.methods.contains(method))
+    let path = JSONValue.string(fixture.root.path)
+    let selected = try await service.setupCall(method, params: ["path": path])
+    #expect(selected.object?["customDirectory"] == path)
+    #expect(selected.object?["managed"] == .bool(false))
+    #expect(selected.object?["win64"] == .bool(false))
+    _ = try await service.setupCall(method, params: ["path": path, "win64": .bool(true)])
+    let status = try await service.setupCall("setup.advrun.status", params: [:])
+    #expect(status.object?["win64"] == .bool(true))
+    let restored = try await service.setupCall(method, params: ["path": .null])
+    #expect(restored.object?["customDirectory"]?.string == nil)
+    let managed = try await service.setupCall(method, params: ["path": .null, "win64": .bool(true)])
+    #expect(managed.object?["win64"] == .bool(true))
+    #expect(managed.object?["customDirectory"]?.string == nil)
+    let disabled = try await service.setupCall(method, params: ["path": .null, "win64": .bool(false)])
+    #expect(disabled.object?["win64"] == .bool(false))
+    #expect(FileManager.default.fileExists(atPath: runner.path))
+}
+
 @Test @MainActor func programSettingsPatchPreservesUnknownKeysAndClearsOverrides() async throws {
     let fixture = try Fixture()
     defer { fixture.remove() }

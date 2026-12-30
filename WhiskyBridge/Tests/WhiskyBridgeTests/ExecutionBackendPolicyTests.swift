@@ -123,6 +123,29 @@ private func peImage(magic: UInt16, optionalHeaderSize: UInt16 = 2) -> Data {
     #expect(!ExecutionBackendPolicy.is64BitExecutable(at: root.appendingPathComponent("missing.exe")))
 }
 
+@Test func hitodeWin64RequiresAMD64AndAnEnabledRuntime() throws {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: url) }
+    var image = peImage(magic: 0x020B)
+    for machine: UInt16 in [0x8664, 0xaa64, 0x0200, 0] {
+        image[68] = UInt8(truncatingIfNeeded: machine)
+        image[69] = UInt8(machine >> 8)
+        try image.write(to: url)
+        for enabled in [false, true] {
+            for raw in [[:], ["executionBackend": "adv-run"]] {
+                let result = ExecutionBackendPolicy.resolve(
+                    raw: raw, defaultBackend: .advRun, hasBeenRun: false, executable: url,
+                    advRunSupported: true, win64Enabled: { enabled }
+                )
+                let expected = machine == 0x8664 && enabled
+                #expect(result.backend == (expected ? .advRun : .wine))
+                #expect(result.hitodeBitnessFallback == !expected)
+                #expect(result.inherited == raw.isEmpty)
+            }
+        }
+    }
+}
+
 @Test func unsetProgramsInheritTheDefaultUntilTheyRun() {
     let wine = resolve(defaultBackend: .wine)
     #expect(wine.backend == .wine && wine.inherited && !wine.hitodeBitnessFallback)
