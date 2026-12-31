@@ -133,3 +133,78 @@ import Testing
     #expect(otherEnv["PATH"]?.hasPrefix("/tmp/Engines/Other/bin:") == true)
     #expect(otherEnv["WINE"] != env["WINE"])
 }
+
+@Test func winetricksMFC42UsesWin32SystemDirectoryAndDetectsPartialInstalls() throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    let system32 = root.appending(path: "drive_c/windows/system32")
+    let wow64 = root.appending(path: "drive_c/windows/syswow64")
+    try FileManager.default.createDirectory(at: system32, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    func args(_ verb: String) -> [String] {
+        WinetricksService.installArguments(verb: verb)
+    }
+    #expect(args("mfc42") == ["-q", "mfc42"])
+    #expect(args("vcrun6") == ["--force", "-q", "vcrun6"])
+    #expect(args("cjkfonts") == ["cjkfonts"])
+    try Data([1]).write(to: system32.appending(path: "mfc42.dll"))
+    #expect(WinetricksService.hasMFC42(in: root))
+    try FileManager.default.createDirectory(at: wow64, withIntermediateDirectories: true)
+    try Data([1]).write(to: wow64.appending(path: "mfc42u.dll"))
+    try Data().write(to: wow64.appending(path: "mfc42.dll"))
+    #expect(!WinetricksService.hasMFC42(in: root))
+    #expect(WinetricksService.verifiedVerbs(["mfc42", "cjkfonts"], in: root) == ["cjkfonts"])
+    try Data([1]).write(to: wow64.appending(path: "mfc42.dll"))
+    #expect(WinetricksService.verifiedVerbs(["mfc42"], in: root) == ["mfc42"])
+    #expect(args("mfc42") == ["-q", "mfc42"])
+}
+
+@Test func winetricksInstallerPreservesFailuresAndVerifiesDLLBeforeSuccess() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    let logs = root.appending(path: "logs")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    func run(_ verb: String, _ script: String) async -> (Int32?, [String]) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", script]
+        let (events, continuation) = AsyncStream<WinetricksInstallProgress>.makeStream()
+        let status = await Wine.$logsFolderOverride.withValue(logs) {
+            await WinetricksService.runInstaller(
+                process, verb: verb, bottleURL: root, timeout: 5, continuation: continuation
+            )
+        }
+        continuation.finish()
+        var messages = [String]()
+        for await event in events {
+            switch event {
+            case let .output(line), let .failed(line): messages.append(line)
+            case .preparing, .completed: break
+            }
+        }
+        return (status, messages)
+    }
+
+    let missing = await run("mfc42", "echo mfc42 > '\(root.path)/winetricks.log'")
+    #expect(missing.0 == nil)
+    #expect(missing.1.last?.contains("mfc42.dll") == true)
+    let failure = await run("sample", "echo 'Executing cabextract'; printf 'bad archive' >&2; exit 7")
+    #expect(failure.0 == 7)
+    #expect(failure.1.contains("bad archive"))
+    let detail = try #require(failure.1.last)
+    let files = try FileManager.default.contentsOfDirectory(at: logs, includingPropertiesForKeys: nil)
+    let file = try #require(files.first { detail.contains($0.lastPathComponent) })
+    let contents = try String(contentsOf: file, encoding: .utf8)
+    for part in ["Executing cabextract", "bad archive", "exit=7"] {
+        #expect(detail.contains(part))
+        #expect(contents.contains(part))
+    }
+    let folder = root.appending(path: "drive_c/windows/syswow64")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    try Data([1]).write(to: folder.appending(path: "mfc42.dll"))
+    let success = await run("mfc42", "echo done")
+    #expect(success.0 == 0)
+    #expect(success.1.contains("done"))
+    #expect(try FileManager.default.contentsOfDirectory(atPath: logs.path).count == files.count)
+}

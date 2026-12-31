@@ -96,18 +96,25 @@ public extension WinetricksService {
 
     // MARK: - Private Helpers
 
-    /// Configures and returns a Process for running a winetricks verb.
-    ///
-    /// The vcrun verbs are passed `--force`: Microsoft rotates the vc_redist
-    /// binaries in place, so the checksums pinned in the bundled winetricks go
-    /// stale between releases and the unattended install aborts with exit 1 on
-    /// the SHA256 mismatch (winetricks#2195).
-    ///
-    /// They also get `-q` (W_OPT_UNATTENDED, adds `/q` to the redist install):
-    /// without it the vc_redist installer shows its wizard and waits for a
-    /// click nothing in the panel prompts for, so the process never exits and
-    /// the winetricks.log entry is never written. Scoped to the vcrun verbs
-    /// until other verbs are checked for unattended behavior.
+    // mfc42 shares the VC6 extractor with vcrun6. It needs unattended
+    // mode for the hidden wizard, but must still verify the download.
+    internal static func installArguments(verb: String) -> [String] {
+        if verb.hasPrefix("vcrun") { return ["--force", "-q", verb] }
+        return verb == "mfc42" ? ["-q", verb] : [verb]
+    }
+
+    private static func win32SystemFolder(_ bottleURL: URL) -> URL {
+        let windows = bottleURL.appending(path: "drive_c/windows")
+        let wow64 = windows.appending(path: "syswow64")
+        return FileManager.default.fileExists(atPath: wow64.path) ? wow64 : windows.appending(path: "system32")
+    }
+
+    static func hasMFC42(in bottleURL: URL) -> Bool {
+        let dll = win32SystemFolder(bottleURL).appending(path: "mfc42.dll")
+        guard let values = try? dll.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]) else { return false }
+        return values.isRegularFile == true && (values.fileSize ?? 0) > 0
+    }
+
     private static func configureInstallProcess(
         verb: String,
         bottleURL: URL,
@@ -117,13 +124,7 @@ public extension WinetricksService {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         let winetricksPath = resourcesURL.appending(path: "winetricks").path(percentEncoded: false)
-        var arguments = ["bash", winetricksPath]
-        if verb.hasPrefix("vcrun") {
-            arguments.append("--force")
-            arguments.append("-q")
-        }
-        arguments.append(verb)
-        process.arguments = arguments
+        process.arguments = ["bash", winetricksPath] + installArguments(verb: verb)
         process.environment = winetricksEnvironment(
             bottleURL: bottleURL, resourcesURL: resourcesURL, engine: engine
         )
@@ -254,41 +255,79 @@ public extension WinetricksService {
             verb: invocation.verb, bottleURL: invocation.bottleURL,
             resourcesURL: invocation.resourcesURL, engine: invocation.engine
         )
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
-        attachOutputHandlers(stdout: stdoutPipe, stderr: stderrPipe, continuation: continuation)
+        return await runInstaller(
+            process, verb: invocation.verb, bottleURL: invocation.bottleURL,
+            timeout: invocation.timeout, continuation: continuation
+        )
+    }
 
+    internal static func runInstaller(
+        _ process: Process, verb: String, bottleURL: URL, timeout: TimeInterval,
+        continuation: AsyncStream<WinetricksInstallProgress>.Continuation
+    ) async -> Int32? {
+        // Keep the transcript separate from winetricks.log, which is an
+        // installed-verb ledger. A second file offset lets us stream progress
+        // and drain a final unterminated line without waiting for Wine children.
+        let transcript = try? WinetricksTranscript(verb: verb)
+        if let transcript {
+            process.standardOutput = transcript.writer
+            process.standardError = transcript.writer
+        } else {
+            let stdout = Pipe()
+            let stderr = Pipe()
+            process.standardOutput = stdout
+            process.standardError = stderr
+            attachOutputHandlers(stdout: stdout, stderr: stderr, continuation: continuation)
+        }
+        defer {
+            (process.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
+            (process.standardError as? Pipe)?.fileHandleForReading.readabilityHandler = nil
+        }
+        func fail(_ message: String) {
+            continuation.yield(.failed(transcript?.failure(message) ?? message))
+        }
         do {
             try process.run()
-            logger.info("Started winetricks install for verb '\(invocation.verb)'")
+            logger.info("Started winetricks install for verb '\(verb)'")
         } catch {
             logger.error("Failed to launch winetricks install: \(error.localizedDescription)")
-            continuation.yield(.failed(error.localizedDescription))
+            fail(error.localizedDescription)
             return nil
         }
 
-        let interrupted = await awaitProcessCompletion(process, timeout: invocation.timeout)
-        stdoutPipe.fileHandleForReading.readabilityHandler = nil
-        stderrPipe.fileHandleForReading.readabilityHandler = nil
-
+        let interrupted = await awaitProcessCompletion(process, timeout: timeout) {
+            transcript?.drain(continuation)
+        }
+        transcript?.drain(continuation, finish: true)
         if let interrupted {
-            continuation.yield(.failed(interrupted))
+            fail(interrupted)
             return nil
         }
         let exitCode = process.terminationStatus
-        logger.info("winetricks install '\(invocation.verb)' exited with status \(exitCode)")
+        let status = "winetricks \(verb) exit=\(exitCode)"
+        logger.info("\(status)")
+        if exitCode == 0, verb == "mfc42", !hasMFC42(in: bottleURL) {
+            fail("\(status) · verify=mfc42.dll (ENOENT)")
+            return nil
+        }
+        if exitCode != 0 {
+            continuation.yield(.output(transcript?.failure(status) ?? status))
+        } else {
+            transcript?.discard()
+        }
         continuation.yield(.completed(exitCode: exitCode))
         return exitCode
     }
 
     /// Polling keeps the cooperative executor available and bounds termination after cancellation.
-    internal static func awaitProcessCompletion(_ process: Process, timeout: TimeInterval) async -> String? {
+    internal static func awaitProcessCompletion(
+        _ process: Process, timeout: TimeInterval, poll: () -> Void = {}
+    ) async -> String? {
         let deadline = Date().addingTimeInterval(max(0, timeout))
         var interruption: String?
         var killDeadline: Date?
         while process.isRunning {
+            poll()
             if interruption == nil, Task.isCancelled || Date() >= deadline {
                 interruption = Task.isCancelled ? "Installation cancelled" : "Installation timed out"
                 process.terminate()
@@ -301,6 +340,52 @@ public extension WinetricksService {
             await Task.detached { try? await Task.sleep(for: .milliseconds(50)) }.value
         }
         return interruption
+    }
+}
+
+private final class WinetricksTranscript {
+    let writer: FileHandle
+    private let reader: FileHandle
+    private let url: URL
+    private let decoder = WinetricksOutputDecoder()
+    private var lastLine = ""
+    private var stage = ""
+
+    init(verb: String) throws {
+        (writer, url) = try Wine.makeFileHandleWithURL()
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        reader = try FileHandle(forReadingFrom: url)
+        try writer.write(contentsOf: Data("[winetricks] \(verb)\n".utf8))
+    }
+
+    func drain(_ continuation: AsyncStream<WinetricksInstallProgress>.Continuation, finish: Bool = false) {
+        // Snapshot the end so continuous output cannot starve cancellation.
+        let end = (try? writer.offset()) ?? 0
+        while let offset = try? reader.offset(), offset < end,
+              let data = try? reader.read(upToCount: Int(min(65536, end - offset))), !data.isEmpty {
+            for line in decoder.append(data) { record(line, continuation) }
+        }
+        if finish {
+            for line in decoder.append(Data(), finish: true) { record(line, continuation) }
+        }
+    }
+
+    private func record(_ line: String, _ continuation: AsyncStream<WinetricksInstallProgress>.Continuation) {
+        if line.hasPrefix("Executing ") || line.hasPrefix("Downloading ") {
+            stage = String(line.prefix(200))
+        }
+        if line.contains(where: { $0 != "-" }) { lastLine = String(line.suffix(400)) }
+        continuation.yield(.output(line))
+    }
+
+    func failure(_ message: String) -> String {
+        try? writer.write(contentsOf: Data("\n[winetricks] \(message)\n".utf8))
+        return [message, stage == lastLine ? "" : stage, lastLine, url.path]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    func discard() {
+        try? FileManager.default.removeItem(at: url)
     }
 }
 

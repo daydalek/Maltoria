@@ -4289,6 +4289,12 @@ winetricks_is_installed()
         return "${FALSE}"  # not installed
     fi
 
+    # Maltoria: mfc42 metadata checks only the Unicode DLL. Repair an
+    # incomplete pair without --force, which also ignores checksum failures.
+    if test "$1" = mfc42 && test -n "${W_SYSTEM32_DLLS}" && ! test -s "${W_SYSTEM32_DLLS}/mfc42.dll"; then
+        return "${FALSE}"
+    fi
+
     # Test if the verb has been executed before
     if ! grep -qw "$1" "${WINEPREFIX}/winetricks.log" 2>/dev/null; then
         unset _W_file

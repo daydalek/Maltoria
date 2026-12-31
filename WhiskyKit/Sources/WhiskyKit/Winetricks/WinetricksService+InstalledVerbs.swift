@@ -117,6 +117,11 @@ public extension WinetricksService {
         return verbs
     }
 
+    internal static func verifiedVerbs(_ verbs: Set<String>, in bottleURL: URL) -> Set<String> {
+        guard verbs.contains("mfc42"), !hasMFC42(in: bottleURL) else { return verbs }
+        return verbs.subtracting(["mfc42"])
+    }
+
     /// Loads installed verbs for a bottle, using the cache when possible.
     ///
     /// Flow:
@@ -141,7 +146,7 @@ public extension WinetricksService {
             currentLogSize: logInfo.size,
             currentLogModDate: logInfo.modDate
         ) {
-            return (cache.installedVerbs, true)
+            return (verifiedVerbs(cache.installedVerbs, in: bottleURL), true)
         }
 
         // Cache is stale or missing; try list-installed first
@@ -156,6 +161,6 @@ public extension WinetricksService {
         newCache.logFileModDate = logInfo.modDate
         try? WinetricksVerbCache.save(newCache, to: bottleURL)
 
-        return (verbs, false)
+        return (verifiedVerbs(verbs, in: bottleURL), false)
     }
 }

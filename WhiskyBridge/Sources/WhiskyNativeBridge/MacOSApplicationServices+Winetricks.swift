@@ -188,7 +188,11 @@ extension MacOSApplicationServices {
             if outcome.exitCode != nil {
                 emit(.object(["stage": .string("verifying"), "verb": .string(verb)]))
                 let after = await WinetricksService.parseWinetricksLog(for: bottle)
-                if after.contains(verb) || after.count > before.count {
+                // A failed mfc42 extraction can still append to winetricks.log.
+                let verified = verb == "mfc42"
+                    ? WinetricksService.hasMFC42(in: bottle.url) && after.contains(verb)
+                    : after.contains(verb) || after.count > before.count
+                if verified {
                     rescued = true
                     emit(progress(
                         stage: "installed",
@@ -234,6 +238,7 @@ extension MacOSApplicationServices {
         emit: @escaping BridgeJobStore.Progress
     ) async throws -> VerbOutcome {
         var outcome = VerbOutcome()
+        var lastOutput: String?
         // The terminal flow has no watchdog; a slow verb (large redists on a
         // busy prefix) should not be killed at the 600s default.
         for await event in WinetricksService.installVerb(verb, for: bottle, timeout: 1_800) {
@@ -242,6 +247,7 @@ extension MacOSApplicationServices {
             case .preparing:
                 emit(progress(stage: "preparing", verb: verb, offset: offset, total: total))
             case let .output(line):
+                lastOutput = String(line.prefix(2_048))
                 emit(progress(
                     stage: "output",
                     verb: verb,
@@ -253,7 +259,7 @@ extension MacOSApplicationServices {
                 outcome.exitCode = exitCode
                 outcome.succeeded = exitCode == 0
                 if exitCode != 0 {
-                    outcome.failure = "winetricks exited with code \(exitCode)"
+                    outcome.failure = lastOutput ?? "winetricks exited with code \(exitCode)"
                 }
                 emit(progress(
                     stage: exitCode == 0 ? "installed" : "failed",
