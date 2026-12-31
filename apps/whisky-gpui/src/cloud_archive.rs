@@ -1352,7 +1352,19 @@ impl DownloadBatch {
         for path in files {
             let owned=self.owned.iter().find(|p|p.path==path).ok_or_else(||invalid("unverified archive volume"))?;
             let reader=regular(&path)?;
-            if !unchanged(&owned.metadata,&reader.metadata()?){return Err(invalid("verified volume replaced"));}
+            // Finder and archive tools can update last-used xattrs between the
+            // password prompt and retry. Only this private-copy path can tolerate
+            // ctime drift: verify_volume hashes every byte against owned.sha256
+            // before the decoder sees it. Cleanup still requires unchanged().
+            let expected = &owned.metadata;
+            let now = reader.metadata()?;
+            if !same_node(expected, &now) || expected.len() != now.len()
+                || (expected.mtime(), expected.mtime_nsec()) != (now.mtime(), now.mtime_nsec())
+                || expected.mode() != now.mode() || expected.uid() != now.uid()
+                || expected.gid() != now.gid() || now.nlink() != 1
+            {
+                return Err(invalid("verified volume replaced"));
+            }
             parts.push(maltoria_saves::archive_install::external::Volume{
                 name:path.file_name().and_then(|x|x.to_str()).ok_or_else(||invalid("invalid archive name"))?.into(),
                 reader, len:owned.metadata.len(),sha256:owned.sha256.clone(),
@@ -3320,6 +3332,39 @@ mod tests {
             drop(batch);
             let reopened = reopen_for_cleanup(&cache, &binding, Some(0), &AtomicBool::new(false)).unwrap();
             reopened.cleanup_after_success().unwrap();
+        });
+    }
+    #[test]
+    fn managed_retry_rechecks_bytes_after_metadata_only_change() {
+        with_root(|root| {
+            let mut source = fixture();
+            source.object.name = "game.rar".into();
+            source.data[..8].copy_from_slice(b"Rar!\x1a\x07\x01\x00");
+            source.object.sha256 = Some(format!("{:x}", Sha256::digest(&source.data)));
+            let binding = Binding::new(vec![source.object.clone()]).unwrap();
+            let stop = AtomicBool::new(false);
+            let batch = download(&root.join("cache"), &binding, &source, &stop, |_, _| {}).unwrap();
+            let path = &batch.files()[0];
+            let before = fs::metadata(path).unwrap();
+            // Simulate a ctime-only change while the prompt is open.
+            fs::set_permissions(path, fs::Permissions::from_mode(0o400)).unwrap();
+            assert!(batch.managed_inputs(0).is_err());
+            fs::set_permissions(path, before.permissions()).unwrap();
+            assert!(!unchanged(&before, &fs::metadata(path).unwrap()));
+            let group = batch.managed_inputs(0).unwrap().remove(0);
+            let ws = maltoria_saves::archive_install::external::Workspace::prepare(
+                root, Uuid::new_v4(), group.entry, group.parts, &stop,
+            ).unwrap();
+            drop(ws);
+            // Even a same-size edit with the original mtime cannot pass staging.
+            source.data[10] ^= 1;
+            fs::write(path, &source.data).unwrap();
+            File::options().write(true).open(path).unwrap().set_modified(before.modified().unwrap()).unwrap();
+            let group = batch.managed_inputs(0).unwrap().remove(0);
+            assert!(maltoria_saves::archive_install::external::Workspace::prepare(
+                root, Uuid::new_v4(), group.entry, group.parts, &stop,
+            ).is_err());
+            assert!(path.is_file());
         });
     }
     #[test]

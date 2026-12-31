@@ -609,6 +609,17 @@ fn extract(
     })
 }
 
+#[derive(Debug)]
+struct NoEntrypoint;
+
+impl std::fmt::Display for NoEntrypoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no usable Windows .exe entrypoint")
+    }
+}
+
+impl std::error::Error for NoEntrypoint {}
+
 fn stage_entries(
     manifest: Manifest,
     root: Root,
@@ -623,7 +634,7 @@ fn stage_entries(
         .values()
         .any(|n| n.origin.is_some() && is_exe_name(Path::new(&n.path)))
     {
-        return Err(invalid("no Windows .exe entrypoint"));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, NoEntrypoint));
     }
     let clone_only = preflight(&root, manifest.bytes, manifest.by_fold.len() + 1, budget, can_clone)?;
     stopped(cancel)?;
@@ -668,7 +679,7 @@ fn stage_entries(
     stage.fd.sync_all()?;
     stage.verify()?;
     if entrypoints.is_empty() {
-        return Err(invalid("no usable Windows .exe entrypoint"));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, NoEntrypoint));
     }
     entrypoints.sort_by_key(|p: &PathBuf| entrypoint_sort_key(p.as_path()));
     Ok(PreparedInstall { stage, entrypoints })

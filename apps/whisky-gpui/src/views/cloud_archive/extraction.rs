@@ -1148,8 +1148,10 @@ mod tests {
             // This fixture tests dispatch, independently of whether its test
             // binary has a bundled decoder. Invalid or cancelled attempts
             // cannot open an external application.
-            for notice in [Notice::ManagedInvalid, Notice::ManagedCancelled] {
+            for notice in [Notice::ManagedInvalid, Notice::ManagedCancelled, Notice::ManagedDecode,
+                Notice::ManagedManifest, Notice::ManagedAccess, Notice::ManagedLocation, Notice::ManagedNoExe] {
                 a.cloud_archive_view.as_mut().unwrap().result = Some(notice);
+                assert!(a.cloud_archive_view.as_ref().unwrap().can_retry_extraction());
                 a.start_external(0, cx);
                 assert!(!a.cloud_archive_view.as_ref().unwrap().busy());
                 assert!(a.cloud_archive_view.as_ref().unwrap().external.followup.is_none());

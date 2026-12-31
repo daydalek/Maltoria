@@ -366,6 +366,7 @@ pub(crate) struct ArchiveView {
 #[derive(Clone, Copy)]
 enum Notice {
     PasswordRequired, PasswordRetry, ManagedInvalid, ManagedCancelled,
+    ManagedManifest, ManagedDecode, ManagedNoExe, ManagedAccess, ManagedLocation, ManagedCache,
     Failed,
     BeforeInstall,
     LowSpace,
@@ -703,6 +704,16 @@ impl ArchiveView {
         self.prepared_approval = None;
         self.passwords=Default::default();
         self.managed_preparation=false;
+    }
+
+    fn can_retry_extraction(&self) -> bool {
+        self.batch_group().is_some() && self.passwords.waiting.is_none()
+            && !self.busy() && !self.has_active_work() && !self.recovery_warning
+            && self.install_root.as_ref().is_some_and(|p| local_install_path(p))
+            && matches!(self.result, Some(Notice::ManagedInvalid | Notice::ManagedCancelled
+                | Notice::ManagedManifest | Notice::ManagedDecode | Notice::ManagedNoExe
+                | Notice::ManagedAccess | Notice::ManagedLocation | Notice::ManagedCache | Notice::IncompleteVolumes
+                | Notice::VolumeBusy | Notice::LowSpace))
     }
 
     fn local_busy(&self) -> bool {
@@ -3585,17 +3596,42 @@ impl WhiskyApp {
                                 .child(if outside { t.open_hint } else { t.review_download }),
                         );
                     }
+                    if let Some(index) = group && let Some(entry) = v.opening.get(index) {
+                        let owner = v.id;
+                        let entry = entry.clone();
+                        action_card = action_card.child(
+                            Button::new("archive-reveal-download")
+                                .small()
+                                .label(crate::platform::reveal_label())
+                                .disabled(!self.service_available("system.reveal"))
+                                .on_click(cx.listener(move |this, _, _, _| {
+                                    if let Some(view) = this.cloud_archive_view.as_ref()
+                                        && view.id == owner && view.batch_group() == Some(index)
+                                        && view.opening.get(index) == Some(&entry)
+                                        && let Some(path) = entry.to_str()
+                                    {
+                                        this.bridge.reveal(&view.container, path);
+                                    }
+                                })),
+                        );
+                    }
                     if let (Some(field),Some((_,_,name)))=(&field,&v.passwords.waiting) {
                         let field=field.clone();
-                        action_card=action_card.child(muted(t.managed_password(name))).child(muted(t.managed_password_prompt))
+                        action_card=action_card.child(muted(t.managed_password(name))).child(
+                            if matches!(v.result, Some(Notice::PasswordRetry)) {
+                                muted(t.managed_password_retry).text_color(rgb(theme::danger_fg()))
+                            } else {
+                                muted(t.managed_password_prompt)
+                            })
                             .child(password_input::control(&field))
                             .child(self.archive_password_controls(v, &field, prefix.as_deref(), cx))
-                            .child(Button::new("archive-use-password").primary().label(t.managed_prepare)
+                            .child(Button::new("archive-use-password").primary().label(
+                                if matches!(v.result, Some(Notice::PasswordRetry)) { t.managed_retry } else { t.managed_prepare })
                                 .disabled(busy || password_input::is_composing(&field,window,cx))
                                 .on_click(cx.listener(move|this,_,window,cx|{
                                     password_input::submit(this,&field,window,cx)
                                 })));
-                    } else if !outside && (group.is_some() || v.batch.is_none()) {
+                    } else if !outside && !v.can_retry_extraction() && (group.is_some() || v.batch.is_none()) {
                         action_card = action_card.child(
                             Button::new("archive-prepare")
                                 .primary()
@@ -4002,6 +4038,12 @@ impl WhiskyApp {
             let (label, is_error, is_ok) = match notice {
                 Notice::PasswordRequired=>(t.managed_password_prompt,false,false),
                 Notice::PasswordRetry=>(t.managed_password_retry,true,false),
+                Notice::ManagedManifest=>(t.managed_manifest,true,false),
+                Notice::ManagedDecode=>(t.managed_decode,true,false),
+                Notice::ManagedNoExe=>(t.managed_no_exe,true,false),
+                Notice::ManagedAccess=>(t.managed_access,true,false),
+                Notice::ManagedCache=>(t.download_local_failed,true,false),
+                Notice::ManagedLocation=>(t.download_destination_changed,true,false),
                 Notice::ManagedInvalid=>(t.managed_invalid,true,false),
                 Notice::ManagedCancelled=>(t.managed_cancelled,false,false),
                 Notice::Failed => (t.failed, true, false),
@@ -4025,7 +4067,9 @@ impl WhiskyApp {
             let skip_dup = matches!(notice, Notice::OpenOutside)
                 && active_step == 2
                 && (v.batch.is_some() || !v.local_files.is_empty());
-            if !skip_dup && !matches!(notice,Notice::PasswordRequired) {
+            let inline_retry = matches!(notice, Notice::PasswordRetry)
+                && active_step == 2 && field.is_some() && v.passwords.waiting.is_some();
+            if !skip_dup && !inline_retry && !matches!(notice,Notice::PasswordRequired) {
                 let mut notice_row = row()
                     .justify_between()
                     .items_center()
@@ -4059,6 +4103,20 @@ impl WhiskyApp {
                             }))
                             .child(label),
                     );
+                if v.can_retry_extraction() {
+                    let owner = v.id;
+                    notice_row = notice_row.child(
+                        Button::new("archive-retry-extraction")
+                            .primary()
+                            .label(t.managed_retry)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.cloud_archive_view.as_ref().is_some_and(|view|
+                                    view.id == owner && view.can_retry_extraction()) {
+                                    this.prepare_archive(None, cx);
+                                }
+                            })),
+                    );
+                }
                 if matches!(notice, Notice::CleanupFailed) && !busy && v.batch.is_some() {
                     notice_row = notice_row.child(
                         Button::new("archive-retry-clean")

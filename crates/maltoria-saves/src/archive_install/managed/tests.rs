@@ -338,3 +338,18 @@ fn official_cli_many_independent_members_offers_manual_before_extraction() {
     assert_eq!(fs::read_dir(&f.base).unwrap().count(), 0);
     assert_eq!(fs::read_dir(&f.lib).unwrap().count(), 0);
 }
+
+#[test]
+#[ignore = "set MALTORIA_TEST_7ZZ to the pinned official release binary"]
+fn official_cli_no_executable_is_not_a_password_error() {
+    let f = Fixture::new();
+    fs::write(f.src.join("manual.txt"), b"bonus").unwrap();
+    let g = f.pack("bonus.7z", "manual.txt", &["-t7z", "-p"], Some("synthetic"));
+    let passwords = BTreeMap::from([(0, SessionSecret::new("synthetic".into()).unwrap())]);
+    assert!(matches!(
+        f.prepare(vec![group(&g[0], &g)], &passwords),
+        Err((None, ManagedIssue::NoEntrypoint))
+    ));
+    assert!(g[0].is_file());
+    assert_eq!(fs::read_dir(&f.lib).unwrap().count(), 0);
+}

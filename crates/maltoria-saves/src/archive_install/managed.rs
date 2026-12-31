@@ -60,6 +60,10 @@ pub enum ManagedIssue {
     PasswordRequired,
     PasswordOrDamaged,
     MissingVolume,
+    InputChanged,
+    InvalidManifest,
+    DecodeFailed,
+    NoEntrypoint,
     Unsupported,
     Cancelled,
     Other(io::Error),
@@ -68,6 +72,8 @@ impl From<io::Error> for ManagedIssue {
     fn from(e: io::Error) -> Self {
         if e.kind() == io::ErrorKind::Interrupted {
             Self::Cancelled
+        } else if e.get_ref().is_some_and(|cause| cause.is::<super::NoEntrypoint>()) {
+            Self::NoEntrypoint
         } else {
             Self::Other(e)
         }
@@ -146,7 +152,7 @@ fn check(
     {
         return Err(ManagedIssue::Unsupported);
     }
-    Err(invalid("archive decoder could not verify the package").into())
+    Err(ManagedIssue::DecodeFailed)
 }
 fn list(
     tool: &Path,
@@ -171,7 +177,7 @@ fn list(
         false,
         |_| false,
     )?;
-    listing::parse(&buf)
+    listing::parse(&buf).map_err(|_| ManagedIssue::InvalidManifest)
 }
 /// Single-password convenience for a selection whose groups share a password.
 #[allow(clippy::too_many_arguments)]
@@ -274,7 +280,10 @@ fn prepare<'a, B: StagingBudget>(
             g.parts,
             cancel,
             &mut make_budget(),
-        )?;
+        ).map_err(|e| match e.kind() {
+            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => ManagedIssue::InputChanged,
+            _ => e.into(),
+        })?;
         let path = inputs.path()?;
         let format = handler(path)?;
         let items = list(helper, path, format, None, pw, cancel, deadline)?;
@@ -285,14 +294,14 @@ fn prepare<'a, B: StagingBudget>(
         let mut seen = BTreeSet::new();
         for (i, e) in items.iter().enumerate() {
             if e.size > MAX_FILE || !seen.insert(crate::folded_path(&e.name)) {
-                return Err(invalid("oversized or duplicate member").into());
+                return Err(ManagedIssue::InvalidManifest);
             }
             manifest.insert(
                 &e.name,
                 e.size,
                 (!e.directory).then_some(Origin::Managed(gi, i)),
                 None,
-            )?;
+            ).map_err(|_| ManagedIssue::InvalidManifest)?;
         }
         if items.iter().any(|e| e.encrypted) && pw.is_none() {
             return Err(ManagedIssue::PasswordRequired);
@@ -354,7 +363,7 @@ fn prepare<'a, B: StagingBudget>(
                 .iter()
                 .any(|v| v.name == e.name && v.directory)
                 {
-                    return Err(invalid("ambiguous archive directory name").into());
+                    return Err(ManagedIssue::InvalidManifest);
                 }
             }
             if !names.is_empty() {
@@ -382,7 +391,7 @@ fn prepare<'a, B: StagingBudget>(
                     .map(|e| &e.name)
                     .collect();
                 if observed != names {
-                    return Err(invalid("ambiguous archive member spelling").into());
+                    return Err(ManagedIssue::InvalidManifest);
                 }
             }
         }
@@ -489,6 +498,8 @@ fn prepare<'a, B: StagingBudget>(
             // retry a different password automatically; keep the prompt usable.
             if e.encrypted && pw.is_some() {
                 issue = Some(ManagedIssue::PasswordOrDamaged);
+            } else {
+                issue = Some(ManagedIssue::DecodeFailed);
             }
             return Err(invalid("decoded member does not match length or checksum"));
         }

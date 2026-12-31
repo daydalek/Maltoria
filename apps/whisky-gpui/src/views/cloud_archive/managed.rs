@@ -32,6 +32,21 @@ fn decoder()->io::Result<PathBuf>{
     if dir.exists() && dir.canonicalize()?!=dir {return Err(io::ErrorKind::InvalidInput.into());}
     Ok(dir.join("7zz"))
 }
+fn io_notice(e: &io::Error, fallback: Notice) -> Notice {
+    if archive::is_incomplete_volumes(e) {
+        Notice::IncompleteVolumes
+    } else if archive::space_budget::stage_waiting_for_space(e) {
+        Notice::VolumeBusy
+    } else {
+        match e.kind() {
+            io::ErrorKind::StorageFull => Notice::LowSpace,
+            io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => Notice::ManagedAccess,
+            io::ErrorKind::Interrupted => Notice::ManagedCancelled,
+            _ => fallback,
+        }
+    }
+}
+
 impl WhiskyApp {
     pub(super) fn forget_archive_secrets(&mut self) {
         if let Some(v)=self.cloud_archive_view.as_mut(){v.passwords.forget();}
@@ -59,14 +74,22 @@ impl WhiskyApp {
         let budgets=self.download_registry.managed_disk_budget();
         let Some(v)=self.cloud_archive_view.as_mut().filter(|v|!v.busy()&&v.prepared.is_none()&&!v.installed()&&v.batch_group()==Some(index))else{return};
         let Some(scope)=extraction::Scope::current(v).filter(|_|extraction::Scope::still_bound(v))else{v.result=Some(Notice::SourceChanged);cx.notify();return;};
-        let setup=(||{
-            let root=v.install_root.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
-            let approval=v.install_approval(root)?;
-            let groups=v.batch.as_ref().ok_or(io::ErrorKind::NotFound)?.managed_inputs(index)?;
-            Ok::<_,io::Error>((data_root()?,decoder()?,approval,groups))
+        let setup = (|| {
+            let root = v.install_root.as_ref().ok_or(Notice::ManagedLocation)?;
+            let approval = v.install_approval(root).map_err(|e| io_notice(&e, Notice::ManagedLocation))?;
+            let groups = v.batch.as_ref().ok_or(Notice::ManagedCache)?
+                .managed_inputs(index).map_err(|e| io_notice(&e, Notice::ManagedCache))?;
+            let data = data_root().map_err(|e| io_notice(&e, Notice::ManagedCache))?;
+            let tool = decoder().map_err(|e| io_notice(&e, Notice::ManagedInvalid))?;
+            Ok((data, tool, approval, groups))
         })();
-        let (data,tool,approved,groups)=match setup {
-            Ok(s)=>s,Err(e)=>{v.result=Some(if archive::is_incomplete_volumes(&e){Notice::IncompleteVolumes}else{Notice::ManagedInvalid});cx.notify();return;}
+        let (data, tool, approved, groups) = match setup {
+            Ok(value) => value,
+            Err(notice) => {
+                v.result = Some(notice);
+                cx.notify();
+                return;
+            }
         };
         if v.passwords.owner.as_ref()!=Some(&scope){v.passwords=Passwords::default();v.passwords.owner=Some(scope.clone());}
         let names:Vec<String>=groups.iter().map(|g|g.entry.clone()).collect();
@@ -87,7 +110,10 @@ impl WhiskyApp {
             if extraction::Scope::current(v).as_ref()!=Some(&scope)||!extraction::Scope::still_bound(v){
                 v.result=Some(Notice::SourceChanged);return;
             }
-            let Ok((result,approved,mut secrets))=result else{v.result=Some(Notice::ManagedInvalid);return;};
+            let (result,approved,mut secrets)=match result {
+                Ok(value) => value,
+                Err(e) => {v.result=Some(io_notice(&e, Notice::ManagedLocation));return;}
+            };
             v.result=Some(match result{
                 Ok(stage)=>{
                     if generation == v.passwords.generation {
@@ -104,8 +130,11 @@ impl WhiskyApp {
                 Err((_,ManagedIssue::Unsupported))=>Notice::OpenOutside,
                 Err((_,ManagedIssue::Cancelled))=>Notice::ManagedCancelled,
                 Err((_,ManagedIssue::MissingVolume))=>Notice::IncompleteVolumes,
-                Err((_,ManagedIssue::Other(e))) if archive::space_budget::stage_waiting_for_space(&e)=>Notice::VolumeBusy,
-                Err((_,ManagedIssue::Other(e))) if e.kind()==io::ErrorKind::StorageFull=>Notice::LowSpace,
+                Err((_,ManagedIssue::InputChanged))=>Notice::ManagedCache,
+                Err((_,ManagedIssue::InvalidManifest))=>Notice::ManagedManifest,
+                Err((_,ManagedIssue::DecodeFailed))=>Notice::ManagedDecode,
+                Err((_,ManagedIssue::NoEntrypoint))=>Notice::ManagedNoExe,
+                Err((_,ManagedIssue::Other(e)))=>io_notice(&e, Notice::ManagedInvalid),
                 Err(_)=>Notice::ManagedInvalid,
             });
             cx.notify();
