@@ -24,6 +24,7 @@ fn fixture(root: &std::path::Path, i: usize) -> (GameIdentity, Source) {
         },
         Source {
             location: Location {
+                single_file: false,
                 id: new_id(),
                 root: "custom".into(),
                 label: "セーブ".into(),

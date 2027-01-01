@@ -436,16 +436,16 @@ mod tests {
             )
             .unwrap()
         };
-        assert!(!launch("different-account"));
+        assert!(matches!(launch("different-account"), super::super::ResumeOutcome::Skipped));
         assert!(receiver.list_snapshots().unwrap().is_empty());
         assert!(identity::current(receiver.root(), &ctx).unwrap().is_none());
         assert!(!local.exists());
-        assert!(launch(&binding));
+        assert!(matches!(launch(&binding), super::super::ResumeOutcome::Restored));
         assert_eq!(
             fs::read(local.join("slot.sav")).unwrap(),
             b"remote progress"
         );
-        assert!(!launch(&binding));
+        assert!(matches!(launch(&binding), super::super::ResumeOutcome::Skipped));
         fs::remove_dir_all(base).unwrap();
     }
 }

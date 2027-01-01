@@ -19,6 +19,7 @@ fn source(root: &Path, label: &str) -> Source {
     fs::create_dir(&physical).unwrap();
     Source {
         location: Location {
+            single_file: false,
             id: new_id(),
             root: "custom".into(),
             relative: label.into(),

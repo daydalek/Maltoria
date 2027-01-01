@@ -267,7 +267,7 @@ pub(crate) fn scan(
         if root.parent().is_none() || crate::restore::overlap_or_uncertain(root, repository) {
             return Err(invalid("source overlaps repository or filesystem root"));
         }
-        let d = open_abs(root, true)?;
+        let d = src.open_root()?;
         let ident = d.metadata()?;
         if !roots.insert((ident.dev(), ident.ino())) {
             return Err(invalid("duplicate physical directory in set"));
@@ -288,7 +288,7 @@ pub(crate) fn scan(
         )?;
         // The root may have been moved or over-mounted through an ancestor.
         // Re-resolve its original absolute binding, still without symlinks.
-        let bound = open_abs(root, true)?;
+        let bound = src.open_root()?;
         let actual = bound.metadata()?;
         scope.contains(Scope::of(&bound, &actual)?)?;
         if fingerprint(&ident) != fingerprint(&actual) {

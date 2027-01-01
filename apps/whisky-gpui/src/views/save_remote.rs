@@ -2008,6 +2008,7 @@ fn backup_task_summary(task: &BackupTaskUi) -> (String, Option<f32>, bool) {
 #[cfg(test)]
 mod tests {
     use super::{Destination, Job, Notice, review_range};
+    use std::io;
     use crate::state::{PreviewSheet, WhiskyApp};
 
     #[test]
@@ -2296,7 +2297,7 @@ mod tests {
         );
 
         let task = super::BackupTaskUi {
-            id: 7,
+            id: uuid::Uuid::from_u128(7),
             destination: "Google Drive".into(),
             state: super::BackupJobState::Failed {
                 message: t.error_network.to_owned(),

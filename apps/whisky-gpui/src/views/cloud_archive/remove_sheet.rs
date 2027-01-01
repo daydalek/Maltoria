@@ -889,6 +889,7 @@ mod tests {
     fn fixture_receipt(game: GameIdentity) -> RemovalBackupReceipt {
         let path = std::env::temp_dir().canonicalize().unwrap();
         let location = maltoria_saves::Location {
+            single_file: false,
             id: Uuid::new_v4().to_string(),
             root: "fixture".into(),
             relative: "fixture".into(),

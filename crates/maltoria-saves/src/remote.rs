@@ -867,8 +867,9 @@ impl Remote {
                         .filter(|x| *x <= MAX_TOTAL)
                         .ok_or_else(|| bad("backup exceeds safety limit"))?;
                     let obj_path = if let Some((_, sources)) = live {
-                        sources.iter().find(|s| s.location.id == e.location_id)
-                            .ok_or_else(|| bad("missing save source"))?.physical.join(&e.path)
+                        let src = sources.iter().find(|s| s.location.id == e.location_id)
+                            .ok_or_else(|| bad("missing save source"))?;
+                        crate::entry_path(&src.physical, Path::new(&e.path))
                     } else {
                         repo.object_path(h)?
                     };

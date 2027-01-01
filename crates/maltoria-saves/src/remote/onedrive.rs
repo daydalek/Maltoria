@@ -1033,6 +1033,7 @@ mod tests {
         let make = |body: &[u8]| {
             let object = sha(body);
             let location = Location {
+                single_file: false,
                 id: id(),
                 root: "custom".into(),
                 relative: String::new(),

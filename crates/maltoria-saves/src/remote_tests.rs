@@ -49,6 +49,7 @@ fn id() -> String {
 }
 fn snapshot(repo: &Repository, game: &GameIdentity, body: &[u8]) -> Snapshot {
     let loc = Location {
+        single_file: false,
         id: id(),
         root: "custom".into(),
         relative: "".into(),
@@ -154,6 +155,35 @@ fn guided_backups_reuse_receipts_and_chunks_without_local_payloads() {
     let new_device = Repository::open(t.path().join("other")).unwrap();
     remote.retrieve_selection(&new_device, &latest, Some(&snap.id)).unwrap();
     assert_eq!(fs::read(new_device.object_path(&sha(&bytes)).unwrap()).unwrap(), bytes);
+}
+
+#[test]
+fn guided_single_file_upload_and_retrieve_never_include_siblings() {
+    let t = scratch();
+    let repo = Repository::open(t.path().join("repo")).unwrap();
+    let dest = t.path().join("external");
+    fs::create_dir(&dest).unwrap();
+    let path = t.path().join("bgi.gdb");
+    fs::write(&path, b"progress").unwrap();
+    fs::write(t.path().join("script.arc"), b"assets").unwrap();
+    let target = batch::Target {
+        game: game(),
+        sources: Ok(vec![crate::Source {
+            location: Location { single_file: true, id: id(), root: "game".into(), relative: "bgi.gdb".into(), label: "bgi.gdb".into() },
+            physical: path,
+        }]),
+    };
+    let remote = Remote::folder(&dest).unwrap();
+    let cancel = AtomicBool::new(false);
+    let plan = StagedBackup::prepare(&repo, &[target], &cancel, |_| Ok(()), |_, _, _| {}).unwrap();
+    let (version, _) = plan.deliver(&repo, &remote, "folder-a", &cancel, &mut |_| {}).unwrap();
+    let receiver = Repository::open(t.path().join("receiver")).unwrap();
+    remote.retrieve_selection(&receiver, &version, None).unwrap();
+    let snap = receiver.list_snapshots().unwrap().pop().unwrap();
+    assert!(snap.locations[0].single_file);
+    assert_eq!(snap.entries.len(), 1);
+    assert_eq!(fs::read(receiver.object_path(&sha(b"progress")).unwrap()).unwrap(), b"progress");
+    assert!(!receiver.object_path(&sha(b"assets")).unwrap().exists());
 }
 
 #[test]

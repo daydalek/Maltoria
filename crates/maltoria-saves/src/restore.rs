@@ -150,7 +150,7 @@ fn overlaps_with(a: &Path, b: &Path, identity: &impl Fn(&Path) -> Option<(u64, u
 }
 fn dir_identity(p: &Path) -> Option<(u64, u64)> {
     let m = fs::metadata(p).ok()?;
-    m.is_dir().then(|| (m.dev(), m.ino()))
+    (m.is_dir() || m.is_file()).then(|| (m.dev(), m.ino()))
 }
 fn covers(a: &Path, b: &Path) -> bool {
     covers_with(a, b, &dir_identity)
@@ -192,7 +192,7 @@ fn mount_binding(p: &Path) -> Option<(u64, Option<u64>)> {
     for ancestor in p.ancestors() {
         match fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+            .custom_flags(libc::O_PATH)
             .open(ancestor)
         {
             Ok(dir) => {
@@ -367,7 +367,8 @@ fn nearest(p: &Path) -> io::Result<PathBuf> {
     for c in p.components().skip(1) {
         let next = cur.join(c);
         match fs::symlink_metadata(&next) {
-            Ok(m) if m.is_dir() && !m.is_symlink() => cur = next,
+            Ok(m) if m.is_dir() => cur = next,
+            Ok(m) if next == p && m.is_file() => break,
             Ok(_) => return Err(err("non-directory or redirected restore target")),
             Err(e) if e.kind() == io::ErrorKind::NotFound => break,
             Err(e) => return Err(e),
@@ -521,15 +522,21 @@ fn fingerprint(mut f: File) -> io::Result<Node> {
     })
 }
 fn scan(base: &Path) -> io::Result<Tree> {
-    inventory(base).map(|(tree, _)| tree)
+    inventory(base, false).map(|(tree, _)| tree)
 }
-fn inventory(base: &Path) -> io::Result<(Tree, DirectoryIds)> {
+fn inventory(base: &Path, single_file: bool) -> io::Result<(Tree, DirectoryIds)> {
     let mut tree = Tree::new();
     let mut dirs = DirectoryIds::new();
-    if nearest(base)? != base {
-        return Ok((tree, dirs));
+    nearest(base)?;
+    let root = match anchored_open(base) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((tree, dirs)),
+        Err(e) => return Err(e),
+    };
+    let meta = root.metadata()?;
+    if !(if single_file { meta.is_file() && meta.nlink() == 1 } else { meta.is_dir() }) {
+        return Err(err("file/directory type conflict or multiply linked file"));
     }
-    let root = open_dir(base)?;
     let mount = crate::scan::mount_id(&root)?;
     fn walk(
         f: File,
@@ -658,7 +665,7 @@ fn payload(r: &Request, l: &Location, k: &Path, node: Option<&Node>) -> PathBuf 
     {
         return r.repository.join("objects").join(&sha256[..2]).join(sha256);
     }
-    l.source.join(k)
+    crate::entry_path(&l.source, k)
 }
 fn verify_anchors(anchors: &[(PathBuf, u64, u64)]) -> io::Result<()> {
     for (p, dev, ino) in anchors {
@@ -699,9 +706,11 @@ fn preview_bounded(r: &Request, item_limit: usize) -> io::Result<Preview> {
         }
         let m = open_dir(&nearest)?.metadata()?;
         v.anchors.push((nearest, m.dev(), m.ino()));
-        let (old, dirs) = inventory(&l.target)?;
-        v.directories.push(dirs);
         let new = desired(r, l)?;
+        // Check the opened descriptor before enumerating anything. A directory
+        // that replaced a pinned file is never a broader restore target.
+        let (old, dirs) = inventory(&l.target, matches!(new.get(Path::new("")), Some(Node::File { .. })))?;
+        v.directories.push(dirs);
         if new.is_empty() {
             return Err(err("missing snapshot source"));
         }

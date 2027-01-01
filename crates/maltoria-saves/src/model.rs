@@ -90,6 +90,9 @@ pub struct GameIdentity {
 #[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Location {
+    /// Old manifests have directory roots; omit the default on the wire.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub single_file: bool,
     pub id: String,
     pub root: String,
     pub relative: String,
@@ -127,6 +130,20 @@ pub struct Snapshot {
 pub struct Source {
     pub location: Location,
     pub physical: PathBuf,
+}
+/// Joining "" would append a slash, which is not a valid file pathname.
+pub(crate) fn entry_path(root: &std::path::Path, relative: &std::path::Path) -> PathBuf {
+    if relative.as_os_str().is_empty() { root.to_owned() } else { root.join(relative) }
+}
+impl Source {
+    pub(crate) fn open_root(&self) -> io::Result<std::fs::File> {
+        let fd = crate::scan::open_abs(&self.physical, !self.location.single_file)?;
+        let meta = fd.metadata()?;
+        if self.location.single_file && (!meta.is_file() || std::os::unix::fs::MetadataExt::nlink(&meta) != 1) {
+            return Err(invalid("selected save file is no longer a regular file"));
+        }
+        Ok(fd)
+    }
 }
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Stage {
@@ -187,7 +204,7 @@ impl Snapshot {
                 || (e.object.is_none() && e.size != 0)
                 || e.object
                     .as_ref()
-                    .is_some_and(|h| e.path.is_empty() || !is_hash(h))
+                    .is_some_and(|h| !is_hash(h))
             {
                 return Err(invalid("invalid entry, digest or colliding path"));
             }
@@ -196,9 +213,9 @@ impl Snapshot {
                 .checked_add(e.size)
                 .ok_or_else(|| invalid("size overflow"))?;
         }
-        for id in ids {
-            if keys.get(&(id, "")) != Some(&false) {
-                return Err(invalid("missing root directory"));
+        for loc in &self.locations {
+            if keys.get(&(&loc.id, "")) != Some(&loc.single_file) {
+                return Err(invalid("missing or mismatched location root"));
             }
         }
         for e in &self.entries {

@@ -80,6 +80,8 @@ pub struct LogicalPath {
 }
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Location {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub single_file: bool,
     pub id: String,
     pub logical: LogicalPath,
     /// Original selection may contain a Wine profile symlink; never let a later
@@ -90,6 +92,7 @@ pub struct Location {
 impl Location {
     pub fn portable(&self) -> crate::Location {
         crate::Location {
+            single_file: self.single_file,
             id: self.id.clone(),
             root: self.logical.root.clone(),
             relative: self.logical.relative.clone(),
@@ -125,7 +128,7 @@ impl SaveSet {
             .map(|l| {
                 let p = l.physical.as_ref().ok_or_else(missing)?;
                 let selected = l.selected.as_ref().ok_or_else(missing)?;
-                if selected.canonicalize()? != *p || !p.is_dir() {
+                if selected.canonicalize()? != *p || !(if l.single_file { p.is_file() } else { p.is_dir() }) {
                     return Err(invalid("save directory was redirected"));
                 }
                 let account = verified_steam_account(selected, p, expected_app)?;
@@ -372,6 +375,7 @@ impl Registry {
         for l in locations {
             if s.locations.iter().chain(&s.retired).all(|v| v.id != l.id) {
                 s.locations.push(Location {
+                    single_file: l.single_file,
                     id: l.id.clone(),
                     logical: LogicalPath {
                         root: l.root.clone(),
@@ -497,7 +501,7 @@ impl Registry {
         }
         let p = folder.canonicalize()?;
         check_target(&p, repo)?;
-        if !p.is_dir() {
+        if !(p.is_dir() || p.is_file()) {
             return Err(invalid("unsafe save directory"));
         }
         let index = self
@@ -547,6 +551,7 @@ impl Registry {
             .iter_mut()
             .find(|l| l.id == loc_id)
             .ok_or_else(missing)?;
+        if l.single_file != p.is_file() { return Err(invalid("save location type mismatch")); }
         l.selected = Some(folder.to_owned());
         l.physical = Some(p);
         Ok(())
@@ -931,7 +936,16 @@ pub fn resolve_current(
     ctx: &CatalogEntry,
     folders: &[PathBuf],
 ) -> io::Result<(GameIdentity, Vec<Source>)> {
-    resolve(root, ctx, folders, false)
+    resolve(root, ctx, folders, false, None)
+}
+
+/// Keep the kind reviewed in the chooser or by discovery through to the
+/// registry write. A file that has since become a directory must not expand
+/// a one-file grant into a recursive directory binding.
+pub fn resolve_picked(
+    root: &Path, ctx: &CatalogEntry, paths: &[PathBuf], picked: &[PathBuf], single_file: bool,
+) -> io::Result<(GameIdentity, Vec<Source>)> {
+    resolve(root, ctx, paths, false, Some((picked, single_file)))
 }
 
 fn resolve(
@@ -939,6 +953,7 @@ fn resolve(
     ctx: &CatalogEntry,
     folders: &[PathBuf],
     new_only: bool,
+    expected: Option<(&[PathBuf], bool)>,
 ) -> io::Result<(GameIdentity, Vec<Source>)> {
     if matches!(ctx.backend.as_str(), "" | "unknown" | "legacy") {
         return Err(invalid("unknown save backend"));
@@ -1031,7 +1046,11 @@ fn resolve(
         pool.append(&mut s.retired);
         for (p, physical) in verified {
             check_target(&physical, root)?;
-            if !physical.is_dir() {
+            let single_file = physical.is_file();
+            if expected.is_some_and(|(paths, file)| paths.contains(p) && file != single_file) {
+                return Err(invalid("save location type changed after selection"));
+            }
+            if !single_file && !physical.is_dir() {
                 return Err(invalid("not a save directory"));
             }
             if next.iter().any(|l| l.physical.as_ref() == Some(&physical)) {
@@ -1063,6 +1082,7 @@ fn resolve(
                 pool.remove(n)
             } else {
                 Location {
+                    single_file,
                     id: id(),
                     logical: logical.clone(),
                     selected: None,
@@ -1074,6 +1094,7 @@ fn resolve(
             {
                 return Err(invalid("save directory was redirected"));
             }
+            if l.single_file != single_file { return Err(invalid("save location type changed")); }
             l.physical = Some(physical);
             l.selected = Some(p.clone());
             next.push(l)
@@ -1145,7 +1166,7 @@ fn resolve_registry_claim(path: &Path) -> io::Result<PathBuf> {
     // remains under that ancestor; remove or rebind it before writing.
     for ancestor in path.ancestors() {
         match ancestor.canonicalize() {
-            Ok(prefix) => return Ok(prefix.join(path.strip_prefix(ancestor).unwrap())),
+            Ok(prefix) => return Ok(crate::entry_path(&prefix, path.strip_prefix(ancestor).unwrap())),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 match std::fs::symlink_metadata(ancestor) {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => (),
@@ -1226,6 +1247,7 @@ pub(crate) fn plan_legacy(
             p
         } else {
             s.retired.push(Location {
+                single_file: false,
                 id: id(),
                 logical: LogicalPath {
                     root: "custom".into(),

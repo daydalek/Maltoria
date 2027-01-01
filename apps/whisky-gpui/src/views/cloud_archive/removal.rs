@@ -333,6 +333,7 @@ mod tests {
         dir.mode(0o700).create(&temp).unwrap();
         let proof = Repository::removal_source_proof(&[maltoria_saves::Source {
             location: maltoria_saves::Location {
+                single_file: false,
                 id: Uuid::new_v4().to_string(),
                 root: "custom".into(),
                 relative: String::new(),

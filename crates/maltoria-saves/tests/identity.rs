@@ -87,6 +87,7 @@ fn container_shortcuts_distinguish_profiles_and_never_guess_a_user() {
             ..presets::lookup_identity(&ctx)
         },
         locations: vec![maltoria_saves::Location {
+            single_file: false,
             id: maltoria_saves::new_id(), root: "documents".into(), relative: "Same".into(), label: "Same".into(),
         }],
         created_ms: 1,

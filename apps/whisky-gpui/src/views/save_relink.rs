@@ -584,6 +584,7 @@ impl WhiskyApp {
             );
             for (n, loc) in set.locations.iter().enumerate() {
                 let loc_id = loc.id.clone();
+                let single_file = loc.single_file;
                 let start = i.key.as_ref().unwrap().container.clone();
                 body = body.child(
                     row()
@@ -636,12 +637,12 @@ impl WhiskyApp {
                         .child(
                             Button::new(("relink-folder", n))
                                 .small()
-                                .label(t.change_folder)
-                                .disabled(w.busy || w.stale || !self.service_available("system.chooseFolders"))
+                                .label(if single_file { s().saves.pin_file } else { t.change_folder })
+                                .disabled(w.busy || w.stale || !self.service_available(if single_file { "system.choosePath" } else { "system.chooseFolders" }))
                                 .on_click(cx.listener(move |this, _, _, _| {
                                     let token = format!("save-relink-{}", uuid::Uuid::new_v4());
                                     this.save_relink.picker = Some((token.clone(), loc_id.clone()));
-                                    this.bridge.choose_folders(&token, &start);
+                                    if single_file { this.bridge.choose_path(&token, "file", Some(&start), None, &[]); } else { this.bridge.choose_folders(&token, &start); }
                                 })),
                         ),
                 );

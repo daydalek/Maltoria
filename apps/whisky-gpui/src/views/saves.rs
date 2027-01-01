@@ -241,6 +241,7 @@ impl WhiskyApp {
         &mut self,
         purpose: &str,
         paths: Vec<String>,
+        single_file: bool,
         cx: &mut Context<Self>,
     ) {
         if !paths.is_empty()
@@ -251,10 +252,12 @@ impl WhiskyApp {
                 .filter(|p| p.picker == purpose && &p.key == sheet_key)
         {
             let folders: Vec<_> = paths.into_iter().map(Into::into).collect();
-            let action = if page.report.settings.folders.is_empty()
+            let auto = page.report.settings.folders.is_empty()
                 && page.setup_auto
-                && page.removal_intent.is_none()
-            {
+                && page.removal_intent.is_none();
+            let action = if single_file {
+                Action::PinFiles(folders, auto)
+            } else if auto {
                 Action::PinSetup(folders, true)
             } else {
                 Action::Pin(folders)
@@ -362,6 +365,7 @@ impl WhiskyApp {
         let manual_write = matches!(
             action,
             Action::Pin(_)
+                | Action::PinFiles(..)
                 | Action::PinSetup(..)
                 | Action::Setup(..)
                 | Action::PinSuggestion(_)
@@ -482,15 +486,20 @@ impl WhiskyApp {
 
     fn save_folder_shortcut(&self, page: &SavePage, index: usize, label: String, path: String, cx: &Context<Self>) -> Button {
         let picker = page.picker.clone();
+        let single_file = page.report.file_paths.contains(std::path::Path::new(&path));
         Button::new(("save-location-preset", index))
             .small()
             .icon(icon("folder", theme::ICON_SM))
             .label(label)
-            .disabled(page.busy || !self.service_available("system.chooseFolders")
+            .disabled(page.busy || !self.service_available(if single_file { "system.choosePath" } else { "system.chooseFolders" })
                 || !self.service_available("library.saveContext"))
             .on_click(cx.listener(move |this, _, _, _| {
                 if this.save_page.as_ref().is_some_and(|p| p.picker == picker && !p.busy) {
-                    this.bridge.choose_folders(&picker, &path);
+                    if single_file {
+                        this.bridge.choose_path(&picker, "file", std::path::Path::new(&path).parent().and_then(|p| p.to_str()), None, &[]);
+                    } else {
+                        this.bridge.choose_folders(&picker, &path);
+                    }
                 }
             }))
     }
@@ -530,6 +539,7 @@ impl WhiskyApp {
         let mut folders = col().gap(px(theme::SPACE_SM));
         for (i, path) in settings.folders.iter().enumerate() {
             let folder = path.clone();
+            let single_file = report.file_paths.contains(path);
             let open = path.display().to_string();
             let container = page.key.container.clone();
             folders = folders.child(
@@ -554,7 +564,7 @@ impl WhiskyApp {
                             .items_center()
                             .justify_center()
                             .child(
-                                icon("folder", theme::ICON_MD).text_color(rgb(theme::accent_fg())),
+                                icon(if single_file { "file" } else { "folder" }, theme::ICON_MD).text_color(rgb(theme::accent_fg())),
                             ),
                     )
                     .child(
@@ -572,7 +582,7 @@ impl WhiskyApp {
                             .small()
                             .label(t.open)
                             .on_click(cx.listener(move |this, _, _, _| {
-                                this.bridge.open(&container, &open)
+                                if single_file { this.bridge.reveal(&container, &open) } else { this.bridge.open(&container, &open) }
                             })),
                     )
                     .child(
@@ -640,6 +650,17 @@ impl WhiskyApp {
                     .on_click(cx.listener(|this, _, _, _| {
                         if let Some(page) = &this.save_page {
                             this.bridge.choose_folders(&page.picker, &page.start);
+                        }
+                    })),
+            )
+            .child(
+                Button::new("save-pin-file")
+                    .icon(icon("file", theme::ICON_SM))
+                    .label(t.pin_file)
+                    .disabled(busy || !known_backend || !self.service_available("system.choosePath"))
+                    .on_click(cx.listener(|this, _, _, _| {
+                        if let Some(page) = &this.save_page {
+                            this.bridge.choose_path(&page.picker, "file", Some(&page.start), None, &[]);
                         }
                     })),
             )

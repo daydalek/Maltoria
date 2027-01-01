@@ -59,6 +59,8 @@ fn homes(system: &Path, env: Option<&Path>) -> io::Result<Vec<PathBuf>> {
 }
 fn restricted_home(p: &Path, home: &Path) -> bool {
     covers(p, home)
+        // File locations must not turn shell startup files into restore targets.
+        || (p.parent() == Some(home) && p.file_name().is_some_and(|n| n.as_bytes().starts_with(b".")))
         || [
             ".ssh",
             ".gnupg",
@@ -131,6 +133,7 @@ mod tests {
             assert_eq!(h, vec![actual.clone()]);
             assert!(restricted_home(&actual.join("Documents"), &h[0]));
             assert!(restricted_home(&actual.join(".SSH/keys"), &h[0]));
+            assert!(restricted_home(&actual.join(".bashrc"), &h[0]));
             assert!(!restricted_home(&actual.join("Documents/my-game"), &h[0]));
         }
         assert!(homes(&actual, Some(&root.join("offline"))).is_err());

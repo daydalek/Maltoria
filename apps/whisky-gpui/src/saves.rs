@@ -69,6 +69,7 @@ pub(crate) struct Snapshot {
 pub(crate) struct Report {
     pub shortcuts: Vec<identity::presets::Shortcut>,
     pub learned: Vec<PathBuf>,
+    pub file_paths: std::collections::BTreeSet<PathBuf>,
     pub delivery: Option<maltoria_saves::remote::TransferStats>,
     pub game: Option<GameIdentity>,
     pub settings: Settings,
@@ -131,6 +132,7 @@ pub(crate) enum Action {
     Setup(maltoria_saves::discovery::Candidate, bool),
     PinSuggestion(maltoria_saves::discovery::Candidate),
     Pin(Vec<PathBuf>),
+    PinFiles(Vec<PathBuf>, bool),
     PinSetup(Vec<PathBuf>, bool),
     Unpin(PathBuf),
     Automatic(bool),
@@ -145,7 +147,7 @@ pub(crate) enum Action {
 fn checked(p: &Path, repo: &Repository) -> Result<(), Failure> {
     let f = p.canonicalize()?;
     let parent = repo.root().parent().ok_or(Failure::Unsafe)?;
-    if !f.is_dir() || f == Path::new("/") || f.starts_with(parent) || parent.starts_with(&f) {
+    if !(f.is_dir() || f.is_file()) || f == Path::new("/") || f.starts_with(parent) || parent.starts_with(&f) {
         return Err(Failure::Unsafe);
     }
     for system in [
@@ -490,7 +492,8 @@ fn run(
             }
             return match action {
                 Action::Setup(_, automatic) =>
-                    configure_and_capture(old, current, candidate.path.clone(), *automatic, report),
+                    configure_and_capture(old, current, candidate, *automatic, report),
+                _ if candidate.single_file => run(old, Some(current), &Action::PinFiles(vec![candidate.path.clone()], false), report),
                 _ => run(old, Some(current), &Action::Pin(vec![candidate.path.clone()]), report),
             };
         }
@@ -498,8 +501,8 @@ fn run(
         return run(old, ctx, &Action::Inspect, report);
     }
 
-    let is_pin = matches!(action, Action::Pin(_) | Action::PinSetup(..));
-    if let Action::Pin(paths) | Action::PinSetup(paths, _) = action {
+    let is_pin = matches!(action, Action::Pin(_) | Action::PinFiles(..) | Action::PinSetup(..));
+    if let Action::Pin(paths) | Action::PinFiles(paths, _) | Action::PinSetup(paths, _) = action {
         for path in paths {
             let physical = path.canonicalize()?;
             if report.shortcuts.iter().any(|r| r.root != "game"
@@ -516,7 +519,7 @@ fn run(
         let _ = legacy::migrate_entry(&repo, old)?;
     }
     let mut scoped = ctx.cloned();
-    if let (Some(c), Action::Pin(new) | Action::PinSetup(new, _)) = (&mut scoped, action) {
+    if let (Some(c), Action::Pin(new) | Action::PinFiles(new, _) | Action::PinSetup(new, _)) = (&mut scoped, action) {
         if let Some(account) = identity::account_for_selection(c, new)? {
             c.account = Some(account);
         }
@@ -554,7 +557,7 @@ fn run(
     }
     let mut folders = report.settings.folders.clone();
     match action {
-        Action::Pin(new) | Action::PinSetup(new, _) => {
+        Action::Pin(new) | Action::PinFiles(new, _) | Action::PinSetup(new, _) => {
             for p in new {
                 checked(p, &repo)?;
                 if !folders.contains(p) {
@@ -575,11 +578,15 @@ fn run(
     if !is_pin && write_ctx.account.is_none() {
         write_ctx.account = info.as_ref().and_then(|(g, _)| g.account.clone());
     }
-    let (game, sources) = identity::resolve_current(repo.root(), &write_ctx, &folders)?;
+    let (game, sources) = match action {
+        Action::PinFiles(picked, _) => identity::resolve_picked(repo.root(), &write_ctx, &folders, picked, true),
+        Action::Pin(picked) | Action::PinSetup(picked, _) => identity::resolve_picked(repo.root(), &write_ctx, &folders, picked, false),
+        _ => identity::resolve_current(repo.root(), &write_ctx, &folders),
+    }?;
     report.game = Some(game.clone());
     let opt = match action {
         Action::Automatic(v) => Some(*v && !sources.is_empty()),
-        Action::PinSetup(_, v) if *v && !sources.is_empty() => Some(true),
+        Action::PinSetup(_, v) | Action::PinFiles(_, v) if *v && !sources.is_empty() => Some(true),
         Action::Unpin(_) if sources.is_empty() => Some(false),
         _ => None,
     };
@@ -632,17 +639,20 @@ fn run(
 fn configure_and_capture(
     old: &Path,
     ctx: &CatalogEntry,
-    dir: PathBuf,
+    candidate: &maltoria_saves::discovery::Candidate,
     automatic: bool,
     report: &mut Report,
 ) -> Result<Status, Failure> {
     // Pin through the same account detection, path and ownership validators as
     // manual setup. Never approve empty snapshots on behalf of the user.
+    let dir = candidate.path.clone();
     let mut scoped = ctx.clone();
     if let Some(account) = identity::account_for_selection(ctx, std::slice::from_ref(&dir))? {
         scoped.account = Some(account);
     }
-    let status = run(old, Some(&scoped), &Action::PinSetup(vec![dir.clone()], automatic), report)?;
+    let pin = if candidate.single_file { Action::PinFiles(vec![dir.clone()], automatic) }
+              else { Action::PinSetup(vec![dir.clone()], automatic) };
+    let status = run(old, Some(&scoped), &pin, report)?;
     if status == Status::Empty {
         return Ok(status);
     }
@@ -670,6 +680,8 @@ pub(crate) fn execute_for_game(
         .map_err(Failure::from)
         .and_then(|p| run(&p, ctx, &action, &mut r))
         .unwrap_or_else(Status::Failed);
+    r.file_paths = r.settings.folders.iter().chain(&r.learned)
+        .filter(|p| p.is_file()).cloned().collect();
     r
 }
 
@@ -890,6 +902,41 @@ mod tests {
         assert!(run(Action::Inspect).settings.automatic);
     }
 
+    #[test]
+    fn bgi_file_works_through_both_discovery_and_manual_actions() {
+        for manual in [false, true] {
+            let root = std::env::temp_dir().canonicalize().unwrap()
+                .join(format!("maltoria-save-file-{}", Uuid::new_v4()));
+            let _cleanup = Sandbox(root.clone());
+            let game = root.join("bottle/game");
+            fs::create_dir_all(&game).unwrap();
+            let file = game.join("bgi.gdb");
+            fs::write(&file, b"first").unwrap();
+            fs::write(game.join("script.arc"), b"assets").unwrap();
+            let ctx = identity::CatalogEntry {
+                key: identity::EntryKey { container: root.join("bottle").display().to_string(), entry: "bgi".into() },
+                work: identity::Work { title: "Synthetic".into(), ..Default::default() },
+                container_name: "Test".into(), executable: None, game_directory: Some(game.clone()),
+                backend: "wine".into(), scope_path: None, account: None,
+            };
+            let old = root.join("backups").join(ctx.key.legacy_key());
+            let run = |a| execute_for_game(Ok(old.clone()), a, Some(&ctx));
+            let setup = if manual {
+                assert_eq!(run(Action::PinFiles(vec![file.clone()], true)).state, Status::Changed);
+                run(Action::Backup)
+            } else {
+                let candidates = run(Action::Discover).suggestions.unwrap();
+                assert_eq!(candidates.len(), 1);
+                run(Action::Setup(candidates[0].clone(), true))
+            };
+            assert_eq!(setup.state, Status::Created);
+            assert_eq!(setup.settings.folders, [file.clone()]);
+            fs::write(game.join("script.arc"), b"changed assets").unwrap();
+            assert_eq!(run(Action::Inspect).state, Status::Current);
+            fs::write(file, b"next").unwrap();
+            assert_eq!(run(Action::Exit).state, Status::Created);
+        }
+    }
     #[test]
     fn title_workflow_pin_backup_exit_inspect_and_unpin_preserves_history() {
         let root = std::env::temp_dir()

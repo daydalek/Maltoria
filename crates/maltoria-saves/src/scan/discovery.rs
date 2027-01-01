@@ -12,6 +12,7 @@ use std::{
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
+    pub single_file: bool,
     pub path: PathBuf,
     pub files: usize,
     pub bytes: u64,
@@ -59,6 +60,15 @@ fn likely_file(s: &str) -> bool {
     ) || (s.starts_with("save") && s.ends_with(".dat"))
 }
 
+// Loose engine state in an installation containing binaries/assets. In
+// particular, .gdb by itself is not a save signature.
+pub(crate) fn loose_file(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name == "bgi.gdb"
+        || matches!(name.rsplit_once('.').map(|p| p.1), Some("sav" | "save" | "rpgsave" | "rmmzsave"))
+        || (name.starts_with("save") && name.ends_with(".dat"))
+}
+
 impl Search<'_> {
     fn list(&mut self, dir: &File) -> Vec<String> {
         if self.budget == 0 || Instant::now() >= self.deadline {
@@ -102,6 +112,8 @@ impl Search<'_> {
         let mut files = vec![];
         let mut evidence = false;
         let mut dirs = vec![];
+        let mut safe_directory = true;
+        let mut loose = Vec::new();
         for name in self.list(&dir) {
             let Ok(info) = entry_stat(&dir, &name) else {
                 return;
@@ -109,12 +121,34 @@ impl Search<'_> {
             match info.st_mode & libc::S_IFMT {
                 libc::S_IFREG => {
                     let size = info.st_size as u64;
+                    if loose_file(&name) && size <= 1 << 30 && self.matches.len() + loose.len() < 24 {
+                        let child = path.join(&name);
+                        if let Ok(fd) = openat(&dir, &name, libc::O_RDONLY)
+                            && let Ok(m) = fd.metadata()
+                            && m.is_file() && m.nlink() == 1
+                            && (m.dev(), m.ino()) == (info.st_dev as u64, info.st_ino as u64)
+                            && Scope::of(&fd, &m).and_then(|s| scope.contains(s)).is_ok()
+                            && crate::restore::check_host_target(&child).is_ok()
+                        {
+                            loose.push(Candidate {
+                                single_file: true, path: child, node: (m.dev(), m.ino()), files: 1, bytes: m.len(),
+                                newest_ms: m.mtime().saturating_mul(1000).saturating_add(m.mtime_nsec() / 1_000_000),
+                                example: name.clone(),
+                                stamp: vec![(name.clone(), m.len(), m.mtime(), m.mtime_nsec())],
+                            });
+                        }
+                    }
                     evidence |= likely_file(&name);
                     files.push((name, size, info.st_mtime as i64, info.st_mtime_nsec as i64));
                 }
                 libc::S_IFDIR => dirs.push(name),
-                _ => return,
+                _ => safe_directory = false,
             }
+        }
+        // Keep the existing fail-closed rule for scoped save/profile directories.
+        // At the installation root only individual, verified regular files qualify.
+        if explicit && !safe_directory {
+            return;
         }
         if explicit
             && !files.is_empty()
@@ -138,6 +172,7 @@ impl Search<'_> {
             }
             let newest = files.iter().max_by_key(|f| (f.2, f.3)).unwrap();
             self.matches.push(Candidate {
+                single_file: false,
                 path,
                 node,
                 files: files.len(),
@@ -149,7 +184,9 @@ impl Search<'_> {
                 example: newest.0.clone(),
                 stamp: files,
             });
-        } else if depth > 0 {
+        } else {
+            self.matches.extend(loose);
+            if depth == 0 { return; }
             for name in dirs {
                 let key = label(&name);
                 if (save_dir(&key)

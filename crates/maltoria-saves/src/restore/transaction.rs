@@ -412,7 +412,7 @@ pub(crate) fn check_capture(
         }
     }
     for s in sources {
-        for parent in s.physical.ancestors() {
+        for parent in s.physical.ancestors().skip(usize::from(s.location.single_file)) {
             if !absent(&parent.join(MARKER))? {
                 return Err(err(
                     "save location belongs to a container with pending restore",
@@ -477,7 +477,7 @@ fn absent(p: &Path) -> io::Result<bool> {
     }
 }
 fn prior_path(dir: &Path, i: usize, k: &Path) -> PathBuf {
-    dir.join("before").join(i.to_string()).join(k)
+    crate::entry_path(&dir.join("before").join(i.to_string()), k)
 }
 fn make_safety(dir: &Path, r: &Request, v: &Preview) -> io::Result<()> {
     create_dir(&dir.join("before"))?;
@@ -486,7 +486,7 @@ fn make_safety(dir: &Path, r: &Request, v: &Preview) -> io::Result<()> {
             let out = prior_path(dir, i, k);
             match n {
                 Node::Dir => create_dir(&out)?,
-                Node::File { .. } => copy_checked(&l.target.join(k), &out, n)?,
+                Node::File { .. } => copy_checked(&crate::entry_path(&l.target, k), &out, n)?,
             }
         }
     }
@@ -762,7 +762,7 @@ fn rollback(dir: &Path, rec: &Record) -> io::Result<()> {
         }
     }
     for (idx, (i, k, old, new)) in ops.into_iter().enumerate().rev() {
-        let path = rec.targets[i].1.join(&k);
+        let path = crate::entry_path(&rec.targets[i].1, &k);
         let p = match Target::open(&rec.anchors[i], &path, (rec.version >= 3).then_some(&dirs)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound && old.is_none() => continue,
             result => result?,
@@ -910,7 +910,7 @@ fn apply_inner(
         checkpoint(ApplyCheckpoint::Started)?;
         let mut dirs = approved_dirs(&rec);
         for (idx, (i, k, old, new)) in operations(&rec).into_iter().enumerate() {
-            let path = rec.targets[i].1.join(&k);
+            let path = crate::entry_path(&rec.targets[i].1, &k);
             let p = Target::open(&rec.anchors[i], &path, Some(&dirs))?;
             let tmp = stage(id, idx);
             if old.is_none() && new == Some(Node::Dir) {
@@ -929,7 +929,7 @@ fn apply_inner(
             checkpoint(ApplyCheckpoint::Mutated(idx))?;
         }
         for (i, (_, p)) in rec.targets.iter().enumerate() {
-            let (actual, bound) = inventory(p)?;
+            let (actual, bound) = inventory(p, matches!(rec.new[i].get(Path::new("")), Some(Node::File { .. })))?;
             if actual != rec.new[i] || bound.iter().any(|(k, id)| dirs.get(&p.join(k)) != Some(id))
             {
                 return Err(err("post-restore verification failed"));
@@ -1064,7 +1064,12 @@ fn read_record(path: &Path) -> io::Result<Record> {
         {
             return Err(err("invalid approved directory identity inventory"));
         }
-        let expected = if r.old[i].contains_key(Path::new("")) {
+        if [&r.old[i], &r.new[i]].iter().any(|tree|
+            matches!(tree.get(Path::new("")), Some(Node::File { .. })) && tree.len() != 1
+        ) {
+            return Err(err("file-root journal contains descendants"));
+        }
+        let expected = if r.old[i].get(Path::new("")) == Some(&Node::Dir) {
             target.as_path()
         } else {
             target
@@ -1371,6 +1376,7 @@ mod tests {
                     scope_path: None,
                     retired: vec![],
                     locations: vec![Binding {
+                        single_file: false,
                         id: crate::new_id(),
                         logical: LogicalPath {
                             root: "custom".into(),
@@ -1918,6 +1924,7 @@ mod tests {
         let source = crate::Source {
             physical: f.r.locations[0].target.clone(),
             location: crate::Location {
+                single_file: false,
                 id: f.r.locations[0].id.to_string(),
                 root: "custom".into(),
                 relative: String::new(),

@@ -110,7 +110,7 @@ fn narrow(ctx: &CatalogEntry, loc: &crate::Location) -> bool {
     let leaf = parts.pop().unwrap();
     let save_dir = crate::discovery::save_dir(&leaf.to_lowercase());
     if loc.root == "game" {
-        return save_dir
+        return (if loc.single_file { crate::discovery::loose_file(leaf) } else { save_dir })
             && parts.iter().all(|p| {
                 matches!(
                     p.to_ascii_lowercase().as_str(),
@@ -132,7 +132,8 @@ fn narrow(ctx: &CatalogEntry, loc: &crate::Location) -> bool {
         .flatten()
         .any(|name| name.len() >= 2 && name.eq_ignore_ascii_case(part))
     };
-    if !save_dir {
+    if loc.single_file && !crate::discovery::loose_file(leaf) { return false; }
+    if !save_dir && !loc.single_file {
         parts.push(leaf);
     }
     if parts
@@ -162,7 +163,7 @@ fn candidates(ctx: &CatalogEntry, loc: &crate::Location, roots: &[Shortcut]) -> 
         .filter(|r| r.root == loc.root)
         .map(|r| r.path.join(&loc.relative))
         .filter(|p| {
-            scan::open_abs(p, true).is_ok()
+            scan::open_abs(p, !loc.single_file).is_ok_and(|f| f.metadata().is_ok_and(|m| m.is_file() == loc.single_file))
                 || (matches!(p.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
                     && p.parent()
                         .is_some_and(|parent| scan::open_abs(parent, true).is_ok()))
@@ -189,14 +190,14 @@ pub fn learned(root: &Path, ctx: &CatalogEntry, roots: &[Shortcut]) -> io::Resul
                 if same
                     && let (Some(selected), Some(physical)) = (&loc.selected, &loc.physical)
                     && selected.canonicalize().ok().as_ref() == Some(physical)
-                    && physical.is_dir()
+                    && (if loc.single_file { physical.is_file() } else { physical.is_dir() })
                 {
                     paths.insert(selected.clone());
                 } else {
                     paths.extend(
                         candidates(ctx, &loc.portable(), roots)
                             .into_iter()
-                            .filter(|p| p.is_dir()),
+                            .filter(|p| if loc.single_file { p.is_file() } else { p.is_dir() }),
                     );
                 }
             }
@@ -233,6 +234,9 @@ pub fn plan(root: &Path, ctx: &CatalogEntry, preset: &Preset) -> io::Result<Vec<
         check_target(path, root)?;
         // A guessed path must not silently take ownership of pre-existing
         // files. Ask for an explicit pin when the destination isn't empty.
+        // Do not manufacture an empty database or silently claim an existing
+        // one. A single-file preset uses explicit restore mapping or local pin.
+        if loc.single_file { return Err(invalid("select the save file explicitly")); }
         if path.try_exists()? && !scan::names(&scan::open_abs(path, true)?, 1)?.is_empty() {
             return Err(invalid("existing files require an explicit pin"));
         }
@@ -268,5 +272,5 @@ pub fn bind(root: &Path, ctx: &CatalogEntry, preset: &Preset) -> io::Result<Game
     if plan(root, ctx, preset)? != paths {
         return Err(missing());
     }
-    resolve(root, ctx, &paths, true).map(|(game, _)| game)
+    resolve(root, ctx, &paths, true, Some((&paths, false))).map(|(game, _)| game)
 }

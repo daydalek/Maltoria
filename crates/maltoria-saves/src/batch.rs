@@ -352,7 +352,7 @@ impl Proof {
     }
     fn same_roots(&self) -> bool {
         self.roots.iter().all(|(path, expected)| {
-            crate::scan::open_abs(path, true)
+            crate::scan::open_abs(path, false)
                 .and_then(|f| f.metadata())
                 .is_ok_and(|m| (m.dev(), m.ino()) == *expected)
         })
@@ -413,7 +413,7 @@ fn preflight(
             return Err(Reason::Unsafe);
         }
         crate::restore::check_host_target(p).map_err(|_| Reason::Unsafe)?;
-        let node = crate::scan::open_abs(p, true).map_err(|e| {
+        let node = source.open_root().map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
                 Reason::Missing
             } else {

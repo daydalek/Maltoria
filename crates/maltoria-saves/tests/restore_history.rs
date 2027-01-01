@@ -25,6 +25,7 @@ fn committed_safety_version_is_readable_and_restorable_through_history() {
         ..Default::default()
     };
     let location = Location {
+        single_file: false,
         id: loc_id.to_string(),
         root: "game".into(),
         relative: "game-save".into(),

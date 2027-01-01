@@ -248,7 +248,7 @@ impl SaveRestore {
         };
         let set = &self.registry.installations[i].sets[j];
         for loc in &s.locations {
-            if let Some(l) = set.locations.iter().find(|x| x.id == loc.id)
+            if let Some(l) = set.locations.iter().find(|x| x.id == loc.id && x.single_file == loc.single_file)
                 && let (Some(p), Some(selected)) = (&l.physical, &l.selected)
             {
                 self.automatic.insert(loc.id.clone(), selected.clone());
@@ -351,6 +351,7 @@ pub(super) fn resume_snapshot_ex(
     let mut automatic = BTreeMap::new();
     for loc in &snapshot.locations {
         let mut matching = set.locations.iter().filter(|l| {
+            if l.single_file != loc.single_file { return false; }
             if snapshot.game.set_id == game.set_id {
                 l.portable() == *loc
             } else {
@@ -1183,10 +1184,12 @@ impl WhiskyApp {
                         let skip = id.clone();
                         let mapped = w.paths.get(&id).map(|p| p.display().to_string());
                         let mut buttons = row().gap(px(theme::SPACE_SM)).flex_wrap();
-                        for (create, label) in [(false, t.choose_folder), (true, t.create_folder)] {
+                        let single_file = l.single_file;
+                        for (create, label) in [(false, if single_file { s().saves.pin_file } else { t.choose_folder }),
+                                                (true, if single_file { s().saves.new_file } else { t.create_folder })] {
                             let id = id.clone();
                             let suggestion = std::path::Path::new(&l.relative).file_name()
-                                .and_then(|p| p.to_str()).filter(|s| safe_folder_name(s))
+                                .and_then(|p| p.to_str()).or(Some(l.label.as_str())).filter(|s| safe_folder_name(s))
                                 .unwrap_or_default().to_owned();
                             buttons = buttons.child(
                                 Button::new((
@@ -1199,7 +1202,7 @@ impl WhiskyApp {
                                 ))
                                 .small()
                                 .label(label)
-                                .disabled(!self.service_available("system.chooseFolders"))
+                                .disabled(!self.service_available(if single_file && !create { "system.choosePath" } else { "system.chooseFolders" }))
                                 .on_click(cx.listener(
                                     move |this, _, window, cx| {
                                         let w = &mut this.save_restore;
@@ -1218,7 +1221,12 @@ impl WhiskyApp {
                                             .map(|p| p.display().to_string())
                                             .unwrap_or_default();
                                         w.picker = Some((token.clone(), id.clone(), None));
-                                        this.bridge.choose_folders(&token, &start);
+                                        if single_file {
+                                            let parent = std::path::Path::new(&start).parent().and_then(|p| p.to_str());
+                                            this.bridge.choose_path(&token, "file", parent, None, &[]);
+                                        } else {
+                                            this.bridge.choose_folders(&token, &start);
+                                        }
                                     },
                                 )),
                             );
@@ -1775,6 +1783,7 @@ mod tests {
             ..Default::default()
         };
         let loc = maltoria_saves::Location {
+            single_file: false,
             id: Uuid::new_v4().to_string(),
             root: "game".into(),
             label: "slot".into(),

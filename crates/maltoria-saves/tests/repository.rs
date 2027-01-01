@@ -29,6 +29,7 @@ fn setup() -> (tempfile::TempDir, Repository, GameIdentity, Source) {
     };
     let s = Source {
         location: Location {
+            single_file: false,
             id: new_id(),
             root: "game".into(),
             relative: "saves".into(),

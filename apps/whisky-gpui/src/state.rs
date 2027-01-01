@@ -3132,7 +3132,7 @@ impl WhiskyApp {
                 self.select_save_remote_directory(paths, cx);
             }
             BridgeEvent::FoldersChosen { purpose, paths } if purpose.starts_with("save-folders-") => {
-                self.pin_save_folders(&purpose, paths, cx);
+                self.pin_save_folders(&purpose, paths, false, cx);
             }
             BridgeEvent::FoldersChosen { purpose, paths } => {
                 if !self.demo && let Some(container) = self.scan_root_picker.take() {
@@ -3741,6 +3741,15 @@ impl WhiskyApp {
                         }
                     }
                 }
+            }
+            BridgeEvent::PathChosen { purpose, path } if purpose.starts_with("save-folders-") => {
+                self.pin_save_folders(&purpose, path.into_iter().collect(), true, cx);
+            }
+            BridgeEvent::PathChosen { purpose, path } if purpose.starts_with("save-relink-") => {
+                self.finish_relink_picker(&purpose, path.into_iter().collect(), cx);
+            }
+            BridgeEvent::PathChosen { purpose, path } if purpose.starts_with("save-restore-") => {
+                self.receive_restore_folder(&purpose, &path.into_iter().collect::<Vec<_>>(), cx);
             }
             BridgeEvent::PathChosen { purpose, path } => {
                 if !self.demo {

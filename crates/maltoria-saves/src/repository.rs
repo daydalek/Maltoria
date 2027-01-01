@@ -311,7 +311,7 @@ impl Repository {
         let mut roots = BTreeSet::new();
         let mut proofs = Vec::with_capacity(sources.len());
         for source in sources {
-            let root = scan::open_abs(&source.physical, true)?;
+            let root = source.open_root()?;
             let m = root.metadata()?;
             let id = (m.dev(), m.ino(), scan::mount_id(&root)?);
             if !roots.insert(id) {
@@ -491,7 +491,7 @@ pub(crate) fn enforce_empty_confirmation(
     let root_proof = affected
         .iter()
         .map(|src| {
-            let pinned = scan::open_abs(&src.physical, true)?;
+            let pinned = src.open_root()?;
             let m = pinned.metadata()?;
             Ok((m.dev(), m.ino(), scan::mount_id(&pinned)?))
         })
@@ -901,7 +901,7 @@ mod removal_freshness_tests {
         fs::write(saves.join("chosen"), b"original").unwrap();
         let repo = Repository::open(root.join("repository")).unwrap();
         let sources = vec![Source {
-            location: Location { id: new_id(), root: "custom".into(), relative: "".into(), label: "Save".into() },
+            location: Location { single_file: false, id: new_id(), root: "custom".into(), relative: "".into(), label: "Save".into() },
             physical: saves.clone(),
         }];
         let game = GameIdentity {
