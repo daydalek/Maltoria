@@ -60,17 +60,17 @@ class SevenZipTests(unittest.TestCase):
         calls = []
         def lipo(cmd, check):
             self.assertTrue(check)
-            calls.append(cmd[1] if cmd[1] == '-create' else cmd[2])
             if cmd[1] == '-create':
+                calls.append('-create')
                 self.assertEqual([p.read_bytes() for p in cmd[2:4]], [b'arm64', b'x86_64'])
                 cmd[-1].write_bytes(b'both slices')
             else:
-                self.assertEqual(cmd[2:], ['-verify_arch', 'arm64', 'x86_64'])
+                calls.append(cmd[2:])
                 self.assertEqual(cmd[1].read_bytes(), b'both slices')
         app = self.root / 'Maltoria.app'
         with patch('subprocess.run', side_effect=lipo):
             sevenzip.stage('macos', 'universal', app, self.cache, True)
-        self.assertEqual(calls, ['-create', '-verify_arch'])
+        self.assertEqual(calls, ['-create', ['-verify_arch', 'arm64'], ['-verify_arch', 'x86_64']])
         self.assertEqual((app / 'Contents/Helpers/7zz').read_bytes(), b'both slices')
         self.assertEqual((app / 'Contents/Resources/ThirdParty/7zip' / sevenzip.SOURCE).read_bytes(), self.src)
 

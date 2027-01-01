@@ -99,7 +99,9 @@ def stage(platform, arch, bundle, cache, offline):
             binary = Path(directory) / 'universal'
             subprocess.run(['lipo', '-create', *slices, '-output', binary], check=True)
         if platform == 'macos':
-            subprocess.run(['lipo', binary, '-verify_arch', *archs], check=True)
+            # Some lipo versions treat a second architecture as another input file.
+            for cpu in archs:
+                subprocess.run(['lipo', binary, '-verify_arch', cpu], check=True)
         helper.parent.mkdir(parents=True, exist_ok=True)
         docs.mkdir(parents=True)
         helper.write_bytes(binary.read_bytes())
