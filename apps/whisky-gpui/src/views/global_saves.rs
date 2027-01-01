@@ -65,6 +65,7 @@ struct Inventory {
     free: u64,
     damaged: usize,
     pending: bool,
+    last_destination: Option<super::save_remote::Remembered>,
 }
 fn inventory(repo: &Repository) -> io::Result<Inventory> {
     let registry = Registry::read(repo.root())?;
@@ -73,6 +74,7 @@ fn inventory(repo: &Repository) -> io::Result<Inventory> {
         pending: !maltoria_saves::restore::pending_transactions(repo.root())?.is_empty(),
         marks: retention::annotations(repo)?,
         free: batch::available_bytes(repo.root())?,
+        last_destination: super::save_remote::Remembered::load(repo.root()),
         ..Default::default()
     };
     for install in registry.installations {
@@ -2126,6 +2128,15 @@ mod tests {
             cx.update_window(w.into(), |_, win, cx| win.draw(cx).clear(cx))
                 .unwrap();
         }
+        // "Upload latest backups" selects every set but only opens the page.
+        w.update(cx, |this, _, cx| {
+            this.navigate_saves(super::Tab::Transfer, cx);
+            this.upload_all_latest(cx);
+            assert!(this.global_saves.remote_tab_active() && this.global_saves.exporting());
+            assert_eq!(this.global_saves.selected_snapshots(), [snap.id.clone()]);
+            assert!(this.save_remote_in_flight.is_none() && this.save_backup.task.is_none());
+        })
+        .unwrap();
         assert_eq!(repo.list_snapshots().unwrap().len(), 1);
         assert!(!repo.root().join("restores").exists());
     }

@@ -1,4 +1,6 @@
 //! Selecting a cloud account restores the destination, not an operation.
+mod remembered;
+pub(crate) use remembered::Remembered;
 use super::google_setup::{GoogleSurface, GoogleUse, google_auth_hint};
 use crate::{
     controls::{
@@ -345,6 +347,7 @@ impl WhiskyApp {
         });
         self.save_remote = SaveRemote {
             form: Some(form),
+            limited: self.save_remote.limited,
             ..Default::default()
         };
         cx.notify()
@@ -379,6 +382,7 @@ impl WhiskyApp {
         } else {
             self.save_remote = SaveRemote {
                 destination: Some(dst),
+                limited: self.save_remote.limited,
                 ..Default::default()
             };
         }
@@ -465,6 +469,7 @@ impl WhiskyApp {
         let root = self.global_store_root();
         let task = smol::unblock(move || {
             let remote = dst.open(limited)?;
+            let last = Remembered::of(&dst, limited);
             Ok::<_, io::Error>(match job {
                 Job::Publish(ids, batch) => {
                     let repo = maltoria_saves::Repository::open(root?)?;
@@ -493,9 +498,16 @@ impl WhiskyApp {
                     };
                     // The upload succeeded. A missing local note must not say otherwise.
                     let _ = super::global_saves::record_uploads(&repo, &ids);
+                    let _ = last.save(repo.root());
                     Answer::Published(version)
                 }
-                Job::List => Answer::History(remote.versions()?),
+                Job::List => {
+                    let versions = remote.versions()?;
+                    if let Ok(root) = root {
+                        let _ = last.save(&root);
+                    }
+                    Answer::History(versions)
+                }
                 Job::Preview(v) => {
                     let mut g = remote.inspect(&v)?;
                     if let Some((_, ids)) = scope {
@@ -621,6 +633,9 @@ impl WhiskyApp {
                 r.page = 0
             }
             Ok(Answer::History(h)) => {
+                if let Some(dst) = &r.destination {
+                    self.global_saves.set_remembered(Some(Remembered::of(dst, r.limited)));
+                }
                 if h.is_empty() {
                     r.notice = Some(Notice::Empty)
                 }
@@ -667,7 +682,7 @@ impl WhiskyApp {
                     .typ_leading(theme::TypeRole::LabelLarge),
             );
 
-        let mut dest_body = col().gap(px(theme::SPACE_MD)).child(self.cloud_login_preference(cx)).child(
+        let mut dest_body = col().gap(px(theme::SPACE_MD)).children(self.remembered_row(destination_busy, cx)).child(self.cloud_login_preference(cx)).child(
             row()
                 .flex_wrap()
                 .gap(px(theme::SPACE_SM))
@@ -717,7 +732,7 @@ impl WhiskyApp {
                             .disabled(destination_busy)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.save_remote = SaveRemote::default();
-                                cx.notify()
+                                this.forget_remembered(cx);
                             })),
                     )
                 }),
@@ -1776,7 +1791,10 @@ mod tests {
             .join(format!("maltoria-remote-ui-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let selected = vec![dir.to_string_lossy().into_owned()];
+        let store = dir.with_extension("store");
+        maltoria_saves::Repository::open(&store).unwrap();
         win.update(cx, |this, _, cx| {
+            this.global_saves.use_fixture(store.clone());
             this.preview.sheet = None;
             this.select_save_remote_directory(selected.clone(), cx);
             assert!(
@@ -1799,6 +1817,15 @@ mod tests {
             assert!(matches!(this.save_remote.notice, Some(Notice::Empty)));
             this.leave_remote_panel();
             assert!(this.save_remote.destination.is_none());
+            assert_eq!(super::Remembered::load(&store), this.global_saves.remembered().cloned());
+            let _ = this.save_remote_controls(cx);
+            this.use_remembered(window, cx);
+            assert!(matches!(&this.save_remote.destination, Some(Destination::Folder(p)) if p == &dir));
+            assert!(!this.save_remote.busy, "reusing a destination starts no transfer");
+            this.leave_remote_panel();
+            this.forget_remembered(cx);
+            assert!(this.global_saves.remembered().is_none());
+            assert!(super::Remembered::load(&store).is_none());
             assert!(this.save_remote.notice.is_none());
             this.edit_remote_dav(window, cx);
             assert!(this.save_remote.destination.is_none());
@@ -1830,7 +1857,8 @@ mod tests {
         })
         .unwrap();
         // remove_dir, not remove_dir_all: fails if "browse" created even a namespace.
-        std::fs::remove_dir(dir).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::remove_dir_all(dir.with_extension("store")).unwrap();
     }
 
     #[gpui_kit::test]

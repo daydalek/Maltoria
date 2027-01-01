@@ -41,6 +41,9 @@ pub(crate) struct SaveRestore {
     preview: Option<(Request, Preview)>,
     approval: Approval,
     expanded: bool,
+    /// Browsing all history starts with the newest backup of each set.
+    latest_only: bool,
+    all_targets: bool,
     has_pending: bool,
     recovery: Vec<(Uuid, String, RestoreInput)>,
     retained_preparations: usize,
@@ -86,8 +89,35 @@ impl SaveRestore {
         self.folder_name = None;
         self.page = 0
     }
+    fn visible_versions(&self) -> Vec<usize> {
+        if !self.latest_only {
+            return (0..self.versions.len()).collect();
+        }
+        // Versions are newest first. Safety copies are not a game's latest backup.
+        let mut newest = BTreeMap::new();
+        for (i, snap) in self.versions.iter().enumerate() {
+            let safety = snap.trigger == maltoria_saves::Trigger::Safety;
+            let best = newest.entry(&snap.game.set_id).or_insert((safety, i));
+            if best.0 && !safety {
+                *best = (false, i);
+            }
+        }
+        let mut shown: Vec<_> = newest.into_values().map(|(_, i)| i).collect();
+        shown.sort_unstable();
+        shown
+    }
+    /// Every location already has a folder, so a read-only preview can start.
+    fn fully_mapped(&self) -> bool {
+        !self.has_pending
+            && self.target.is_some()
+            && self.version.and_then(|i| self.versions.get(i)).is_some_and(|snap| {
+                !snap.locations.is_empty()
+                    && snap.locations.iter().all(|l| self.paths.contains_key(&l.id))
+            })
+    }
     fn select_version(&mut self, i: usize) {
         self.invalidate();
+        self.all_targets = false;
         self.paths.clear();
         self.create_only.clear();
         self.automatic.clear();
@@ -367,6 +397,7 @@ impl WhiskyApp {
             return;
         }
         let requested = ids.len() == 1;
+        self.save_restore.latest_only = ids.is_empty();
         let root = self.global_store_root();
         self.save_restore.generation = self.save_restore.generation.wrapping_add(1);
         let generation = self.save_restore.generation;
@@ -768,7 +799,10 @@ impl WhiskyApp {
         // Step 1: Version list
         if !w.versions.is_empty() && w.version.is_none() {
             let mut ver_list = col().gap(px(theme::SPACE_SM));
-            for (i, snap) in w.versions.iter().enumerate() {
+            let shown = w.visible_versions();
+            let older = w.versions.len() - shown.len();
+            for i in shown {
+                let snap = &w.versions[i];
                 let selected = w.version == Some(i);
                 ver_list = ver_list.child(
                     row()
@@ -828,6 +862,20 @@ impl WhiskyApp {
                             theme::badge_text(),
                             None,
                         )),
+                );
+            }
+            if older > 0 {
+                ver_list = ver_list.child(
+                    row().child(
+                        Button::new("restore-older")
+                            .small()
+                            .ghost()
+                            .label(t.older_versions(&older.to_string()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_restore.latest_only = false;
+                                cx.notify()
+                            })),
+                    ),
                 );
             }
             body = body.child(section_card(t.choose_version, None, ver_list));
@@ -899,6 +947,9 @@ impl WhiskyApp {
                     }
                 }
                 choices.sort();
+                // Unrelated games stay one click away unless nothing else matches.
+                let related = choices.iter().filter(|(rank, _, _)| *rank < 4).count();
+                let others = if related == 0 || w.all_targets { 0 } else { choices.len() - related };
                 let mut target_col = col().gap(px(theme::SPACE_SM)).child(snap_summary);
                 if !choices.iter().any(|(rank, _, _)| *rank == 0) {
                     let set = snap.game.set_id.clone();
@@ -917,7 +968,8 @@ impl WhiskyApp {
                             ),
                     );
                 }
-                for (idx, (_, i, j)) in choices.into_iter().enumerate() {
+                let listed = choices.len() - others;
+                for (idx, (_, i, j)) in choices.into_iter().take(listed).enumerate() {
                     let install = &w.registry.installations[i];
                     let set = &install.sets[j];
                     let selected = w.target == Some((i, j));
@@ -945,6 +997,9 @@ impl WhiskyApp {
                             .hover(|d| d.bg(rgba(theme::hover())))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.save_restore.select_target(i, j);
+                                if this.save_restore.fully_mapped() {
+                                    this.restore_preview_job(false, cx);
+                                }
                                 cx.notify()
                             }))
                             .child(
@@ -975,6 +1030,20 @@ impl WhiskyApp {
                                 theme::muted_color(),
                                 Some(theme::card_border()),
                             )),
+                    );
+                }
+                if others > 0 {
+                    target_col = target_col.child(
+                        row().child(
+                            Button::new("restore-others")
+                                .small()
+                                .ghost()
+                                .label(t.other_games(&others.to_string()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.save_restore.all_targets = true;
+                                    cx.notify()
+                                })),
+                        ),
                     );
                 }
                 body = body.child(section_card(t.choose_install, None, target_col));
@@ -1660,6 +1729,28 @@ mod tests {
                 assert!(!w.select_exact());
                 w.registry.installations[0].sets[0].locations[0].physical = physical;
                 assert!(w.select_exact());
+                assert!(w.fully_mapped());
+                w.has_pending = true;
+                assert!(!w.fully_mapped(), "an interrupted restore comes first");
+                w.has_pending = false;
+                let mapped = std::mem::take(&mut w.paths);
+                assert!(!w.fully_mapped());
+                w.paths = mapped;
+                // Newest first: safety copy, latest backup, older backup, another set.
+                let first = w.versions[0].clone();
+                let mut safety = first.clone();
+                safety.trigger = Trigger::Safety;
+                let mut other = first.clone();
+                other.game.set_id = Uuid::new_v4().to_string();
+                let saved = std::mem::replace(
+                    &mut w.versions,
+                    vec![safety, first.clone(), first, other],
+                );
+                w.latest_only = true;
+                assert_eq!(w.visible_versions(), [1, 3]);
+                w.latest_only = false;
+                assert_eq!(w.visible_versions().len(), 4);
+                w.versions = saved;
                 let req = w.request_input().unwrap().build(&[]).unwrap();
                 let preview = restore::preview(&req).unwrap();
                 let id = req.locations[0].id;

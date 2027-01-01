@@ -46,6 +46,23 @@ impl GlobalSaves {
     pub(crate) fn restore_pending(&self) -> bool {
         self.data.pending
     }
+    pub(crate) fn remembered(&self) -> Option<&crate::views::save_remote::Remembered> {
+        self.data.last_destination.as_ref()
+    }
+    pub(crate) fn set_remembered(&mut self, last: Option<crate::views::save_remote::Remembered>) {
+        self.data.last_destination = last;
+    }
+    /// Select the newest backup of every set, for copying them together.
+    fn select_all_latest(&mut self) {
+        self.clear_selection();
+        self.checked = self
+            .data
+            .sets
+            .iter()
+            .filter(|(_, row)| row.latest.is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+    }
     pub(crate) fn exporting(&self) -> bool {
         self.outgoing
     }
@@ -246,17 +263,7 @@ impl WhiskyApp {
                                 .icon(icon("shield-check", theme::ICON_SM))
                                 .label(t.backup_all)
                                 .disabled(g.busy || count == 0)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let ids = this
-                                        .global_saves
-                                        .data
-                                        .sets
-                                        .iter()
-                                        .filter(|(_, v)| v.container.is_some())
-                                        .map(|(id, _)| id.clone())
-                                        .collect();
-                                    this.run_global_batch(ids, None, cx)
-                                })),
+                                .on_click(cx.listener(|this, _, _, cx| this.backup_configured(cx))),
                         )
                     })
                     .child(self.route_button("save-find", h.find, "refresh-cw", Tab::Find, cx))
@@ -551,6 +558,144 @@ impl WhiskyApp {
         panel.child(self.save_pager(Pager::Main, count, cx))
     }
 
+    fn backup_configured(&mut self, cx: &mut Context<Self>) {
+        let ids = self
+            .global_saves
+            .data
+            .sets
+            .iter()
+            .filter(|(_, v)| v.container.is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.run_global_batch(ids, None, cx)
+    }
+
+    /// Opens the destination page only. Uploading still needs a confirmation.
+    pub(super) fn upload_all_latest(&mut self, cx: &mut Context<Self>) {
+        self.navigate_saves(Tab::Copy, cx);
+        self.global_saves.select_all_latest();
+        self.navigate_saves(Tab::Remote, cx);
+    }
+
+    fn move_steps(&self, cx: &Context<Self>) -> Div {
+        let h = &s().save_center;
+        let g = &self.global_saves;
+        let busy = g.busy || self.save_restore.busy();
+        let step = |n: usize, title: &str, detail: Option<(String, bool)>, action: Button| {
+            row()
+                .items_center()
+                .flex_wrap()
+                .gap(px(theme::SPACE_MD))
+                .child(pill_badge(n.to_string(), theme::badge_bg(), theme::badge_text(), None))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w(px(180.))
+                        .child(
+                            div()
+                                .typ(theme::TypeRole::BodyMedium)
+                                .text_color(rgb(theme::text()))
+                                .child(title.to_owned()),
+                        )
+                        .when_some(detail, |d, (text, warn)| {
+                            d.child(muted(text).when(warn, |d| d.text_color(rgb(theme::warning_fg()))))
+                        }),
+                )
+                .child(action)
+        };
+        let configured = g.data.sets.values().any(|v| v.container.is_some());
+        let partial = g.selected_batch.as_ref().is_some_and(|b| !b.complete());
+        let state = if partial {
+            Some((s().global_saves.partial.to_owned(), true))
+        } else {
+            g.backup_summary()
+        };
+        let old = col()
+            .gap(px(theme::SPACE_MD))
+            .child(step(
+                1,
+                h.move_backup,
+                state,
+                Button::new("move-backup")
+                    .label(s().global_saves.backup_all)
+                    .disabled(busy || !configured)
+                    .on_click(cx.listener(|this, _, _, cx| this.backup_configured(cx))),
+            ))
+            .when(partial, |d| {
+                d.child(row().justify_end().child(self.route_button(
+                    "move-results",
+                    s().saves.history,
+                    "clock-3",
+                    Tab::History,
+                    cx,
+                )))
+            })
+            .child(step(
+                2,
+                h.move_export,
+                Some((s().migration.hint.to_owned(), false)),
+                Button::new("save-migrate")
+                    .primary()
+                    .label(s().migration.export_here)
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_archive_shelf(window, cx);
+                        this.show_migration_controls();
+                    })),
+            ))
+            .child(step(
+                3,
+                h.move_upload,
+                None,
+                Button::new("move-upload")
+                    .label(h.upload_all)
+                    .disabled(busy || g.data.sets.values().all(|v| v.latest.is_none()))
+                    .on_click(cx.listener(|this, _, _, cx| this.upload_all_latest(cx))),
+            ));
+        let new = col()
+            .gap(px(theme::SPACE_MD))
+            .child(step(
+                1,
+                h.move_open,
+                None,
+                Button::new("save-receive")
+                    .primary()
+                    .label(s().migration.open)
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.receive_library(window, cx))),
+            ))
+            .child(step(
+                2,
+                h.move_fetch,
+                Some((s().google_setup.migrate_hint.to_owned(), false)),
+                Button::new("move-fetch")
+                    .label(s().save_remote.list_button)
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.navigate_saves(Tab::Remote, cx))),
+            ))
+            .child(step(
+                3,
+                h.move_restore,
+                None,
+                Button::new("move-restore")
+                    .label(s().global_saves.restore_tab)
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let ids = this.global_saves.incoming.clone();
+                        if ids.is_empty() {
+                            this.global_saves.clear_selection();
+                            this.navigate_saves(Tab::Restore, cx);
+                        } else {
+                            this.show_imported_saves(ids, cx);
+                        }
+                    })),
+            ));
+        col()
+            .gap(px(theme::SPACE_XL))
+            .child(section_card(h.old_computer, None, old))
+            .child(section_card(h.new_computer, None, new))
+    }
+
     pub(super) fn save_routes(&self, cx: &Context<Self>) -> Div {
         let g = &self.global_saves;
         let t = &s().global_saves;
@@ -611,46 +756,10 @@ impl WhiskyApp {
                 ),
                 (Tab::Clean, "sliders-horizontal", t.clean, t.audit_action),
             ],
-            Tab::Transfer => &[
-                (
-                    Tab::History,
-                    "clock-3",
-                    s().save_center.copy,
-                    s().save_center.versions,
-                ),
-                (
-                    Tab::Find,
-                    "refresh-cw",
-                    s().save_center.find,
-                    s().save_remote.list_button,
-                ),
-            ],
             _ => &[],
         };
         if g.tab == Tab::Transfer {
-            panel = panel.child(section_card(
-                s().migration.title,
-                Some(format!("{} {}", s().migration.hint, s().google_setup.migrate_hint).into()),
-                row()
-                    .flex_wrap()
-                    .gap(px(theme::SPACE_SM))
-                    .child(
-                        Button::new("save-migrate")
-                            .primary()
-                            .label(s().migration.export_here)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_archive_shelf(window, cx);
-                                this.show_migration_controls();
-                            })),
-                    )
-                    .child(
-                        Button::new("save-receive")
-                            .label(s().migration.open)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.receive_library(window, cx)),
-                            ),
-                    ),
-            ));
+            return panel.child(self.move_steps(cx));
         }
         for (i, &(tab, glyph, label, detail)) in choices.iter().enumerate() {
             panel = panel.child(
