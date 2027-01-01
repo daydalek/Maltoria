@@ -332,6 +332,7 @@ impl WhiskyApp {
                 // Use the existing folder choice but don't make an ordinary
                 // backup/automation look like the requested explicit version.
                 Action::Setup(candidate, _) => Action::PinSuggestion(candidate),
+                Action::SetupPair(file, dir, _) => Action::PinSuggestionPair(file, dir),
                 Action::Automatic(_) | Action::BackupBeforeRemoval { .. } => return,
                 other => other,
             }
@@ -367,8 +368,11 @@ impl WhiskyApp {
             Action::Pin(_)
                 | Action::PinFiles(..)
                 | Action::PinSetup(..)
+                | Action::PinMixed(..)
                 | Action::Setup(..)
                 | Action::PinSuggestion(_)
+                | Action::SetupPair(..)
+                | Action::PinSuggestionPair(..)
                 | Action::Backup
                 | Action::BackupConfirmedEmpty(_)
                 | Action::BackupBeforeRemoval { .. }
@@ -772,6 +776,37 @@ impl WhiskyApp {
         if setup && let Some(candidates) = &report.suggestions {
             if candidates.is_empty() {
                 overview_body = overview_body.child(muted(hub.no_match));
+            }
+            for (n, (file_index, dir_index)) in crate::saves::bgi_pairs(candidates).into_iter().enumerate() {
+                let file = candidates[file_index].clone();
+                let dir = candidates[dir_index].clone();
+                overview_body = overview_body.child(
+                    col()
+                        .gap(px(theme::SPACE_SM))
+                        .rounded(px(theme::RADIUS_SM))
+                        .p(px(theme::SPACE_LG))
+                        .bg(rgba(theme::card_bg_subtle()))
+                        .child(s().saves.bgi_pair)
+                        .child(file.path.display().to_string())
+                        .child(dir.path.display().to_string())
+                        .child(
+                            Button::new(("use-bgi-pair", n))
+                                .small()
+                                .label(if removal {
+                                    s().cloud_remove.use_folder_pair
+                                } else {
+                                    hub.confirm_backup_pair
+                                })
+                                .disabled(busy || active || !known_backend)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(p) = &this.save_page
+                                        && !this.runtime.entry(&p.key.id).is_some_and(|e| e.state.is_active())
+                                    {
+                                        this.save_action(Action::SetupPair(file.clone(), dir.clone(), p.setup_auto), cx);
+                                    }
+                                })),
+                        ),
+                );
             }
             for (n, item) in candidates.iter().enumerate() {
                 let changed = page.recent.contains(&item.path);

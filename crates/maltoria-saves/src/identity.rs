@@ -936,7 +936,7 @@ pub fn resolve_current(
     ctx: &CatalogEntry,
     folders: &[PathBuf],
 ) -> io::Result<(GameIdentity, Vec<Source>)> {
-    resolve(root, ctx, folders, false, None)
+    resolve(root, ctx, folders, false, None, None)
 }
 
 /// Keep the kind reviewed in the chooser or by discovery through to the
@@ -945,7 +945,24 @@ pub fn resolve_current(
 pub fn resolve_picked(
     root: &Path, ctx: &CatalogEntry, paths: &[PathBuf], picked: &[PathBuf], single_file: bool,
 ) -> io::Result<(GameIdentity, Vec<Source>)> {
-    resolve(root, ctx, paths, false, Some((picked, single_file)))
+    let expected: Vec<_> = picked.iter().cloned().map(|p| (p, single_file)).collect();
+    resolve(root, ctx, paths, false, Some(&expected), None)
+}
+
+/// Resolve a reviewed selection whose entries have different path types.
+pub fn resolve_picked_mixed(
+    root: &Path, ctx: &CatalogEntry, paths: &[PathBuf], picked: &[(PathBuf, bool)],
+) -> io::Result<(GameIdentity, Vec<Source>)> {
+    resolve(root, ctx, paths, false, Some(picked), None)
+}
+
+/// Bind discovered nodes only if the inferred target profile is still empty.
+pub fn resolve_discovered(
+    root: &Path, ctx: &CatalogEntry, candidates: &[crate::discovery::Candidate],
+) -> io::Result<(GameIdentity, Vec<Source>)> {
+    let paths: Vec<_> = candidates.iter().map(|c| c.path.clone()).collect();
+    let expected: Vec<_> = candidates.iter().map(|c| (c.path.clone(), c.single_file)).collect();
+    resolve(root, ctx, &paths, false, Some(&expected), Some(candidates))
 }
 
 fn resolve(
@@ -953,7 +970,8 @@ fn resolve(
     ctx: &CatalogEntry,
     folders: &[PathBuf],
     new_only: bool,
-    expected: Option<(&[PathBuf], bool)>,
+    expected: Option<&[(PathBuf, bool)]>,
+    discovered: Option<&[crate::discovery::Candidate]>,
 ) -> io::Result<(GameIdentity, Vec<Source>)> {
     if matches!(ctx.backend.as_str(), "" | "unknown" | "legacy") {
         return Err(invalid("unknown save backend"));
@@ -984,6 +1002,14 @@ fn resolve(
             r.installations.len() - 1
         };
         let verified = verified_folders(folders)?;
+        if let Some(candidates) = discovered {
+            if verified.iter().any(|(path, physical)| path.as_path() != physical) {
+                return Err(invalid("discovered save location changed"));
+            }
+            for candidate in candidates {
+                candidate.verify_node()?;
+            }
+        }
         if new_only && verified.iter().any(|(p, real)| p.as_path() != real) {
             return Err(invalid("automatic save target redirected"));
         }
@@ -994,6 +1020,11 @@ fn resolve(
                 && s.account == account
                 && s.scope_path == ctx.scope_path
         });
+        if discovered.is_some()
+            && existing.is_some_and(|index| !r.installations[idx].sets[index].locations.is_empty())
+        {
+            return Err(invalid("save profile already configured"));
+        }
         let prior = existing.map(|index| &r.installations[idx].sets[index].locations);
         let changed = verified
             .iter()
@@ -1047,7 +1078,7 @@ fn resolve(
         for (p, physical) in verified {
             check_target(&physical, root)?;
             let single_file = physical.is_file();
-            if expected.is_some_and(|(paths, file)| paths.contains(p) && file != single_file) {
+            if expected.is_some_and(|entries| entries.iter().any(|(path, file)| path == p && *file != single_file)) {
                 return Err(invalid("save location type changed after selection"));
             }
             if !single_file && !physical.is_dir() {

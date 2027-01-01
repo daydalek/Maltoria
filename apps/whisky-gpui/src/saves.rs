@@ -120,6 +120,9 @@ impl From<io::Error> for Failure {
             "per-title safety ceiling exceeded" => Self::TooLarge,
             "save source changed before publication"
             | "save file changed during capture"
+            | "discovered save location changed"
+            | "save profile already configured"
+            | "save selection changed before publication"
             | "file size changed"
             | "file grew during capture" => Self::Unstable,
             _ => Self::Io(describe_error(&e)),
@@ -131,6 +134,9 @@ pub(crate) enum Action {
     Discover,
     Setup(maltoria_saves::discovery::Candidate, bool),
     PinSuggestion(maltoria_saves::discovery::Candidate),
+    SetupPair(maltoria_saves::discovery::Candidate, maltoria_saves::discovery::Candidate, bool),
+    PinSuggestionPair(maltoria_saves::discovery::Candidate, maltoria_saves::discovery::Candidate),
+    PinMixed(Vec<maltoria_saves::discovery::Candidate>, bool, bool),
     Pin(Vec<PathBuf>),
     PinFiles(Vec<PathBuf>, bool),
     PinSetup(Vec<PathBuf>, bool),
@@ -143,6 +149,27 @@ pub(crate) enum Action {
         approval: Option<maltoria_saves::EmptyConfirmation>,
     },
     Exit,
+}
+pub(crate) fn bgi_pairs(candidates: &[maltoria_saves::discovery::Candidate]) -> Vec<(usize, usize)> {
+    let mut pairs = Vec::new();
+    for (i, file) in candidates.iter().enumerate().filter(|(_, c)| c.single_file) {
+        let Some(name) = file.path.file_name().and_then(|s| s.to_str()) else { continue };
+        let dir_name = if name.eq_ignore_ascii_case("bgi.gdb") {
+            "UserData"
+        } else if name.eq_ignore_ascii_case("bgi_cn.gdb") {
+            "UserData_cn_g4c"
+        } else {
+            continue;
+        };
+        for (j, dir) in candidates.iter().enumerate().filter(|(_, c)| !c.single_file) {
+            if dir.path.parent() == file.path.parent()
+                && dir.path.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case(dir_name))
+            {
+                pairs.push((i, j));
+            }
+        }
+    }
+    pairs
 }
 fn checked(p: &Path, repo: &Repository) -> Result<(), Failure> {
     let f = p.canonicalize()?;
@@ -447,6 +474,54 @@ fn capture_before_removal(
     Ok(status)
 }
 
+// Validate without resolving or modifying the registry: capture must use the
+// exact binding returned by the discovery pin, not a newly selected profile.
+fn check_discovered_capture(
+    root: &Path,
+    ctx: &CatalogEntry,
+    game: &GameIdentity,
+    sources: &[maltoria_saves::Source],
+    candidates: &[maltoria_saves::discovery::Candidate],
+) -> io::Result<()> {
+    let changed = || io::Error::other("save selection changed before publication");
+    for candidate in candidates {
+        candidate.verify_node().map_err(|_| changed())?;
+    }
+    let registry = identity::Registry::read(root).map_err(|_| changed())?;
+    let install = registry.installations.iter()
+        .find(|i| i.id == game.install_id && i.key.as_ref() == Some(&ctx.key))
+        .ok_or_else(changed)?;
+    if install.selected_set.as_ref() != Some(&game.set_id) {
+        return Err(changed());
+    }
+    let set = install.sets.iter()
+        .find(|s| !s.imported_only && s.id == game.set_id && s.scope_path == ctx.scope_path)
+        .ok_or_else(changed)?;
+    if !same_capture_identity(&install.game(set), game)
+        || !set.locations.iter().map(|l| l.selected.as_ref())
+            .eq(candidates.iter().map(|c| Some(&c.path)))
+        || set.sources_for_app(ctx.work.launch_steam_app_id.as_deref())
+            .map_err(|_| changed())? != sources
+    {
+        return Err(changed());
+    }
+    Ok(())
+}
+
+fn capture_discovered(
+    repo: &Repository,
+    ctx: &CatalogEntry,
+    game: &GameIdentity,
+    sources: &[maltoria_saves::Source],
+    candidates: &[maltoria_saves::discovery::Candidate],
+) -> io::Result<maltoria_saves::Outcome> {
+    let guard = repo.lock()?;
+    check_discovered_capture(repo.root(), ctx, game, sources, candidates)?;
+    guard.capture_checked(game, sources, Trigger::Manual, capture_limit, |_| {
+        check_discovered_capture(repo.root(), ctx, game, sources, candidates)
+    })
+}
+
 pub(crate) fn capture_limit(p: maltoria_saves::Progress) -> io::Result<()> {
     if p.bytes > MAX_BYTES || p.files > MAX_ITEMS {
         Err(io::Error::other("per-title safety ceiling exceeded"))
@@ -470,7 +545,7 @@ fn run(
         report.learned = identity::presets::learned(&root, current, &report.shortcuts)
             .unwrap_or_default();
     }
-    if let Action::Discover | Action::Setup(..) | Action::PinSuggestion(_) = action {
+    if let Action::Discover | Action::Setup(..) | Action::PinSuggestion(_) | Action::SetupPair(..) | Action::PinSuggestionPair(..) = action {
         let Some(current) = ctx.filter(|c| {
             !matches!(c.backend.as_str(), "" | "legacy" | "unknown")
                 && c.key.legacy_key() == old.file_name().unwrap_or_default().to_string_lossy()
@@ -478,31 +553,41 @@ fn run(
             return Err(Failure::Io("library.saveContext".into()));
         };
         let candidates = maltoria_saves::discovery::suggest(current, &root);
+        if let Action::SetupPair(file, dir, _) | Action::PinSuggestionPair(file, dir) = action {
+            if !bgi_pairs(&candidates).iter().any(|&(i, j)| &candidates[i] == file && &candidates[j] == dir) {
+                return Err(Failure::Unstable);
+            }
+            let automatic = matches!(action, Action::SetupPair(_, _, true));
+            let capture = matches!(action, Action::SetupPair(..));
+            return run(old, Some(current), &Action::PinMixed(vec![file.clone(), dir.clone()], automatic, capture), report);
+        }
         if let Action::Setup(candidate, _) | Action::PinSuggestion(candidate) = action {
             // Never upgrade a suggestion to an ongoing backup until both
             // identity and directory evidence have been checked again.
             if !candidates.contains(candidate) {
                 return Err(Failure::Unstable);
             }
-            if root.try_exists()?
-                && identity::current_for_pin(&root, current)?
-                    .is_some_and(|(_, dirs)| !dirs.is_empty())
-            {
-                return Err(Failure::Unstable);
-            }
             return match action {
                 Action::Setup(_, automatic) =>
-                    configure_and_capture(old, current, candidate, *automatic, report),
-                _ if candidate.single_file => run(old, Some(current), &Action::PinFiles(vec![candidate.path.clone()], false), report),
-                _ => run(old, Some(current), &Action::Pin(vec![candidate.path.clone()]), report),
+                    run(old, Some(current), &Action::PinMixed(vec![candidate.clone()], *automatic, true), report),
+                _ => run(old, Some(current), &Action::PinMixed(vec![candidate.clone()], false, false), report),
             };
         }
         report.suggestions = Some(candidates);
         return run(old, ctx, &Action::Inspect, report);
     }
 
-    let is_pin = matches!(action, Action::Pin(_) | Action::PinFiles(..) | Action::PinSetup(..));
-    if let Action::Pin(paths) | Action::PinFiles(paths, _) | Action::PinSetup(paths, _) = action {
+    let mixed_paths = match action {
+        Action::PinMixed(candidates, _, _) => candidates.iter().map(|c| c.path.clone()).collect(),
+        _ => Vec::new(),
+    };
+    let is_pin = matches!(action, Action::Pin(_) | Action::PinFiles(..) | Action::PinSetup(..) | Action::PinMixed(..));
+    let pin_paths = match action {
+        Action::Pin(paths) | Action::PinFiles(paths, _) | Action::PinSetup(paths, _) => Some(paths),
+        Action::PinMixed(..) => Some(&mixed_paths),
+        _ => None,
+    };
+    if let Some(paths) = pin_paths {
         for path in paths {
             let physical = path.canonicalize()?;
             if report.shortcuts.iter().any(|r| r.root != "game"
@@ -519,7 +604,7 @@ fn run(
         let _ = legacy::migrate_entry(&repo, old)?;
     }
     let mut scoped = ctx.cloned();
-    if let (Some(c), Action::Pin(new) | Action::PinFiles(new, _) | Action::PinSetup(new, _)) = (&mut scoped, action) {
+    if let (Some(c), Some(new)) = (&mut scoped, pin_paths) {
         if let Some(account) = identity::account_for_selection(c, new)? {
             c.account = Some(account);
         }
@@ -557,7 +642,8 @@ fn run(
     }
     let mut folders = report.settings.folders.clone();
     match action {
-        Action::Pin(new) | Action::PinFiles(new, _) | Action::PinSetup(new, _) => {
+        Action::Pin(_) | Action::PinFiles(..) | Action::PinSetup(..) | Action::PinMixed(..) => {
+            let new = pin_paths.expect("pin paths");
             for p in new {
                 checked(p, &repo)?;
                 if !folders.contains(p) {
@@ -579,6 +665,7 @@ fn run(
         write_ctx.account = info.as_ref().and_then(|(g, _)| g.account.clone());
     }
     let (game, sources) = match action {
+        Action::PinMixed(candidates, _, _) => identity::resolve_discovered(repo.root(), &write_ctx, candidates),
         Action::PinFiles(picked, _) => identity::resolve_picked(repo.root(), &write_ctx, &folders, picked, true),
         Action::Pin(picked) | Action::PinSetup(picked, _) => identity::resolve_picked(repo.root(), &write_ctx, &folders, picked, false),
         _ => identity::resolve_current(repo.root(), &write_ctx, &folders),
@@ -586,16 +673,29 @@ fn run(
     report.game = Some(game.clone());
     let opt = match action {
         Action::Automatic(v) => Some(*v && !sources.is_empty()),
-        Action::PinSetup(_, v) | Action::PinFiles(_, v) if *v && !sources.is_empty() => Some(true),
+        Action::PinSetup(_, v) | Action::PinFiles(_, v) | Action::PinMixed(_, v, _) if *v && !sources.is_empty() => Some(true),
         Action::Unpin(_) if sources.is_empty() => Some(false),
         _ => None,
     };
     report.settings = Settings {
-        folders: identity::current(repo.root(), ctx)?.map_or(vec![], |p| p.1),
+        folders: if matches!(action, Action::PinMixed(..)) {
+            mixed_paths.clone()
+        } else {
+            identity::current(repo.root(), ctx)?.map_or(vec![], |p| p.1)
+        },
         automatic: preference(&repo, &game.set_id, opt)?,
     };
     if sources.is_empty() {
         return Ok(Status::Unconfigured);
+    }
+    if let Action::PinMixed(candidates, _, true) = action {
+        let result = capture_discovered(&repo, &write_ctx, &game, &sources, candidates);
+        let status = match result {
+            Ok(outcome) => if outcome.created { Status::Created } else { Status::Current },
+            Err(e) => record_empty_or_fail(report, e)?,
+        };
+        report.history = history(&repo, old, Some(&game))?;
+        return Ok(status);
     }
     if matches!(action, Action::Backup | Action::BackupConfirmedEmpty(_))
         || (matches!(action, Action::Exit)
@@ -634,32 +734,6 @@ fn run(
         Ok(Inspection::Current) => Ok(Status::Current),
         Err(error) => record_empty_or_fail(report, error),
     }
-}
-
-fn configure_and_capture(
-    old: &Path,
-    ctx: &CatalogEntry,
-    candidate: &maltoria_saves::discovery::Candidate,
-    automatic: bool,
-    report: &mut Report,
-) -> Result<Status, Failure> {
-    // Pin through the same account detection, path and ownership validators as
-    // manual setup. Never approve empty snapshots on behalf of the user.
-    let dir = candidate.path.clone();
-    let mut scoped = ctx.clone();
-    if let Some(account) = identity::account_for_selection(ctx, std::slice::from_ref(&dir))? {
-        scoped.account = Some(account);
-    }
-    let pin = if candidate.single_file { Action::PinFiles(vec![dir.clone()], automatic) }
-              else { Action::PinSetup(vec![dir.clone()], automatic) };
-    let status = run(old, Some(&scoped), &pin, report)?;
-    if status == Status::Empty {
-        return Ok(status);
-    }
-    if report.settings.folders != [dir] {
-        return Err(Failure::Unstable);
-    }
-    run(old, Some(&scoped), &Action::Backup, report)
 }
 
 fn record_empty_or_fail(report: &mut Report, e: io::Error) -> Result<Status, Failure> {
@@ -900,6 +974,197 @@ mod tests {
             Status::Failed(Failure::Unstable)
         );
         assert!(run(Action::Inspect).settings.automatic);
+    }
+
+    #[test]
+    fn discovered_nodes_and_inferred_account_are_rechecked_before_binding() {
+        for pair in [false, true] {
+            let root = std::env::temp_dir().canonicalize().unwrap()
+                .join(format!("maltoria-discovery-lock-{}", Uuid::new_v4()));
+            let _cleanup = Sandbox(root.clone());
+            let install = root.join("bottle/game");
+            let remote = root.join("bottle/drive_c/Program Files (x86)/Steam/userdata/101/007/remote");
+            let slots = install.join("UserData");
+            fs::create_dir_all(&slots).unwrap();
+            fs::write(install.join("BGI.gdb"), b"global").unwrap();
+            fs::write(slots.join("001.sud"), b"slot").unwrap();
+            fs::write(install.join("script.arc"), b"assets").unwrap();
+            let ctx = identity::CatalogEntry {
+                key: identity::EntryKey { container: root.join("bottle").display().to_string(), entry: "bgi".into() },
+                work: identity::Work { title: "Synthetic".into(), launch_steam_app_id: Some("007".into()), ..Default::default() },
+                container_name: "Test".into(), executable: None, game_directory: Some(install.clone()),
+                backend: "wine".into(), scope_path: None, account: None,
+            };
+            let old = root.join("backups").join(ctx.key.legacy_key());
+            let run = |a| execute_for_game(Ok(old.clone()), a, Some(&ctx));
+            let candidates = run(Action::Discover).suggestions.unwrap();
+            let (f, d) = bgi_pairs(&candidates)[0];
+            let mut selected = if pair { vec![candidates[f].clone(), candidates[d].clone()] }
+                else { vec![candidates[d].clone()] };
+            // Keep the discovered nodes, but place them under an account to
+            // exercise binding inference independently of discovery policy.
+            fs::create_dir_all(remote.parent().unwrap()).unwrap();
+            fs::rename(&install, &remote).unwrap();
+            for candidate in &mut selected {
+                candidate.path = remote.join(candidate.path.strip_prefix(&install).unwrap());
+            }
+            let previous = remote.join("previous");
+            fs::create_dir(&previous).unwrap();
+            fs::write(previous.join("save.dat"), b"existing").unwrap();
+            assert_eq!(run(Action::Pin(vec![previous.clone()])).state, Status::Changed);
+            let repo = root.join("backups/repository-v1");
+            let before = identity::current_for_pin(&repo, &{
+                let mut scoped = ctx.clone(); scoped.account = Some("101".into()); scoped
+            }).unwrap().unwrap().1;
+            assert_eq!(run(Action::PinMixed(selected.clone(), false, false)).state, Status::Failed(Failure::Unstable));
+            let mut scoped = ctx.clone();
+            scoped.account = Some("101".into());
+            assert_eq!(identity::current_for_pin(&repo, &scoped).unwrap().unwrap().1, before);
+            assert_eq!(run(Action::Unpin(previous)).state, Status::Unconfigured);
+
+            let target = &selected[0].path;
+            let moved = target.with_extension("moved");
+            fs::rename(target, &moved).unwrap();
+            if selected[0].single_file { fs::write(target, b"replacement").unwrap(); }
+            else { fs::create_dir(target).unwrap(); }
+            assert!(matches!(run(Action::PinMixed(selected.clone(), false, false)).state, Status::Failed(_)));
+            assert!(identity::current_for_pin(&repo, &scoped).unwrap().unwrap().1.is_empty());
+            if selected[0].single_file { fs::remove_file(target).unwrap(); }
+            else { fs::remove_dir(target).unwrap(); }
+            std::os::unix::fs::symlink(&moved, target).unwrap();
+            assert!(matches!(run(Action::PinMixed(selected.clone(), false, false)).state, Status::Failed(_)));
+            assert!(identity::current_for_pin(&repo, &scoped).unwrap().unwrap().1.is_empty());
+            fs::remove_file(target).unwrap();
+            fs::rename(moved, target).unwrap();
+            assert_eq!(run(Action::PinMixed(selected, false, false)).state, Status::Changed);
+        }
+    }
+
+    #[test]
+    fn discovery_capture_rejects_rebinding_and_account_switch_without_new_snapshot() {
+        for pair in [false, true] {
+            for switch in [false, true] {
+                let root = std::env::temp_dir().canonicalize().unwrap()
+                    .join(format!("maltoria-discovery-capture-{}", Uuid::new_v4()));
+                let _cleanup = Sandbox(root.clone());
+                let install = root.join("bottle/game");
+                let game_dir = root.join("bottle/drive_c/Program Files (x86)/Steam/userdata/101/007/remote");
+                let slots = install.join("UserData");
+                fs::create_dir_all(&slots).unwrap();
+                fs::write(install.join("BGI.gdb"), b"synthetic global").unwrap();
+                fs::write(install.join("script.arc"), b"synthetic assets").unwrap();
+                fs::write(slots.join("001.sud"), b"synthetic slot").unwrap();
+                let ctx = identity::CatalogEntry {
+                    key: identity::EntryKey { container: root.join("bottle").display().to_string(), entry: "fixture".into() },
+                    work: identity::Work { title: "Synthetic".into(), launch_steam_app_id: Some("007".into()), ..Default::default() },
+                    container_name: "Test".into(), executable: None, game_directory: Some(install.clone()),
+                    backend: "wine".into(), scope_path: None, account: None,
+                };
+                let repo = Repository::open(root.join("repository-v1")).unwrap();
+                let candidates = maltoria_saves::discovery::suggest(&ctx, repo.root());
+                let (f, d) = bgi_pairs(&candidates)[0];
+                let mut selected = if pair { vec![candidates[f].clone(), candidates[d].clone()] }
+                    else { vec![candidates[d].clone()] };
+                fs::create_dir_all(game_dir.parent().unwrap()).unwrap();
+                fs::rename(&install, &game_dir).unwrap();
+                for candidate in &mut selected {
+                    candidate.path = game_dir.join(candidate.path.strip_prefix(&install).unwrap());
+                }
+                let paths: Vec<_> = selected.iter().map(|c| c.path.clone()).collect();
+                let mut scoped = ctx.clone();
+                scoped.account = identity::account_for_selection(&ctx, &paths).unwrap();
+                let (game, sources) = identity::resolve_discovered(repo.root(), &scoped, &selected).unwrap();
+                assert!(check_discovered_capture(repo.root(), &scoped, &game, &sources, &selected).is_ok());
+                assert!(capture_discovered(&repo, &scoped, &game, &sources, &selected).unwrap().created);
+                assert!(!capture_discovered(&repo, &scoped, &game, &sources, &selected).unwrap().created);
+                let validated = std::cell::Cell::new(false);
+                let guard = repo.lock().unwrap();
+                let rejected = guard.capture_checked(&game, &sources, Trigger::Manual, capture_limit, |_| {
+                    validated.set(true);
+                    Err(io::Error::other("synthetic validation failure"))
+                });
+                assert!(rejected.is_err() && validated.get());
+                drop(guard);
+                let replacement = if switch {
+                    root.join("bottle/drive_c/Program Files (x86)/Steam/userdata/202/007/remote/other")
+                } else {
+                    game_dir.join("other")
+                };
+                fs::create_dir_all(&replacement).unwrap();
+                fs::write(replacement.join("save.dat"), b"not confirmed").unwrap();
+                let mut changed_ctx = ctx.clone();
+                changed_ctx.account = identity::account_for_selection(&ctx, std::slice::from_ref(&replacement)).unwrap();
+                identity::resolve_picked(repo.root(), &changed_ctx, std::slice::from_ref(&replacement), std::slice::from_ref(&replacement), false).unwrap();
+                let error = capture_discovered(&repo, &scoped, &game, &sources, &selected).unwrap_err();
+                assert_eq!(Failure::from(error), Failure::Unstable);
+                assert_eq!(repo.list_snapshots().unwrap().len(), 1);
+                let (_, remaining) = identity::current_for_pin(repo.root(), &changed_ctx).unwrap().unwrap();
+                assert_eq!(remaining, [replacement]);
+            }
+        }
+    }
+
+    #[test]
+    fn bgi_pairs_are_rechecked_and_captured_together() {
+        for pin_only in [false, true] {
+            let root = std::env::temp_dir().canonicalize().unwrap()
+                .join(format!("maltoria-bgi-pair-{}", Uuid::new_v4()));
+            let _cleanup = Sandbox(root.clone());
+            let game = root.join("bottle/game");
+            let slots = game.join("UserData");
+            let cn_slots = game.join("UserData_cn_g4c");
+            fs::create_dir_all(&slots).unwrap();
+            fs::create_dir_all(&cn_slots).unwrap();
+            fs::write(game.join("BGI.gdb"), b"global").unwrap();
+            fs::write(game.join("BGI_cn.gdb"), b"cn global").unwrap();
+            fs::write(slots.join("001.sud"), b"slot").unwrap();
+            fs::write(cn_slots.join("001.sud"), b"cn slot").unwrap();
+            let ctx = identity::CatalogEntry {
+                key: identity::EntryKey { container: root.join("bottle").display().to_string(), entry: "bgi".into() },
+                work: identity::Work { title: "Synthetic".into(), ..Default::default() },
+                container_name: "Test".into(), executable: None, game_directory: Some(game.clone()),
+                backend: "wine".into(), scope_path: None, account: None,
+            };
+            let old = root.join("backups").join(ctx.key.legacy_key());
+            let run = |a| execute_for_game(Ok(old.clone()), a, Some(&ctx));
+            let candidates = run(Action::Discover).suggestions.unwrap();
+            let pairs = bgi_pairs(&candidates);
+            assert_eq!(pairs.len(), 2);
+            let (f, d) = pairs[0];
+            let (other_f, other_d) = pairs[1];
+            assert_ne!(f, other_f);
+            let mut different_parent = vec![candidates[f].clone(), candidates[d].clone()];
+            different_parent[1].path = root.join("elsewhere").join(different_parent[1].path.file_name().unwrap());
+            assert!(bgi_pairs(&different_parent).is_empty());
+            assert_eq!(run(Action::SetupPair(candidates[f].clone(), candidates[other_d].clone(), false)).state,
+                Status::Failed(Failure::Unstable));
+            fs::write(candidates[d].path.join("001.sud"), b"changed slot").unwrap();
+            assert_eq!(run(Action::SetupPair(candidates[f].clone(), candidates[d].clone(), false)).state,
+                Status::Failed(Failure::Unstable));
+            assert_eq!(run(Action::Inspect).state, Status::Unconfigured);
+            let candidates = run(Action::Discover).suggestions.unwrap();
+            let (f, d) = bgi_pairs(&candidates)[0];
+            fs::write(&candidates[f].path, b"changed global").unwrap();
+            assert_eq!(run(Action::PinSuggestionPair(candidates[f].clone(), candidates[d].clone())).state,
+                Status::Failed(Failure::Unstable));
+            let candidates = run(Action::Discover).suggestions.unwrap();
+            let (f, d) = bgi_pairs(&candidates)[0];
+            let action = if pin_only {
+                Action::PinSuggestionPair(candidates[f].clone(), candidates[d].clone())
+            } else {
+                Action::SetupPair(candidates[f].clone(), candidates[d].clone(), true)
+            };
+            let result = run(action);
+            assert_eq!(result.state, if pin_only { Status::Changed } else { Status::Created });
+            assert_eq!(result.settings.folders, [candidates[f].path.clone(), candidates[d].path.clone()]);
+            assert_eq!(result.history.len(), usize::from(!pin_only));
+            assert_eq!(run(Action::PinSuggestionPair(candidates[f].clone(), candidates[d].clone())).state,
+                Status::Failed(Failure::Unstable));
+            assert_eq!(run(Action::Inspect).settings.folders, result.settings.folders);
+            if pin_only {
+                assert_eq!(run(Action::Backup).state, Status::Created);
+            }
+        }
     }
 
     #[test]

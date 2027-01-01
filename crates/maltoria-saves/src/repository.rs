@@ -632,6 +632,18 @@ impl<'a> Guard<'a> {
     ) -> io::Result<Outcome> {
         self.capture_at(game, sources, trigger, allow_empty, None, observer)
     }
+    /// Capture normally, validating the binding immediately before publication
+    /// or returning an existing unchanged snapshot.
+    pub fn capture_checked(
+        &self,
+        game: &GameIdentity,
+        sources: &[Source],
+        trigger: Trigger,
+        observer: impl FnMut(Progress) -> io::Result<()>,
+        validate: impl FnOnce(&Snapshot) -> io::Result<()>,
+    ) -> io::Result<Outcome> {
+        self.capture_impl(game, sources, trigger, None, false, false, None, observer, validate)
+    }
     /// The legacy positional boolean is retained for API compatibility only;
     /// approval for live saves must use `capture_confirmed_empty`.
     pub fn capture_at(
@@ -786,6 +798,7 @@ impl<'a> Guard<'a> {
             && let Some(last) = last
             && same(last, sources, &entries)
         {
+            validate(last)?;
             return Ok(Outcome {
                 snapshot: last.clone(),
                 created: false,

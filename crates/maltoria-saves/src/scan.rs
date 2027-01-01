@@ -361,6 +361,9 @@ fn walk(
         }
         return unchanged_directory(node, m);
     } else if m.is_file() && m.len() <= MAX_FILE_BYTES {
+        if m.nlink() != 1 || node.metadata()?.nlink() != 1 {
+            return Err(invalid("save file has multiple links"));
+        }
         let mut reader = node.try_clone()?;
         let h = hash(&mut reader, m.len(), &mut |read| {
             observer(Progress {
@@ -369,8 +372,12 @@ fn walk(
                 bytes: *count + read,
             })
         })?;
+        if reader.metadata()?.nlink() != 1 {
+            return Err(invalid("save file has multiple links"));
+        }
         file(&mut reader, &h, m.len(), observer)?;
-        if fingerprint(&reader.metadata()?) != fingerprint(m) {
+        let after = reader.metadata()?;
+        if after.nlink() != 1 || fingerprint(&after) != fingerprint(m) {
             return Err(invalid("save file changed during capture"));
         }
         *count = count
@@ -395,6 +402,10 @@ fn unchanged_directory(node: &File, start: &Metadata) -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "scan/capture_membership_tests.rs"]
+mod capture_membership_tests;
 
 #[cfg(test)]
 mod tests {

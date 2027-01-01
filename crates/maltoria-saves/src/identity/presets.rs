@@ -272,5 +272,6 @@ pub fn bind(root: &Path, ctx: &CatalogEntry, preset: &Preset) -> io::Result<Game
     if plan(root, ctx, preset)? != paths {
         return Err(missing());
     }
-    resolve(root, ctx, &paths, true, Some((&paths, false))).map(|(game, _)| game)
+    let expected: Vec<_> = paths.iter().cloned().map(|path| (path, false)).collect();
+    resolve(root, ctx, &paths, true, Some(&expected), None).map(|(game, _)| game)
 }
