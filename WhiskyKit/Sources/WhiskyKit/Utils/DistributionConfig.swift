@@ -110,6 +110,7 @@ public enum AdvRunDistribution {
 
     /// Expected stripped Wine 11 runtime archive companion asset name.
     public static let wineRuntimeAssetName = "wine11-sse-strip.tar.xz"
+    public static let wine64RuntimeAssetName = "wine11-win64.tar.xz"
 
     /// Whether a GitHub download endpoint has been configured in code.
     public static var isDownloadConfigured: Bool {
@@ -254,6 +255,37 @@ public enum AdvRunDistribution {
         }
         _ = try cliDownloadURL(for: manifest)
         _ = try wineRuntimeDownloadURL(for: manifest)
+        switch manifest.schemaVersion ?? 1 {
+        case 1:
+            guard manifest.wine64RuntimeDownloadURL == nil, manifest.wine64RuntimeSHA256 == nil
+            else { throw ManifestError.invalidManifest }
+        case 2:
+            let tag = releaseTagPrefix + manifest.version
+            let base = "\(releasesBaseURL)/\(tag)/"
+            guard manifest.tag == tag,
+                  manifest.cliDownloadURL == base + cliArchiveName(version: manifest.version),
+                  manifest.wineRuntimeDownloadURL == base + wineRuntimeAssetName,
+                  manifest.wine64RuntimeDownloadURL == base + wine64RuntimeAssetName,
+                  isValidSHA256(manifest.wine64RuntimeSHA256)
+            else { throw ManifestError.invalidManifest }
+        default: throw ManifestError.invalidManifest
+        }
+    }
+
+    /// Keep the original channel readable until the first dual-architecture release.
+    /// Never fall back on transport, integrity or decoding errors.
+    public static func fetchCompatibleManifest(
+        session: URLSession = .shared, useCache: Bool = true, beta: Bool = false
+    ) async throws -> ReleaseManifest {
+        let branch = beta ? "runtime-channel-beta" : "runtime-channel-v2"
+        let url = "https://raw.githubusercontent.com/\(repository)/\(branch)/\(manifestAssetName)"
+        do {
+            let manifest = try await fetchManifest(session: session, useCache: useCache, manifestURL: url)
+            guard manifest.schemaVersion == 2 else { throw ManifestError.invalidManifest }
+            return manifest
+        } catch ManifestError.httpStatus(404) where !beta {
+            return try await fetchManifest(session: session, useCache: useCache)
+        }
     }
 
     private static let manifestCache = AdvRunManifestCache()
@@ -348,6 +380,8 @@ public enum AdvRunDistribution {
         public let cliSHA256: String?
         public let wineRuntimeDownloadURL: String?
         public let wineRuntimeSHA256: String?
+        public let wine64RuntimeDownloadURL: String?
+        public let wine64RuntimeSHA256: String?
         public let publishedAt: String?
 
         public init(
@@ -358,6 +392,8 @@ public enum AdvRunDistribution {
             cliSHA256: String? = nil,
             wineRuntimeDownloadURL: String? = nil,
             wineRuntimeSHA256: String? = nil,
+            wine64RuntimeDownloadURL: String? = nil,
+            wine64RuntimeSHA256: String? = nil,
             publishedAt: String? = nil
         ) {
             self.schemaVersion = schemaVersion
@@ -367,6 +403,8 @@ public enum AdvRunDistribution {
             self.cliSHA256 = cliSHA256
             self.wineRuntimeDownloadURL = wineRuntimeDownloadURL
             self.wineRuntimeSHA256 = wineRuntimeSHA256
+            self.wine64RuntimeDownloadURL = wine64RuntimeDownloadURL
+            self.wine64RuntimeSHA256 = wine64RuntimeSHA256
             self.publishedAt = publishedAt
         }
     }

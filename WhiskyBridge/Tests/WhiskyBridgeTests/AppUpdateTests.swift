@@ -106,6 +106,20 @@ struct AppUpdateTests {
         #expect(manager.fileExists(atPath: unrelated.path))
     }
 
+    #if os(Linux) && !arch(x86_64)
+    @Test @MainActor func unpublishedLinuxBuildDoesNotOfferOrDownloadAnUpdate() throws {
+        #expect(AppUpdateService.methods.isEmpty)
+        let service = AppUpdateService(preferences: nil, jobs: BridgeJobStore())
+        for method in ["appUpdate.check", "appUpdate.download"] {
+            do {
+                _ = try service.call(method, params: [:])
+                Issue.record("Unsupported update action should fail before starting a job")
+            } catch let error as BridgeFailure {
+                #expect(error.code == "method_unavailable")
+            }
+        }
+    }
+    #else
     @Test @MainActor func automaticChecksRequireOptInButManualChecksDoNot() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("maltoria-update-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -154,4 +168,5 @@ struct AppUpdateTests {
         let skipped = try service.call("appUpdate.check", params: ["automatic": .bool(true)])
         #expect(skipped.object?["skipped"] == .bool(true))
     }
+    #endif
 }

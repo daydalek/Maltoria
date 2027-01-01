@@ -40,23 +40,29 @@ public final class PreferencesService {
     ]
     /// String-backed preferences. Values mirror the Swift enums (`LibraryDisplayMode`,
     /// `LibrarySort`, `LibraryDetailLayoutStyle`) and `TerminalApp` raw values.
-    private static let texts: [String: String] = [
-        "preferredTerminal": "terminal", "preferredLinuxTerminal": "auto", "libraryCoverFillStyle": "blurred",
-        "libraryDisplayMode": "covers", "librarySort": "recent",
-        "libraryDetailLayoutStyle": "hero",
-        "libraryCoverUpscale": "off",
-        "libraryCoverUpscaleEngine": "realcugan",
-        "libraryMetadataEnabledSources": "bangumi,vndb,steam,ymgal,nextmoe",
-        "libraryMetadataDefaultSource": "bangumi",
-        "libraryMetadataBasicSource": "inherit",
-        "libraryMetadataSummarySource": "inherit",
-        "libraryMetadataCoverSource": "inherit",
-        "libraryMetadataCharactersSource": "inherit",
-        "librarySidebarMode": "expanded",
-        "librarySidebarCollapsedStyle": "icons",
-        "telemetryConsent": "undecided",
-        "defaultExecutionBackend": "wine"
-    ]
+    private static let texts: [String: String] = {
+        var result = [
+            "preferredTerminal": "terminal", "preferredLinuxTerminal": "auto", "libraryCoverFillStyle": "blurred",
+            "libraryDisplayMode": "covers", "librarySort": "recent",
+            "libraryDetailLayoutStyle": "hero",
+            "libraryCoverUpscale": "off",
+            "libraryCoverUpscaleEngine": "realcugan",
+            "libraryMetadataEnabledSources": "bangumi,vndb,steam,ymgal,nextmoe",
+            "libraryMetadataDefaultSource": "bangumi",
+            "libraryMetadataBasicSource": "inherit",
+            "libraryMetadataSummarySource": "inherit",
+            "libraryMetadataCoverSource": "inherit",
+            "libraryMetadataCharactersSource": "inherit",
+            "librarySidebarMode": "expanded",
+            "librarySidebarCollapsedStyle": "icons",
+            "telemetryConsent": "undecided",
+            "defaultExecutionBackend": "wine"
+        ]
+        result[HitodeDirectory.key] = ""
+        result[HitodeDirectory.win64Key] = ""
+        return result
+    }()
+
     private static let pathKeys = ["defaultBottleLocation"]
     /// Numeric preferences. `libraryCoverWidth` is the cover size control: zero
     /// asks the shelf to divide the row, a value is the width every cover keeps.
@@ -201,6 +207,9 @@ public final class PreferencesService {
                     guard DefaultExecutionBackend.isValidPreference(text) else {
                         throw BridgeFailure("invalid_params", "Unsupported default execution backend")
                     }
+                }
+                if key == HitodeDirectory.key, !text.isEmpty {
+                    _ = try HitodeDirectory.installation(at: text)
                 }
                 result[key] = text
             } else if Self.numbers[key] != nil {

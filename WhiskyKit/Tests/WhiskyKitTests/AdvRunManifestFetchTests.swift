@@ -24,13 +24,15 @@ private final class AdvRunManifestStubState: @unchecked Sendable {
     private let lock = NSLock()
     private var data = Data()
     private var status = 200
+    private var v2Status: Int?
     private var requests: [URL] = []
 
-    func set(data: Data, status: Int = 200) {
+    func set(data: Data, status: Int = 200, v2Status: Int? = nil) {
         lock.lock()
         defer { lock.unlock() }
         self.data = data
         self.status = status
+        self.v2Status = v2Status
     }
 
     func resetRequests() {
@@ -43,6 +45,9 @@ private final class AdvRunManifestStubState: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         requests.append(url)
+        if let v2Status, url.pathComponents.contains("runtime-channel-v2") {
+            return (Data(), v2Status)
+        }
         return (data, status)
     }
 
@@ -111,6 +116,52 @@ final class AdvRunManifestFetchTests: XCTestCase {
             publishedAt: "2026-12-09T09:30:00Z"
         )
         return try JSONEncoder().encode(manifest)
+    }
+
+    func testWine64RequiresCoherentV2Release() throws {
+        let base = "https://github.com/daydalek/hitode/releases/download/adv-run-v0.3.4/"
+        let hash = String(repeating: "b", count: 64)
+        func manifest(_ schema: Int, _ name: String?) -> AdvRunDistribution.ReleaseManifest {
+            .init(
+                schemaVersion: schema,
+                version: "0.3.4",
+                tag: "adv-run-v0.3.4",
+                cliDownloadURL: base + "Hitode-0.3.4-adv-run-macos-arm64.tar.gz",
+                cliSHA256: hash,
+                wineRuntimeDownloadURL: base + "wine11-sse-strip.tar.xz",
+                wineRuntimeSHA256: hash,
+                wine64RuntimeDownloadURL: name.map { base + $0 },
+                wine64RuntimeSHA256: hash
+            )
+        }
+        try AdvRunDistribution.validateManifest(manifest(2, "wine11-win64.tar.xz"))
+        XCTAssertThrowsError(try AdvRunDistribution.validateManifest(manifest(1, "wine11-win64.tar.xz")))
+        XCTAssertThrowsError(try AdvRunDistribution.validateManifest(manifest(2, nil)))
+        XCTAssertThrowsError(try AdvRunDistribution.validateManifest(manifest(2, "../wrong/wine11-win64.tar.xz")))
+        XCTAssertThrowsError(try AdvRunDistribution.validateManifest(manifest(3, "wine11-win64.tar.xz")))
+    }
+
+    func testOnlyMissingStableV2FallsBackToLegacyChannel() async throws {
+        let session = makeStubSession()
+        defer { session.invalidateAndCancel() }
+        let stub = AdvRunManifestStubProtocol.state
+        stub.resetRequests()
+        try stub.set(data: encodedManifest(version: "0.3.3"), v2Status: 404)
+        let legacy = try await AdvRunDistribution.fetchCompatibleManifest(session: session, useCache: false)
+        XCTAssertEqual(legacy.version, "0.3.3")
+        XCTAssertEqual(
+            stub.requestedURLs().map { $0.deletingLastPathComponent().lastPathComponent },
+            ["runtime-channel-v2", "runtime-channel"]
+        )
+        stub.resetRequests()
+        try stub.set(data: encodedManifest(version: "0.3.3"), v2Status: 503)
+        do {
+            _ = try await AdvRunDistribution.fetchCompatibleManifest(session: session, useCache: false)
+            XCTFail("Unexpected downgrade")
+        } catch {
+            XCTAssertEqual(error as? AdvRunDistribution.ManifestError, .httpStatus(503))
+        }
+        XCTAssertEqual(stub.requestedURLs().count, 1)
     }
 
     func testManifestCacheAndManualRefresh() async throws {

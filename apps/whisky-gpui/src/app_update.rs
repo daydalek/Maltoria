@@ -137,6 +137,16 @@ impl PreparedReplacement {
     }
 }
 
+// The public Linux update channel publishes only x86_64 packages. This must
+// match the running app as well as the bundle, not the machine hosting a VM.
+#[cfg(target_os = "linux")]
+fn linux_update_version(build_arch: &str, manifest: &serde_json::Value) -> Option<String> {
+    if build_arch != "x86_64" || manifest.get("architecture")?.as_str()? != build_arch {
+        return None;
+    }
+    Some(manifest.get("applicationVersion")?.as_str()?.to_owned())
+}
+
 impl InstalledApp {
     pub(crate) fn detect() -> Option<Self> {
         let executable = std::env::current_exe().ok()?;
@@ -176,7 +186,7 @@ impl InstalledApp {
             let data = fs::read(manifest).ok()?;
             let manifest: serde_json::Value = serde_json::from_slice(&data).ok()?;
             Some(Self {
-                version: manifest.get("applicationVersion")?.as_str()?.to_owned(),
+                version: linux_update_version(std::env::consts::ARCH, &manifest)?,
                 format,
                 destination,
             })
@@ -395,6 +405,18 @@ fi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_public_updates_require_an_x86_64_build_and_bundle() {
+        let manifest = |arch| serde_json::json!({"architecture": arch, "applicationVersion": "0.10.0"});
+        assert_eq!(linux_update_version("x86_64", &manifest("x86_64")).as_deref(), Some("0.10.0"));
+        for (build, bundle) in [("aarch64", "aarch64"), ("aarch64", "x86_64"), ("x86_64", "aarch64")] {
+            assert_eq!(linux_update_version(build, &manifest(bundle)), None);
+        }
+        let unknown = serde_json::json!({"applicationVersion": "0.10.0"});
+        assert_eq!(linux_update_version("x86_64", &unknown), None);
+    }
 
     #[test]
     fn missing_cached_package_returns_to_check_again() -> io::Result<()> {

@@ -21,7 +21,12 @@ import WhiskyBridgeProtocol
 
 @MainActor
 final class AppUpdateService {
+    #if os(Linux) && !arch(x86_64)
+    // The public release channel has no packages for this Linux architecture.
+    static let methods: [String] = []
+    #else
     static let methods = ["appUpdate.check", "appUpdate.download"]
+    #endif
     private let preferences: PreferencesService?
     private let jobs: BridgeJobStore
     private let transport: AppUpdateTransport
@@ -41,6 +46,9 @@ final class AppUpdateService {
     }
 
     func call(_ method: String, params: [String: JSONValue]) throws -> JSONValue {
+        guard Self.methods.contains(method) else {
+            throw BridgeFailure("method_unavailable", "App update method is unavailable on this build")
+        }
         let values = try requireNetwork()
         if let job, jobs.isActive(job) {
             throw BridgeFailure("busy", "An app update operation is already running")

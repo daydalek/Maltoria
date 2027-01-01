@@ -1367,49 +1367,52 @@ impl WhiskyApp {
                         .child(muted("×"))
                         .child(div().w(px(110.)).child(Input::new(&height_input))),
                 )
-                .child(muted(p.adv_run_window_size_hint).typ_leading(theme::TypeRole::LabelLarge))
+                .child(muted(p.adv_run_window_size_hint(program_settings::ADV_RUN_WINDOW_MAX)).typ_leading(theme::TypeRole::LabelLarge))
                 .into_any_element(),
         ];
         let gfx_section = self.section("adv-run-gfx", p.adv_run_gfx_section, gfx_rows, cx);
 
-        // 3. Upscaling & Scaling Mode
-        let upscaler_control = self.program_adv_run_choice(
-            "ps-adv-upscaler".into(),
-            program_settings::adv_upscaler_label(&adv.upscaler).to_owned(),
-            vec![
-                ("off", crate::i18n::s().common.off),
-                ("anime4k", "Anime4K (Denoise L x2)"),
-                ("cunny", "CuNNy (4x12-NVL x2)"),
-                ("artcnn", "ArtCNN (C4F16 x2)"),
-                ("k7", "K7 ModernAnime (FHD x2)"),
-            ],
-            |adv, v| adv.upscaler = v,
-            cx,
-        );
-        let scaling_control = self.program_adv_run_choice(
-            "ps-adv-scaling".into(),
-            program_settings::adv_scaling_label(&adv.scaling).to_owned(),
-            vec![
-                ("fit", p.adv_run_scaling_fit),
-                ("integer", p.adv_run_scaling_integer),
-                ("stretch", p.adv_run_scaling_stretch),
-            ],
-            |adv, v| adv.scaling = v,
-            cx,
-        );
-        let upscale_rows = vec![
-            self.program_choice_row(p.upscale_algo, upscaler_control),
-            self.program_choice_row(p.adv_run_scaling_mode, scaling_control),
-            muted(p.restart_game_to_apply)
-                .typ_leading(theme::TypeRole::LabelLarge)
-                .into_any_element(),
-        ];
-        let upscale_section = self.section(
-            "adv-run-upscale",
-            crate::i18n::config::section_title("upscaling"),
-            upscale_rows,
-            cx,
-        );
+        let mut sections = vec![exec_section, gfx_section];
+        if !cfg!(target_os = "linux") {
+            // 3. Upscaling & Scaling Mode
+            let upscaler_control = self.program_adv_run_choice(
+                "ps-adv-upscaler".into(),
+                program_settings::adv_upscaler_label(&adv.upscaler).to_owned(),
+                vec![
+                    ("off", crate::i18n::s().common.off),
+                    ("anime4k", "Anime4K (Denoise L x2)"),
+                    ("cunny", "CuNNy (4x12-NVL x2)"),
+                    ("artcnn", "ArtCNN (C4F16 x2)"),
+                    ("k7", "K7 ModernAnime (FHD x2)"),
+                ],
+                |adv, v| adv.upscaler = v,
+                cx,
+            );
+            let scaling_control = self.program_adv_run_choice(
+                "ps-adv-scaling".into(),
+                program_settings::adv_scaling_label(&adv.scaling).to_owned(),
+                vec![
+                    ("fit", p.adv_run_scaling_fit),
+                    ("integer", p.adv_run_scaling_integer),
+                    ("stretch", p.adv_run_scaling_stretch),
+                ],
+                |adv, v| adv.scaling = v,
+                cx,
+            );
+            let upscale_rows = vec![
+                self.program_choice_row(p.upscale_algo, upscaler_control),
+                self.program_choice_row(p.adv_run_scaling_mode, scaling_control),
+                muted(p.restart_game_to_apply)
+                    .typ_leading(theme::TypeRole::LabelLarge)
+                    .into_any_element(),
+            ];
+            sections.push(self.section(
+                "adv-run-upscale",
+                crate::i18n::config::section_title("upscaling"),
+                upscale_rows,
+                cx,
+            ));
+        }
 
         // 4. Storage & Media
         let data_dir_str = adv.data_directory.clone().unwrap_or_default();
@@ -1428,7 +1431,9 @@ impl WhiskyApp {
             window,
             cx,
         );
-        let share_hint = if !data_dir_str.trim().is_empty() {
+        let share_hint = if cfg!(target_os = "linux") {
+            p.adv_run_share_linux_hint
+        } else if !data_dir_str.trim().is_empty() {
             p.adv_run_share_custom_dir_hint
         } else if settings.share_hitode_user_data {
             p.adv_run_share_enabled_hint
@@ -1453,7 +1458,8 @@ impl WhiskyApp {
         let storage_section =
             self.section("adv-run-storage", p.adv_run_storage_section, storage_rows, cx);
 
-        vec![exec_section, gfx_section, upscale_section, storage_section]
+        sections.push(storage_section);
+        sections
     }
 
     fn program_graphics_section(

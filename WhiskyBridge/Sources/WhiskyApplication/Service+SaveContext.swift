@@ -48,6 +48,7 @@ extension ApplicationService {
         let (backend, scope) = try Self.saveScope(
             for: entry, settings: settings,
             sharing: (bottle["wineConfig"] as? [String: Any])?["shareHitodeUserData"] as? Bool == true
+                && executable.map { ExecutionBackendPolicy.is64BitExecutable(at: $0) } != true
         )
         let steamID: String? = if case let .steam(appID) = entry.launch { String(appID) } else { nil }
         func optional(_ value: String?) -> JSONValue {

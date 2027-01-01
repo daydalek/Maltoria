@@ -40,6 +40,7 @@ public final class CompositeRuntimeDriver: LibraryRuntimeDriver {
 
     private let wineDriver: any LibraryRuntimeDriver
     private let nativeEngines: NativeEngineStore
+    private let locateAdvRun: () throws -> AdvRunInstallation?
     private let logsDirectory: URL
     private let activity = LinuxActivityStore()
     private let channel = RuntimeEventChannel<LibraryRuntimeDriverEvent>()
@@ -57,8 +58,10 @@ public final class CompositeRuntimeDriver: LibraryRuntimeDriver {
     public init(
         wineDriver: any LibraryRuntimeDriver,
         nativeEngines: NativeEngineStore,
-        logsDirectory: URL
+        logsDirectory: URL,
+        locateAdvRun: @escaping () throws -> AdvRunInstallation? = { AdvRunRuntimeLocator.locate() }
     ) {
+        self.locateAdvRun = locateAdvRun
         self.wineDriver = wineDriver
         self.nativeEngines = nativeEngines
         self.logsDirectory = logsDirectory
@@ -147,7 +150,7 @@ public final class CompositeRuntimeDriver: LibraryRuntimeDriver {
         return result
     }
 
-    /// `hitode64` when the app default is Hitode and this executable is 64-bit.
+    /// `hitode64` when Wine handles a PE32+ image unsupported by the selected Hitode configuration.
     public func executionNotice(for entry: LibraryEntry, executableURL: URL?) -> String? {
         guard let settings = resolveLaunchSettings(for: entry, executableURL: executableURL),
               settings.hitodeBitnessFallback
@@ -162,31 +165,50 @@ public final class CompositeRuntimeDriver: LibraryRuntimeDriver {
         onStarted: @escaping @MainActor () -> Void
     ) -> LaunchResult {
         let programName = request.entry.name
-        guard AdvRunPlatform.isSupported else {
+        guard AdvRunPlatform.canLaunch else {
             return .launchFailed(
                 programName: programName,
-                errorDescription: "Hitode (adv-run) is only supported on Apple Silicon macOS. Choose another backend in Run Settings."
+                errorDescription: "Hitode (adv-run) requires an ARM64 Linux or macOS host. Choose another backend in Run Settings."
             )
         }
-        guard let installation = AdvRunRuntimeLocator.locate() else {
+        let selected: AdvRunInstallation?
+        do {
+            selected = try locateAdvRun()
+        } catch {
+            return .launchFailed(programName: programName, errorDescription: error.localizedDescription)
+        }
+        guard var installation = selected else {
             return .launchFailed(
                 programName: programName,
-                errorDescription: "Hitode (adv-run) runtime is not installed yet. Install adv-run or set MALTORIA_ADV_RUN_BIN to launch with this backend."
+                errorDescription: "No usable Hitode runtime. Configure Hitode in Settings → Runtime or choose another backend."
             )
         }
 
+        if installation.wine64DistURL != nil, !HitodeDirectory.win64Enabled() {
+            installation = AdvRunInstallation(
+                executableURL: installation.executableURL,
+                wineDistURL: installation.wineDistURL,
+                source: installation.source
+            )
+        }
         let gameDirectory = request.entry.gameDirectoryURL ?? executableURL.deletingLastPathComponent()
         let defaultDataDirectory = AdvRunCommandBuilder.defaultDataDirectory(
             containerURL: request.entry.bottleURL,
             entryID: request.entry.id
         )
-        if launchSettings.advRunSettings.dataDirectory == nil {
+        // Save-sharing is a macOS-only feature. Imported bottle metadata must
+        // not cause a new Linux Hitode launch to link or modify Wine user data.
+        #if os(macOS) && arch(arm64)
+        // Wine64 owns a separate per-game prefix. Do not touch Win32 saves on its behalf.
+        if launchSettings.advRunSettings.dataDirectory == nil,
+           !ExecutionBackendPolicy.is64BitExecutable(at: executableURL) {
             let metadataURL = request.entry.bottleURL.appendingPathComponent("Metadata.plist")
             if let metadata = try? ProgramSettingsService.load(metadataURL),
                (metadata["wineConfig"] as? [String: Any])?["shareHitodeUserData"] as? Bool == true {
                 _ = HitodeUserDataSharing.ensureLinkedBeforeLaunch(bottleURL: request.entry.bottleURL)
             }
         }
+        #endif
         let plan: NativeEngineLaunchPlan
         do {
             plan = try AdvRunCommandBuilder.buildLaunchPlan(
