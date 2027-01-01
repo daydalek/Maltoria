@@ -475,7 +475,7 @@ impl WhiskyApp {
                             *guard = p;
                         }
                     };
-                    Answer::Published(match batch {
+                    let version = match batch {
                         Some(b) => remote.publish_batch_with_progress(
                             &repo,
                             &device,
@@ -490,7 +490,10 @@ impl WhiskyApp {
                             &cancel,
                             &mut on_progress,
                         )?,
-                    })
+                    };
+                    // The upload succeeded. A missing local note must not say otherwise.
+                    let _ = super::global_saves::record_uploads(&repo, &ids);
+                    Answer::Published(version)
                 }
                 Job::List => Answer::History(remote.versions()?),
                 Job::Preview(v) => {
@@ -567,6 +570,8 @@ impl WhiskyApp {
         }
         if matches!(&answer, Ok(Answer::Imported(_))) {
             self.refresh_visible_save(cx);
+        }
+        if matches!(&answer, Ok(Answer::Imported(_) | Answer::Published(_))) {
             self.refresh_global_saves(cx);
         }
         self.save_remote_in_flight = None;
@@ -966,12 +971,6 @@ impl WhiskyApp {
                             theme::badge_bg(),
                             theme::badge_text(),
                             None,
-                        ))
-                        .child(pill_badge(
-                            v.digest.get(..12).unwrap_or(&v.digest).to_owned(),
-                            theme::card_bg(),
-                            theme::muted_color(),
-                            Some(theme::card_border()),
                         ))
                         .child(
                             Button::new(("remote-version", i))

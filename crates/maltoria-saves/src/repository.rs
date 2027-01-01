@@ -382,6 +382,27 @@ impl Repository {
         enforce_empty_confirmation(&self.root, game, sources, &entries, latest, None)?;
         Ok(Inspection::Changed)
     }
+
+    /// Compare live files with one published snapshot, for status display only.
+    /// Takes no repository lock, so it never makes a backup wait or fail, and it
+    /// does not verify stored objects. Use `inspect` before acting on a result.
+    pub fn compare(
+        &self,
+        snapshot: &str,
+        sources: &[Source],
+        mut observer: impl FnMut(Progress) -> io::Result<()>,
+    ) -> io::Result<Inspection> {
+        let snapshot = self.read_snapshot(snapshot)?;
+        let (entries, _) =
+            scan::scan(sources, &self.root, &mut observer, &mut |_, _, _, _| Ok(()))?;
+        Ok(if same(&snapshot, sources, &entries) {
+            Inspection::Current
+        } else if entries.iter().all(|e| e.object.is_none()) {
+            Inspection::Empty
+        } else {
+            Inspection::Changed
+        })
+    }
 }
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Inspection {

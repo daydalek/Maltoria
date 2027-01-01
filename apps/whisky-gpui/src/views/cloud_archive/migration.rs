@@ -168,6 +168,67 @@ impl std::fmt::Display for InvalidExportProfile {
     }
 }
 impl std::error::Error for InvalidExportProfile {}
+/// Titles whose save history cannot be packed: too large, too long or damaged.
+#[derive(Debug)]
+struct InvalidExportSaves(Vec<String>);
+impl std::fmt::Display for InvalidExportSaves {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("save history cannot be exported")
+    }
+}
+impl std::error::Error for InvalidExportSaves {}
+/// Explain a failed review. Any other cause keeps the original error.
+fn explain_saves(plan: &Plan, repo: &Repository, cancel: &AtomicBool, error: io::Error) -> io::Error {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::AlreadyExists | io::ErrorKind::StorageFull | io::ErrorKind::Interrupted
+    ) {
+        return error;
+    }
+    let mut titles = BTreeSet::new();
+    for set in &plan.history {
+        if cancel.load(Ordering::Relaxed) {
+            return io::ErrorKind::Interrupted.into();
+        }
+        if maltoria_saves::pack::preflight(std::slice::from_ref(set), repo)
+            .is_ok_and(|r| r.missing.is_empty())
+        {
+            continue;
+        }
+        let title = plan
+            .records
+            .works
+            .iter()
+            .find(|w| w.sets.contains_key(&set.game_id))
+            .map(|w| w.title.clone())
+            .or_else(|| {
+                let id = set.snapshot_ids.last()?;
+                Some(repo.read_snapshot(id).ok()?.game.title)
+            })
+            .unwrap_or_else(|| set.game_id.chars().take(8).collect());
+        titles.insert(title.chars().take(100).collect());
+    }
+    if titles.is_empty() {
+        error
+    } else {
+        io::Error::other(InvalidExportSaves(titles.into_iter().collect()))
+    }
+}
+fn export_error(error: &io::Error) -> String {
+    let t = &s().migration;
+    let inner = error.get_ref();
+    if let Some(bad) = inner.and_then(|e| e.downcast_ref::<InvalidExportProfile>()) {
+        return t.preview_invalid(&bad.0);
+    }
+    if let Some(bad) = inner.and_then(|e| e.downcast_ref::<InvalidExportSaves>()) {
+        let mut titles = bad.0.iter().take(3).cloned().collect::<Vec<_>>().join(" · ");
+        if bad.0.len() > 3 {
+            titles.push_str(&format!(" +{}", bad.0.len() - 3));
+        }
+        return t.saves_invalid(&titles);
+    }
+    t.failed.into()
+}
 
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
@@ -494,10 +555,19 @@ impl Opened {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Options {
     games: bool,
     saves: bool,
+}
+impl Default for Options {
+    // Leaving saves behind is the costly mistake when switching computers.
+    fn default() -> Self {
+        Self {
+            games: false,
+            saves: true,
+        }
+    }
 }
 #[derive(Default)]
 pub(super) struct Panel {
@@ -517,6 +587,8 @@ enum Page {
     Select(Arc<Plan>, BTreeSet<String>),
     Confirm(Arc<Plan>, BTreeSet<String>, Arc<Output>, PathBuf),
     Import(Arc<Opened>),
+    /// The catalogue was added; the bundle's saves can still be retrieved.
+    Added(Arc<Opened>),
 }
 #[derive(Default)]
 struct Progress {
@@ -553,7 +625,7 @@ impl Plan {
 enum Done {
     Page(Page),
     Written(PathBuf),
-    Merged(Vec<CloudWork>, usize, usize),
+    Merged(Arc<Opened>, Vec<CloudWork>, usize, usize),
     Saves(Vec<String>),
 }
 pub(super) const PAGE: usize = 15;
@@ -632,9 +704,13 @@ impl WhiskyApp {
                         *p = Panel::default();
                         Some(format!("{} · {}", s().common.done, path.display()))
                     }
-                    Ok(Done::Merged(rows, n, skipped)) => {
+                    Ok(Done::Merged(source, rows, n, skipped)) => {
                         shelf.works = rows;
+                        shelf.manage = true;
                         *p = Panel::default();
+                        if !source.reader.saves().is_empty() {
+                            p.state = Page::Added(source);
+                        }
                         Some(s().migration.merged(n, skipped))
                     }
                     Ok(Done::Saves(ids)) => {
@@ -650,8 +726,7 @@ impl WhiskyApp {
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                         Some(s().migration.exists.into())
                     }
-                    Err(e) => Some(e.get_ref().and_then(|e| e.downcast_ref::<InvalidExportProfile>())
-                        .map_or_else(|| s().migration.failed.into(), |bad| s().migration.preview_invalid(&bad.0))),
+                    Err(e) => Some(export_error(&e)),
                 };
                 if merged {
                     this.refresh_cloud_cards();
@@ -732,14 +807,16 @@ impl WhiskyApp {
                         return;
                     };
                     let (plan, selected) = (plan.clone(), selected.clone());
-                    this.migration_job(0, cx, move |_| {
+                    this.migration_job(0, cx, move |job| {
+                        let repo = crate::saves::store()?;
                         let output = Output::review(
                             &path,
-                            &crate::saves::store()?,
+                            &repo,
                             &plan.records,
                             &plan.selected(&selected),
                             &plan.history,
-                        )?;
+                        )
+                        .map_err(|e| explain_saves(&plan, &repo, &job.cancel, e))?;
                         Ok(Done::Page(Page::Confirm(
                             plan,
                             selected,
@@ -824,11 +901,8 @@ impl WhiskyApp {
                 }
                 Ok(())
             })?;
-            Ok(Done::Merged(
-                rows,
-                added,
-                source.reader.records().works.len() - added,
-            ))
+            let skipped = source.reader.records().works.len() - added;
+            Ok(Done::Merged(source, rows, added, skipped))
         });
     }
     fn import_sets(
@@ -937,7 +1011,7 @@ impl WhiskyApp {
             let title = w.title.clone();
             body = body.child(
                 Button::new(("library-remote", i))
-                    .label(s().global_saves.remote_tab)
+                    .label(s().save_remote.title)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.leave_remote_panel();
                         this.save_remote = Default::default();
@@ -948,6 +1022,21 @@ impl WhiskyApp {
             );
         }
         body.into_any_element()
+    }
+
+    fn all_saves_button(&self, open: &Opened, cx: &Context<Self>) -> Button {
+        let (path, fp) = (open.path.clone(), open.fingerprint.clone());
+        let sets: Vec<_> = open
+            .reader
+            .saves()
+            .iter()
+            .map(|s| s.game_id.clone())
+            .collect();
+        Button::new("migration-all-saves")
+            .label(s().migration.all_saves)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.import_sets(path.clone(), fp.clone(), sets.clone(), cx)
+            }))
     }
 
     pub(super) fn migration_controls(
@@ -967,7 +1056,8 @@ impl WhiskyApp {
             body =
                 body.child(
                     Button::new("restore-imported-saves")
-                        .label(s().save_center.restore)
+                        .primary()
+                        .label(s().global_saves.restore_tab)
                         .disabled(self.save_restore.busy())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.show_imported_saves(ids.clone(), cx)
@@ -1027,28 +1117,44 @@ impl WhiskyApp {
                 body = body
                     .child(muted(t.hint))
                     .child(
-                        row().justify_between().child(muted(t.games)).child(
-                            Switch::new("migration-games")
-                                .checked(p.options.games)
-                                .on_change(cx.listener(|this, on, _, cx| {
-                                    if let Some(p) = this.migration_panel() {
-                                        p.options.games = *on;
-                                    }
-                                    cx.notify()
-                                })),
-                        ),
+                        row()
+                            .gap(px(theme::SPACE_MD))
+                            .child(
+                                col().flex_1().min_w_0().child(t.saves).child(muted(
+                                    if p.options.saves {
+                                        t.saves_hint
+                                    } else {
+                                        t.saves_missing
+                                    },
+                                )),
+                            )
+                            .child(
+                                Switch::new("migration-saves")
+                                    .accessibility_label(t.saves)
+                                    .checked(p.options.saves)
+                                    .on_change(cx.listener(|this, on, _, cx| {
+                                        if let Some(p) = this.migration_panel() {
+                                            p.options.saves = *on;
+                                        }
+                                        cx.notify()
+                                    })),
+                            ),
                     )
                     .child(
-                        row().justify_between().child(muted(t.saves)).child(
-                            Switch::new("migration-saves")
-                                .checked(p.options.saves)
-                                .on_change(cx.listener(|this, on, _, cx| {
-                                    if let Some(p) = this.migration_panel() {
-                                        p.options.saves = *on;
-                                    }
-                                    cx.notify()
-                                })),
-                        ),
+                        row()
+                            .gap(px(theme::SPACE_MD))
+                            .child(div().flex_1().min_w_0().child(t.games))
+                            .child(
+                                Switch::new("migration-games")
+                                    .accessibility_label(t.games)
+                                    .checked(p.options.games)
+                                    .on_change(cx.listener(|this, on, _, cx| {
+                                        if let Some(p) = this.migration_panel() {
+                                            p.options.games = *on;
+                                        }
+                                        cx.notify()
+                                    })),
+                            ),
                     );
                 if p.options.games {
                     body = body.child(muted(t.large))
@@ -1079,6 +1185,9 @@ impl WhiskyApp {
                     .child(muted(t.totals(count, plan.history.len(), folders.len())))
                     .child(muted(bytes(size)))
                     .child(muted(t.hint));
+                if plan.history.is_empty() {
+                    body = body.child(muted(t.saves_missing));
+                }
                 if let Some(note) = local_game_files_notice(p.options.games, folders.len()) {
                     body = body.child(muted(note));
                 }
@@ -1143,6 +1252,9 @@ impl WhiskyApp {
                     .child(muted(s().save_packs.estimate(&bytes(out.estimate))))
                     .child(muted(t.free(&bytes(out.available))))
                     .child(muted(t.hint));
+                if plan.history.is_empty() {
+                    body = body.child(muted(t.saves_missing));
+                }
                 if let Some(note) = local_game_files_notice(p.options.games, folder_count) {
                     body = body.child(muted(note));
                 }
@@ -1154,7 +1266,7 @@ impl WhiskyApp {
                 body = body.child(
                     Button::new("migration-write")
                         .primary()
-                        .label(s().save_packs.export)
+                        .label(t.start_export)
                         .disabled(!out.fits())
                         .on_click(cx.listener(|this, _, _, cx| this.export_migration(cx))),
                 );
@@ -1227,21 +1339,14 @@ impl WhiskyApp {
                         .on_click(cx.listener(|this, _, _, cx| this.import_migration(cx))),
                 );
                 if !r.saves().is_empty() {
-                    let (path, fp, sets) = (
-                        open.path.clone(),
-                        open.fingerprint.clone(),
-                        r.saves()
-                            .iter()
-                            .map(|s| s.game_id.clone())
-                            .collect::<Vec<_>>(),
-                    );
-                    body = body.child(
-                        Button::new("migration-all-saves")
-                            .label(t.all_saves)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.import_sets(path.clone(), fp.clone(), sets.clone(), cx)
-                            })),
-                    );
+                    body = body.child(self.all_saves_button(open, cx));
+                }
+            }
+            Page::Added(open) => {
+                if p.imported.is_empty() {
+                    body = body
+                        .child(t.saves_next)
+                        .child(self.all_saves_button(open, cx).primary());
                 }
             }
         }
@@ -1359,7 +1464,52 @@ mod tests {
         fs::remove_dir_all(path).unwrap();
     }
     #[test]
-    fn migration_starts_with_no_payload_and_remaps_same_title_games() {
+    fn migration_includes_saves_but_not_game_files_by_default() {
+        let options = Options::default();
+        assert!(options.saves && !options.games);
+    }
+    #[test]
+    fn export_failure_names_only_the_games_with_unusable_saves() {
+        use maltoria_saves::{GameIdentity, Location, Source, Trigger, new_id};
+        fixture(|base| {
+            let repo = Repository::open(base.join("repo")).unwrap();
+            let mut objects = vec![];
+            for title in ["Good", "Broken"] {
+                let physical = base.join(title);
+                fs::create_dir(&physical).unwrap();
+                fs::write(physical.join("slot"), title).unwrap();
+                let game = GameIdentity {
+                    install_id: new_id(),
+                    set_id: new_id(),
+                    title: title.into(),
+                    backend: "wine".into(),
+                    source: "local".into(),
+                    ..Default::default()
+                };
+                let location = Location { id: new_id(), root: "custom".into(), ..Default::default() };
+                let snap = repo
+                    .lock()
+                    .unwrap()
+                    .capture(&game, &[Source { physical, location }], Trigger::Manual, false, |_| Ok(()))
+                    .unwrap()
+                    .snapshot;
+                objects.extend(snap.entries.into_iter().filter_map(|e| e.object));
+            }
+            let cancel = AtomicBool::new(false);
+            let store = BindingStore::new(base.join("bindings"));
+            let plan =
+                plan(vec![], BTreeMap::new(), vec![], store, &repo, Options::default(), &cancel).unwrap();
+            let review = || {
+                Output::review(&base.join("move.maltlib"), &repo, &plan.records, &[], &plan.history)
+            };
+            assert!(review().is_ok());
+            fs::remove_file(repo.object_path(&objects[1]).unwrap()).unwrap();
+            let error = super::explain_saves(&plan, &repo, &cancel, review().err().unwrap());
+            assert_eq!(super::export_error(&error), crate::i18n::s().migration.saves_invalid("Broken"));
+        });
+    }
+    #[test]
+    fn metadata_only_migration_has_no_payload_and_remaps_same_title_games() {
         fixture(|base| {
             let repo = Repository::open(base.join("repo")).unwrap();
             let folder = base.join("specific-folder");
@@ -1408,7 +1558,10 @@ mod tests {
                 )
                 .unwrap()
             };
-            let plan = make(Options::default());
+            let plan = make(Options {
+                games: false,
+                saves: false,
+            });
             assert!(plan.history.is_empty() && plan.trees.is_empty());
             let path = base.join("move.maltlib");
             Output::review(&path, &repo, &plan.records, &[], &[])

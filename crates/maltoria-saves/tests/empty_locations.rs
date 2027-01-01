@@ -238,3 +238,28 @@ fn library_never_falls_back_to_another_account_or_the_previous_backend() {
         Some(before.snapshot.id.as_str())
     );
 }
+
+#[test]
+fn status_comparison_ignores_the_writer_lock_and_reports_live_changes() {
+    use maltoria_saves::Inspection;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let repo = Repository::open(root.join("repo")).unwrap();
+    let sources = [source(&root, "a")];
+    let slot = sources[0].physical.join("slot");
+    fs::write(&slot, b"save").unwrap();
+    let lock = repo.lock().unwrap();
+    let id = lock
+        .capture(&game(), &sources, Trigger::Manual, false, |_| Ok(()))
+        .unwrap()
+        .snapshot
+        .id;
+    let compare = || repo.compare(&id, &sources, |_| Ok(())).unwrap();
+    assert_eq!(compare(), Inspection::Current);
+    fs::write(&slot, b"more").unwrap();
+    assert_eq!(compare(), Inspection::Changed);
+    fs::remove_file(&slot).unwrap();
+    assert_eq!(compare(), Inspection::Empty);
+    drop(lock);
+    assert_eq!(repo.list_snapshots().unwrap().len(), 1);
+}

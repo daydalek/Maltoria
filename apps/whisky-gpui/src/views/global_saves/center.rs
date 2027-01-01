@@ -43,6 +43,9 @@ impl GlobalSaves {
     pub(crate) fn is_busy(&self) -> bool {
         self.busy
     }
+    pub(crate) fn restore_pending(&self) -> bool {
+        self.data.pending
+    }
     pub(crate) fn exporting(&self) -> bool {
         self.outgoing
     }
@@ -191,6 +194,18 @@ impl WhiskyApp {
                             muted(h.coverage(&unset.to_string(), &count.to_string()))
                                 .typ(theme::TypeRole::LabelMedium),
                         )
+                        .when_some(g.backup_summary(), |d, (text, warn)| {
+                            d.child(
+                                div()
+                                    .typ(theme::TypeRole::LabelMedium)
+                                    .text_color(rgb(if warn {
+                                        theme::warning_fg()
+                                    } else {
+                                        theme::subtext()
+                                    }))
+                                    .child(text),
+                            )
+                        })
                     }),
             )
             .when(matches!(g.tab, Tab::Packs | Tab::Remote), |r| {
@@ -347,12 +362,20 @@ impl WhiskyApp {
                         this.navigate_saves(Tab::History, cx);
                     })),
             )
-             .child(Button::new(("profile-relink", n)).ghost().small()
-                .label(s().save_identity.relink)
-                .disabled(active).on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.link_imported_save(relink.clone(), cx);
-                })))
+            // Linked games can still be relinked by selecting their row.
+            .when(v.container.is_none(), |r| {
+                r.child(
+                    Button::new(("profile-relink", n))
+                        .ghost()
+                        .small()
+                        .label(s().save_identity.relink)
+                        .disabled(active)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.link_imported_save(relink.clone(), cx);
+                        })),
+                )
+            })
             .when(v.target.sources.is_err(), |r| {
                 r.child(
                     Button::new(("profile-copy", n))
@@ -452,7 +475,7 @@ impl WhiskyApp {
             .child(
                 Button::new("import-restore")
                     .small()
-                    .label(s().save_center.restore)
+                    .label(s().global_saves.restore_tab)
                     .disabled(self.global_saves.busy || self.save_restore.busy() || ids.is_empty())
                     .on_click(
                         cx.listener(move |this, _, _, cx| {
@@ -604,6 +627,31 @@ impl WhiskyApp {
             ],
             _ => &[],
         };
+        if g.tab == Tab::Transfer {
+            panel = panel.child(section_card(
+                s().migration.title,
+                Some(format!("{} {}", s().migration.hint, s().google_setup.migrate_hint).into()),
+                row()
+                    .flex_wrap()
+                    .gap(px(theme::SPACE_SM))
+                    .child(
+                        Button::new("save-migrate")
+                            .primary()
+                            .label(s().migration.export_here)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_archive_shelf(window, cx);
+                                this.show_migration_controls();
+                            })),
+                    )
+                    .child(
+                        Button::new("save-receive")
+                            .label(s().migration.open)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.receive_library(window, cx)),
+                            ),
+                    ),
+            ));
+        }
         for (i, &(tab, glyph, label, detail)) in choices.iter().enumerate() {
             panel = panel.child(
                 row()
@@ -638,31 +686,6 @@ impl WhiskyApp {
                     .child(icon("chevron-right", theme::ICON_MD).text_color(rgb(theme::subtext())))
                     .on_click(cx.listener(move |this, _, _, cx| this.navigate_saves(tab, cx))),
             );
-        }
-        if g.tab == Tab::Transfer {
-            panel = panel.child(section_card(
-                s().migration.title,
-                Some(format!("{} {}", s().migration.hint, s().google_setup.migrate_hint).into()),
-                row()
-                    .flex_wrap()
-                    .gap(px(theme::SPACE_SM))
-                    .child(
-                        Button::new("save-migrate")
-                            .primary()
-                            .label(s().migration.title)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_archive_shelf(window, cx);
-                                this.show_migration_controls();
-                            })),
-                    )
-                    .child(
-                        Button::new("save-receive")
-                            .label(s().migration.open)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.receive_library(window, cx)),
-                            ),
-                    ),
-            ));
         }
         if g.tab == Tab::Find {
             panel = panel.child(

@@ -179,7 +179,7 @@ struct Preference {
     version: u32,
     automatic: bool,
 }
-fn preference(repo: &Repository, set: &str, value: Option<bool>) -> io::Result<bool> {
+pub(crate) fn preference(repo: &Repository, set: &str, value: Option<bool>) -> io::Result<bool> {
     if !maltoria_saves::is_id(set) {
         return Err(io::Error::other("invalid save set"));
     }

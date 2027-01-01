@@ -1,6 +1,9 @@
 //! The save catalog outlives the visible library, and imported snapshots may
 //! have no installation at all. Never derive the inventory from visible cards.
 mod center;
+mod status;
+pub(super) use status::record_uploads;
+use status::{Check, minute};
 use crate::{
     controls::{
         TypeExt, col, divider_line, filter_chip, icon, muted, pill_badge, row, section_card,
@@ -41,6 +44,9 @@ struct SetRow {
     paths: Vec<String>,
     latest: Option<String>,
     latest_ms: Option<i64>,
+    automatic: Option<bool>,
+    uploaded_ms: Option<i64>,
+    latest_uploaded: bool,
 }
 #[derive(Clone)]
 struct Version {
@@ -100,10 +106,14 @@ fn inventory(repo: &Repository) -> io::Result<Inventory> {
                     container,
                     latest: None,
                     latest_ms: None,
+                    automatic: crate::saves::preference(repo, &set.id, None).ok(),
+                    uploaded_ms: None,
+                    latest_uploaded: false,
                 },
             );
         }
     }
+    let uploads = status::uploads(repo);
     for snap in repo.list_snapshots()?.into_iter().rev() {
         let row = out
             .sets
@@ -118,11 +128,16 @@ fn inventory(repo: &Repository) -> io::Result<Inventory> {
                 paths: vec![],
                 latest: None,
                 latest_ms: None,
+                automatic: None,
+                uploaded_ms: None,
+                latest_uploaded: false,
             });
         if row.latest.is_none() && snap.trigger != Trigger::Safety {
             row.latest = Some(snap.id.clone());
             row.latest_ms = Some(snap.created_ms);
+            row.latest_uploaded = uploads.contains_key(&snap.id);
         }
+        row.uploaded_ms = row.uploaded_ms.max(uploads.get(&snap.id).copied());
         out.versions.push(Version {
             id: snap.id,
             set: snap.game.set_id,
@@ -155,6 +170,11 @@ pub(crate) struct GlobalSaves {
     data: Inventory,
     checked: HashSet<String>,
     refresh_pending: bool,
+    /// Discard known states when the next inventory arrives.
+    recheck: bool,
+    checks: BTreeMap<String, Check>,
+    checking: bool,
+    check_task: Option<Task<()>>,
     last_warnings: Option<(String, BTreeMap<String, batch::WarningReview>)>,
     tab: Tab,
     outgoing: bool,
@@ -376,6 +396,7 @@ impl WhiskyApp {
                 if let Ok(mut p) = g.progress.lock() {
                     *p = None
                 }
+                let mut check = false;
                 match result {
                     Ok(ResultPage::Audited(v)) => {
                         g.audit = Some(v);
@@ -384,6 +405,10 @@ impl WhiskyApp {
                     Ok(ResultPage::Reviewed(r)) => g.review = Some(r),
                     Ok(ResultPage::Data(data)) => {
                         g.data = data;
+                        if std::mem::take(&mut g.recheck) {
+                            g.checks.clear();
+                        }
+                        check = true;
                         g.checked.retain(|k| g.data.sets.contains_key(k));
                         if !g.refresh_pending && !g.incoming.is_empty() {
                             let known: HashSet<_> = g.data.versions.iter().map(|v| &v.id).collect();
@@ -406,6 +431,8 @@ impl WhiskyApp {
                     Ok(ResultPage::Completed(data, b, warnings)) => {
                         g.last_warnings = Some((b.id.clone(), warnings));
                         g.data = data;
+                        g.apply_batch_checks(&b);
+                        check = true;
                         g.selected_batch = Some(b);
                         g.selected_version = None;
                         if g.tab == Tab::Library && g.selected_batch.as_ref().is_some_and(|b| b.items.len() > 1) {
@@ -428,6 +455,8 @@ impl WhiskyApp {
                 }
                 if std::mem::take(&mut g.refresh_pending) {
                     this.refresh_global_saves(cx);
+                } else if check {
+                    this.start_save_checks(cx);
                 }
                 cx.notify();
             });
@@ -443,6 +472,7 @@ impl WhiskyApp {
         crate::saves::store_root()
     }
     pub(crate) fn refresh_global_saves(&mut self, cx: &mut Context<Self>) {
+        self.global_saves.recheck = true;
         if self.global_saves.busy {
             self.global_saves.refresh_pending = true;
             return;
@@ -1051,29 +1081,34 @@ impl WhiskyApp {
                         .child(muted(label).truncate().typ(theme::TypeRole::LabelMedium));
                     let stamp = v
                         .latest_ms
-                        .map(|ms| {
-                            let date = date(ms);
-                            date.get(..16).unwrap_or(&date).to_owned()
-                        })
+                        .map(minute)
                         .unwrap_or_else(|| s().saves.no_history.into());
                     let problem = v.target.sources.as_ref().err();
+                    let (state, tone) = problem.map_or_else(
+                        || self.global_saves.backup_state(key, v),
+                        |p| (reason(p), theme::warning_fg()),
+                    );
+                    let automatic = v.automatic.filter(|_| v.container.is_some());
                     let status = col()
                         .gap(px(theme::SPACE_XS))
-                        .w(px(136.))
+                        .w(px(184.))
                         .child(
                             div()
                                 .typ(theme::TypeRole::LabelLarge)
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(if problem.is_some() {
-                                    theme::warning_fg()
-                                } else if v.latest_ms.is_some() {
-                                    theme::installed_fg()
-                                } else {
-                                    theme::subtext()
-                                }))
-                                .child(problem.map_or(if v.latest_ms.is_some() { hub.local } else { s().saves.no_history }, reason)),
+                                .text_color(rgb(tone))
+                                .child(state),
                         )
-                        .when(v.latest_ms.is_some() || problem.is_some(), |d| d.child(muted(stamp).typ(theme::TypeRole::LabelMedium)));
+                        .when(v.latest_ms.is_some() || problem.is_some(), |d| d.child(muted(stamp).typ(theme::TypeRole::LabelMedium)))
+                        .when_some(automatic, |d, on| {
+                            d.child(
+                                muted(if on { hub.auto_on } else { hub.auto_off })
+                                    .typ(theme::TypeRole::LabelMedium),
+                            )
+                        })
+                        .when_some(v.upload_label(), |d, label| {
+                            d.child(muted(label).typ(theme::TypeRole::LabelMedium))
+                        });
                     for path in v.paths.iter().filter(|_| self.global_saves.show_paths) {
                         card_col = card_col.child(
                             row()

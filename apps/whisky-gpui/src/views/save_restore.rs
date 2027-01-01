@@ -76,9 +76,6 @@ fn date(ms: i64) -> String {
         })
         .unwrap_or_default()
 }
-fn short_id(id: &str) -> &str {
-    id.get(..8).unwrap_or(id)
-}
 impl SaveRestore {
     fn invalidate(&mut self) {
         self.expanded = false;
@@ -830,12 +827,6 @@ impl WhiskyApp {
                             theme::badge_bg(),
                             theme::badge_text(),
                             None,
-                        ))
-                        .child(pill_badge(
-                            short_id(&snap.id).to_owned(),
-                            theme::card_bg(),
-                            theme::muted_color(),
-                            Some(theme::card_border()),
                         )),
                 );
             }
@@ -1137,14 +1128,16 @@ impl WhiskyApp {
                                         this.restore_preview_job(false, cx)
                                     })),
                             )
-                            .child(
-                                Button::new("restore-recover")
-                                    .label(t.recover)
-                                    .disabled(w.paths.is_empty())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.restore_preview_job(true, cx)
-                                    })),
-                            ),
+                            .when(w.has_pending || self.global_saves.restore_pending(), |r| {
+                                r.child(
+                                    Button::new("restore-recover")
+                                        .label(t.recover)
+                                        .disabled(w.paths.is_empty())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.restore_preview_job(true, cx)
+                                        })),
+                                )
+                            }),
                     );
                     body = body.child(section_card(t.choose_folder, None, map_col));
                 }
