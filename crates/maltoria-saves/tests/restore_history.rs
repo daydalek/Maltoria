@@ -41,7 +41,7 @@ fn committed_safety_version_is_readable_and_restorable_through_history() {
             work: Default::default(),
             container_name: "fixture".into(),
             executable: None,
-            game_directory: None,
+            profile_user: None, active_prefix: None, game_directory: None,
             backend: game.backend.clone(),
             scope_path: None,
             account: game.account.clone(),
@@ -81,6 +81,7 @@ fn committed_safety_version_is_readable_and_restorable_through_history() {
                 .join("snapshots")
                 .join(format!("{version}.json")),
             target: target.clone(),
+            source_id: None,
             owned_files: BTreeSet::<PathBuf>::new(),
             sensitive: true,
         }],

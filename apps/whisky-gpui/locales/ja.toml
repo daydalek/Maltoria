@@ -628,6 +628,8 @@ canceled = "中止しました。新しいライブラリ目録は公開され�
 eta = "前回からの推定：{seconds} 秒"
 
 [saves]
+filename_not_portable = "「{name}」は他の環境で使えないファイル名です。名前を変更するか、セーブファイルを個別に選んでください。"
+filename_collision = "正規化すると「{name}」になる名前が二つあります。片方の名前を変更してください。"
 bgi_pair = "対応する BGI セーブ場所"
 pin_file = "セーブファイルを選択…"
 new_file = "新規ファイル…"
@@ -2536,7 +2538,8 @@ inherit_label = "全体の復元設定を使用"
 check_notice = "新しいセーブを確認中…"
 restored_notice = "別のデバイスの最新セーブを復元しました。"
 failure_detail = "最新のセーブを復元できませんでした。ローカルのセーブで起動しますか？"
-conflict_detail = "ローカルセーブに未バックアップの変更があり、クラウドには {time} の新しいセーブがあります（追加 {add} 件、置換 {replace} 件）。上書き前に置換されるファイルは自動バックアップされます。"
+conflict_detail = "クラウドセーブの日時：{time}。追加 {add} 件、置換 {replace} 件。置換前のデータはバックアップされます。"
+confirm_restore_launch = "復元して起動"
 launch_local = "ローカルで起動"
 overwrite_and_launch = "クラウドで上書きして起動"
 overwrite_progress = "上書き中…"

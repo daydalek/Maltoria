@@ -194,6 +194,13 @@ impl WhiskyApp {
             }
             let repo = maltoria_saves::Repository::open(root?)?;
             let _guard = repo.lock()?;
+            // A confirmed catalog candidate with logical roots can be linked
+            // directly to this installation without asking for each folder.
+            if let (Some(target),Some(snap),None)=(&candidate,&archived,&folder)
+
+            {
+                return Ok(Some((snap.id.clone(),target.key.clone())));
+            }
             Registry::update(repo.root(), |registry| {
                 if let Some(a) = &archived {
                     registry.remember_import(&a.game, &a.locations)?;
@@ -211,7 +218,8 @@ impl WhiskyApp {
                     }
                     _ => Err(io::Error::other("no confirmed association")),
                 }
-            })
+            })?;
+            Ok(None)
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
@@ -221,7 +229,10 @@ impl WhiskyApp {
                 }
                 this.save_relink.busy = false;
                 match result {
-                    Ok(()) => {
+                    Ok(Some((snapshot,key))) => {
+                        this.show_imported_saves_for(vec![snapshot],Some(key),cx);
+                    }
+                    Ok(None) => {
                         this.show_notice(s().save_identity.links_saved, cx);
                         this.load_relink(next, cx);
                         this.refresh_global_saves(cx);

@@ -107,6 +107,12 @@ pub(crate) enum Failure {
     Io(String),
 }
 pub(crate) fn describe_error(error: &io::Error) -> String {
+    if let Some(issue)=error.get_ref().and_then(|e|e.downcast_ref::<maltoria_saves::FilenameIssue>()){
+        return match issue {
+            maltoria_saves::FilenameIssue::NotPortable(name)=>crate::i18n::s().saves.filename_not_portable(name),
+            maltoria_saves::FilenameIssue::Ambiguous(name)=>crate::i18n::s().saves.filename_collision(name),
+        };
+    }
     if error.get_ref().is_some_and(|e| e.is::<maltoria_saves::identity::ForeignLocation>()) {
         crate::i18n::s().save_identity.folder_owned_elsewhere.to_owned()
     } else {
@@ -891,7 +897,7 @@ mod tests {
         let ctx = identity::CatalogEntry {
             key: identity::EntryKey { container: bottle.display().to_string(), entry: "synth".into() },
             work: identity::Work { title: "Synthetic fixture".into(), ..Default::default() },
-            container_name: "Scope".into(), executable: None, game_directory: Some(bottle.clone()),
+            container_name: "Scope".into(), executable: None, profile_user: None, active_prefix: None, game_directory: Some(bottle.clone()),
             backend: "wine".into(), scope_path: None, account: None,
         };
         let folders: Vec<_> = ["preferences", "slots", "progress"].iter().map(|name| bottle.join(name)).collect();
@@ -946,7 +952,7 @@ mod tests {
             },
             container_name: "Test".into(),
             executable: None,
-            game_directory: Some(root.join("game")),
+            profile_user: None, active_prefix: None, game_directory: Some(root.join("game")),
             backend: "wine".into(),
             scope_path: None,
             account: None,
@@ -992,7 +998,7 @@ mod tests {
             let ctx = identity::CatalogEntry {
                 key: identity::EntryKey { container: root.join("bottle").display().to_string(), entry: "bgi".into() },
                 work: identity::Work { title: "Synthetic".into(), launch_steam_app_id: Some("007".into()), ..Default::default() },
-                container_name: "Test".into(), executable: None, game_directory: Some(install.clone()),
+                container_name: "Test".into(), executable: None, profile_user: None, active_prefix: None, game_directory: Some(install.clone()),
                 backend: "wine".into(), scope_path: None, account: None,
             };
             let old = root.join("backups").join(ctx.key.legacy_key());
@@ -1057,7 +1063,7 @@ mod tests {
                 let ctx = identity::CatalogEntry {
                     key: identity::EntryKey { container: root.join("bottle").display().to_string(), entry: "fixture".into() },
                     work: identity::Work { title: "Synthetic".into(), launch_steam_app_id: Some("007".into()), ..Default::default() },
-                    container_name: "Test".into(), executable: None, game_directory: Some(install.clone()),
+                    container_name: "Test".into(), executable: None, profile_user: None, active_prefix: None, game_directory: Some(install.clone()),
                     backend: "wine".into(), scope_path: None, account: None,
                 };
                 let repo = Repository::open(root.join("repository-v1")).unwrap();
@@ -1122,7 +1128,7 @@ mod tests {
             let ctx = identity::CatalogEntry {
                 key: identity::EntryKey { container: root.join("bottle").display().to_string(), entry: "bgi".into() },
                 work: identity::Work { title: "Synthetic".into(), ..Default::default() },
-                container_name: "Test".into(), executable: None, game_directory: Some(game.clone()),
+                container_name: "Test".into(), executable: None, profile_user: None, active_prefix: None, game_directory: Some(game.clone()),
                 backend: "wine".into(), scope_path: None, account: None,
             };
             let old = root.join("backups").join(ctx.key.legacy_key());
@@ -1181,7 +1187,7 @@ mod tests {
             let ctx = identity::CatalogEntry {
                 key: identity::EntryKey { container: root.join("bottle").display().to_string(), entry: "bgi".into() },
                 work: identity::Work { title: "Synthetic".into(), ..Default::default() },
-                container_name: "Test".into(), executable: None, game_directory: Some(game.clone()),
+                container_name: "Test".into(), executable: None, profile_user: None, active_prefix: None, game_directory: Some(game.clone()),
                 backend: "wine".into(), scope_path: None, account: None,
             };
             let old = root.join("backups").join(ctx.key.legacy_key());
@@ -1226,7 +1232,7 @@ mod tests {
             },
             container_name: "Test".into(),
             executable: None,
-            game_directory: Some(root.join("game")),
+            profile_user: None, active_prefix: None, game_directory: Some(root.join("game")),
             backend: "wine".into(),
             scope_path: None,
             account: None,
@@ -1273,7 +1279,7 @@ mod tests {
             work: identity::Work { title: "Fixture".into(), ..Default::default() },
             container_name: "Test".into(),
             executable: None,
-            game_directory: Some(root.join("installed")),
+            profile_user: None, active_prefix: None, game_directory: Some(root.join("installed")),
             backend: "wine".into(),
             scope_path: None,
             account: None,
@@ -1333,7 +1339,7 @@ mod tests {
             work: identity::Work { launch_steam_app_id: Some("007".into()), ..Default::default() },
             container_name: "Fixture".into(),
             executable: None,
-            game_directory: Some(root.clone()),
+            profile_user: None, active_prefix: None, game_directory: Some(root.clone()),
             backend: "wine".into(),
             scope_path: None,
             account: None,
@@ -1387,7 +1393,7 @@ mod tests {
             },
             container_name: "Test".into(),
             executable: None,
-            game_directory: Some(root.join("game")),
+            profile_user: None, active_prefix: None, game_directory: Some(root.join("game")),
             backend: "wine".into(),
             scope_path: None,
             account: None,

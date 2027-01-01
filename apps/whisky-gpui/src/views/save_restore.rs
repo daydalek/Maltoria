@@ -43,6 +43,10 @@ pub(crate) struct SaveRestore {
     expanded: bool,
     /// Browsing all history starts with the newest backup of each set.
     latest_only: bool,
+    preferred_key: Option<maltoria_saves::identity::EntryKey>,
+    preferred_scope: Option<(String,Option<PathBuf>)>,
+    selected_review: Option<ConflictDetails>,
+    custom_setup: Option<(maltoria_saves::identity::CatalogEntry,Vec<String>)>,
     all_targets: bool,
     has_pending: bool,
     recovery: Vec<(Uuid, String, RestoreInput)>,
@@ -130,38 +134,29 @@ impl SaveRestore {
         let Some(snap) = self.version.and_then(|i| self.versions.get(i)) else {
             return false;
         };
-        let mut found = None;
-        for (i, install) in self.registry.installations.iter().enumerate() {
-            if install.key.is_none() || install.id != snap.game.install_id {
-                continue;
-            }
-            for (j, set) in install.sets.iter().enumerate() {
-                if set.id != snap.game.set_id
-                    || set.imported_only
-                    || set.backend != snap.game.backend
-                    || set.account != snap.game.account
-                    || matches!(set.backend.as_str(), "" | "legacy" | "unknown")
-                    || snap.locations.is_empty()
-                    || snap.locations.len() != set.locations.len()
-                    || !snap.locations.iter().all(|l| {
-                        set.locations.iter().any(|m| {
-                            m.portable() == *l && m.physical.is_some() && m.selected.is_some()
-                        })
-                    })
-                {
-                    continue;
-                }
-                if found.replace((i, j)).is_some() {
-                    return false;
+        use maltoria_saves::identity::work_match::{classify,WorkMatch};
+        let mut candidates=vec![];
+        for (i,install) in self.registry.installations.iter().enumerate(){
+            if install.key.is_none() || self.preferred_key.as_ref().is_some_and(|k|install.key.as_ref()!=Some(k)) {continue}
+            for (j,set) in install.sets.iter().enumerate(){
+                if set.imported_only || matches!(set.backend.as_str(),""|"legacy"|"unknown") || self.preferred_scope.as_ref().is_some_and(|(b,p)|*b!=set.backend || *p!=set.scope_path) {continue}
+                let rank=classify(&snap.game,&install.game(set));
+                if (rank>=WorkMatch::Original || self.preferred_key.is_some() && rank==WorkMatch::Candidate) && snap.locations.iter().all(|src| Self::mapped_pin(src,set).is_some()){
+                    candidates.push((rank,install.selected_set.as_ref()==Some(&set.id),i,j));
                 }
             }
         }
-        if let Some((i, j)) = found {
-            self.select_target(i, j);
-            true
-        } else {
-            false
-        }
+        candidates.sort_by_key(|c|(c.0,c.1));
+        let Some(&(rank,current,i,j))=candidates.last() else{return false;};
+        if candidates.iter().filter(|c|(c.0,c.1)==(rank,current)).count()!=1{return false;}
+        self.select_target(i,j);
+        true
+    }
+    fn mapped_pin<'a>(src:&maltoria_saves::Location,set:&'a maltoria_saves::identity::SaveSet)->Option<&'a maltoria_saves::identity::Location>{
+        let mut options=set.locations.iter().filter(|l|l.physical.is_some() && l.selected.is_some() &&
+            (l.id==src.id && l.single_file==src.single_file || maltoria_saves::identity::presets::same_location(src,&l.portable())));
+        let pin=options.next()?;
+        options.next().is_none().then_some(pin)
     }
 
     fn removals_approved(&self) -> bool {
@@ -248,7 +243,7 @@ impl SaveRestore {
         };
         let set = &self.registry.installations[i].sets[j];
         for loc in &s.locations {
-            if let Some(l) = set.locations.iter().find(|x| x.id == loc.id && x.single_file == loc.single_file)
+            if let Some(l) = Self::mapped_pin(loc,set)
                 && let (Some(p), Some(selected)) = (&l.physical, &l.selected)
             {
                 self.automatic.insert(loc.id.clone(), selected.clone());
@@ -271,10 +266,11 @@ impl SaveRestore {
             .installations
             .get(i)
             .ok_or_else(|| invalid("invalid installation"))?;
-        install
-            .sets
-            .get(j)
-            .ok_or_else(|| invalid("invalid save set"))?;
+        let set=install.sets.get(j).ok_or_else(||invalid("invalid save set"))?;
+        if set.imported_only || maltoria_saves::identity::work_match::classify(&s.game, &install.game(set))
+            == maltoria_saves::identity::work_match::WorkMatch::Conflict {
+            return Err(invalid("conflicting save target"));
+        }
         Ok(RestoreInput {
             registry: self.registry.clone(),
             install_index: i,
@@ -300,110 +296,10 @@ struct RestoreInput {
     automatic: BTreeMap<String, PathBuf>,
     owned: BTreeSet<(Uuid, PathBuf)>,
 }
-#[derive(Clone)]
-pub(super) struct ConflictDetails {
-    pub(super) game: maltoria_saves::GameIdentity,
-    pub(super) snapshot: Snapshot,
-    pub(super) target_id: String,
-    pub(super) add_count: usize,
-    pub(super) replace_count: usize,
-    pub(super) cloud_created_ms: i64,
-}
+mod continuation;
+pub(super) use continuation::{ConflictDetails, resume_mapped};
+use continuation::prepare_review;
 
-/// Only local pins choose physical targets. Never use remote paths or list order.
-pub(super) fn resume_snapshot(
-    repo: &maltoria_saves::Repository,
-    game: &maltoria_saves::GameIdentity,
-    snapshot: &Snapshot,
-    target_id: &str,
-    known: &[PathBuf],
-    probe: impl FnMut(&std::path::Path) -> io::Result<()>,
-) -> io::Result<()> {
-    match resume_snapshot_ex(repo, game, snapshot, target_id, known, probe, false)? {
-        None => Ok(()),
-        Some(_) => Err(invalid("unprotected local changes")),
-    }
-}
-
-/// Same safety guarantees as `resume_snapshot`, except when `allow_overwrite`
-/// is explicitly confirmed by the user (existing files are still backed up to
-/// `restores/<txn>/before` by `restore::apply`).
-pub(super) fn resume_snapshot_ex(
-    repo: &maltoria_saves::Repository,
-    game: &maltoria_saves::GameIdentity,
-    snapshot: &Snapshot,
-    target_id: &str,
-    known: &[PathBuf],
-    probe: impl FnMut(&std::path::Path) -> io::Result<()>,
-    allow_overwrite: bool,
-) -> io::Result<Option<ConflictDetails>> {
-    let registry = Registry::read(repo.root())?;
-    let i = registry.installations.iter().position(|v| v.id == game.install_id && v.key.is_some())
-        .ok_or_else(|| invalid("missing installation"))?;
-    let set = registry.installations[i].sets.iter().find(|set| set.id == game.set_id && !set.imported_only
-        && set.account == game.account && set.backend == game.backend)
-        .ok_or_else(|| invalid("missing local profile"))?;
-    let sources = set.sources_for_app(game.steam_app_id.as_deref())?;
-    if sources.len() != snapshot.locations.len() {
-        return Err(invalid("different save layouts"));
-    }
-    let mut paths = BTreeMap::new();
-    let mut automatic = BTreeMap::new();
-    for loc in &snapshot.locations {
-        let mut matching = set.locations.iter().filter(|l| {
-            if l.single_file != loc.single_file { return false; }
-            if snapshot.game.set_id == game.set_id {
-                l.portable() == *loc
-            } else {
-                sources.len() == 1 || (l.logical.root == loc.root && l.logical.relative == loc.relative
-                    && !loc.relative.is_empty())
-            }
-        });
-        let local = matching.next().ok_or_else(|| invalid("unbound location"))?;
-        if matching.next().is_some() || paths.values().any(|p| Some(p) == local.physical.as_ref()) {
-            return Err(invalid("ambiguous location"));
-        }
-        paths.insert(loc.id.clone(), local.physical.clone().ok_or_else(|| invalid("no root"))?);
-        automatic.insert(loc.id.clone(), local.selected.clone().ok_or_else(|| invalid("no pin"))?);
-    }
-    let request = RestoreInput {
-        registry, install_index: i, root: repo.root().into(), version: snapshot.id.clone(),
-        ids: paths.keys().cloned().collect(), paths, automatic,
-        create_only: Default::default(), owned: Default::default(),
-    }.build(known)?;
-    let preview = restore::preview(&request)?;
-    let add_count = preview.changes().iter().filter(|c| c.kind == Kind::Add).count();
-    let replace_count = preview.changes().iter().filter(|c| c.kind == Kind::Replace).count();
-    let live = repo.live_entries(&sources, crate::saves::capture_limit)?;
-    if !allow_overwrite
-        && replace_count > 0
-        && !repo.last_delivery(game)?.is_some_and(|old| old.entries == live)
-        && !repo.list_snapshots()?.iter().rev()
-            .find(|s| s.game == *game && s.trigger != maltoria_saves::Trigger::Safety && s.id != snapshot.id)
-            .is_some_and(|old| old.entries == live)
-    {
-        return Ok(Some(ConflictDetails {
-            game: game.clone(),
-            snapshot: snapshot.clone(),
-            target_id: target_id.to_owned(),
-            add_count,
-            replace_count,
-            cloud_created_ms: snapshot.created_ms,
-        }));
-    }
-    let ids: BTreeSet<_> = request.locations.iter().map(|l| l.id).collect();
-    let approval = Approval { confirmed: ids.clone(), sensitive: ids, ..Default::default() };
-    if add_count > 0 || replace_count > 0 {
-        restore::apply(&request, &preview, &approval, probe)?;
-    }
-    repo.record_delivery(&Snapshot {
-        game: game.clone(), id: Uuid::new_v4().to_string(),
-        entries: repo.live_entries(&sources, crate::saves::capture_limit)?,
-        locations: sources.into_iter().map(|s| s.location).collect(),
-        ..snapshot.clone()
-    }, target_id)?;
-    Ok(None)
-}
 impl RestoreInput {
     fn recovery(root: &std::path::Path, registry: &Registry, txn: Uuid) -> Option<(Uuid, String, Self)> {
         let (game, locations) = restore::pending_binding(root, txn).ok()?;
@@ -467,17 +363,23 @@ impl RestoreInput {
                     }
                 }
             }
-            let parent = p
-                .parent()
-                .ok_or_else(|| invalid("unsafe restore target"))?
-                .canonicalize()?;
+            let parent = p.parent().ok_or_else(|| invalid("unsafe restore target"))?;
+            let (real_parent,existing)=maltoria_saves::identity::mapping::prospective(parent)?;
             // Reject changed selectors rather than silently canonicalizing a redirected target.
-            if p.parent() != Some(parent.as_path()) {
+            if parent != real_parent {
                 return Err(invalid(
                     "redirected restore target; reselect its physical directory",
                 ));
             }
-            roots.insert(parent);
+            // A crash after creating intermediate directories changes the
+            // nearest existing parent. Recover against the independently
+            // saved local grant, not against either that new parent or a path
+            // taken from the restore journal.
+            let grant=install.sets.iter().filter(|s|!s.imported_only).flat_map(|s|&s.locations)
+                .find(|l|l.id==*id && l.physical.as_ref()==Some(p))
+                .and_then(|l|l.approved_root.as_ref())
+                .filter(|root|p.starts_with(root) && p!=*root && root.canonicalize().as_ref().ok()==Some(root));
+            roots.insert(grant.cloned().unwrap_or(existing));
             // An imported manifest is never sufficient evidence of deletion ownership.
             // Only per-file ownership declarations in this live preview may opt in.
             locations.push(Location {
@@ -487,6 +389,7 @@ impl RestoreInput {
                     .join("snapshots")
                     .join(format!("{}.json", self.version)),
                 target: p.clone(),
+                source_id: None,
                 owned_files: self
                     .owned
                     .iter()
@@ -518,14 +421,25 @@ impl WhiskyApp {
             return;
         }
         let ids = self.global_saves.selected_snapshots();
-        self.restore_ids(ids, cx)
+        self.restore_ids_for(ids,self.global_saves.explicitly_selected_game(), cx)
     }
-    pub(super) fn restore_ids(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
-        if self.demo || self.save_restore.busy || self.global_saves.busy {
+    pub(super) fn restore_ids(&mut self,ids:Vec<String>,cx:&mut Context<Self>){self.restore_ids_for(ids,None,cx)}
+    pub(super) fn restore_ids_for(&mut self, ids: Vec<String>, preferred:Option<maltoria_saves::identity::EntryKey>, cx: &mut Context<Self>) {
+        if self.demo || self.save_restore.busy || (self.global_saves.busy && preferred.is_none()) {
             return;
         }
         let requested = ids.len() == 1;
         self.save_restore.latest_only = ids.is_empty();
+        self.save_restore.preferred_key=match &self.preview.sheet {
+            Some(crate::state::PreviewSheet::Saves(k))=>Some(maltoria_saves::identity::EntryKey{container:k.container.clone(),entry:k.id.clone()}),
+            _=>preferred,
+        };
+        self.save_restore.selected_review=None;self.save_restore.custom_setup=None;
+        self.save_restore.preferred_scope=None;
+        let key=self.save_restore.preferred_key.clone();
+        let context=key.as_ref().map(|k|self.bridge.save_context(&k.container,&k.entry));
+        let known=self.bottles.iter().map(|b|PathBuf::from(&b.path)).collect::<Vec<_>>();
+        let mut probe=self.bridge.restore_probe();
         let root = self.global_store_root();
         self.save_restore.generation = self.save_restore.generation.wrapping_add(1);
         let generation = self.save_restore.generation;
@@ -551,7 +465,15 @@ impl WhiskyApp {
                 .ok()
                 .flatten()
                 .map_or(0, |p| p.recorded.len().saturating_add(p.unclassified.len()));
-            Ok::<_, io::Error>((repo.root().to_owned(), registry, list, pending, recovery, retained))
+            let mut scope=None;
+            let mut reviewed=None;
+            if let (Some(rx),Some(key),[snapshot])=(context,key,list.as_slice()) && pending.is_empty() {
+                let ctx=rx.recv().await.ok().flatten().filter(|c| c.key==key)
+                    .ok_or_else(||invalid("current game runtime is unavailable"))?;
+                scope=Some((ctx.backend.clone(),ctx.scope_path.clone()));
+                reviewed=Some((ctx.clone(),prepare_review(&repo,&ctx,snapshot,None,&known,&mut probe)));
+            }
+            Ok::<_, io::Error>((repo.root().to_owned(), registry, list, pending, recovery, retained,scope,reviewed))
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
@@ -570,7 +492,8 @@ impl WhiskyApp {
                 w.retained_preparations = 0;
                 w.recovery.clear();
                 match result {
-                    Ok((root, registry, versions, pending, recovery, retained)) => {
+                    Ok((root, registry, versions, pending, recovery, retained,scope,reviewed)) => {
+                        w.preferred_scope=scope;
                         w.recovery = recovery;
                         w.root = root;
                         w.registry = registry;
@@ -579,6 +502,15 @@ impl WhiskyApp {
                         w.retained_preparations = retained;
                         if requested && w.versions.len() == 1 {
                             w.select_version(0);
+                            if let Some((ctx,result))=reviewed {
+                                match result {
+                                    Ok(review)=>w.selected_review=Some(review),
+                                    Err(e)=>{if let Some(unbound)=e.get_ref().and_then(|e|e.downcast_ref::<maltoria_saves::identity::presets::UnboundCustom>()){
+                                        w.custom_setup=Some((ctx,unbound.0.clone()));
+                                    } else {w.message=Some(describe_restore_error(&e));}}
+                                }
+                                cx.notify();return;
+                            }
                             if pending.is_empty() && w.select_exact() {
                                 this.restore_preview_job(false, cx);
                                 return;
@@ -628,7 +560,51 @@ impl WhiskyApp {
         w.automatic.remove(&id);
         w.paths.insert(id, p);
         w.invalidate();
+        if let Some((ctx,ids))=&w.custom_setup && ids.iter().all(|id|w.paths.contains_key(id)){
+            let context=ctx.clone();let paths=w.paths.clone();let snap=w.versions[w.version.unwrap()].clone();
+            w.busy=true;let generation=w.generation;
+            let known=self.bottles.iter().map(|b|PathBuf::from(&b.path)).collect::<Vec<_>>();
+            let root=self.global_store_root();let probe=self.bridge.restore_probe();
+            let job=cx.background_executor().spawn(async move{
+                let repo=maltoria_saves::Repository::open(root?)?;
+                continuation::prepare_with_paths(&repo,&context,&snap,None,&known,probe,&paths)
+            });
+            cx.spawn(async move|this,cx|{let result=job.await;
+                let _=this.update(cx,|this,cx|{let w=&mut this.save_restore;if w.generation!=generation{return}
+                    w.busy=false;
+                    match result{Ok(plan)=>{w.custom_setup=None;w.selected_review=Some(plan);w.message=None;},
+                        Err(e)=>w.message=Some(describe_restore_error(&e))}
+                    cx.notify()
+                });
+            }).detach();
+        }
         cx.notify()
+    }
+    fn apply_selected_review(&mut self,cx:&mut Context<Self>){
+        if self.save_restore.busy || self.global_saves.busy{return}
+        let Some(review)=self.save_restore.selected_review.clone() else{return};
+        let ctx=review.context().clone();
+        let rx=self.bridge.save_context(&ctx.key.container,&ctx.key.entry);
+        let probe=self.bridge.restore_probe();
+        let root=self.global_store_root();
+        let state=&mut self.save_restore;
+        state.busy=true;let generation=state.generation;
+        let job=cx.background_executor().spawn(async move{
+            if rx.recv().await.ok().flatten().as_ref()!=Some(&ctx){return Err(invalid("current game runtime changed; review the restore again"));}
+            let repo=maltoria_saves::Repository::open(root?)?;
+            review.apply(&repo,probe)
+        });
+        cx.spawn(async move|this,cx|{
+            let result=job.await;
+            let _=this.update(cx,|this,cx|{
+                let w=&mut this.save_restore;
+                if w.generation!=generation{return}
+                w.busy=false;w.selected_review=None;
+                w.message=Some(match result{Ok(())=>s().save_remote.restored_notice.to_owned(),Err(e)=>describe_restore_error(&e)});
+                this.refresh_global_saves(cx);this.refresh_visible_save(cx);cx.notify();
+            });
+        }).detach();
+        cx.notify();
     }
     fn restore_preview_job(&mut self, recover: bool, cx: &mut Context<Self>) {
         self.restore_preview_or_recover(recover, None, cx);
@@ -878,6 +854,37 @@ impl WhiskyApp {
                 .into_any_element();
         }
 
+        if let Some((ctx,ids))=&w.custom_setup && let Some(snapshot)=w.version.and_then(|i|w.versions.get(i)){
+            let mut card=col().gap(px(theme::SPACE_MD)).child(muted(ctx.work.title.clone()));
+            for (i,l) in snapshot.locations.iter().filter(|l|ids.contains(&l.id)).enumerate(){
+                let id=l.id.clone();let file=l.single_file;let name=l.label.clone();
+                let start=ctx.game_directory.as_ref().map(|p|p.display().to_string());
+                card=card.child(muted(w.paths.get(&id).map_or_else(||name.clone(),|p|p.display().to_string())))
+                    .child(Button::new(("custom-save-map",i)).label(if file{s().saves.pin_file}else{t.choose_folder})
+                        .on_click(cx.listener(move|this,_,_,_|{
+                            let token=format!("save-restore-{}",Uuid::new_v4());
+                            this.save_restore.picker=Some((token.clone(),id.clone(),None));
+                            this.bridge.choose_path(&token,if file{"save"}else{"folder"},start.as_deref(),file.then_some(name.as_str()),&[]);
+                        })));
+            }
+            if let Some(msg)=&w.message{card=card.child(muted(msg.clone()));}
+            return body.child(card).into_any_element();
+        }
+        if let Some(review)=&w.selected_review{
+            let when=date(review.cloud_created_ms);
+            let detail=s().save_remote.conflict_detail(&review.add_count.to_string(),&review.replace_count.to_string(),&when);
+            let mut title=review.context().work.title.clone();
+            if let Some(pair)=review.candidate_label(){title=pair;}
+            let mut card=col().gap(px(theme::SPACE_MD)).child(muted(title)).child(muted(detail)).child(muted(review.summary_paths()));
+            if let Some((from,to))=review.backend_change(){card=card.child(muted(format!("{from} → {to}")));}
+            return body.child(card).child(row().gap(px(theme::SPACE_SM))
+                .child(Button::new("cancel-selected-save").label(c.cancel).on_click(cx.listener(|this,_,_,cx|{
+                    this.save_restore.selected_review=None;this.save_restore.select_version(0);cx.notify();
+                })))
+                .child(Button::new("apply-selected-save").primary().disabled(self.global_saves.busy).label(s().save_center.apply)
+                    .on_click(cx.listener(|this,_,_,cx|this.apply_selected_review(cx)))))
+                .into_any_element();
+        }
         if let Some(m) = &w.message {
             body = body.child(
                 row()
@@ -1054,23 +1061,15 @@ impl WhiskyApp {
                         continue;
                     }
                     for (j, set) in install.sets.iter().enumerate() {
-                        let rank =
-                            if install.id == snap.game.install_id && set.id == snap.game.set_id {
-                                0
-                            } else if install.id == snap.game.install_id {
-                                1
-                            } else if snap
-                                .game
-                                .bindings
-                                .iter()
-                                .any(|(k, v)| install.work.bindings.get(k) == Some(v))
-                            {
-                                2
-                            } else if install.work.title == snap.game.title {
-                                3
-                            } else {
-                                4
-                            };
+                        use maltoria_saves::identity::work_match::{classify,WorkMatch};
+                        if set.imported_only || matches!(set.backend.as_str(),""|"legacy"|"unknown")
+                            || w.preferred_key.as_ref().is_some_and(|k|install.key.as_ref()!=Some(k))
+                            || w.preferred_scope.as_ref().is_some_and(|(b,p)|*b!=set.backend || *p!=set.scope_path) {continue;}
+                        let rank=match classify(&snap.game,&install.game(set)){
+                            WorkMatch::Conflict=>continue,
+                            WorkMatch::Bound=>0,WorkMatch::Provider=>1,WorkMatch::Original=>2,
+                            WorkMatch::Candidate=>3,WorkMatch::Unrelated=>4
+                        };
                         choices.push((rank, i, j));
                     }
                 }
@@ -1707,13 +1706,13 @@ mod tests {
         let repo = Repository::open(root.join("repo")).unwrap();
         let ctx = maltoria_saves::identity::CatalogEntry {
             key: EntryKey { container: bottle.display().to_string(), entry: "game".into() },
-            work: Default::default(), container_name: "fixture".into(), executable: None,
-            game_directory: None, backend: "wine".into(), scope_path: None, account: None,
+            work: maltoria_saves::identity::Work {original_title:Some("Synthetic fixture".into()),..Default::default()}, container_name: "fixture".into(), executable: None,
+            profile_user: None, active_prefix: None, game_directory: None, backend: "wine".into(), scope_path: None, account: None,
         };
         let (game, _) = maltoria_saves::identity::resolve_current(repo.root(), &ctx, std::slice::from_ref(&local)).unwrap();
         let source = Source {
             location: maltoria_saves::Location {
-                id: Uuid::new_v4().to_string(), root: "custom".into(), ..Default::default()
+                id: Uuid::new_v4().to_string(), root: "container".into(), relative:"saves".into(), ..Default::default()
             },
             physical: other.clone(),
         };
@@ -1721,7 +1720,7 @@ mod tests {
             install_id: Uuid::new_v4().to_string(), set_id: Uuid::new_v4().to_string(), ..game.clone()
         };
         let capture = || repo.lock().unwrap().capture(&foreign, std::slice::from_ref(&source), Trigger::Manual, false, |_| Ok(())).unwrap().snapshot;
-        let apply = |snap: &maltoria_saves::Snapshot| super::resume_snapshot(&repo, &game, snap, "fixture", std::slice::from_ref(&bottle), |_| Ok(()));
+        let apply = |snap: &maltoria_saves::Snapshot| super::resume_mapped(&repo, &ctx, snap, "fixture", std::slice::from_ref(&bottle), |_| Ok(())).and_then(|v|if v.is_none(){Ok(())}else{Err(std::io::Error::other("review needed"))});
         fs::write(other.join("slot"), b"one").unwrap();
         apply(&capture()).unwrap();
         assert_eq!(fs::read(local.join("slot")).unwrap(), b"one");
@@ -1801,7 +1800,7 @@ mod tests {
                     work: Default::default(),
                     container_name: "fixture".into(),
                     executable: None,
-                    game_directory: None,
+                    profile_user: None, active_prefix: None, game_directory: None,
                     backend: game.backend.clone(),
                     scope_path: None,
                     account: game.account.clone(),

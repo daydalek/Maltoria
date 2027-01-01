@@ -94,6 +94,19 @@ fn game() -> GameIdentity {
     }
 }
 #[test]
+fn newer_cross_provider_progress_is_not_hidden_by_an_older_id_match() {
+    let t=scratch();let repo=Repository::open(t.path().join("repo")).unwrap();
+    let dest=t.path().join("remote");fs::create_dir(&dest).unwrap();let remote=Remote::folder(&dest).unwrap();
+    let mut one=game();one.original_title=Some("Ｆorest".into());one.bindings.insert("vndb".into(),"v1".into());
+    let mut two=game();two.original_title=Some("forest".into());two.bindings.insert("bangumi".into(),"b1".into());
+    let a=snapshot(&repo,&one,b"a");let mut b=snapshot(&repo,&two,b"b");
+    b.id=id();b.created_ms=a.created_ms+100;repo.lock().unwrap().publish_snapshot(&b).unwrap();
+    remote.publish(&repo,&id(),std::slice::from_ref(&a.id)).unwrap();
+    remote.publish(&repo,&id(),std::slice::from_ref(&b.id)).unwrap();
+    let next=remote.for_launch(&repo,&id(),&one,a.created_ms).unwrap().unwrap();
+    assert_eq!(next.1.id,b.id);
+}
+#[test]
 fn guided_backups_reuse_receipts_and_chunks_without_local_payloads() {
     let t = scratch();
     let repo = Repository::open(t.path().join("repo")).unwrap();

@@ -234,7 +234,7 @@ mod tests {
             },
             container_name: String::new(),
             executable: None,
-            game_directory: None,
+            profile_user: None, active_prefix: None, game_directory: None,
             backend: "wine".into(),
             scope_path: None,
             account: None,

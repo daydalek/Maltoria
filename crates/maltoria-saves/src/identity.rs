@@ -3,6 +3,7 @@
 use crate::{GameIdentity, Source};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::{
     collections::{BTreeMap, HashSet},
     fs::File,
@@ -12,6 +13,8 @@ use std::{
 };
 use uuid::Uuid;
 pub mod presets;
+pub mod work_match;
+pub mod mapping;
 
 fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
@@ -67,6 +70,11 @@ pub struct CatalogEntry {
     pub container_name: String,
     pub executable: Option<PathBuf>,
     pub game_directory: Option<PathBuf>,
+    /// Authoritative runtime prefix from the selected launch configuration.
+    #[serde(default)]
+    pub active_prefix: Option<PathBuf>,
+    #[serde(default)]
+    pub profile_user: Option<String>,
     pub backend: String,
     pub scope_path: Option<PathBuf>,
     pub account: Option<String>,
@@ -88,6 +96,13 @@ pub struct Location {
     /// retargeting change its verified destination silently.
     pub selected: Option<PathBuf>,
     pub physical: Option<PathBuf>,
+    /// Trusted local directory that authorized creating missing ancestors.
+    /// Not exported. Recovery must not infer this from an untrusted journal.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub approved_root: Option<PathBuf>,
+    /// A user-chosen destination for this otherwise unmappable custom source.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub custom_source_id: Option<String>,
 }
 impl Location {
     pub fn portable(&self) -> crate::Location {
@@ -121,8 +136,7 @@ impl SaveSet {
         if self.imported_only {
             return Err(missing());
         }
-        let mut saw_account = false;
-        let mut saw_unscoped = false;
+
         self.locations
             .iter()
             .map(|l| {
@@ -135,13 +149,6 @@ impl SaveSet {
                 if account.is_some() && account != self.account {
                     return Err(invalid(
                         "save directory does not match the bound Steam account",
-                    ));
-                }
-                saw_account |= account.is_some();
-                saw_unscoped |= account.is_none();
-                if saw_account && saw_unscoped {
-                    return Err(invalid(
-                        "account-scoped and other locations require separate pins",
                     ));
                 }
                 Ok(Source {
@@ -382,6 +389,7 @@ impl Registry {
                         relative: l.relative.clone(),
                         label: l.label.clone(),
                     },
+                    custom_source_id: None, approved_root: None,
                     physical: None,
                     selected: None,
                 });
@@ -426,6 +434,14 @@ impl Registry {
             .iter()
             .position(|i| i.sets.iter().any(|s| s.id == set_id))
             .ok_or_else(missing)?;
+        let original=self.installations[idx].sets.iter().find(|s|s.id==set_id).map(|s|self.installations[idx].game(s)).ok_or_else(missing)?;
+        let mut target=presets::lookup_identity(ctx);
+        // The explicit re-link may keep a known Steam account only if the
+        // current app/user pair is independently verified, never from a title.
+        if target.account.is_none() && ctx.account.is_some(){target.account=ctx.account.clone();}
+        if work_match::classify(&original,&target)==work_match::WorkMatch::Conflict {
+            return Err(invalid("conflicting game provider or Steam account"));
+        }
         let id = self.installations[idx].id.clone();
         self.rebind(&id, ctx.key.clone())?;
         let i = &mut self.installations[idx];
@@ -469,7 +485,8 @@ impl Registry {
         if changed {
             for l in &mut s.locations {
                 l.selected = None;
-                l.physical = None;
+                l.approved_root = None;
+            l.physical = None;
             }
         }
         s.imported_only = false;
@@ -542,7 +559,7 @@ impl Registry {
                 physical,
                 owner.work.launch_steam_app_id.as_deref(),
             )?;
-            if account != other_account {
+            if other_account.is_some() && other_account != s.account {
                 return Err(invalid("pin account-scoped and other locations separately"));
             }
         }
@@ -553,6 +570,7 @@ impl Registry {
             .ok_or_else(missing)?;
         if l.single_file != p.is_file() { return Err(invalid("save location type mismatch")); }
         l.selected = Some(folder.to_owned());
+        l.approved_root = p.parent().map(Path::to_owned);
         l.physical = Some(p);
         Ok(())
     }
@@ -604,7 +622,8 @@ impl Registry {
         if s.scope_path.as_deref() != Some(canonical.as_path()) {
             for l in &mut s.locations {
                 l.selected = None;
-                l.physical = None;
+                l.approved_root = None;
+            l.physical = None;
             }
             s.scope_path = Some(canonical);
         }
@@ -663,6 +682,7 @@ fn clear_physical(i: &mut Installation) {
             continue;
         }
         for l in s.locations.iter_mut().chain(s.retired.iter_mut()) {
+            l.approved_root = None;
             l.physical = None;
             l.selected = None;
         }
@@ -705,13 +725,21 @@ const PROFILES: [(&str, &str); 5] = [
     ("Documents", "documents"),
 ];
 pub(crate) fn prefixes(ctx: &CatalogEntry) -> impl Iterator<Item = PathBuf> {
-    let bottle = Path::new(&ctx.key.container);
-    [
-        Some(bottle.to_owned()),
-        ctx.scope_path.as_ref().map(|p| p.join("wine")),
-        ctx.scope_path.as_ref().map(|p| p.join("wine64-prefix")),
-        Some(bottle.join("AdvRun Data/wine")),
-    ].into_iter().flatten()
+    // Older bridges have no bitness field. They may read legacy stored hints,
+    // but never guess an active Hitode prefix for a write when ambiguous.
+    let mut roots = Vec::new();
+    if let Some(p) = &ctx.active_prefix {
+        roots.push(p.clone());
+    } else if ctx.backend == "wine" {
+        roots.push(PathBuf::from(&ctx.key.container));
+    } else if ctx.backend.starts_with("adv-run") && let Some(data) = &ctx.scope_path {
+        if let Some(parent) = data.parent() { roots.push(parent.join("wine")); }
+        roots.push(data.join("wine64-prefix"));
+        // Compatibility with older custom directory layouts for discovery only.
+        roots.push(data.join("wine"));
+        roots.dedup();
+    }
+    roots.into_iter()
 }
 /// A Steam user-data owner is identified by the actual install's app ID, not
 /// a metadata binding. Detect the account and app together so a different app
@@ -804,13 +832,13 @@ fn logical(ctx: &CatalogEntry, path: &Path, canonical: &Path) -> LogicalPath {
             };
         }
     }
-    if let Ok(rel) = path.strip_prefix(bottle)
+    let current_prefix = mapping::active_prefix(ctx);
+    let container_root = current_prefix.as_deref().unwrap_or(bottle);
+    if let Ok(rel) = path.strip_prefix(container_root)
         && let Some(rel) = components(rel)
-        && !rel.iter().any(|s| {
-            ["users", "userdata", "AdvRun Data"]
-                .iter()
-                .any(|x| s.eq_ignore_ascii_case(x))
-        })
+        && !rel.first().is_some_and(|s|s.eq_ignore_ascii_case("AdvRun Data"))
+        && !rel.windows(2).any(|w|(w[0].eq_ignore_ascii_case("steam") && w[1].eq_ignore_ascii_case("userdata")) ||
+            (w[0].eq_ignore_ascii_case("drive_c") && w[1].eq_ignore_ascii_case("users")))
     {
         return LogicalPath {
             root: "container".into(),
@@ -858,7 +886,7 @@ fn selection_account(
     verified: &[(&PathBuf, PathBuf)],
 ) -> io::Result<Option<String>> {
     let mut account: Option<String> = None;
-    let mut unscoped = false;
+
     for (selected, physical) in verified {
         if let Some(a) =
             verified_steam_account(selected, physical, ctx.work.launch_steam_app_id.as_deref())?
@@ -869,13 +897,9 @@ fn selection_account(
                 return Err(invalid("mixed Steam accounts"));
             }
             account = Some(a);
-        } else {
-            unscoped = true;
         }
     }
-    if unscoped && account.is_some() {
-        return Err(invalid("pin account-scoped and other locations separately"));
-    }
+
     Ok(account)
 }
 /// A manual profile choice is not evidence of which account just exited.
@@ -893,6 +917,12 @@ pub fn account_ambiguous(root: &Path, ctx: &CatalogEntry) -> io::Result<bool> {
                 && !s.locations.is_empty()
         })
     }))
+}
+/// A missing/offline pin should not prevent looking for a verified replacement
+/// in the current runtime. Capture still requires every physical source.
+pub fn configured_identity(root:&Path,ctx:&CatalogEntry)->io::Result<Option<(GameIdentity,bool)>>{
+    let r=Registry::read(root)?;
+    Ok(current_install(&r,ctx).and_then(|i|i.select(ctx,false).map(|s|(i.game(s),!s.locations.is_empty()))))
 }
 pub fn current(
     root: &Path,
@@ -1038,7 +1068,14 @@ fn resolve(
             })
             .map(|(_, physical)| physical.clone())
             .collect::<Vec<_>>();
-        reject_foreign_locations(r, &r.installations[idx].id, &changed)?;
+        let owner=r.installations[idx].id.clone();
+        // Explicit manual re-pin of the same reinstalled game can transfer a
+        // verified stale claim, never one belonging to another active work.
+        if expected.is_some() && discovered.is_none() && !changed.is_empty() {
+            let mut work=presets::lookup_identity(ctx);work.account=account.clone();
+            take_stale_claims(r,&owner,ctx,&work,&changed)?;
+        }
+        reject_foreign_locations(r,&owner,&changed)?;
         let i = &mut r.installations[idx];
         i.work = ctx.work.clone();
         i.container_name = ctx.container_name.clone();
@@ -1117,6 +1154,7 @@ fn resolve(
                     id: id(),
                     logical: logical.clone(),
                     selected: None,
+                    custom_source_id: None, approved_root: None,
                     physical: None,
                 }
             };
@@ -1126,6 +1164,9 @@ fn resolve(
                 return Err(invalid("save directory was redirected"));
             }
             if l.single_file != single_file { return Err(invalid("save location type changed")); }
+            if l.physical.as_ref()!=Some(&physical) || l.approved_root.is_none(){
+                l.approved_root=physical.parent().map(Path::to_owned);
+            }
             l.physical = Some(physical);
             l.selected = Some(p.clone());
             next.push(l)
@@ -1136,6 +1177,32 @@ fn resolve(
         let sources = s.sources_for_app(ctx.work.launch_steam_app_id.as_deref())?;
         Ok((i.game(&i.sets[index]), sources))
     })
+}
+/// Retire only overlapping claims for a verified reinstallation. A missing
+/// removable drive alone is not evidence that a *different* game is obsolete.
+fn take_stale_claims(r:&mut Registry,owner:&str,ctx:&CatalogEntry,work:&GameIdentity,paths:&[PathBuf])->io::Result<bool>{
+    let mut changed=false;
+    for old in r.installations.iter_mut().filter(|i|i.id!=owner) {
+        let inaccessible=old.key.as_ref().is_none_or(|k|matches!(Path::new(&k.container).try_exists(),Ok(false))) ||
+            old.executable.as_ref().is_some_and(|p|matches!(p.try_exists(),Ok(false)));
+        let same_exe=old.executable.as_ref().zip(ctx.executable.as_ref()).is_some_and(|(a,b)|a==b && a.is_absolute());
+        let mut eligible=BTreeSet::new();
+        for set in &old.sets {
+            if (inaccessible || same_exe) && work_match::classify(work,&old.game(set)).automatic() {
+                eligible.insert(set.id.clone());
+            }
+        }
+        for set in old.sets.iter_mut().filter(|s|eligible.contains(&s.id)) {
+            let mut keep=vec![];
+            for mut loc in std::mem::take(&mut set.locations){
+                if loc.physical.as_ref().is_some_and(|p|paths.iter().any(|q|crate::restore::targets_overlap(p,q))) {
+                    loc.approved_root=None;loc.physical=None;loc.selected=None;set.retired.push(loc);changed=true;
+                } else {keep.push(loc)}
+            }
+            set.locations=keep;
+        }
+    }
+    Ok(changed)
 }
 /// Check local directory ownership, without mutating existing associations.
 /// New/rebound pins and restore share this rule while holding the registry
@@ -1183,8 +1250,13 @@ pub(crate) fn reject_foreign_locations(
             {
                 return Err(invalid("invalid registered save directory"));
             }
-            let resolved = resolve_registry_claim(path)?;
-            if overlaps(path) || (resolved != path && overlaps(&resolved)) {
+            if targets.iter().any(|target|crate::restore::targets_overlap(path,target)){return Err(conflict());}
+            let resolved=match resolve_registry_claim(path){
+                Ok(real)=>real,
+                Err(_) if matches!(path.metadata(),Err(e) if e.kind()==io::ErrorKind::NotFound)=>continue,
+                Err(e)=>return Err(e),
+            };
+            if overlaps(&resolved) {
                 return Err(conflict());
             }
         }
@@ -1293,6 +1365,7 @@ pub(crate) fn plan_legacy(
                     },
                 },
                 selected: Some(folder.clone()),
+                custom_source_id: None, approved_root: None,
                 physical: None,
             });
             s.retired.len() - 1

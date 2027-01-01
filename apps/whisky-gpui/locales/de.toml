@@ -628,6 +628,8 @@ canceled = "Abgebrochen. Es wurde kein neues Bibliotheksverzeichnis veröffentli
 eta = "Schätzung anhand der letzten Sicherung: {seconds} s"
 
 [saves]
+filename_not_portable = "„{name}“ ist kein plattformübergreifender Dateiname. Benenne die Datei um oder wähle die Spielstände einzeln aus."
+filename_collision = "Zwei Namen entsprechen nach der Normalisierung „{name}“. Benenne einen davon um."
 bgi_pair = "Zusammengehörige BGI-Speicherorte"
 pin_file = "Spielstanddatei auswählen…"
 new_file = "Neue Datei…"
@@ -2536,7 +2538,8 @@ inherit_label = "Globale Wiederherstellungseinstellung verwenden"
 check_notice = "Suche nach neueren Spielständen…"
 restored_notice = "Neuester Spielstand eines anderen Geräts wiederhergestellt."
 failure_detail = "Der neueste Spielstand konnte nicht wiederhergestellt werden. Mit lokalen Spielständen starten?"
-conflict_detail = "Lokale Spielstände haben ungesicherte Änderungen. Eine neuere Cloud-Sicherung vom {time} ist verfügbar ({add} hinzufügen, {replace} ersetzen). Beim Überschreiben werden ersetzte lokale Dateien automatisch gesichert."
+conflict_detail = "Cloud-Spielstand vom {time}: {add} Einträge hinzufügen, {replace} ersetzen. Ersetzte lokale Daten werden gesichert."
+confirm_restore_launch = "Wiederherstellen und starten"
 launch_local = "Lokal starten"
 overwrite_and_launch = "Überschreiben & starten"
 overwrite_progress = "Überschreibe…"

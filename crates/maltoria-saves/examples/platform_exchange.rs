@@ -97,7 +97,7 @@ fn import(root: &Path, file: &Path) -> Result<()> {
         scope_path: None,
         account: None,
         executable: None,
-        game_directory: Some(bottle.clone()),
+        profile_user: None, active_prefix: None, game_directory: Some(bottle.clone()),
     };
     let loc = &s.locations[0].id;
     Registry::update(repo.root(), |reg| {
@@ -115,6 +115,7 @@ fn import(root: &Path, file: &Path) -> Result<()> {
             id: uuid,
             source: repo.root().join("snapshots").join(format!("{}.json", s.id)),
             target: dest.clone(),
+            source_id: None,
             owned_files: BTreeSet::new(),
             sensitive: true,
         }],

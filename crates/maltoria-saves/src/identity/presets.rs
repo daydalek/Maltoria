@@ -1,8 +1,8 @@
 //! Picker shortcuts are not write permissions. Only narrow, unambiguous
 //! paths below locally verified roots may become automatic bindings.
 use super::*;
-use crate::{Snapshot, scan};
-use std::{collections::BTreeSet, os::fd::AsRawFd};
+use crate::Snapshot;
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug)]
 pub struct Shortcut {
@@ -35,32 +35,10 @@ pub fn shortcuts(ctx: &CatalogEntry) -> Vec<Shortcut> {
     if let Some(game) = &ctx.game_directory {
         add("game", game.clone(), "");
     }
-    for prefix in prefixes(ctx) {
-        add("documents", prefix.join("Documents"), "");
-        let users = prefix.join("drive_c/users");
-        let Ok(dir) = scan::open_abs(&users, true) else {
-            continue;
-        };
-        let Ok(names) = scan::names(&dir, 64) else {
-            continue;
-        };
-        for user in names {
-            if !crate::safe_component(&user)
-                || user.starts_with('.')
-                || matches!(
-                    user.to_ascii_lowercase().as_str(),
-                    "public" | "default" | "default user" | "all users"
-                )
-                || scan::openat(&dir, &user, libc::O_DIRECTORY).is_err()
-            {
-                continue;
-            }
-            let profile = users.join(&user);
-            for (suffix, root) in PROFILES {
-                add(root, profile.join(suffix), &user);
-            }
-        }
+    for (kind, path, profile) in mapping::profile_roots(ctx) {
+        add(kind, path, &profile);
     }
+
     out
 }
 
@@ -68,6 +46,9 @@ pub fn shortcuts(ctx: &CatalogEntry) -> Vec<Shortcut> {
 /// match a validated remote UUID. A title is not a cross-device key.
 pub fn lookup_identity(ctx: &CatalogEntry) -> GameIdentity {
     GameIdentity {
+        title: ctx.work.title.clone(),
+        original_title: ctx.work.original_title.clone(),
+        developer: ctx.work.developer.clone(),
         backend: ctx.backend.clone(),
         account: ctx.account.clone(),
         bindings: ctx.work.bindings.clone(),
@@ -99,81 +80,9 @@ impl Preset {
     }
 }
 
-fn narrow(ctx: &CatalogEntry, loc: &crate::Location) -> bool {
-    if !crate::portable_relative(&loc.relative) || loc.relative.is_empty() {
-        return false;
-    }
-    let mut parts = loc.relative.split('/').collect::<Vec<_>>();
-    if parts.len() > 5 || parts.iter().any(|p| p.starts_with('.')) {
-        return false;
-    }
-    let leaf = parts.pop().unwrap();
-    let save_dir = crate::discovery::save_dir(&leaf.to_lowercase());
-    if loc.root == "game" {
-        return (if loc.single_file { crate::discovery::loose_file(leaf) } else { save_dir })
-            && parts.iter().all(|p| {
-                matches!(
-                    p.to_ascii_lowercase().as_str(),
-                    "www" | "data" | "game" | "user" | "system" | "profiles"
-                )
-            });
-    }
-    // Do not let metadata from another device name a sibling application.
-    let local_name = |part: &str| {
-        [
-            Some(ctx.work.title.as_str()),
-            ctx.work.original_title.as_deref(),
-            ctx.game_directory
-                .as_deref()
-                .and_then(Path::file_name)
-                .and_then(|n| n.to_str()),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|name| name.len() >= 2 && name.eq_ignore_ascii_case(part))
-    };
-    if loc.single_file && !crate::discovery::loose_file(leaf) { return false; }
-    if !save_dir && !loc.single_file {
-        parts.push(leaf);
-    }
-    if parts
-        .first()
-        .is_some_and(|p| p.eq_ignore_ascii_case("My Games"))
-    {
-        parts.remove(0);
-    }
-    if parts.len() == 2
-        && ctx
-            .work
-            .developer
-            .as_ref()
-            .is_some_and(|d| d.eq_ignore_ascii_case(parts[0]))
-    {
-        parts.remove(0);
-    }
-    parts.len() == 1 && local_name(parts[0])
-}
-
-fn candidates(ctx: &CatalogEntry, loc: &crate::Location, roots: &[Shortcut]) -> Vec<PathBuf> {
-    if !narrow(ctx, loc) {
-        return Vec::new();
-    }
-    roots
-        .iter()
-        .filter(|r| r.root == loc.root)
-        .map(|r| r.path.join(&loc.relative))
-        .filter(|p| {
-            scan::open_abs(p, !loc.single_file).is_ok_and(|f| f.metadata().is_ok_and(|m| m.is_file() == loc.single_file))
-                || (matches!(p.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
-                    && p.parent()
-                        .is_some_and(|parent| scan::open_abs(parent, true).is_ok()))
-        })
-        .collect()
-}
-
 /// Local, previously reviewed paths are reusable as picker suggestions.
 /// For another installation only reuse logical paths, not its absolute paths.
-pub fn learned(root: &Path, ctx: &CatalogEntry, roots: &[Shortcut]) -> io::Result<Vec<PathBuf>> {
+pub fn learned(root: &Path, ctx: &CatalogEntry, _roots: &[Shortcut]) -> io::Result<Vec<PathBuf>> {
     let registry = Registry::read(root)?;
     let identity = lookup_identity(ctx);
     let mut paths = BTreeSet::new();
@@ -190,15 +99,19 @@ pub fn learned(root: &Path, ctx: &CatalogEntry, roots: &[Shortcut]) -> io::Resul
                 if same
                     && let (Some(selected), Some(physical)) = (&loc.selected, &loc.physical)
                     && selected.canonicalize().ok().as_ref() == Some(physical)
-                    && (if loc.single_file { physical.is_file() } else { physical.is_dir() })
+                    && (if loc.single_file {
+                        physical.is_file()
+                    } else {
+                        physical.is_dir()
+                    })
                 {
                     paths.insert(selected.clone());
                 } else {
-                    paths.extend(
-                        candidates(ctx, &loc.portable(), roots)
-                            .into_iter()
-                            .filter(|p| if loc.single_file { p.is_file() } else { p.is_dir() }),
-                    );
+                    if let Ok(m) = mapping::map_location(ctx, &loc.portable())
+                        && m.physical.exists()
+                    {
+                        paths.insert(m.selected);
+                    }
                 }
             }
         }
@@ -206,72 +119,331 @@ pub fn learned(root: &Path, ctx: &CatalogEntry, roots: &[Shortcut]) -> io::Resul
     Ok(paths.into_iter().collect())
 }
 
-/// Does not create directories or change the registry during discovery.
-pub fn plan(root: &Path, ctx: &CatalogEntry, preset: &Preset) -> io::Result<Vec<PathBuf>> {
-    if !preset.matches(&lookup_identity(ctx))
-        || preset.locations.is_empty()
-        || preset.locations.len() > 16
+/// A read-only, reviewable binding proposal. Neither paths nor empty databases
+/// are created here. Existing user pins and snapshot history retain their IDs.
+#[derive(Clone, Debug)]
+pub struct Prepared {
+    before: Registry,
+    after: Registry,
+    ctx: CatalogEntry,
+    pub game: GameIdentity,
+    pub locations: Vec<mapping::Mapped>,
+    pub review_binding: bool,
+    pub candidate: bool,
+}
+pub fn same_location(a: &crate::Location, b: &crate::Location) -> bool {
+    a.single_file == b.single_file
+        && a.root == b.root
+        && (a.id == b.id
+            || (!a.relative.is_empty()
+                && crate::folded_path(&a.relative) == crate::folded_path(&b.relative)))
+}
+impl Prepared {
+    pub fn context(&self) -> &CatalogEntry {
+        &self.ctx
+    }
+    pub fn prior_containers(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.before
+            .installations
+            .iter()
+            .filter(|i| {
+                self.after
+                    .installations
+                    .iter()
+                    .any(|next| next.id == i.id && next != *i)
+            })
+            .filter_map(|i| i.key.as_ref())
+            .map(|k| PathBuf::from(&k.container))
+            .filter(|p| p.is_dir())
+    }
+
+    fn check_paths(&self) -> io::Result<()> {
+        for m in &self.locations {
+            let mut next = if m.source.root == "custom" {
+                mapping::explicit(&m.source, &m.selected)?
+            } else {
+                mapping::map_location(&self.ctx, &m.source)?
+            };
+            next.local = m.local.clone();
+            if next != *m {
+                return Err(invalid("save target changed after preview"));
+            }
+        }
+        Ok(())
+    }
+    fn merge_into(&self, r: &mut Registry) -> io::Result<()> {
+        for new in &self.after.installations {
+            let old = self.before.installations.iter().find(|v| v.id == new.id);
+            if old == Some(new) && new.id != self.game.install_id {
+                continue;
+            }
+            let index = r.installations.iter().position(|v| v.id == new.id);
+            if index.map(|i| &r.installations[i]) != old
+                || (new.key.is_some()
+                    && r.installations
+                        .iter()
+                        .any(|v| v.id != new.id && v.key == new.key))
+            {
+                return Err(invalid("save association changed after preview"));
+            }
+            if let Some(i) = index {
+                r.installations[i] = new.clone()
+            } else {
+                r.installations.push(new.clone())
+            }
+        }
+        let paths = self
+            .locations
+            .iter()
+            .map(|m| m.physical.clone())
+            .collect::<Vec<_>>();
+        reject_foreign_locations(r, &self.game.install_id, &paths)?;
+        r.validate()
+    }
+    pub fn projected(&self, root: &Path) -> io::Result<Registry> {
+        let mut registry = Registry::read(root)?;
+        self.check_paths()?;
+        self.merge_into(&mut registry)?;
+        Ok(registry)
+    }
+    pub fn publish(&self, root: &Path) -> io::Result<()> {
+        Registry::update(root, |r| {
+            self.check_paths()?;
+            self.merge_into(r)
+        })
+    }
+}
+pub fn prepare(root: &Path, ctx: &CatalogEntry, preset: &Preset) -> io::Result<Prepared> {
+    prepare_from(
+        root,
+        ctx,
+        preset,
+        Registry::read(root)?,
+        false,
+        &BTreeMap::new(),
+    )
+}
+pub fn for_review(root: &Path, ctx: &CatalogEntry, preset: &Preset) -> io::Result<Prepared> {
+    for_review_with_paths(root, ctx, preset, &BTreeMap::new())
+}
+#[derive(Debug)]
+pub struct UnboundCustom(pub Vec<String>);
+impl std::fmt::Display for UnboundCustom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("choose a destination for the custom save location")
+    }
+}
+impl std::error::Error for UnboundCustom {}
+pub fn for_review_with_paths(
+    root: &Path,
+    ctx: &CatalogEntry,
+    preset: &Preset,
+    paths: &BTreeMap<String, PathBuf>,
+) -> io::Result<Prepared> {
+    prepare_from(root, ctx, preset, Registry::read(root)?, true, paths)
+}
+fn prepare_from(
+    root: &Path,
+    ctx: &CatalogEntry,
+    preset: &Preset,
+    before: Registry,
+    allow_candidate: bool,
+    custom: &BTreeMap<String, PathBuf>,
+) -> io::Result<Prepared> {
+    if preset.locations.is_empty()
+        || preset.locations.len() > crate::MAX_LOCATIONS
         || matches!(ctx.backend.as_str(), "" | "legacy" | "unknown")
     {
         return Err(missing());
     }
-    let registry = Registry::read(root)?;
-    let owner = current_install(&registry, ctx);
-    if owner.is_some_and(|i| {
+    let mut after = before.clone();
+    let old = current_install(&before, ctx);
+    let mut lookup = lookup_identity(ctx);
+    if preset.game.account.is_some() {
+        lookup.account = mapping::known_account(ctx);
+    }
+    if preset.locations.iter().any(|m| m.root == "steam_userdata") && lookup.account.is_none() {
+        return Err(invalid("cannot confirm the Steam account"));
+    }
+    if let Some(install) = old
+        && let Some(set) = install.select(ctx, false)
+    {
+        lookup.install_id = install.id.clone();
+        lookup.set_id = set.id.clone();
+        // Keep matching based on the live scraper metadata, not stale bindings.
+    }
+    let quality = work_match::classify(&lookup, &preset.game);
+    let candidate = quality == work_match::WorkMatch::Candidate;
+    if !quality.automatic() && !(allow_candidate && candidate) {
+        return Err(invalid(
+            "save identity does not match this game and account",
+        ));
+    }
+    let index = if let Some(pos) = after
+        .installations
+        .iter()
+        .position(|i| i.key.as_ref() == Some(&ctx.key))
+    {
+        pos
+    } else {
+        after.installations.push(Installation {
+            id: id(),
+            key: Some(ctx.key.clone()),
+            work: ctx.work.clone(),
+            container_name: ctx.container_name.clone(),
+            executable: ctx.executable.clone(),
+            sets: vec![],
+            legacy_keys: vec![],
+            selected_set: None,
+        });
+        after.installations.len() - 1
+    };
+    let owner = after.installations[index].id.clone();
+    let install = &mut after.installations[index];
+    let set_index = if let Some(pos) = install.sets.iter().position(|s| {
+        !s.imported_only
+            && s.backend == ctx.backend
+            && s.scope_path == ctx.scope_path
+            && s.account == lookup.account
+    }) {
+        pos
+    } else {
+        install.sets.push(set(
+            &ctx.backend,
+            lookup.account.clone(),
+            ctx.scope_path.clone(),
+        ));
+        install.sets.len() - 1
+    };
+    let set = &mut install.sets[set_index];
+    let prior = set.locations.clone();
+    let mut next = Vec::new();
+    let mut locations = Vec::new();
+    let mut paths: Vec<PathBuf> = vec![];
+    let mut review_binding = false;
+    // Explicitly unconfigured profiles may be reclaimed by a reviewed proposal, never silently.
+    review_binding |= old.is_some_and(|i| {
         i.sets
             .iter()
-            .any(|s| !s.imported_only && s.backend == ctx.backend && s.scope_path == ctx.scope_path)
-    }) {
-        return Err(missing());
-    }
-    let roots = shortcuts(ctx);
-    let mut paths = Vec::<PathBuf>::new();
-    for loc in &preset.locations {
-        let options = candidates(ctx, loc, &roots);
-        let [path] = options.as_slice() else {
-            return Err(missing());
+            .any(|s| s.id == set.id && s.locations.is_empty())
+    });
+    let mut unbound = vec![];
+    for src in &preset.locations {
+        let matches: Vec<_> = prior
+            .iter()
+            .filter(|l| {
+                same_location(src, &l.portable())
+                    || src.root == "custom"
+                        && l.single_file == src.single_file
+                        && l.custom_source_id.as_ref() == Some(&src.id)
+            })
+            .collect();
+        let pin = match matches.as_slice() {
+            [one] => Some(*one),
+            [] => None,
+            _ => return Err(invalid("ambiguous bound save location")),
         };
-        check_target(path, root)?;
-        // A guessed path must not silently take ownership of pre-existing
-        // files. Ask for an explicit pin when the destination isn't empty.
-        // Do not manufacture an empty database or silently claim an existing
-        // one. A single-file preset uses explicit restore mapping or local pin.
-        if loc.single_file { return Err(invalid("select the save file explicitly")); }
-        if path.try_exists()? && !scan::names(&scan::open_abs(path, true)?, 1)?.is_empty() {
-            return Err(invalid("existing files require an explicit pin"));
-        }
+        let mut mapped = if src.root == "custom" {
+            if let Some(path) = custom.get(&src.id) {
+                mapping::explicit(src, path)?
+            } else if let Some(pin) = pin {
+                mapping::pinned(src, pin)?
+            } else {
+                unbound.push(src.id.clone());
+                continue;
+            }
+        } else {
+            mapping::map_location(ctx, src)?
+        };
+        check_target(&mapped.physical, root)?;
         if paths
             .iter()
-            .any(|p| crate::restore::overlap_or_uncertain(path, p))
+            .any(|p| crate::restore::overlap_or_uncertain(p, &mapped.physical))
         {
-            return Err(invalid("overlapping presets"));
+            return Err(invalid("overlapping save locations"));
         }
-        paths.push(path.clone());
+        if let Some(account) = verified_steam_account(
+            &mapped.selected,
+            &mapped.physical,
+            ctx.work.launch_steam_app_id.as_deref(),
+        )? && Some(account) != lookup.account
+        {
+            return Err(invalid("Steam account mismatch"));
+        }
+        // Reuse an existing explicitly selected local pin at this exact path.
+        let pin = pin.or_else(|| {
+            prior.iter().find(|l| {
+                custom.contains_key(&src.id)
+                    && l.physical.as_ref() == Some(&mapped.physical)
+                    && l.single_file == src.single_file
+            })
+        });
+        let local_id = pin.map_or_else(id, |p| p.id.clone());
+        review_binding |= pin.is_some_and(|p| p.physical.as_ref() != Some(&mapped.physical));
+        let local = Location {
+            id: local_id,
+            logical: LogicalPath {
+                root: src.root.clone(),
+                relative: src.relative.clone(),
+                label: src.label.clone(),
+            },
+            single_file: src.single_file,
+            selected: Some(mapped.selected.clone()),
+            physical: Some(mapped.physical.clone()),
+            approved_root: Some(mapped.allowed.clone()),
+            custom_source_id: (src.root == "custom").then(|| src.id.clone()),
+        };
+        mapped.local = local.portable();
+        paths.push(mapped.physical.clone());
+        locations.push(mapped);
+        next.push(local);
     }
-    reject_foreign_locations(&registry, owner.map_or("", |i| &i.id), &paths)?;
-    Ok(paths)
+    if !unbound.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            UnboundCustom(unbound),
+        ));
+    }
+    // An unmatched live pin is a user choice, not obsolete because the cloud
+    // snapshot is smaller. Preserve it; the wizard can restore a subset.
+    for prev in prior
+        .iter()
+        .filter(|p| next.iter().all(|n| n.id != p.id))
+        .cloned()
+        .collect::<Vec<_>>()
+    {
+        if prev
+            .physical
+            .as_ref()
+            .is_some_and(|p| paths.iter().any(|q| crate::restore::targets_overlap(p, q)))
+        {
+            return Err(invalid("new save location overlaps an existing pin"));
+        }
+        next.push(prev);
+    }
+    set.locations = next;
+    install.selected_set = Some(set.id.clone());
+    install.work = ctx.work.clone();
+    install.container_name = ctx.container_name.clone();
+    install.executable = ctx.executable.clone();
+    let game = install.game(&install.sets[set_index]);
+    review_binding |= super::take_stale_claims(&mut after, &owner, ctx, &lookup, &paths)?;
+    reject_foreign_locations(&after, &owner, &paths)?;
+    after.validate()?;
+    Ok(Prepared {
+        before,
+        after,
+        ctx: ctx.clone(),
+        game,
+        locations,
+        review_binding,
+        candidate,
+    })
 }
-
-/// Called only after opt-in, verified download and a stopped-runtime probe.
-/// A new game may not have created its save folder yet. Only create a
-/// single leaf relative to an opened, non-symlink directory.
-pub fn bind(root: &Path, ctx: &CatalogEntry, preset: &Preset) -> io::Result<GameIdentity> {
-    let paths = plan(root, ctx, preset)?;
-    for path in &paths {
-        if !path.try_exists()? {
-            let parent = scan::open_abs(path.parent().ok_or_else(missing)?, true)?;
-            let leaf =
-                std::ffi::CString::new(path.file_name().ok_or_else(missing)?.as_encoded_bytes())?;
-            // SAFETY: live directory descriptor and one validated name component.
-            if unsafe { libc::mkdirat(parent.as_raw_fd(), leaf.as_ptr(), 0o700) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            parent.sync_all()?;
-        }
-    }
-    if plan(root, ctx, preset)? != paths {
-        return Err(missing());
-    }
-    let expected: Vec<_> = paths.iter().cloned().map(|path| (path, false)).collect();
-    resolve(root, ctx, &paths, true, Some(&expected), None).map(|(game, _)| game)
+pub fn plan(root: &Path, ctx: &CatalogEntry, preset: &Preset) -> io::Result<Vec<PathBuf>> {
+    Ok(prepare(root, ctx, preset)?
+        .locations
+        .into_iter()
+        .map(|m| m.selected)
+        .collect())
 }

@@ -3,23 +3,7 @@ use super::*;
 use crate::{GameIdentity, Progress, Source, batch::Target};
 
 pub(crate) fn matches_game(a: &GameIdentity, b: &GameIdentity) -> bool {
-    if a.backend != b.backend || a.account != b.account || a.steam_app_id != b.steam_app_id {
-        return false;
-    }
-    if a.install_id == b.install_id || a.set_id == b.set_id {
-        return a.install_id == b.install_id && a.set_id == b.set_id;
-    }
-    let mut matched = false;
-    matched |= a.steam_app_id.as_ref().is_some_and(|id| !id.is_empty());
-    for (key, value) in &a.bindings {
-        if let Some(other) = b.bindings.get(key) {
-            if other != value {
-                return false;
-            }
-            matched |= !value.trim().is_empty();
-        }
-    }
-    matched
+    crate::identity::work_match::classify(a,b).automatic()
 }
 
 fn receipt(repo: &Repository, game: &GameIdentity) -> io::Result<PathBuf> {

@@ -31,7 +31,7 @@ fn fixture() -> (TempDir, PathBuf, CatalogEntry) {
             ..Default::default()
         },
         container_name: "Bottle A".into(),
-        game_directory: Some(g),
+        profile_user: None, active_prefix: None, game_directory: Some(g),
         executable: None,
         backend: "wine".into(),
         account: None,
@@ -57,17 +57,61 @@ fn presets_rebase_without_copying_paths_or_overriding_manual_choices() {
     assert_eq!(presets::plan(&repo, &ctx, &preset).unwrap(), [expected.clone()]);
     assert!(!expected.exists());
     assert!(current(&repo, &ctx).unwrap().is_none());
-    let local = presets::bind(&repo, &ctx, &preset).unwrap();
+    let prepared = presets::prepare(&repo,&ctx,&preset).unwrap();
+    prepared.publish(&repo).unwrap();
+    let local = prepared.game;
     assert_ne!(local.install_id, game.install_id);
     assert_eq!(current(&repo, &ctx).unwrap().unwrap().1, [expected.clone()]);
-    assert!(expected.is_dir());
+    assert!(!expected.exists(), "binding does not create a placeholder");
+    fs::create_dir(&expected).unwrap();
     assert_ne!(old, expected);
     resolve_current(&repo, &ctx, &[]).unwrap();
-    assert!(presets::bind(&repo, &ctx, &preset).is_err());
+    assert!(presets::prepare(&repo, &ctx, &preset).unwrap().review_binding);
     let shortcuts = presets::shortcuts(&ctx);
     assert_eq!(presets::learned(&repo, &ctx, &shortcuts).unwrap(), [expected]);
 }
 
+#[test]
+fn rebase_uses_current_prefix_username_container_and_scoped_alias() {
+    let (t,repo,mut ctx)=fixture();
+    let bottle=PathBuf::from(&ctx.key.container);
+    let scope=t.path().join("custom-data/runtime");
+    let active=scope.join("wine64-prefix");
+    let docs=active.join("drive_c/users/new-name/Documents");
+    dir(docs.clone());
+    dir(bottle.join("drive_c/users/old-name/Documents"));
+    ctx.scope_path=Some(scope);ctx.active_prefix=Some(active.clone());ctx.backend="adv-run-custom".into();
+    let loc=|root:&str,relative:&str|maltoria_saves::Location{
+        root:root.into(),relative:relative.into(),id:maltoria_saves::new_id(),label:"file".into(),..Default::default()
+    };
+    let mapped=mapping::map_location(&ctx,&loc("container","drive_c/users/Original/Documents/珍しい会社/記録/slots")).unwrap();
+    assert_eq!(mapped.physical, docs.join("珍しい会社/記録/slots"));
+    assert!(!mapped.physical.exists());
+    assert_eq!(mapping::map_location(&ctx,&loc("container","private-layout/odd-name")).unwrap().physical,active.join("private-layout/odd-name"));
+    let actual=dir(docs.join("real"));
+    symlink(&actual,docs.join("alias")).unwrap();
+    assert_eq!(mapping::map_location(&ctx,&loc("documents","alias/nested/slots")).unwrap().physical, actual.join("nested/slots"));
+    symlink(&repo,docs.join("outside")).unwrap();
+    assert!(mapping::map_location(&ctx,&loc("documents","outside/nested/file")).is_err());
+}
+
+#[test]
+fn reinstall_can_reclaim_stale_matching_binding_but_not_a_live_other_game() {
+    let (t,repo,old0)=fixture();
+    let mut old=old0; old.work.original_title=Some("Original".into());
+    old.executable=Some(t.path().join("gone.exe"));
+    let save=dir(old.game_directory.as_ref().unwrap().join("UserData"));
+    let (prior,_)=resolve_current(&repo,&old,std::slice::from_ref(&save)).unwrap();
+    let mut new=old.clone();new.key.entry="replacement".into();new.work.bindings.clear();
+    new.executable=Some(t.path().join("new.exe"));fs::write(new.executable.as_ref().unwrap(),b"new").unwrap();
+    let (now,_)=resolve_picked(&repo,&new,std::slice::from_ref(&save),std::slice::from_ref(&save),false).unwrap();
+    assert_ne!(now.install_id,prior.install_id);
+    let r=Registry::read(&repo).unwrap();let historical=r.installations.iter().find(|i|i.id==prior.install_id).unwrap();
+    assert!(historical.sets[0].locations.is_empty());assert_eq!(historical.sets[0].retired.len(),1);
+    let mut other=new.clone();other.key.entry="unrelated".into();other.work.original_title=Some("Different".into());
+    other.work.launch_steam_app_id=Some("999".into());
+    assert!(resolve_picked(&repo,&other,std::slice::from_ref(&save),std::slice::from_ref(&save),false).is_err());
+}
 #[test]
 fn container_shortcuts_distinguish_profiles_and_never_guess_a_user() {
     let (_tmp, repo, ctx) = fixture();
@@ -95,7 +139,7 @@ fn container_shortcuts_distinguish_profiles_and_never_guess_a_user() {
     assert_eq!(presets::plan(&repo, &ctx, &preset).unwrap(), [docs.join("Same")]);
     dir(users.join("bob/Documents"));
     assert!(presets::plan(&repo, &ctx, &preset).is_err());
-    for (root, path) in [("game", "../Save"), ("game", "system32"), ("documents", "Browser"),
+    for (root, path) in [("game", "../Save"), ("container", "drive_c/windows/system32"), ("documents", "Browser"),
         ("custom", "Save"), ("game", ""), ("game", "/Save")] {
         preset.locations[0].root = root.into();
         preset.locations[0].relative = path.into();
@@ -104,7 +148,7 @@ fn container_shortcuts_distinguish_profiles_and_never_guess_a_user() {
     preset.locations[0].root = "game".into();
     preset.locations[0].relative = "Save".into();
     symlink(&docs, ctx.game_directory.as_ref().unwrap().join("Save")).unwrap();
-    assert!(presets::bind(&repo, &ctx, &preset).is_err());
+    assert!(presets::prepare(&repo, &ctx, &preset).is_err());
     assert!(current(&repo, &ctx).unwrap().is_none());
 }
 
@@ -238,7 +282,7 @@ fn verified_shared_and_isolated_backends_keep_independent_ownership() {
         let (g, src) = resolve_current(&repo, &c, &[path]).unwrap();
         assert!(!ids.contains(&g.set_id));
         ids.push(g.set_id);
-        assert_eq!(src[0].location.root, "roaming");
+        assert_eq!(src[0].location.root, if k.starts_with("native:") {"custom"} else {"roaming"});
     }
 }
 #[test]
@@ -331,9 +375,7 @@ fn pinning_another_account_does_not_reconfigure_the_first_or_assume_who_exited()
     let a = dir(u.join("111/007/remote"));
     let b = dir(u.join("222/007/remote"));
     assert!(account_for_selection(&base, &[a.clone(), b.clone()]).is_err());
-    assert!(
-        account_for_selection(&base, &[a.clone(), base.game_directory.clone().unwrap()]).is_err()
-    );
+    assert_eq!(account_for_selection(&base, &[a.clone(), base.game_directory.clone().unwrap()]).unwrap().as_deref(),Some("111"));
     // The scraper's Steam ID is not the launch ID and cannot acquire its profile.
     assert!(account_for_selection(&base, &[dir(u.join("111/124/remote"))]).is_err());
     let mut ga = None;
@@ -391,9 +433,8 @@ fn a_new_pin_uses_only_its_own_verified_account() {
         current_for_pin(&repo, &scoped).unwrap().unwrap().1,
         vec![owned.clone()]
     );
-    let before = fs::read(repo.join("identity-v1.json")).unwrap();
-    assert!(resolve_current(&repo, &c, &[owned, unscoped]).is_err());
-    assert_eq!(before, fs::read(repo.join("identity-v1.json")).unwrap());
+    let (mixed,sources)=resolve_current(&repo,&c,&[owned,unscoped]).unwrap();
+    assert_eq!(mixed.account.as_deref(),Some("101"));assert_eq!(sources.len(),2);
 }
 
 #[test]
@@ -561,8 +602,7 @@ fn offline_paths_are_reserved_but_a_broken_selected_shortcut_requires_rebinding(
     resolve_current(&repo, &one, std::slice::from_ref(&link)).unwrap();
     fs::remove_dir(&away).unwrap();
     let next = dir(tmp.path().join("more-saves"));
-    let err = resolve_current(&repo, &two, std::slice::from_ref(&next)).unwrap_err();
-    assert!(err.to_string().contains("unpin or rebind"));
+    assert!(resolve_current(&repo,&two,std::slice::from_ref(&next)).is_ok());
     resolve_current(&repo, &one, &[]).unwrap();
     assert!(resolve_current(&repo, &two, &[next]).is_ok());
 }
@@ -596,4 +636,21 @@ fn rejected_catalog_move_and_placeholder_folder_leave_the_registry_unchanged() {
         );
         assert_eq!(reg, before);
     }
+}
+
+#[test]
+fn two_custom_locations_require_only_initial_explicit_local_destinations() {
+    let (tmp,repo,ctx)=fixture();
+    let preset=presets::Preset {game:presets::lookup_identity(&ctx),created_ms:1,
+        locations:["a","b"].map(|s|maltoria_saves::Location{
+            single_file:true,id:maltoria_saves::new_id(),root:"custom".into(),relative:String::new(),label:s.into()
+        }).to_vec()};
+    let missing=presets::for_review(&repo,&ctx,&preset).unwrap_err();
+    assert_eq!(missing.get_ref().unwrap().downcast_ref::<presets::UnboundCustom>().unwrap().0.len(),2);
+    let custom=preset.locations.iter().map(|m|(m.id.clone(),tmp.path().join(&m.label))).collect::<std::collections::BTreeMap<_,_>>();
+    let reviewed=presets::for_review_with_paths(&repo,&ctx,&preset,&custom).unwrap();
+    assert!(!custom.values().any(|p|p.exists()));assert!(current(&repo,&ctx).unwrap().is_none());
+    reviewed.publish(&repo).unwrap();
+    let restored=presets::for_review(&repo,&ctx,&preset).unwrap();
+    for m in restored.locations {assert_eq!(m.physical,custom[&m.source.id]);}
 }

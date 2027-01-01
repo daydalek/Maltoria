@@ -61,6 +61,7 @@ import WhiskyCore
     }
     try settings(["executionBackend": "native", "nativeEngineID": "ons"])
     #expect(try await query()["backend"] == .string("native:ons"))
+    #expect(try await query()["active_prefix"] == .null)
     try settings(["executionBackend": "adv-run"])
     #expect(try await query()["backend"] == .string("adv-run"))
     let file = fixture.bottle.appendingPathComponent("Metadata.plist")
@@ -75,6 +76,8 @@ import WhiskyCore
     let hitode = try await query()
     #expect(hitode["backend"] == .string("adv-run-custom"))
     #expect(hitode["scope_path"] == .string(custom.path))
+    #expect(hitode["active_prefix"] == .string(custom.deletingLastPathComponent().appendingPathComponent("wine").path))
+    #expect(hitode["profile_user"] == .string("Player"))
     #expect(!FileManager.default.fileExists(atPath: custom.path))
     for invalid: Any in [42, "", "  ", "a\0b", String(repeating: "x", count: 4_097)] as [Any] {
         try settings(["executionBackend": "adv-run", "advRunSettings": ["dataDirectory": invalid]])

@@ -45,11 +45,22 @@ extension ApplicationService {
         }
         let bottle = try ProgramSettingsService.load(entry.bottleURL.appendingPathComponent("Metadata.plist"))
         let containerName = (bottle["info"] as? [String: Any])?["name"] as? String
+        let machine = executable.flatMap { ExecutionBackendPolicy.pe64Machine(at: $0) }
         let (backend, scope) = try Self.saveScope(
             for: entry, settings: settings,
             sharing: (bottle["wineConfig"] as? [String: Any])?["shareHitodeUserData"] as? Bool == true
-                && executable.map { ExecutionBackendPolicy.is64BitExecutable(at: $0) } != true
+                && machine == nil
         )
+        let activePrefix: String? = if backend == "wine" {
+            entry.bottleURL.path
+        } else if backend.hasPrefix("adv-run"), let scope {
+            let data = URL(fileURLWithPath: scope, isDirectory: true)
+            machine == 0x8664 ? data.appendingPathComponent("wine64-prefix").path
+                : data.deletingLastPathComponent().appendingPathComponent("wine").path
+        } else { nil }
+        let profileUser: String? = if backend == "wine" {
+            HitodeUserDataSharing.detectWineUserName(bottleURL: entry.bottleURL)
+        } else if backend.hasPrefix("adv-run") { "Player" } else { nil }
         let steamID: String? = if case let .steam(appID) = entry.launch { String(appID) } else { nil }
         func optional(_ value: String?) -> JSONValue {
             guard let value, !value.isEmpty else { return .null }
@@ -66,7 +77,7 @@ extension ApplicationService {
             ]),
             "container_name": .string(containerName ?? entry.bottleURL.lastPathComponent),
             "executable": optional(executable?.path), "game_directory": optional(entry.gameDirectoryURL?.path),
-            "backend": .string(backend), "scope_path": optional(scope), "account": .null
+            "profile_user": optional(profileUser), "active_prefix": optional(activePrefix), "backend": .string(backend), "scope_path": optional(scope), "account": .null
         ])
     }
 

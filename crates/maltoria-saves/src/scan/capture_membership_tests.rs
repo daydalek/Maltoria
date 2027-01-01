@@ -2,7 +2,7 @@ use super::*;
 use std::fs;
 
 #[test]
-fn capture_rejects_hard_links_before_read_and_created_during_hash() {
+fn capture_reads_stable_hard_links_but_rejects_new_links_during_hash() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let saves = root.join("saves");
@@ -29,9 +29,9 @@ fn capture_rejects_hard_links_before_read_and_created_during_hash() {
             },
             &mut |_, _, _, _| Ok(())
         )
-        .is_err()
+        .is_ok()
     );
-    assert!(!hashed);
+    assert!(hashed);
     fs::remove_file(&alias).unwrap();
     let mut copied = false;
     assert!(

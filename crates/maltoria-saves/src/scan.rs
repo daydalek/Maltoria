@@ -127,9 +127,10 @@ fn read_names(fd: &File, max: usize, portable: bool) -> io::Result<Vec<String>> 
         if matches!(name, "." | "..") || portable && name == ".DS_Store" {
             continue;
         }
-        if (portable && !safe_component(name)) || files.len() >= max {
-            return Err(invalid("nonportable name or too many entries"));
+        if portable && !safe_component(name) {
+            return Err(crate::FilenameIssue::NotPortable(name.to_owned()).into());
         }
+        if files.len()>=max {return Err(invalid("too many directory entries"));}
         files.push(name.to_owned());
     }
     files.sort();
@@ -255,6 +256,40 @@ pub(crate) fn scan(
         &mut dyn FnMut(Progress) -> io::Result<()>,
     ) -> io::Result<()>,
 ) -> io::Result<(Vec<Entry>, u64)> {
+    // Retry only a quieting directory timestamp/membership race, never a
+    // redirected selector, a changed approved root inode or arbitrary I/O.
+    let original=sources.iter().map(|s|s.open_root()?.metadata().map(|m|(m.dev(),m.ino()))).collect::<io::Result<Vec<_>>>()?;
+    for attempt in 0..3 {
+        match scan_once(sources,repository,observer,file) {
+            Err(e) if attempt<2 && e.get_ref().is_some_and(|p|p.is::<DirectoryChanged>()) => {
+                std::thread::sleep(std::time::Duration::from_millis(25*(attempt+1)));
+                for (src,id) in sources.iter().zip(&original) {
+                    let m=src.open_root()?.metadata()?;
+                    if (m.dev(),m.ino())!=*id {return Err(invalid("save root replaced during capture"));}
+                }
+            },
+            other => return other,
+        }
+    }
+    unreachable!()
+}
+#[derive(Debug)]
+struct DirectoryChanged;
+impl std::fmt::Display for DirectoryChanged {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("save directory changed during capture; retry after the game exits")}
+}
+impl std::error::Error for DirectoryChanged {}
+fn scan_once(
+    sources: &[Source],
+    repository: &Path,
+    observer: &mut dyn FnMut(Progress) -> io::Result<()>,
+    file: &mut dyn FnMut(
+        &mut File,
+        &str,
+        u64,
+        &mut dyn FnMut(Progress) -> io::Result<()>,
+    ) -> io::Result<()>,
+) -> io::Result<(Vec<Entry>, u64)> {
     if sources.is_empty() || sources.len() > MAX_LOCATIONS {
         return Err(invalid("invalid number of save locations"));
     }
@@ -291,6 +326,9 @@ pub(crate) fn scan(
         let bound = src.open_root()?;
         let actual = bound.metadata()?;
         scope.contains(Scope::of(&bound, &actual)?)?;
+        if ident.is_dir() && (ident.dev(),ident.ino())==(actual.dev(),actual.ino()) && fingerprint(&ident)!=fingerprint(&actual){
+            return Err(io::Error::other(DirectoryChanged));
+        }
         if fingerprint(&ident) != fingerprint(&actual) {
             return Err(invalid("save root changed during capture"));
         }
@@ -361,9 +399,9 @@ fn walk(
         }
         return unchanged_directory(node, m);
     } else if m.is_file() && m.len() <= MAX_FILE_BYTES {
-        if m.nlink() != 1 || node.metadata()?.nlink() != 1 {
-            return Err(invalid("save file has multiple links"));
-        }
+        // A regular hard link is read as bytes, not traversed. Never preserve
+        // its link topology or grant write access to another name.
+        if m.nlink()==0 || m.nlink()!=node.metadata()?.nlink(){return Err(invalid("save file link count changed"));}
         let mut reader = node.try_clone()?;
         let h = hash(&mut reader, m.len(), &mut |read| {
             observer(Progress {
@@ -372,12 +410,12 @@ fn walk(
                 bytes: *count + read,
             })
         })?;
-        if reader.metadata()?.nlink() != 1 {
+        if reader.metadata()?.nlink() != m.nlink() {
             return Err(invalid("save file has multiple links"));
         }
         file(&mut reader, &h, m.len(), observer)?;
         let after = reader.metadata()?;
-        if after.nlink() != 1 || fingerprint(&after) != fingerprint(m) {
+        if after.nlink() != m.nlink() || fingerprint(&after) != fingerprint(m) {
             return Err(invalid("save file changed during capture"));
         }
         *count = count
@@ -398,7 +436,7 @@ fn walk(
 
 fn unchanged_directory(node: &File, start: &Metadata) -> io::Result<()> {
     if fingerprint(&node.metadata()?) != fingerprint(start) {
-        return Err(invalid("save directory changed during capture"));
+        return Err(io::Error::other(DirectoryChanged));
     }
     Ok(())
 }
@@ -438,7 +476,7 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_capture_rejects_a_directory_listing_that_changed_during_enumeration() {
+    fn ordinary_capture_retries_transient_directory_churn_and_requires_a_quiet_pass() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         fs::create_dir(root.join("saves")).unwrap();
@@ -459,11 +497,13 @@ mod tests {
         .unwrap();
         assert_eq!(baseline.1, b"first slot".len() as u64);
         let mut hashes = 0;
+        let mut disturbed=false;
         let changed = scan(
             std::slice::from_ref(&src),
             &root.join("repository"),
             &mut |p| {
-                if p.stage == Stage::Enumerate && p.files == 0 {
+                if p.stage == Stage::Enumerate && p.files == 0 && !disturbed {
+                    disturbed=true;
                     fs::create_dir(src.physical.join("additional-slot-directory"))?;
                 }
                 Ok(())
@@ -473,8 +513,9 @@ mod tests {
                 Ok(())
             },
         );
-        assert!(changed.is_err());
-        assert_eq!(hashes, 0);
+        let (entries,_)=changed.unwrap();
+        assert!(entries.iter().any(|e|e.path=="additional-slot-directory"));
+        assert_eq!(hashes,1);
     }
 
     #[test]

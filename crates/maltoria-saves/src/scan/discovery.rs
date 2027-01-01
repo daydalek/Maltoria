@@ -288,7 +288,6 @@ impl Search<'_> {
                         if let Ok(fd) = openat(&dir, &name, libc::O_RDONLY)
                             && let Ok(m) = fd.metadata()
                             && m.is_file()
-                            && m.nlink() == 1
                             && (m.dev(), m.ino()) == (info.st_dev as u64, info.st_ino as u64)
                             && Scope::of(&fd, &m).and_then(|s| scope.contains(s)).is_ok()
                         {
@@ -319,7 +318,6 @@ impl Search<'_> {
                         if let Ok(fd) = openat(&dir, &name, libc::O_RDONLY)
                             && let Ok(m) = fd.metadata()
                             && m.is_file()
-                            && m.nlink() == 1
                             && (m.dev(), m.ino()) == (info.st_dev as u64, info.st_ino as u64)
                             && Scope::of(&fd, &m).and_then(|s| scope.contains(s)).is_ok()
                             && crate::restore::check_host_target(&child).is_ok()
@@ -385,7 +383,6 @@ impl Search<'_> {
                     && let Ok(fd) = openat(&dir, name, libc::O_RDONLY)
                     && let Ok(m) = fd.metadata()
                     && m.is_file()
-                    && m.nlink() == 1
                     && (m.dev(), m.ino()) == (info.st_dev as u64, info.st_ino as u64)
                     && Scope::of(&fd, &m).and_then(|s| scope.contains(s)).is_ok()
                     && crate::restore::check_host_target(&child).is_ok()
@@ -606,7 +603,6 @@ pub fn suggest(ctx: &CatalogEntry, repository: &Path) -> Vec<Candidate> {
                 && let Ok(file) = openat(&exe_dir, filename, libc::O_RDONLY)
                 && let Ok(meta) = file.metadata()
                 && meta.is_file()
-                && meta.nlink() == 1
                 && Scope::of(&file, &meta)
                     .and_then(|s| scope.contains(s))
                     .is_ok()
@@ -722,7 +718,7 @@ mod tests {
             backend: "wine".into(),
             account: Some("17".into()),
             executable: None,
-            game_directory: Some(root.join("game")),
+            profile_user: None, active_prefix: None, game_directory: Some(root.join("game")),
             scope_path: None,
         };
         let initial = suggest(&ctx, &repo);
@@ -804,7 +800,7 @@ mod tests {
             backend: "wine".into(),
             account: None,
             executable: Some(nested.join("game.exe")),
-            game_directory: Some(game.clone()),
+            profile_user: None, active_prefix: None, game_directory: Some(game.clone()),
             scope_path: None,
         };
         let candidates = suggest(&ctx, &root.join("repo"));
@@ -838,7 +834,7 @@ mod tests {
     }
 
     #[test]
-    fn installation_save_bin_pair_requires_two_verified_single_link_files() {
+    fn installation_save_bin_pair_accepts_stable_linked_regular_files() {
         for linked in ["save.bin", "s001.bin"] {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().canonicalize().unwrap();
@@ -860,12 +856,12 @@ mod tests {
                 backend: "wine".into(),
                 account: None,
                 executable: None,
-                game_directory: Some(game.clone()),
+                profile_user: None, active_prefix: None, game_directory: Some(game.clone()),
                 scope_path: None,
             };
             assert_eq!(suggest(&ctx, &root.join("repo")).len(), 2);
             fs::hard_link(game.join(linked), root.join("hardlink")).unwrap();
-            assert!(suggest(&ctx, &root.join("repo")).is_empty(), "{linked}");
+            assert_eq!(suggest(&ctx, &root.join("repo")).len(), 2, "{linked}");
         }
     }
 
@@ -896,7 +892,7 @@ mod tests {
             backend: "wine".into(),
             account: None,
             executable: None,
-            game_directory: Some(game.clone()),
+            profile_user: None, active_prefix: None, game_directory: Some(game.clone()),
             scope_path: None,
         };
         let candidates = suggest(&ctx, &root.join("repo"));
@@ -926,7 +922,7 @@ mod tests {
             backend: "wine".into(),
             account: None,
             executable: None,
-            game_directory: Some(game),
+            profile_user: None, active_prefix: None, game_directory: Some(game),
             scope_path: None,
         };
         assert!(suggest(&ctx, &root.join("repo")).is_empty());
@@ -965,7 +961,7 @@ mod tests {
             backend: "wine".into(),
             account: None,
             executable: None,
-            game_directory: Some(game.clone()),
+            profile_user: None, active_prefix: None, game_directory: Some(game.clone()),
             scope_path: None,
         };
         let candidates = suggest(&ctx, &root.join("repo"));
@@ -1012,7 +1008,7 @@ mod tests {
             backend: "wine".into(),
             account: None,
             executable: None,
-            game_directory: Some(game.clone()),
+            profile_user: None, active_prefix: None, game_directory: Some(game.clone()),
             scope_path: None,
         };
         for exe in [
@@ -1053,7 +1049,7 @@ mod tests {
             backend: "wine".into(),
             account: None,
             executable: None,
-            game_directory: None,
+            profile_user: None, active_prefix: None, game_directory: None,
             scope_path: None,
         };
         assert!(
@@ -1177,7 +1173,7 @@ mod tests {
                 backend: "wine".into(),
                 account: None,
                 executable: Some(game.join(exe)),
-                game_directory: Some(game),
+                profile_user: None, active_prefix: None, game_directory: Some(game),
                 scope_path: None,
             };
             let candidates = suggest(&ctx, &root.join("repo"));
@@ -1219,7 +1215,7 @@ mod tests {
                     backend: "wine".into(),
                     account: None,
                     executable: Some(root.join("install/game/fiction2.exe")),
-                    game_directory: None,
+                    profile_user: None, active_prefix: None, game_directory: None,
                     scope_path: None,
                 };
                 let candidates = suggest(&ctx, &root.join("repo"));
@@ -1260,7 +1256,7 @@ mod tests {
             backend: "wine".into(),
             account: None,
             executable: None,
-            game_directory: None,
+            profile_user: None, active_prefix: None, game_directory: None,
             scope_path: None,
         };
         let candidates = suggest(&ctx, &root.join("repo"));

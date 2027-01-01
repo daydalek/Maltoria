@@ -522,8 +522,11 @@ fn publish_bound_safety(
             })
         })
         .collect::<Vec<_>>();
-    let [set] = sets.as_slice() else {
-        return Ok(());
+    let set = sets.iter().copied().find(|s|r.locations.iter().all(|l|s.locations.iter().any(|b|
+        b.id==l.id.to_string() && b.physical.as_ref()==Some(&l.target)
+    )));
+    let set = match (set,sets.as_slice()) {
+        (Some(exact),_)=>exact, (None,[only])=>*only, _=>return Ok(()),
     };
     let mut entries = vec![];
     let mut locations = vec![];
@@ -576,19 +579,31 @@ fn publish_bound_safety(
     }
     Ok(())
 }
-fn operations(rec: &Record) -> Vec<(usize, PathBuf, Option<Node>, Option<Node>)> {
-    let mut ops = vec![];
-    for i in 0..rec.targets.len() {
-        for k in rec.old[i]
-            .keys()
-            .chain(rec.new[i].keys())
-            .collect::<BTreeSet<_>>()
-        {
-            let old = rec.old[i].get(k);
-            let new = rec.new[i].get(k);
-            if old != new {
-                ops.push((i, k.clone(), old.cloned(), new.cloned()));
+struct Op {
+    i: usize,
+    // None means an absent intermediate directory under the approved anchor.
+    key: Option<PathBuf>,
+    path: PathBuf,
+    old: Option<Node>,
+    new: Option<Node>,
+}
+fn operations(rec: &Record) -> Vec<Op> {
+    let mut ops=Vec::new();
+    let mut parents=BTreeSet::new();
+    for (i,(_,target)) in rec.targets.iter().enumerate() {
+        if rec.version>=4 && rec.old[i].is_empty() {
+            let chain:Vec<_>=target.parent().into_iter().flat_map(Path::ancestors)
+                .take_while(|p| *p!=rec.anchors[i].0).collect();
+            for path in chain.into_iter().rev() {
+                if parents.insert(path) {
+                    ops.push(Op{i,key:None,path:path.into(),old:None,new:Some(Node::Dir)});
+                }
             }
+        }
+        for k in rec.old[i].keys().chain(rec.new[i].keys()).collect::<BTreeSet<_>>() {
+            let old=rec.old[i].get(k);
+            let new=rec.new[i].get(k);
+            if old!=new { ops.push(Op{i,key:Some(k.clone()),path:crate::entry_path(target,k),old:old.cloned(),new:new.cloned()}); }
         }
     }
     ops
@@ -606,6 +621,9 @@ fn mutate(
     p.verify()?;
     if p.current()?.as_ref() != from {
         return Err(err("target changed since confirmation"));
+    }
+    if matches!(from,Some(Node::File {..})) && p.open_named(&p.name)?.metadata()?.nlink()!=1 {
+        return Err(err("restore will not replace a file shared by another hard link"));
     }
     match to {
         Some(Node::Dir) => {
@@ -747,7 +765,7 @@ fn rollback(dir: &Path, rec: &Record) -> io::Result<()> {
     let ops = operations(rec);
     let mut dirs = approved_dirs(rec);
     if rec.version >= 3 {
-        for (idx, (i, k, old, new)) in ops.iter().enumerate() {
+        for (idx, Op {path,old,new,..}) in ops.iter().enumerate() {
             if old.is_none() && *new == Some(Node::Dir) {
                 let record = created_dir_record(dir, idx);
                 if !absent(&record)? {
@@ -756,13 +774,13 @@ fn rollback(dir: &Path, rec: &Record) -> io::Result<()> {
                         return Err(err("invalid created directory identity"));
                     }
                     let id: (u64, u64) = serde_json::from_reader(f).map_err(err)?;
-                    dirs.insert(rec.targets[*i].1.join(k), id);
+                    dirs.insert(path.clone(), id);
                 }
             }
         }
     }
-    for (idx, (i, k, old, new)) in ops.into_iter().enumerate().rev() {
-        let path = crate::entry_path(&rec.targets[i].1, &k);
+    for (idx, Op{i,key,path,old,new}) in ops.into_iter().enumerate().rev() {
+        let k=key.unwrap_or_default();
         let p = match Target::open(&rec.anchors[i], &path, (rec.version >= 3).then_some(&dirs)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound && old.is_none() => continue,
             result => result?,
@@ -909,8 +927,8 @@ fn apply_inner(
     let changes = (|| {
         checkpoint(ApplyCheckpoint::Started)?;
         let mut dirs = approved_dirs(&rec);
-        for (idx, (i, k, old, new)) in operations(&rec).into_iter().enumerate() {
-            let path = crate::entry_path(&rec.targets[i].1, &k);
+        for (idx, Op{i,key,path,old,new}) in operations(&rec).into_iter().enumerate() {
+            let k=key.unwrap_or_default();
             let p = Target::open(&rec.anchors[i], &path, Some(&dirs))?;
             let tmp = stage(id, idx);
             if old.is_none() && new == Some(Node::Dir) {
@@ -924,7 +942,7 @@ fn apply_inner(
                 &tmp,
                 old.as_ref(),
                 new.as_ref(),
-                &payload(r, &r.locations[i], &k, new.as_ref()),
+                &payload(r, &r.locations[i], &k, new.as_ref())?,
             )?;
             checkpoint(ApplyCheckpoint::Mutated(idx))?;
         }
@@ -961,7 +979,7 @@ fn journal(r: &Request, v: &Preview, id: Uuid) -> Record {
         new[indices[&c.location]].remove(&c.path);
     }
     Record {
-        version: 3,
+        version: 4,
         txn: id,
         game: r.game,
         containers: scopes(r),
@@ -1046,7 +1064,7 @@ fn read_record(path: &Path) -> io::Result<Record> {
         return Err(err("invalid restore journal"));
     }
     let r: Record = serde_json::from_reader(f).map_err(err)?;
-    if !matches!(r.version, 1..=3)
+    if !matches!(r.version, 1..=4)
         || (r.version >= 3 && r.directories.len() != r.targets.len())
         || r.old.len() != r.targets.len()
         || r.new.len() != r.targets.len()
@@ -1071,6 +1089,13 @@ fn read_record(path: &Path) -> io::Result<Record> {
         }
         let expected = if r.old[i].get(Path::new("")) == Some(&Node::Dir) {
             target.as_path()
+        } else if r.version>=4 && r.old[i].is_empty() {
+            let a=&r.anchors[i].0;
+            if a.parent().is_none() || !target.starts_with(a) || a==target
+                || target.strip_prefix(a).unwrap().components().count()>MAX_DEPTH {
+                return Err(err("invalid journal parent chain"));
+            }
+            a.as_path()
         } else {
             target
                 .parent()
@@ -1259,6 +1284,7 @@ pub fn recover(
             || wanted != actual
             || actual.len() != rec.targets.len()
             || rec.containers.iter().any(|c| !eligible.contains(c))
+            || rec.anchors.iter().any(|(a,..)| !r.allowed_roots.iter().any(|root|a.starts_with(root)))
         {
             return Err(err("journal differs from trusted local bindings"));
         }
@@ -1344,6 +1370,7 @@ mod tests {
                 id,
                 source,
                 target,
+                source_id: None,
                 owned_files: [PathBuf::from("slot")].into(),
                 sensitive: false,
             });
@@ -1351,6 +1378,33 @@ mod tests {
             a.sensitive.insert(id);
         }
         Fixture { _temp: t, r, a }
+    }
+    #[test]
+    fn nested_restore_parents_are_transactional_and_shared_between_locations() {
+        let mut f=fixture();
+        let ancestor=f.r.containers[0].join("new-vendor");
+        for (n,l) in f.r.locations.iter_mut().enumerate(){l.target=ancestor.join("title/data").join(n.to_string());}
+        let v=preview(&f.r).unwrap();
+        assert!(!ancestor.exists());
+        assert!(apply_inner(&f.r,&v,&f.a, |_|Ok(()),|e|if e==ApplyCheckpoint::Mutated(3){Err(err("stop"))}else{Ok(())}).is_err());
+        assert!(!ancestor.exists(),"rollback removed only the parents created by this transaction");
+        apply(&f.r,&preview(&f.r).unwrap(),&f.a,|_|Ok(())).unwrap();
+        for l in &f.r.locations{assert_eq!(fs::read(l.target.join("slot")).unwrap(),b"new");}
+    }
+
+    #[test]
+    fn nfc_source_updates_the_existing_nfd_name_without_renaming_or_duplicating() {
+        let mut f=fixture();f.r.locations.truncate(1);
+        let l=&f.r.locations[0];
+        fs::create_dir(l.source.join("ガ")).unwrap();
+        fs::write(l.source.join("ガ/データ"),b"new").unwrap();
+        fs::create_dir(l.target.join("カ\u{3099}")).unwrap();
+        fs::write(l.target.join("カ\u{3099}/テ\u{3099}ータ"),b"old").unwrap();
+        let v=preview(&f.r).unwrap();
+        assert!(v.changes().iter().any(|c|c.kind==Kind::Replace&&c.path==Path::new("カ\u{3099}/テ\u{3099}ータ")));
+        apply(&f.r,&v,&f.a,|_|Ok(())).unwrap();
+        assert_eq!(fs::read(l.target.join("カ\u{3099}/テ\u{3099}ータ")).unwrap(),b"new");
+        assert_eq!(fs::read_dir(l.target.join("カ\u{3099}")).unwrap().count(),1);
     }
     /// Insert a pre-upgrade active binding without invoking the new pin flow.
     /// The fixture's ordinary save files and logical profile names are synthetic.
@@ -1376,6 +1430,7 @@ mod tests {
                     scope_path: None,
                     retired: vec![],
                     locations: vec![Binding {
+                        custom_source_id: None, approved_root: None,
                         single_file: false,
                         id: crate::new_id(),
                         logical: LogicalPath {
@@ -1506,7 +1561,7 @@ mod tests {
                 let rec = journal(&f.r, &v, txn);
                 let idx = operations(&rec)
                     .iter()
-                    .position(|(_, path, _, _)| path == Path::new("slot"))
+                    .position(|op| op.key.as_deref() == Some(Path::new("slot")))
                     .unwrap();
                 let path = slot.with_file_name(stage(txn, idx).to_str().unwrap());
                 // Simulate a write stopped midway, without sourcing any real saves.
@@ -1991,6 +2046,7 @@ mod tests {
                         source: root.join(format!("source{i}")),
                         target: c.join(format!("save{i}")),
                         sensitive: false,
+                        source_id: None,
                         owned_files: [PathBuf::from("slot")].into(),
                     }
                 })

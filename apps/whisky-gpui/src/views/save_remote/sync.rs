@@ -43,7 +43,9 @@ impl SaveSync {
 enum ResumeOutcome {
     Skipped,
     Restored,
+    RestoredAcrossBackend(String,String),
     Conflict(crate::views::save_restore::ConflictDetails),
+    CustomMapping(String),
 }
 
 pub(crate) struct PendingLaunch {
@@ -53,6 +55,7 @@ pub(crate) struct PendingLaunch {
     failed: bool,
     overwriting: bool,
     conflict: Option<crate::views::save_restore::ConflictDetails>,
+    custom_snapshot: Option<String>,
 }
 
 fn target(repo: &Repository, ctx: &CatalogEntry) -> io::Result<Option<Target>> {
@@ -128,48 +131,37 @@ fn resume(
         return Ok(ResumeOutcome::Skipped);
     };
     let binding = last.target_id()?;
-    let configured = target(repo, ctx)?;
-    let lookup = if let Some(target) = &configured {
-        target.game.clone()
-    } else {
-        if preset_target != Some(&binding)
-            || identity::account_ambiguous(repo.root(), ctx)?
-            || (ctx.work.bindings.is_empty() && ctx.work.launch_steam_app_id.is_none())
-        {
-            return Ok(ResumeOutcome::Skipped);
-        }
-        identity::presets::lookup_identity(ctx)
-    };
+    let configured=identity::configured_identity(repo.root(),ctx)?;
+    let mut lookup=identity::presets::lookup_identity(ctx);
+    if let Some((g,true))=&configured {
+        if g.account.is_some() && g.account!=identity::mapping::known_account(ctx){return Ok(ResumeOutcome::Skipped)}
+        lookup.account=g.account.clone();
+        lookup.install_id=g.install_id.clone();lookup.set_id=g.set_id.clone();
+    } else if preset_target!=Some(&binding) {return Ok(ResumeOutcome::Skipped)}
+    let mut search_identity=lookup.clone();
+    search_identity.account=identity::mapping::known_account(ctx);
     let remote = open(&last, offline)?;
     remote.distinct(repo)?;
-    let since = if configured.is_some() {
+    let since = if !lookup.set_id.is_empty() {
         repo.last_delivery(&lookup)?.map_or(0, |s| s.created_ms)
     } else {
         0
     };
     let Some((version, snapshot)) =
-        remote.latest_for_game_cached(repo, &device_id(repo)?, &lookup, since)?
+        remote.for_launch(repo, &device_id(repo)?, &search_identity, since)?
     else {
         return Ok(ResumeOutcome::Skipped);
     };
-    let preset = configured
-        .is_none()
-        .then(|| identity::presets::Preset::from(snapshot.clone()));
-    if let Some(preset) = &preset {
-        identity::presets::plan(repo.root(), ctx, preset)?;
-    }
+    // Import writes verified history only. Prepare the binding after import;
+    // cancelling a conflict never configures the game or creates save paths.
     remote.retrieve_selection(repo, &version, Some(&snapshot.id))?;
-    let game = if let Some(preset) = preset {
-        probe(Path::new(&ctx.key.container))?;
-        identity::presets::bind(repo.root(), ctx, &preset)?
-    } else {
-        lookup
-    };
-    match crate::views::save_restore::resume_snapshot_ex(
-        repo, &game, &snapshot, &binding, known, probe, false,
-    )? {
-        None => Ok(ResumeOutcome::Restored),
-        Some(conflict) => Ok(ResumeOutcome::Conflict(conflict)),
+    match crate::views::save_restore::resume_mapped(repo,ctx,&snapshot,&binding,known,&mut probe) {
+        Ok(None) if identity::work_match::backend_review(&snapshot.game.backend,&ctx.backend)=>
+            Ok(ResumeOutcome::RestoredAcrossBackend(snapshot.game.backend,ctx.backend.clone())),
+        Ok(None) => Ok(ResumeOutcome::Restored),
+        Ok(Some(conflict))=>Ok(ResumeOutcome::Conflict(conflict)),
+        Err(e) if e.get_ref().is_some_and(|e|e.is::<identity::presets::UnboundCustom>())=>Ok(ResumeOutcome::CustomMapping(snapshot.id)),
+        Err(e)=>Err(e),
     }
 }
 
@@ -317,6 +309,7 @@ impl WhiskyApp {
             failed: false,
             overwriting: false,
             conflict: None,
+            custom_snapshot: None,
         });
         self.show_notice(s().save_remote.check_notice, cx);
         let context = self.bridge.save_context(container, entry);
@@ -364,9 +357,17 @@ impl WhiskyApp {
                 Ok(ResumeOutcome::Skipped) => {
                     this.finish_save_launch(true, cx);
                 }
+                Ok(ResumeOutcome::RestoredAcrossBackend(old,new)) => {
+                    this.finish_save_launch(true,cx);
+                    this.show_notice(format!("{} · {old} → {new}",s().save_remote.restored_notice),cx);
+                }
                 Ok(ResumeOutcome::Restored) => {
                     this.finish_save_launch(true, cx);
                     this.show_notice(s().save_remote.restored_notice, cx);
+                }
+                Ok(ResumeOutcome::CustomMapping(snapshot))=>{
+                    if let Some(p)=&mut this.pending_launch{p.failed=true;p.custom_snapshot=Some(snapshot);}
+                    cx.notify();
                 }
                 Ok(ResumeOutcome::Conflict(conflict)) => {
                     if let Some(pending) = &mut this.pending_launch {
@@ -430,25 +431,15 @@ impl WhiskyApp {
         let Some(conflict) = pending.conflict.clone() else {
             return;
         };
+        let ctx=conflict.context().clone();
+        let rx=self.bridge.save_context(&ctx.key.container,&ctx.key.entry);
         pending.overwriting = true;
         let probe = self.bridge.restore_probe();
-        let known = self
-            .bottles
-            .iter()
-            .map(|b| PathBuf::from(&b.path))
-            .collect::<Vec<_>>();
         cx.notify();
         let job = cx.background_executor().spawn(async move {
             let repo = saves::store()?;
-            crate::views::save_restore::resume_snapshot_ex(
-                &repo,
-                &conflict.game,
-                &conflict.snapshot,
-                &conflict.target_id,
-                &known,
-                probe,
-                true,
-            )?;
+            if rx.recv().await.ok().flatten().as_ref()!=Some(&ctx){return Err(io::Error::other("current game runtime changed; review again"));}
+            conflict.apply(&repo,probe)?;
             Ok::<(), io::Error>(())
         });
         cx.spawn(async move |this, cx| {
@@ -477,6 +468,7 @@ impl WhiskyApp {
         let conflict = pending.and_then(|p| p.conflict.as_ref());
         let overwriting = pending.is_some_and(|p| p.overwriting);
         let t = &s().save_remote;
+        let custom=pending.and_then(|p|p.custom_snapshot.as_ref().map(|id|(id.clone(),p.key.clone())));
         let body_text = if let Some(c) = conflict {
             let time = chrono::DateTime::from_timestamp_millis(c.cloud_created_ms)
                 .map(|d| {
@@ -485,8 +477,15 @@ impl WhiskyApp {
                         .to_string()
                 })
                 .unwrap_or_default();
-            t.conflict_detail(&time, &c.add_count.to_string(), &c.replace_count.to_string())
-        } else {
+            {
+                let mut text=t.conflict_detail(&c.add_count.to_string(), &c.replace_count.to_string(), &time);
+                if let Some(pair)=c.candidate_label(){text.push_str(&format!("\n{}: {pair}",s().save_identity.choose_target));}
+                if let Some((from,to))=c.backend_change(){text.push_str(&format!("\n{from} → {to}"));}
+                if c.changed_bindings() {text.push_str(&format!("\n{}",s().save_identity.relink));}
+                text.push_str(&format!("\n{}",c.summary_paths()));
+                text
+            }
+        } else if custom.is_some() {s().saves.pin_hint.to_owned()} else {
             t.failure_detail.to_owned()
         };
         let dialog_size = if conflict.is_some() {
@@ -517,12 +516,18 @@ impl WhiskyApp {
                             this.finish_save_launch(true, cx)
                         })),
                 );
+            if let Some((id,key))=custom {
+                footer=footer.child(Button::new("choose-custom-location").primary().label(s().save_identity.assign_folders)
+                    .on_click(cx.listener(move|this,_,_,cx|{this.finish_save_launch(false,cx);this.show_imported_saves_for(vec![id.clone()],Some(key.clone()),cx);})));
+            }
             if conflict.is_some() {
                 footer = footer.child(
                     Button::new("save-overwrite-launch")
                         .primary()
                         .label(if overwriting {
                             t.overwrite_progress
+                        } else if conflict.is_some_and(|c|c.replace_count==0){
+                            t.confirm_restore_launch
                         } else {
                             t.overwrite_and_launch
                         })
@@ -533,7 +538,8 @@ impl WhiskyApp {
             card.child(dialog_header(title.to_owned()))
                 .child(
                     div()
-                        .flex_1()
+                        .id("save-restore-review-body")
+                        .flex_1().min_h_0().overflow_y_scroll()
                         .p(px(theme::SPACE_2XL))
                         .child(muted(body_text)),
                 )

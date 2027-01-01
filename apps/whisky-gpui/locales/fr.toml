@@ -628,6 +628,8 @@ canceled = "Opération annulée. Aucun nouvel inventaire de bibliothèque n’a 
 eta = "Estimation selon la sauvegarde précédente : {seconds} s"
 
 [saves]
+filename_not_portable = "« {name} » n’est pas un nom portable. Renommez le fichier ou choisissez les sauvegardes individuellement."
+filename_collision = "Deux noms correspondent à « {name} » après normalisation. Renommez-en un."
 bgi_pair = "Emplacements de sauvegarde BGI associés"
 pin_file = "Choisir un fichier de sauvegarde…"
 new_file = "Nouveau fichier…"
@@ -2536,7 +2538,8 @@ inherit_label = "Utiliser le réglage global de restauration"
 check_notice = "Recherche de sauvegardes plus récentes…"
 restored_notice = "Dernière sauvegarde d’un autre appareil restaurée."
 failure_detail = "Impossible de restaurer la dernière sauvegarde. Lancer avec les sauvegardes locales ?"
-conflict_detail = "Les sauvegardes locales ont des modifications non sauvegardées. Une sauvegarde cloud plus récente du {time} est disponible ({add} à ajouter, {replace} à remplacer). Les fichiers remplacés sont automatiquement sauvegardés."
+conflict_detail = "Sauvegarde du {time} : {add} éléments à ajouter, {replace} à remplacer. Les données locales remplacées seront sauvegardées."
+confirm_restore_launch = "Restaurer et lancer"
 launch_local = "Lancer en local"
 overwrite_and_launch = "Écraser et lancer"
 overwrite_progress = "Écrasement…"

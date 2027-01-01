@@ -146,6 +146,11 @@ impl WhiskyApp {
         if self.demo || self.global_saves.busy || (restore && self.save_restore.busy()) {
             return;
         }
+        if restore && let Some(PreviewSheet::Saves(k))=&self.preview.sheet {
+            let key=maltoria_saves::identity::EntryKey{container:k.container.clone(),entry:k.id.clone()};
+            self.show_imported_saves_for(vec![id],Some(key),cx);
+            return;
+        }
         self.global_saves.clear_selection();
         self.global_saves.selected_version = Some(id);
         if self.preview.sheet != Some(PreviewSheet::GlobalSaves) {
@@ -450,6 +455,13 @@ impl WhiskyApp {
     }
 
     pub(crate) fn show_imported_saves(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        let preferred=match &self.preview.sheet{
+            Some(PreviewSheet::Saves(k))=>Some(maltoria_saves::identity::EntryKey{container:k.container.clone(),entry:k.id.clone()}),
+            _=>None,
+        };
+        self.show_imported_saves_for(ids,preferred,cx)
+    }
+    pub(crate) fn show_imported_saves_for(&mut self,ids:Vec<String>,preferred:Option<maltoria_saves::identity::EntryKey>,cx:&mut Context<Self>){
         if self.demo || self.save_restore.busy() || ids.is_empty() {
             return;
         }
@@ -459,7 +471,7 @@ impl WhiskyApp {
         if self.preview.sheet != Some(PreviewSheet::GlobalSaves) {
             self.open_preview_sheet(PreviewSheet::GlobalSaves, cx);
         }
-        self.restore_ids(ids, cx);
+        self.restore_ids_for(ids,preferred,cx);
     }
 
     pub(super) fn imported_actions(&self, cx: &Context<Self>) -> Div {

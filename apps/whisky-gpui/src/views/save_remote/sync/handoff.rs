@@ -30,39 +30,28 @@ fn summarize(repo: &Repository, presets: &[Preset], entries: &[CatalogEntry]) ->
         total: presets.len(),
         ..Default::default()
     };
-    let mut counted = std::collections::HashSet::new();
     for ctx in entries {
-        let local = target(repo, ctx);
-        let lookup = local
-            .as_ref()
-            .ok()
-            .and_then(Option::as_ref)
-            .map(|t| t.game.clone())
-            .unwrap_or_else(|| presets::lookup_identity(ctx));
-        let Some(p) = presets.iter().find(|p| p.matches(&lookup)) else {
-            continue;
-        };
-        if !counted.insert(&p.game.set_id) {
-            continue;
+        use identity::work_match::{classify,compatible_histories,WorkMatch};
+        let mut lookup=presets::lookup_identity(ctx);
+        if let Ok(Some((g,_)))=identity::current(repo.root(),ctx) && g.account==lookup.account {
+            lookup.install_id=g.install_id;lookup.set_id=g.set_id;
         }
-        summary.installed += 1;
-        let ready = match local {
-            Ok(Some(t)) => t
-                .sources
-                .is_ok_and(|roots| roots.len() == p.locations.len()),
-            Ok(None) => match presets::plan(repo.root(), ctx, p) {
-                Ok(folders) => {
-                    summary.folders.insert(ctx.key.legacy_key(), folders);
-                    true
-                }
-                Err(_) => false,
-            },
-            Err(_) => false,
+        let account=identity::mapping::known_account(ctx);
+        let rank_of=|p:&Preset| {
+            let mut local=lookup.clone();
+            local.account=if p.game.account.is_some(){account.clone()}else{None};
+            classify(&p.game,&local)
         };
-        if !ready {
-            summary
-                .manual
-                .push((ctx.key.clone(), ctx.work.title.clone()));
+        let Some(rank)=presets.iter().map(rank_of).max() else {continue};
+        if rank<WorkMatch::Candidate {continue;}
+        let top:Vec<_>=presets.iter().filter(|p|if rank.automatic(){rank_of(p).automatic()}else{rank_of(p)==rank}).collect();
+        let p=*top.iter().max_by_key(|p|p.created_ms).unwrap();
+        summary.installed+=1;
+        if rank.automatic() && compatible_histories(top.iter().map(|p|&p.game))
+            && let Ok(paths)=presets::plan(repo.root(),ctx,p) {
+            summary.folders.insert(ctx.key.legacy_key(), paths);
+        }else{
+            summary.manual.push((ctx.key.clone(),format!("{} ↔ {}",ctx.work.title,p.game.title)));
         }
     }
     summary
@@ -358,6 +347,50 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn cross_provider_bgi_conflict_is_previewed_once_and_restores_only_reviewed_files() {
+        let base=std::env::temp_dir().canonicalize().unwrap().join(format!("handoff-file-{}",Uuid::new_v4()));
+        fs::create_dir(&base).unwrap();
+        let sender=Repository::open(base.join("sender")).unwrap();
+        let receiver=Repository::open(base.join("receiver")).unwrap();
+        let from=base.join("old");let to=base.join("new");
+        let old=from.join("install");let new=to.join("install");
+        fs::create_dir_all(old.join("Vendor/Progress")).unwrap();fs::create_dir_all(&new).unwrap();
+        fs::write(old.join("bgi.gdb"),b"cloud").unwrap();
+        fs::write(old.join("Vendor/Progress/slot"),b"nested").unwrap();
+        fs::write(new.join("bgi.gdb"),b"local").unwrap();
+        fs::write(new.join("asset.arc"),b"keep").unwrap();
+        let mut ctx=CatalogEntry{key:EntryKey{container:from.display().to_string(),entry:"VN".into()},
+            work:identity::Work{title:"Original on A".into(),original_title:Some(" Ｆorest ".into()),
+                bindings:[("vndb".into(),"v1".into())].into(),..Default::default()},
+            executable:None,profile_user: None, active_prefix:Some(from.clone()),game_directory:Some(old.clone()),container_name:"old".into(),
+            scope_path:None,backend:"wine".into(),account:None};
+        let (game,sources)=identity::resolve_current(sender.root(),&ctx,&[old.join("bgi.gdb"),old.join("Vendor/Progress")]).unwrap();
+        let plan=StagedBackup::prepare(&sender,&[Target{game,sources:Ok(sources)}],&AtomicBool::new(false),|_|Ok(()),|_,_,_|{}).unwrap();
+        let external=base.join("external");fs::create_dir(&external).unwrap();let remote=Remote::folder(&external).unwrap();
+        let destination=Remembered::Folder{path:external};let binding=destination.target_id().unwrap();
+        plan.deliver(&sender,&remote,&binding,&AtomicBool::new(false),&mut |_|{}).unwrap();destination.save(receiver.root()).unwrap();
+        ctx.key.container=to.display().to_string();ctx.backend="adv-run".into();ctx.scope_path=Some(to.join("scope"));
+        ctx.active_prefix=Some(to.join("scope/wine64-prefix"));ctx.game_directory=Some(new.clone());
+        ctx.work.title="Another display name".into();ctx.work.original_title=Some("forest".into());
+        ctx.work.bindings=[("bangumi".into(),"456".into())].into();
+        let run=||resume(&receiver,&ctx,false,std::slice::from_ref(&to),Some(&binding),|_|Ok(())).unwrap();
+        let super::super::ResumeOutcome::Conflict(review)=run() else{panic!("expected a preview")};
+        assert_eq!(review.replace_count,1);
+        assert!(!new.join("Vendor").exists());
+        assert!(identity::current(receiver.root(),&ctx).unwrap().is_none());
+        fs::write(new.join("bgi.gdb"),b"changed after preview").unwrap();
+        assert!(review.apply(&receiver,|_|Ok(())).is_err(),"approval stays bound to the old bytes");
+        let super::super::ResumeOutcome::Conflict(review)=run() else{panic!("expected another preview")};
+        review.apply(&receiver,|_|Ok(())).unwrap();
+        assert_eq!(fs::read(new.join("bgi.gdb")).unwrap(),b"cloud");
+        assert_eq!(fs::read(new.join("Vendor/Progress/slot")).unwrap(),b"nested");
+        assert_eq!(fs::read(new.join("asset.arc")).unwrap(),b"keep");
+        assert!(receiver.list_snapshots().unwrap().iter().any(|s|s.trigger==maltoria_saves::Trigger::Safety));
+        assert!(matches!(run(),super::super::ResumeOutcome::Skipped));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn discovery_is_read_only_and_first_launch_restores_to_the_new_profile() {
         let base = std::env::temp_dir()
             .canonicalize()
@@ -386,7 +419,7 @@ mod tests {
             },
             container_name: "test".into(),
             executable: None,
-            game_directory: None,
+            profile_user: None, active_prefix: None, game_directory: None,
             backend: "wine".into(),
             scope_path: None,
             account: None,

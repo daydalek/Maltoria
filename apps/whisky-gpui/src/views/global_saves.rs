@@ -280,6 +280,11 @@ impl GlobalSaves {
             .map(|(_, r)| r.target.game.title.clone())
             .collect()
     }
+    pub(super) fn explicitly_selected_game(&self)->Option<maltoria_saves::identity::EntryKey>{
+        if self.checked.len()!=1{return None}
+        let row=self.data.sets.get(self.checked.iter().next()?)?;
+        Some(maltoria_saves::identity::EntryKey{container:row.container.as_ref()?.to_str()?.into(),entry:row.entry.clone()?})
+    }
     pub(crate) fn checked_sets(&self) -> Vec<String> {
         self.checked.iter().cloned().collect()
     }

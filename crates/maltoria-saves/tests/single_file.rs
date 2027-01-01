@@ -27,7 +27,7 @@ fn loose_bgi_file_roundtrips_without_claiming_the_game_directory() {
         },
         container_name: "fixture".into(),
         executable: None,
-        game_directory: Some(game.clone()),
+        profile_user: None, active_prefix: None, game_directory: Some(game.clone()),
         backend: "wine".into(),
         scope_path: None,
         account: None,
@@ -77,6 +77,7 @@ fn loose_bgi_file_roundtrips_without_claiming_the_game_directory() {
                 .root()
                 .join("snapshots")
                 .join(format!("{version}.json")),
+            source_id: None,
             owned_files: Default::default(),
         }],
     };
@@ -141,7 +142,7 @@ fn added_slots_restore_with_existing_single_file_and_safety_backup() {
         },
         container_name: "fixture".into(),
         executable: None,
-        game_directory: Some(game.clone()),
+        profile_user: None, active_prefix: None, game_directory: Some(game.clone()),
         backend: "wine".into(),
         scope_path: None,
         account: None,
@@ -202,6 +203,7 @@ fn added_slots_restore_with_existing_single_file_and_safety_backup() {
                 target,
                 sensitive: true,
                 source: source.clone(),
+                source_id: None,
                 owned_files: Default::default(),
             })
             .collect(),

@@ -3,7 +3,7 @@ use crate::identity::{EntryKey, Work};
 use std::fs;
 
 #[test]
-fn directory_members_must_be_single_link_and_replacements_change_stamp() {
+fn linked_regular_members_are_discoverable_but_replacements_change_the_review_stamp() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let game = root.join("game");
@@ -26,7 +26,7 @@ fn directory_members_must_be_single_link_and_replacements_change_stamp() {
         backend: "wine".into(),
         account: None,
         executable: None,
-        game_directory: Some(game),
+        profile_user: None, active_prefix: None, game_directory: Some(game),
         scope_path: None,
     };
     let repo = root.join("repo");
@@ -47,7 +47,7 @@ fn directory_members_must_be_single_link_and_replacements_change_stamp() {
     assert!(!suggest(&ctx, &repo).contains(&candidate));
     fs::hard_link(&other, root.join("alias")).unwrap();
     assert!(
-        !suggest(&ctx, &repo)
+        suggest(&ctx, &repo)
             .iter()
             .any(|c| c.path == saves && !c.single_file)
     );

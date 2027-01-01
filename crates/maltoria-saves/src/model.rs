@@ -16,6 +16,20 @@ pub const MAX_FILE_BYTES: u64 = 1 << 40;
 pub fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
+#[derive(Debug)]
+pub enum FilenameIssue { NotPortable(String), Ambiguous(String) }
+impl std::fmt::Display for FilenameIssue {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        match self {
+            Self::NotPortable(n)=>write!(f,"save filename {n:?} is not portable"),
+            Self::Ambiguous(n)=>write!(f,"ambiguous normalized filename: {n:?}"),
+        }
+    }
+}
+impl std::error::Error for FilenameIssue {}
+impl From<FilenameIssue> for io::Error {
+    fn from(value:FilenameIssue)->Self{io::Error::new(io::ErrorKind::InvalidData,value)}
+}
 pub fn is_id(s: &str) -> bool {
     uuid::Uuid::parse_str(s)
         .is_ok_and(|id| id.get_version_num() == 4 && id.hyphenated().to_string() == s)
@@ -139,7 +153,7 @@ impl Source {
     pub(crate) fn open_root(&self) -> io::Result<std::fs::File> {
         let fd = crate::scan::open_abs(&self.physical, !self.location.single_file)?;
         let meta = fd.metadata()?;
-        if self.location.single_file && (!meta.is_file() || std::os::unix::fs::MetadataExt::nlink(&meta) != 1) {
+        if self.location.single_file && !meta.is_file() {
             return Err(invalid("selected save file is no longer a regular file"));
         }
         Ok(fd)
@@ -197,10 +211,10 @@ impl Snapshot {
         let mut folded = BTreeSet::new();
         let mut size = 0u64;
         for e in &self.entries {
+            if !portable_relative(&e.path){return Err(FilenameIssue::NotPortable(e.path.clone()).into());}
+            if !folded.insert((&e.location_id, folded_path(&e.path))) {return Err(FilenameIssue::Ambiguous(e.path.clone()).into());}
             if !ids.contains(&e.location_id)
-                || !portable_relative(&e.path)
                 || e.size > MAX_FILE_BYTES
-                || !folded.insert((&e.location_id, folded_path(&e.path)))
                 || (e.object.is_none() && e.size != 0)
                 || e.object
                     .as_ref()

@@ -31,6 +31,8 @@ fn err(s: impl ToString) -> io::Error {
 pub struct Location {
     pub id: Uuid,
     pub source: PathBuf,
+    /// Source manifest UUID can differ from the local binding/journal UUID.
+    pub source_id: Option<Uuid>,
     pub target: PathBuf,
     /// Positive local ownership evidence; never inferred from filenames or a foreign archive.
     pub owned_files: BTreeSet<PathBuf>,
@@ -98,6 +100,9 @@ impl Preview {
             && self.binding == next.binding
     }
 
+    pub fn has_existing_files(&self) -> bool {
+        self.old.iter().any(|tree| tree.values().any(|n| matches!(n, Node::File {..})))
+    }
     pub fn changes(&self) -> &[Change] {
         &self.changes
     }
@@ -534,7 +539,7 @@ fn inventory(base: &Path, single_file: bool) -> io::Result<(Tree, DirectoryIds)>
         Err(e) => return Err(e),
     };
     let meta = root.metadata()?;
-    if !(if single_file { meta.is_file() && meta.nlink() == 1 } else { meta.is_dir() }) {
+    if !(if single_file { meta.is_file() } else { meta.is_dir() }) {
         return Err(err("file/directory type conflict or multiply linked file"));
     }
     let mount = crate::scan::mount_id(&root)?;
@@ -629,7 +634,7 @@ fn desired(r: &Request, l: &Location) -> io::Result<Tree> {
         return Err(err("snapshot identity mismatch"));
     }
     let mut t = Tree::new();
-    let location_id = l.id.to_string();
+    let location_id = l.source_id.unwrap_or(l.id).to_string();
     for e in s
         .entries
         .into_iter()
@@ -659,13 +664,28 @@ fn desired(r: &Request, l: &Location) -> io::Result<Tree> {
     }
     Ok(t)
 }
-fn payload(r: &Request, l: &Location, k: &Path, node: Option<&Node>) -> PathBuf {
+fn payload(r: &Request, l: &Location, k: &Path, node: Option<&Node>) -> io::Result<PathBuf> {
     if manifest_source(r, l)
         && let Some(Node::File { sha256, .. }) = node
     {
-        return r.repository.join("objects").join(&sha256[..2]).join(sha256);
+        return Ok(r.repository.join("objects").join(&sha256[..2]).join(sha256));
     }
-    crate::entry_path(&l.source, k)
+    if !manifest_source(r,l) && node.is_some_and(|n| matches!(n,Node::File{..})) {
+        use unicode_normalization::UnicodeNormalization;
+        let mut p=l.source.clone();
+        for component in k.components() {
+            let name=component.as_os_str().to_str().ok_or_else(||err("invalid source name"))?;
+            if !p.join(name).try_exists()? {
+                let names=crate::scan::names_native(&open_dir(&p)?, MAX_ITEMS)?;
+                let mut matching=names.iter().filter(|s|s.nfc().eq(name.nfc()));
+                let unique=matching.next().ok_or_else(||err("source entry disappeared"))?;
+                if matching.next().is_some() { return Err(err("ambiguous source name")); }
+                p.push(unique);
+            } else { p.push(name); }
+        }
+        return Ok(p);
+    }
+    Ok(crate::entry_path(&l.source,k))
 }
 fn verify_anchors(anchors: &[(PathBuf, u64, u64)]) -> io::Result<()> {
     for (p, dev, ino) in anchors {
@@ -680,8 +700,20 @@ pub fn preview(r: &Request) -> io::Result<Preview> {
     preview_bounded(r, MAX_ITEMS)
 }
 fn preview_bounded(r: &Request, item_limit: usize) -> io::Result<Preview> {
-    check_request(r, true)?;
-    let registry = crate::identity::Registry::read(&r.repository)?;
+    preview_inner(r,item_limit,crate::identity::Registry::read(&r.repository)?)
+}
+/// Read-only preview using a local, not-yet-published binding plan. The
+/// actual apply always reopens the on-disk registry under its lock.
+pub fn preview_for_binding(r:&Request,plan:&crate::identity::presets::Prepared)->io::Result<Preview>{
+    if plan.game.install_id!=r.game.to_string() || r.locations.len()!=plan.locations.len()
+        || !r.locations.iter().all(|l|plan.locations.iter().any(|m|m.physical==l.target && m.local.id==l.id.to_string()
+            && l.source_id.is_some_and(|id|id.to_string()==m.source.id))) {
+        return Err(err("review does not match local binding plan"));
+    }
+    preview_inner(r,MAX_ITEMS,plan.projected(&r.repository)?)
+}
+fn preview_inner(r:&Request,item_limit:usize,registry:crate::identity::Registry)->io::Result<Preview>{
+    check_request(r,true)?;
     // Stop before enumerating another game's live files, even when that game
     // is not running (or both installations use the same bottle).
     require_exclusive_targets(&registry, r)?;
@@ -701,8 +733,10 @@ fn preview_bounded(r: &Request, item_limit: usize) -> io::Result<Preview> {
         let nearest = nearest(&l.target)?;
         // Only the selected leaf may be created. Missing intermediate directories
         // require a separately reviewed target; never invent unjournaled ancestors.
-        if nearest != l.target && l.target.parent() != Some(nearest.as_path()) {
-            return Err(err("choose an existing parent for the new save folder"));
+        if !r.allowed_roots.iter().any(|root| nearest.starts_with(root))
+            || l.target.strip_prefix(&nearest).map_or(true, |tail| tail.components().count() > MAX_DEPTH)
+        {
+            return Err(err("missing parent is outside the approved restore root"));
         }
         let m = open_dir(&nearest)?.metadata()?;
         v.anchors.push((nearest, m.dev(), m.ino()));
@@ -714,19 +748,7 @@ fn preview_bounded(r: &Request, item_limit: usize) -> io::Result<Preview> {
         if new.is_empty() {
             return Err(err("missing snapshot source"));
         }
-        // Case/Unicode aliases across the live directory and the snapshot are
-        // ambiguous even when the preview happens to run on a case-sensitive host.
-        let mut spellings = BTreeMap::new();
-        for key in old.keys().chain(new.keys()) {
-            let folded =
-                crate::folded_path(key.to_str().ok_or_else(|| err("invalid path encoding"))?);
-            if spellings
-                .insert(folded, key)
-                .is_some_and(|prior| prior != key)
-            {
-                return Err(err("ambiguous normalized filename"));
-            }
-        }
+        let new = align_spelling(&old, new)?;
         let keys: BTreeSet<_> = old.keys().chain(new.keys()).cloned().collect();
         let mut retained = 0;
         for path in keys {
@@ -741,6 +763,10 @@ fn preview_bounded(r: &Request, item_limit: usize) -> io::Result<Preview> {
                 (None, Some(_)) => Kind::Add,
                 _ => unreachable!(),
             };
+            if matches!(kind,Kind::Replace|Kind::Remove) && matches!(old.get(&path),Some(Node::File{..}))
+                && anchored_open(&crate::entry_path(&l.target,&path))?.metadata()?.nlink()!=1 {
+                return Err(err("cannot overwrite a shared hard-linked save file; choose an independent destination"));
+            }
             if kind != Kind::Keep && !path.to_str().is_some_and(crate::portable_relative) {
                 return Err(err(
                     "changed file cannot be represented in a portable safety snapshot",
@@ -762,6 +788,32 @@ fn preview_bounded(r: &Request, item_limit: usize) -> io::Result<Preview> {
     transaction::preflight_journal(r, &v)?;
     Ok(v)
 }
+fn align_spelling(old: &Tree, wanted: Tree) -> io::Result<Tree> {
+    use unicode_normalization::UnicodeNormalization;
+    let mut existing = BTreeMap::new();
+    for k in old.keys() {
+        let text = k.to_str().ok_or_else(|| err("non-UTF-8 name in restore target"))?;
+        if existing.insert(crate::folded_path(text), k).is_some() {
+            return Err(crate::FilenameIssue::Ambiguous(text.into()).into());
+        }
+    }
+    let mut mapped = BTreeMap::<PathBuf,PathBuf>::new();
+    let mut result = Tree::new();
+    for (k,node) in wanted {
+        let text=k.to_str().ok_or_else(||err("invalid source filename"))?;
+        let key=if let Some(local)=existing.get(&crate::folded_path(text)) {
+            if local.to_str().unwrap().nfc().ne(text.nfc()) {
+                return Err(crate::FilenameIssue::Ambiguous(text.into()).into());
+            }
+            (*local).clone()
+        } else if k.as_os_str().is_empty() { k.clone() }
+        else { mapped.get(k.parent().unwrap()).ok_or_else(||err("missing source parent"))?.join(k.file_name().unwrap()) };
+        mapped.insert(k,key.clone());
+        if result.insert(key,node).is_some() { return Err(err("colliding save filenames")); }
+    }
+    Ok(result)
+}
+
 fn check_inventory_size(count: usize, limit: usize) -> io::Result<()> {
     if count > limit {
         Err(err("merged restore inventory exceeds recovery limit"))
