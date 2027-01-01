@@ -51,13 +51,14 @@ extension ApplicationService {
             sharing: (bottle["wineConfig"] as? [String: Any])?["shareHitodeUserData"] as? Bool == true
                 && machine == nil
         )
-        let activePrefix: String? = if backend == "wine" {
-            entry.bottleURL.path
+        let activePrefix: String?
+        if backend == "wine" {
+            activePrefix = entry.bottleURL.path
         } else if backend.hasPrefix("adv-run"), let scope {
             let data = URL(fileURLWithPath: scope, isDirectory: true)
-            machine == 0x8664 ? data.appendingPathComponent("wine64-prefix").path
+            activePrefix = machine == 0x8664 ? data.appendingPathComponent("wine64-prefix").path
                 : data.deletingLastPathComponent().appendingPathComponent("wine").path
-        } else { nil }
+        } else { activePrefix = nil }
         let profileUser: String? = if backend == "wine" {
             HitodeUserDataSharing.detectWineUserName(bottleURL: entry.bottleURL)
         } else if backend.hasPrefix("adv-run") { "Player" } else { nil }

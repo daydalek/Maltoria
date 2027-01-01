@@ -125,23 +125,26 @@ public enum HitodeDirectory {
     #endif
 
     // Policy also runs outside the main actor, alongside DefaultExecutionBackend.current().
-    static func currentSelection() -> (path: String, win64: Bool)? {
+    private static func selectionPreferences() -> (path: String?, win64: String?) {
         #if os(Linux)
         guard let data = try? Data(contentsOf: HostPaths.preferences()),
               let values = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
-        else { return nil }
-        guard let path = values[key] as? String, !path.isEmpty else { return nil }
-        return (path, values[win64Key] as? String == path)
+        else { return (nil, nil) }
+        return (values[key] as? String, values[win64Key] as? String)
         #else
         let values = UserDefaults(suiteName: DefaultExecutionBackend.preferencesDomain) ?? .standard
-        guard let path = values.string(forKey: key), !path.isEmpty else { return nil }
-        return (path, values.string(forKey: win64Key) == path)
+        return (values.string(forKey: key), values.string(forKey: win64Key))
         #endif
     }
 
+    static func currentSelection() -> (path: String, win64: Bool)? {
+        let values = selectionPreferences()
+        guard let path = values.path, !path.isEmpty else { return nil }
+        return (path, values.win64 == path)
+    }
+
     public static var managedWin64Requested: Bool {
-        let values = UserDefaults(suiteName: DefaultExecutionBackend.preferencesDomain) ?? .standard
-        return AdvRunPlatform.isSupported && values.string(forKey: win64Key) == "managed"
+        AdvRunPlatform.isSupported && selectionPreferences().win64 == "managed"
     }
 
     public static func win64Enabled() -> Bool {
