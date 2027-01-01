@@ -355,6 +355,9 @@ impl WhiskyApp {
         cx: &mut Context<Self>,
     ) {
         let automatic = matches!(action, Action::Exit);
+        let deliver = automatic && self.save_sync.automatic;
+        let offline = self.offline();
+        let mut delivery_probe = self.bridge.restore_probe();
         let discovery = matches!(action, Action::Discover);
         let manual_write = matches!(
             action,
@@ -392,7 +395,12 @@ impl WhiskyApp {
             smol::unblock(move || {
                 if automatic && let Ok(ref path) = repo {
                     return smol::block_on(saves::retry_contended_exit(
-                        || saves::execute_for_game(Ok(path.clone()), Action::Exit, ctx.as_ref()),
+                        || {
+                            if deliver && let Some(ctx) = &ctx {
+                                return super::save_remote::deliver_exit(ctx, offline, &mut delivery_probe);
+                            }
+                            saves::execute_for_game(Ok(path.clone()), Action::Exit, ctx.as_ref())
+                        },
                         || probe(&container),
                         async |delay| {
                             smol::Timer::after(delay).await;
@@ -411,6 +419,9 @@ impl WhiskyApp {
                 if automatic && matches!(report.state, Status::Unconfigured) {
                     return;
                 }
+                if let Some(stats) = &report.delivery {
+                    this.show_notice(super::save_remote::delivery_notice(stats), cx);
+                }
                 if automatic
                     && matches!(
                         report.state,
@@ -425,7 +436,9 @@ impl WhiskyApp {
                         .unwrap_or(&key.id);
                     this.show_notice(format!("{} · {}", title, status_text(&report.state)), cx);
                 }
-                if let Some(page) = &mut this.save_page
+                if deliver {
+                    this.refresh_visible_save(cx);
+                } else if let Some(page) = &mut this.save_page
                     && page.key == key
                     && page_id.as_ref() == Some(&page.picker)
                     && (!automatic || !page.busy)
@@ -465,6 +478,21 @@ impl WhiskyApp {
         })
         .detach();
         cx.notify();
+    }
+
+    fn save_folder_shortcut(&self, page: &SavePage, index: usize, label: String, path: String, cx: &Context<Self>) -> Button {
+        let picker = page.picker.clone();
+        Button::new(("save-location-preset", index))
+            .small()
+            .icon(icon("folder", theme::ICON_SM))
+            .label(label)
+            .disabled(page.busy || !self.service_available("system.chooseFolders")
+                || !self.service_available("library.saveContext"))
+            .on_click(cx.listener(move |this, _, _, _| {
+                if this.save_page.as_ref().is_some_and(|p| p.picker == picker && !p.busy) {
+                    this.bridge.choose_folders(&picker, &path);
+                }
+            }))
     }
 
     pub(super) fn save_sheet(&self, cx: &Context<Self>) -> AnyElement {
@@ -561,6 +589,30 @@ impl WhiskyApp {
         }
 
         let setup = settings.folders.is_empty();
+        let mut presets = col().gap(px(theme::SPACE_SM));
+        let learned = report.learned.iter().chain(self.cloud_folder_presets(&page.key))
+            .filter(|path| !settings.folders.contains(path)).collect::<std::collections::BTreeSet<_>>();
+        if !report.shortcuts.is_empty() || !learned.is_empty() {
+            presets = presets.child(muted(hub.presets_hint));
+            let mut shortcuts = row().flex_wrap().gap(px(theme::SPACE_SM));
+            for (index, shortcut) in report.shortcuts.iter().enumerate() {
+                let label = match shortcut.root {
+                    "game" => s().dialogs.game_folder.to_owned(),
+                    "documents" => hub.container_documents.to_owned(),
+                    _ => shortcut.suffix().to_owned(),
+                };
+                let label = if shortcut.profile.is_empty() { label }
+                    else { format!("{} · {label}", shortcut.profile) };
+                shortcuts = shortcuts.child(self.save_folder_shortcut(page, index, label,
+                    shortcut.path.display().to_string(), cx));
+            }
+            presets = presets.child(shortcuts);
+            for (index, path) in learned.into_iter().enumerate() {
+                let path = path.display().to_string();
+                presets = presets.child(self.save_folder_shortcut(page, report.shortcuts.len() + index,
+                    path.clone(), path, cx));
+            }
+        }
         let expected_backup_page = page.picker.clone();
         let actions = row()
             .gap(px(theme::SPACE_SM))
@@ -683,6 +735,7 @@ impl WhiskyApp {
             .child(status_banner(&report.state, busy, status))
             .when(!settings.folders.is_empty(), |d| d.child(folders))
             .child(actions)
+            .child(presets)
             .when(setup, |d| d.child(muted(hub.scan_hint)))
             .when(!removal, |d| d.child(divider_line()).child(auto_row))
             .when(active, |d| {

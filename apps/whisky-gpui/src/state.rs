@@ -1326,6 +1326,9 @@ pub(crate) struct WhiskyApp {
     pub(crate) download_registry: crate::views::cloud_archive::DownloadRegistry,
     pub(crate) cloud_archive_view: Option<crate::views::cloud_archive::ArchiveView>,
     pub(crate) save_remote: crate::views::save_remote::SaveRemote,
+    pub(crate) save_sync: crate::views::save_remote::SaveSync,
+    pub(crate) save_handoff: Option<crate::views::save_remote::Handoff>,
+    pub(crate) pending_launch: Option<crate::views::save_remote::PendingLaunch>,
     pub(crate) google_setup: crate::views::google_setup::GoogleSetup,
     pub(crate) save_remote_in_flight: Option<uuid::Uuid>,
     pub(crate) save_backup: crate::views::save_remote::SaveBackupPanel,
@@ -1727,6 +1730,9 @@ impl WhiskyApp {
             download_registry: Default::default(),
             cloud_archive_view: None,
             save_remote: Default::default(),
+            save_sync: crate::views::save_remote::SaveSync::load(),
+            save_handoff: None,
+            pending_launch: None,
             google_setup: Default::default(),
             save_remote_in_flight: None,
             save_backup: Default::default(),
@@ -11223,14 +11229,7 @@ impl WhiskyApp {
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| path.to_owned())
                 });
-            self.show_notice(crate::i18n::s().state.notice_launching(&title), cx);
-            self.note_game_launch(&picker.container, &picker.entry_id);
-            self.active_executables
-                .insert(picker.entry_id.clone(), path.to_owned());
-            self.runtime
-                .set_state(&picker.entry_id, RuntimeState::Preparing);
-            self.bridge
-                .launch(&picker.container, &picker.entry_id, Some(path));
+            self.launch_entry_directly(&picker.container, &picker.entry_id, &title, path, cx);
         }
         self.preview.sheet = None;
         self.preview.sheet_history.clear();
@@ -11360,23 +11359,7 @@ impl WhiskyApp {
                     .game(index)
                     .map(|g| g.title.clone())
                     .unwrap_or_default();
-                self.show_notice(crate::i18n::s().state.notice_launching(&title), cx);
-                self.note_game_launch(&container, &entry_id);
-                self.runtime.set_state(&entry_id, RuntimeState::Preparing);
-                self.bridge.launch(&container, &entry_id, None);
-                if !cfg!(target_os = "linux") && self.capture.panel_open
-                    && self
-                        .capture
-                        .context
-                        .as_ref()
-                        .is_some_and(|c| c.0 == container && c.1 == entry_id)
-                {
-                    self.capture.on_game_launched(
-                        &self.bridge,
-                        self.translation_page.provider_probe_pending(),
-                        cx,
-                    );
-                }
+                self.launch_with_saves(&container, &entry_id, &title, None, cx);
             }
             RuntimeAction::Cancel => {
                 // Cancel is only accepted while preparing/launching; showing the
@@ -12389,6 +12372,7 @@ impl WhiskyApp {
             || self.clipboard_prompt.is_some()
             || self.legacy_import_prompt
             || self.legacy_fullscreen_prompt.is_some()
+            || self.restore_failed()
             || self.native_d3dx9_prompt.is_some()
             || self.direct_draw_gdi_prompt.is_some()
             || (self.setup_dialog && !self.settings_window.is_active())
@@ -13375,16 +13359,23 @@ impl WhiskyApp {
         if crate::model::cloud_work_id(entry_id).is_some() {
             return;
         }
-        let exe_name = std::path::Path::new(executable)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| executable.to_owned());
-        self.show_notice(crate::i18n::s().state.notice_launching_entry(&exe_name, &title), cx);
+        self.launch_with_saves(container, entry_id, title, Some(executable), cx);
+    }
+
+    pub(crate) fn dispatch_game_launch(&mut self, container: &str, entry_id: &str, title: &str, executable: Option<&str>, cx: &mut Context<Self>) {
+        if let Some(executable) = executable {
+            let exe_name = std::path::Path::new(executable)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| executable.to_owned());
+            self.show_notice(crate::i18n::s().state.notice_launching_entry(&exe_name, &title), cx);
+            self.active_executables.insert(entry_id.to_owned(), executable.to_owned());
+        } else {
+            self.show_notice(crate::i18n::s().state.notice_launching(&title), cx);
+        }
         self.note_game_launch(container, entry_id);
-        self.active_executables
-            .insert(entry_id.to_owned(), executable.to_owned());
         self.runtime.set_state(entry_id, RuntimeState::Preparing);
-        self.bridge.launch(container, entry_id, Some(executable));
+        self.bridge.launch(container, entry_id, executable);
         if !cfg!(target_os = "linux")
             && self.capture.panel_open
             && self

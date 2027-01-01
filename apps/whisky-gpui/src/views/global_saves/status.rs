@@ -40,15 +40,23 @@ pub(crate) fn record_uploads(repo: &Repository, ids: &[String]) -> io::Result<()
     atomic_json(&repo.root().join(UPLOADS), &all)
 }
 
-fn check(root: &Path, snapshot: &str, sources: &[maltoria_saves::Source]) -> Check {
+fn check(root: &Path, game: &GameIdentity, snapshot: Option<&str>, sources: &[maltoria_saves::Source]) -> Check {
     let result = Repository::open(root).and_then(|repo| {
-        repo.compare(snapshot, sources, |p| {
+        let limit = |p: Progress| {
             if p.bytes > CHECK_BYTES {
                 Err(io::ErrorKind::FileTooLarge.into())
             } else {
                 Ok(())
             }
-        })
+        };
+        if let Some(id) = snapshot {
+            return repo.compare(id, sources, limit);
+        }
+        let last = repo.last_delivery(game)?.ok_or(io::ErrorKind::NotFound)?;
+        let entries = repo.live_entries(sources, limit)?;
+        Ok(if entries == last.entries { Inspection::Current }
+            else if entries.iter().all(|e| e.object.is_none()) { Inspection::Empty }
+            else { Inspection::Changed })
     });
     match result {
         Ok(Inspection::Current) => Check::Current,
@@ -74,7 +82,7 @@ impl GlobalSaves {
         self.data
             .sets
             .iter()
-            .filter(|(_, r)| r.latest.is_some() && r.target.sources.is_ok())
+            .filter(|(_, r)| (r.latest.is_some() || r.delivered.is_some()) && r.target.sources.is_ok())
     }
     /// One line for the header, or nothing when the answer is not certain.
     pub(super) fn backup_summary(&self) -> Option<(String, bool)> {
@@ -99,7 +107,7 @@ impl GlobalSaves {
     /// Label and colour for a set whose folders are available.
     pub(super) fn backup_state(&self, id: &str, row: &SetRow) -> (&'static str, u32) {
         let h = &s().save_center;
-        if row.latest.is_none() {
+        if row.latest.is_none() && row.delivered.is_none() {
             return (s().saves.no_history, theme::subtext());
         }
         match self.checks.get(id) {
@@ -115,6 +123,9 @@ impl GlobalSaves {
 impl SetRow {
     pub(super) fn upload_label(&self) -> Option<String> {
         let h = &s().save_center;
+        if let Some(ms) = self.delivered.filter(|ms| Some(*ms) >= self.latest_ms) {
+            return Some(h.upload_current(&minute(ms)));
+        }
         self.latest.as_ref()?;
         Some(match self.uploaded_ms {
             None => h.upload_none.into(),
@@ -150,7 +161,8 @@ impl WhiskyApp {
                 Some((
                     r.target.game.title.clone(),
                     id.clone(),
-                    r.latest.clone()?,
+                    r.target.game.clone(),
+                    r.latest.clone().filter(|_| r.latest_ms > r.delivered),
                     r.target.sources.as_ref().ok()?.clone(),
                 ))
             })
@@ -161,11 +173,11 @@ impl WhiskyApp {
         queue.sort_by(|a, b| a.0.cmp(&b.0));
         g.checking = true;
         g.check_task = Some(cx.spawn(async move |this, cx| {
-            for (_, id, snapshot, sources) in queue {
+            for (_, id, game, snapshot, sources) in queue {
                 let root = root.clone();
                 let result = cx
                     .background_executor()
-                    .spawn(async move { check(&root, &snapshot, &sources) })
+                    .spawn(async move { check(&root, &game, snapshot.as_deref(), &sources) })
                     .await;
                 let open = this
                     .update(cx, |this, cx| {

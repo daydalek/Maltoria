@@ -44,6 +44,7 @@ struct SetRow {
     paths: Vec<String>,
     latest: Option<String>,
     latest_ms: Option<i64>,
+    delivered: Option<i64>,
     automatic: Option<bool>,
     uploaded_ms: Option<i64>,
     latest_uploaded: bool,
@@ -108,6 +109,7 @@ fn inventory(repo: &Repository) -> io::Result<Inventory> {
                     container,
                     latest: None,
                     latest_ms: None,
+                    delivered: repo.last_delivery(&install.game(set)).ok().flatten().map(|s| s.created_ms),
                     automatic: crate::saves::preference(repo, &set.id, None).ok(),
                     uploaded_ms: None,
                     latest_uploaded: false,
@@ -130,6 +132,7 @@ fn inventory(repo: &Repository) -> io::Result<Inventory> {
                 paths: vec![],
                 latest: None,
                 latest_ms: None,
+                delivered: None,
                 automatic: None,
                 uploaded_ms: None,
                 latest_uploaded: false,
@@ -180,6 +183,7 @@ pub(crate) struct GlobalSaves {
     last_warnings: Option<(String, BTreeMap<String, batch::WarningReview>)>,
     tab: Tab,
     outgoing: bool,
+    pub(super) plan: Option<Arc<maltoria_saves::remote::StagedBackup>>,
     home_page: usize,
     incoming: Vec<String>,
     just_imported: bool,
@@ -280,6 +284,9 @@ impl GlobalSaves {
         self.checked.iter().cloned().collect()
     }
     pub(crate) fn selected_snapshots(&self) -> Vec<String> {
+        if let Some(plan) = &self.plan {
+            return plan.ids();
+        }
         if matches!(self.tab, Tab::Find | Tab::Transfer) || (!self.outgoing && matches!(self.tab, Tab::Remote | Tab::Packs)) {
             return Vec::new();
         }
@@ -302,6 +309,7 @@ impl GlobalSaves {
     }
 }
 enum ResultPage {
+    Prepared(maltoria_saves::remote::StagedBackup, HashSet<String>),
     Data(Inventory),
     Completed(Inventory, Batch, BTreeMap<String, batch::WarningReview>),
     Reviewed(Review),
@@ -400,6 +408,20 @@ impl WhiskyApp {
                 }
                 let mut check = false;
                 match result {
+                    Ok(ResultPage::Prepared(plan, ids)) => {
+                        if this.preview.sheet == Some(crate::state::PreviewSheet::GlobalSaves)
+                            && g.tab == Tab::Library
+                        {
+                            g.clear_selection();
+                            g.checked = ids;
+                            g.outgoing = true;
+                            g.plan = Some(Arc::new(plan));
+                            this.navigate_saves(Tab::Remote, cx);
+                            this.prefill_destination(cx);
+                        }
+                        cx.notify();
+                        return;
+                    }
                     Ok(ResultPage::Audited(v)) => {
                         g.audit = Some(v);
                         g.review = None;
@@ -497,6 +519,16 @@ impl WhiskyApp {
         &mut self,
         ids: HashSet<String>,
         confirmation: Option<batch::WarningReview>,
+        cx: &mut Context<Self>,
+    ) {
+        self.collect_saves(ids, confirmation, false, cx)
+    }
+
+    fn collect_saves(
+        &mut self,
+        ids: HashSet<String>,
+        confirmation: Option<batch::WarningReview>,
+        guided: bool,
         cx: &mut Context<Self>,
     ) {
         if ids.is_empty() || self.global_saves.busy || self.save_restore.busy() || self.demo {
@@ -614,31 +646,31 @@ impl WhiskyApp {
                     .collect(),
             };
             let mut checked: Option<(String, Instant)> = None;
-            let (b, warnings) = batch::run_reviewed(
-                &repo,
-                &targets,
-                &opts,
-                &cancel,
-                |g: &GameIdentity| {
-                    if checked.as_ref().is_some_and(|(id, t)| {
-                        *id == g.set_id && t.elapsed() < Duration::from_millis(900)
-                    }) {
-                        return Ok(());
-                    }
-                    let p = containers
-                        .get(&g.set_id)
-                        .and_then(Option::as_ref)
-                        .ok_or(Reason::Unbound)?;
-                    probe(p).map_err(|_| Reason::Unknown)?;
-                    checked = Some((g.set_id.clone(), Instant::now()));
-                    Ok(())
-                },
-                |i, total, p| {
-                    if let Ok(mut state) = progress.lock() {
-                        *state = Some((i + 1, total, *p))
-                    }
-                },
-            )?;
+            let ready = |g: &GameIdentity| {
+                if checked.as_ref().is_some_and(|(id, t)| {
+                    *id == g.set_id && t.elapsed() < Duration::from_millis(900)
+                }) {
+                    return Ok(());
+                }
+                let p = containers
+                    .get(&g.set_id)
+                    .and_then(Option::as_ref)
+                    .ok_or(Reason::Unbound)?;
+                probe(p).map_err(|_| Reason::Unknown)?;
+                checked = Some((g.set_id.clone(), Instant::now()));
+                Ok(())
+            };
+            let observe = |i: usize, total: usize, p: &Progress| {
+                if let Ok(mut state) = progress.lock() {
+                    *state = Some((i + 1, total, *p))
+                }
+            };
+            if guided {
+                return maltoria_saves::remote::StagedBackup::prepare(
+                    &repo, &targets, &cancel, ready, observe,
+                ).map(|plan| ResultPage::Prepared(plan, ids));
+            }
+            let (b, warnings) = batch::run_reviewed(&repo, &targets, &opts, &cancel, ready, observe)?;
             Ok(ResultPage::Completed(inventory(&repo)?, b, warnings))
         })
     }
@@ -811,6 +843,7 @@ impl WhiskyApp {
             Tab::Restore => body = body.child(self.save_restore_controls(cx)),
             Tab::Remote => body = body.child(self.save_remote_controls(cx)),
             Tab::Library => {
+                body = body.children(self.save_handoff_card(cx));
                 if self.global_saves.data.pending || self.save_restore.has_queue() {
                     body = body.child(
                         Button::new("global-recover")
@@ -996,9 +1029,10 @@ impl WhiskyApp {
                                         .label(t.backup_selected)
                                         .disabled(busy)
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.run_global_batch(
+                                            this.collect_saves(
                                                 this.global_saves.checked.clone(),
                                                 None,
+                                                true,
                                                 cx,
                                             )
                                         })),
@@ -1928,6 +1962,62 @@ impl WhiskyApp {
                     t.clean,
                     Some(t.retention_hint.into()),
                     gc_body,
+                ));
+
+                let remote_busy = self.remote_busy();
+                let usage = self.remote_usage();
+                let mut remote_body = col()
+                    .gap(px(theme::SPACE_MD))
+                    .child(muted(t.remote_clean_hint))
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap(px(theme::SPACE_SM))
+                            .child(
+                                Button::new("global-remote-cache")
+                                    .label(t.clear_remote_cache)
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let root = this.global_store_root();
+                                        this.global_job(cx, move || {
+                                            let repo = Repository::open(root?)?;
+                                            maltoria_saves::remote::clear_metadata_cache(&repo)?;
+                                            Ok(ResultPage::Data(inventory(&repo)?))
+                                        })
+                                    })),
+                            )
+                            .child(
+                                Button::new("global-remote-usage")
+                                    .label(t.remote_usage_action)
+                                    .disabled(busy || remote_busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.check_remote_usage(cx);
+                                        if this.remote_usage().is_none() && !this.remote_busy() {
+                                            this.navigate_saves(Tab::Remote, cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("global-open-remote")
+                                    .label(t.open_remote_clean)
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.navigate_saves(Tab::Remote, cx)
+                                    })),
+                            ),
+                    );
+                if let Some(usage) = usage {
+                    remote_body = remote_body.child(muted(s().save_remote.usage_summary(
+                        &usage.games.to_string(),
+                        &usage.history.to_string(),
+                        &usage.data_objects.to_string(),
+                        &bytes(usage.data_bytes),
+                    )));
+                }
+                body = body.child(section_card(
+                    t.remote_usage_action,
+                    Some(t.remote_clean_hint.into()),
+                    remote_body,
                 ));
             }
         }

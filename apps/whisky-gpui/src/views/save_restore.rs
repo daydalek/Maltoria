@@ -164,6 +164,30 @@ impl SaveRestore {
         }
     }
 
+    fn removals_approved(&self) -> bool {
+        self.preview.as_ref().is_some_and(|(r, p)| {
+            !r.locations.is_empty()
+                && p.changes().iter().all(|c| {
+                    c.kind != Kind::Remove
+                        || self.approval.remove.contains(&(c.location, c.path.clone()))
+                })
+        })
+    }
+
+    fn approve_locations_for_overwrite(&mut self) -> bool {
+        if !self.removals_approved() {
+            return false;
+        }
+        let Some((r, _)) = &self.preview else {
+            return false;
+        };
+        for l in &r.locations {
+            self.approval.confirmed.insert(l.id);
+            self.approval.sensitive.insert(l.id);
+        }
+        true
+    }
+
     fn approved(&self) -> bool {
         self.preview.as_ref().is_some_and(|(r, p)| {
             !r.locations.is_empty()
@@ -275,6 +299,109 @@ struct RestoreInput {
     paths: BTreeMap<String, PathBuf>,
     automatic: BTreeMap<String, PathBuf>,
     owned: BTreeSet<(Uuid, PathBuf)>,
+}
+#[derive(Clone)]
+pub(super) struct ConflictDetails {
+    pub(super) game: maltoria_saves::GameIdentity,
+    pub(super) snapshot: Snapshot,
+    pub(super) target_id: String,
+    pub(super) add_count: usize,
+    pub(super) replace_count: usize,
+    pub(super) cloud_created_ms: i64,
+}
+
+/// Only local pins choose physical targets. Never use remote paths or list order.
+pub(super) fn resume_snapshot(
+    repo: &maltoria_saves::Repository,
+    game: &maltoria_saves::GameIdentity,
+    snapshot: &Snapshot,
+    target_id: &str,
+    known: &[PathBuf],
+    probe: impl FnMut(&std::path::Path) -> io::Result<()>,
+) -> io::Result<()> {
+    match resume_snapshot_ex(repo, game, snapshot, target_id, known, probe, false)? {
+        None => Ok(()),
+        Some(_) => Err(invalid("unprotected local changes")),
+    }
+}
+
+/// Same safety guarantees as `resume_snapshot`, except when `allow_overwrite`
+/// is explicitly confirmed by the user (existing files are still backed up to
+/// `restores/<txn>/before` by `restore::apply`).
+pub(super) fn resume_snapshot_ex(
+    repo: &maltoria_saves::Repository,
+    game: &maltoria_saves::GameIdentity,
+    snapshot: &Snapshot,
+    target_id: &str,
+    known: &[PathBuf],
+    probe: impl FnMut(&std::path::Path) -> io::Result<()>,
+    allow_overwrite: bool,
+) -> io::Result<Option<ConflictDetails>> {
+    let registry = Registry::read(repo.root())?;
+    let i = registry.installations.iter().position(|v| v.id == game.install_id && v.key.is_some())
+        .ok_or_else(|| invalid("missing installation"))?;
+    let set = registry.installations[i].sets.iter().find(|set| set.id == game.set_id && !set.imported_only
+        && set.account == game.account && set.backend == game.backend)
+        .ok_or_else(|| invalid("missing local profile"))?;
+    let sources = set.sources_for_app(game.steam_app_id.as_deref())?;
+    if sources.len() != snapshot.locations.len() {
+        return Err(invalid("different save layouts"));
+    }
+    let mut paths = BTreeMap::new();
+    let mut automatic = BTreeMap::new();
+    for loc in &snapshot.locations {
+        let mut matching = set.locations.iter().filter(|l| {
+            if snapshot.game.set_id == game.set_id {
+                l.portable() == *loc
+            } else {
+                sources.len() == 1 || (l.logical.root == loc.root && l.logical.relative == loc.relative
+                    && !loc.relative.is_empty())
+            }
+        });
+        let local = matching.next().ok_or_else(|| invalid("unbound location"))?;
+        if matching.next().is_some() || paths.values().any(|p| Some(p) == local.physical.as_ref()) {
+            return Err(invalid("ambiguous location"));
+        }
+        paths.insert(loc.id.clone(), local.physical.clone().ok_or_else(|| invalid("no root"))?);
+        automatic.insert(loc.id.clone(), local.selected.clone().ok_or_else(|| invalid("no pin"))?);
+    }
+    let request = RestoreInput {
+        registry, install_index: i, root: repo.root().into(), version: snapshot.id.clone(),
+        ids: paths.keys().cloned().collect(), paths, automatic,
+        create_only: Default::default(), owned: Default::default(),
+    }.build(known)?;
+    let preview = restore::preview(&request)?;
+    let add_count = preview.changes().iter().filter(|c| c.kind == Kind::Add).count();
+    let replace_count = preview.changes().iter().filter(|c| c.kind == Kind::Replace).count();
+    let live = repo.live_entries(&sources, crate::saves::capture_limit)?;
+    if !allow_overwrite
+        && replace_count > 0
+        && !repo.last_delivery(game)?.is_some_and(|old| old.entries == live)
+        && !repo.list_snapshots()?.iter().rev()
+            .find(|s| s.game == *game && s.trigger != maltoria_saves::Trigger::Safety && s.id != snapshot.id)
+            .is_some_and(|old| old.entries == live)
+    {
+        return Ok(Some(ConflictDetails {
+            game: game.clone(),
+            snapshot: snapshot.clone(),
+            target_id: target_id.to_owned(),
+            add_count,
+            replace_count,
+            cloud_created_ms: snapshot.created_ms,
+        }));
+    }
+    let ids: BTreeSet<_> = request.locations.iter().map(|l| l.id).collect();
+    let approval = Approval { confirmed: ids.clone(), sensitive: ids, ..Default::default() };
+    if add_count > 0 || replace_count > 0 {
+        restore::apply(&request, &preview, &approval, probe)?;
+    }
+    repo.record_delivery(&Snapshot {
+        game: game.clone(), id: Uuid::new_v4().to_string(),
+        entries: repo.live_entries(&sources, crate::saves::capture_limit)?,
+        locations: sources.into_iter().map(|s| s.location).collect(),
+        ..snapshot.clone()
+    }, target_id)?;
+    Ok(None)
 }
 impl RestoreInput {
     fn recovery(root: &std::path::Path, registry: &Registry, txn: Uuid) -> Option<(Uuid, String, Self)> {
@@ -1471,14 +1598,16 @@ impl WhiskyApp {
                             })),
                     )
                     .when(w.queued.is_empty(), |r| {
+                        let can_overwrite = w.removals_approved();
                         r.child(
                             Button::new("restore-now")
                                 .primary()
                                 .label(s().save_center.apply)
-                                .disabled(!w.approved())
+                                .disabled(!can_overwrite)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if !this.demo
                                         && this.save_restore.queued.is_empty()
+                                        && this.save_restore.approve_locations_for_overwrite()
                                         && this.save_restore.enqueue()
                                     {
                                         this.apply_restore_queue(cx);
@@ -1557,6 +1686,46 @@ mod tests {
     use gpui_kit::TestAppContext;
     use maltoria_saves::{GameIdentity, Repository, Source, Trigger, identity::EntryKey};
     use std::fs;
+
+    #[test]
+    fn continuation_uses_local_pins_and_protects_unsaved_changes() {
+        let root = std::env::temp_dir().canonicalize().unwrap()
+            .join(format!("continuation-{}", Uuid::new_v4()));
+        let bottle = root.join("bottle");
+        let local = bottle.join("saves");
+        let other = root.join("other");
+        fs::create_dir_all(&local).unwrap();
+        fs::create_dir(&other).unwrap();
+        let repo = Repository::open(root.join("repo")).unwrap();
+        let ctx = maltoria_saves::identity::CatalogEntry {
+            key: EntryKey { container: bottle.display().to_string(), entry: "game".into() },
+            work: Default::default(), container_name: "fixture".into(), executable: None,
+            game_directory: None, backend: "wine".into(), scope_path: None, account: None,
+        };
+        let (game, _) = maltoria_saves::identity::resolve_current(repo.root(), &ctx, std::slice::from_ref(&local)).unwrap();
+        let source = Source {
+            location: maltoria_saves::Location {
+                id: Uuid::new_v4().to_string(), root: "custom".into(), ..Default::default()
+            },
+            physical: other.clone(),
+        };
+        let foreign = GameIdentity {
+            install_id: Uuid::new_v4().to_string(), set_id: Uuid::new_v4().to_string(), ..game.clone()
+        };
+        let capture = || repo.lock().unwrap().capture(&foreign, std::slice::from_ref(&source), Trigger::Manual, false, |_| Ok(())).unwrap().snapshot;
+        let apply = |snap: &maltoria_saves::Snapshot| super::resume_snapshot(&repo, &game, snap, "fixture", std::slice::from_ref(&bottle), |_| Ok(()));
+        fs::write(other.join("slot"), b"one").unwrap();
+        apply(&capture()).unwrap();
+        assert_eq!(fs::read(local.join("slot")).unwrap(), b"one");
+        fs::write(other.join("slot"), b"two").unwrap();
+        apply(&capture()).unwrap();
+        assert_eq!(fs::read(local.join("slot")).unwrap(), b"two");
+        fs::write(local.join("slot"), b"unsaved").unwrap();
+        fs::write(other.join("slot"), b"three").unwrap();
+        assert!(apply(&capture()).is_err());
+        assert_eq!(fs::read(local.join("slot")).unwrap(), b"unsaved");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn proposed_folder_is_one_safe_component() {

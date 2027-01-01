@@ -12,8 +12,8 @@ pub(crate) enum Remembered {
     Folder {
         path: PathBuf,
     },
-    GoogleDrive,
-    OneDrive,
+    GoogleDrive { account: Option<String> },
+    OneDrive { account: Option<String> },
     Webdav {
         endpoint: String,
         username: Option<String>,
@@ -22,12 +22,30 @@ pub(crate) enum Remembered {
 }
 
 impl Remembered {
+    pub(super) fn target_id(&self) -> io::Result<String> {
+        use sha2::{Digest, Sha256};
+        let mut binding = self.clone();
+        // Throttling affects the transfer, not the storage namespace.
+        if let Self::Webdav { limited, .. } = &mut binding {
+            *limited = false;
+        }
+        Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&binding)?)))
+    }
+
+    /// A first sign-in enables continuation on a fresh device. Connecting
+    /// another account never redirects an existing automatic backup.
+    pub(crate) fn first_login(session: Session) -> io::Result<()> {
+        let repo = crate::saves::store()?;
+        let _guard = repo.lock()?;
+        Self::of(&Destination::Cloud(session), false).save_if_unset(repo.root())
+    }
+
     pub(super) fn of(destination: &Destination, limited: bool) -> Self {
         match destination {
             Destination::Folder(path) => Self::Folder { path: path.clone() },
             Destination::Cloud(session) => match session.provider() {
-                Provider::GoogleDrive => Self::GoogleDrive,
-                Provider::OneDrive => Self::OneDrive,
+                Provider::GoogleDrive => Self::GoogleDrive { account: Some(session.account().into()) },
+                Provider::OneDrive => Self::OneDrive { account: Some(session.account().into()) },
             },
             Destination::Dav { endpoint, credentials } => Self::Webdav {
                 endpoint: endpoint.clone(),
@@ -39,13 +57,39 @@ impl Remembered {
     pub(super) fn label(&self) -> String {
         match self {
             Self::Folder { path } => path.display().to_string(),
-            Self::GoogleDrive => provider_label(Provider::GoogleDrive).into(),
-            Self::OneDrive => provider_label(Provider::OneDrive).into(),
+            Self::GoogleDrive { .. } => provider_label(Provider::GoogleDrive).into(),
+            Self::OneDrive { .. } => provider_label(Provider::OneDrive).into(),
             Self::Webdav { endpoint, .. } => endpoint.clone(),
         }
     }
     pub(crate) fn load(root: &Path) -> Option<Self> {
         read_json(&root.join(FILE), 64 << 10).ok().flatten()
+    }
+
+    pub(super) fn save_if_unset(&self, root: &Path) -> io::Result<()> {
+        if !root.join(FILE).try_exists()? {
+            self.save(root)?;
+        }
+        Ok(())
+    }
+    pub(super) fn reconnect(&self, offline: bool) -> io::Result<Destination> {
+        let missing = || io::Error::from(io::ErrorKind::NotConnected);
+        let (registration, account) = match self {
+            Self::Folder { path } => return Ok(Destination::Folder(path.clone())),
+            _ if offline => return Err(missing()),
+            Self::GoogleDrive { account } => (
+                crate::google_byoc::load().ok().flatten().ok_or_else(missing)?.save_registration(),
+                account,
+            ),
+            Self::OneDrive { account } => (Registration::configured(Provider::OneDrive)?, account),
+            Self::Webdav { endpoint, username: None, .. } => return Ok(Destination::Dav {
+                endpoint: endpoint.clone(), credentials: None,
+            }),
+            Self::Webdav { .. } => return Err(missing()),
+        };
+        let account = account.as_deref().ok_or_else(missing)?;
+        let remember = crate::cloud_preferences::CloudPreferences::load().remember_login;
+        registration.restore(Some(account), remember)?.map(Destination::Cloud).ok_or_else(missing)
     }
     /// Never creates a repository just to remember where one was copied.
     pub(super) fn save(&self, root: &Path) -> io::Result<()> {
@@ -63,6 +107,27 @@ impl Remembered {
 }
 
 impl WhiskyApp {
+    pub(crate) fn prefill_destination(&mut self, cx: &mut Context<Self>) {
+        let Some(last) = self.global_saves.remembered().cloned() else { return };
+        let offline = self.offline();
+        let Some(plan) = self.global_saves.plan.clone() else { return };
+        let task = cx.background_executor().spawn(async move { last.reconnect(offline) });
+        cx.spawn(async move |this, cx| {
+            let Ok(dst) = task.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                let r = &mut this.save_remote;
+                if !r.busy && r.form.is_none() && r.destination.is_none()
+                    && this.global_saves.plan.as_ref().is_some_and(|p| Arc::ptr_eq(p, &plan))
+                    && this.global_saves.remembered().is_some()
+                {
+                    r.limited = matches!(this.global_saves.remembered(), Some(Remembered::Webdav { limited: true, .. }));
+                    r.destination = Some(dst);
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
     pub(super) fn use_remembered(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.save_remote.busy || self.save_remote_in_flight.is_some() {
             return;
@@ -76,8 +141,8 @@ impl WhiskyApp {
                 };
                 cx.notify();
             }
-            Some(Remembered::GoogleDrive) => self.connect_save_cloud(Provider::GoogleDrive, cx),
-            Some(Remembered::OneDrive) => self.connect_save_cloud(Provider::OneDrive, cx),
+            Some(Remembered::GoogleDrive { .. }) => self.connect_save_cloud(Provider::GoogleDrive, cx),
+            Some(Remembered::OneDrive { .. }) => self.connect_save_cloud(Provider::OneDrive, cx),
             // The password was never stored, so this stops at the form.
             Some(Remembered::Webdav { endpoint, username, limited }) => {
                 self.edit_remote_dav(window, cx);
@@ -91,7 +156,11 @@ impl WhiskyApp {
     }
     pub(super) fn forget_remembered(&mut self, cx: &mut Context<Self>) {
         match self.global_store_root().and_then(|root| Remembered::forget(&root)) {
-            Ok(()) => self.global_saves.set_remembered(None),
+            Ok(()) => {
+                self.save_handoff = None;
+                self.global_saves.set_remembered(None);
+                self.disable_handoff(cx);
+            }
             Err(e) => self.show_notice(crate::saves::describe_error(&e), cx),
         }
         cx.notify();
@@ -139,6 +208,18 @@ impl WhiskyApp {
 #[cfg(test)]
 mod tests {
     use super::{Destination, Remembered};
+
+    #[test]
+    fn automatic_delivery_scope_tracks_accounts_and_folders_not_speed() {
+        let dav = |limited| Remembered::Webdav {
+            endpoint: "https://example.invalid/saves/".into(), username: None, limited,
+        }.target_id().unwrap();
+        assert_eq!(dav(true), dav(false));
+        let drive = |name: &str| Remembered::GoogleDrive { account: Some(name.into()) }.target_id().unwrap();
+        assert_ne!(drive("first"), drive("second"));
+        let dir = |path: &str| Remembered::Folder { path: path.into() }.target_id().unwrap();
+        assert_ne!(dir("/a"), dir("/b"));
+    }
 
     #[test]
     fn remembered_destination_never_contains_the_password() {

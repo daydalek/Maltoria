@@ -354,6 +354,12 @@ impl WhiskyApp {
         if let Some(launch_section) = self.launch_entry_section(index, window, cx) {
             sections.push(launch_section);
         }
+        if let Some(game) = self.game(index) {
+            let key = maltoria_saves::identity::EntryKey {
+                container: game.container.clone(), entry: game.id.clone(),
+            };
+            sections.push(self.sync_controls(Some(key), cx).into_any_element());
+        }
         if self.program_settings.loading && self.program_settings.settings.is_none() {
             sections.push(self.section(
                 "program-loading",

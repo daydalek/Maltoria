@@ -67,6 +67,9 @@ pub(crate) struct Snapshot {
 }
 #[derive(Default)]
 pub(crate) struct Report {
+    pub shortcuts: Vec<identity::presets::Shortcut>,
+    pub learned: Vec<PathBuf>,
+    pub delivery: Option<maltoria_saves::remote::TransferStats>,
     pub game: Option<GameIdentity>,
     pub settings: Settings,
     pub history: Vec<Snapshot>,
@@ -442,7 +445,7 @@ fn capture_before_removal(
     Ok(status)
 }
 
-fn capture_limit(p: maltoria_saves::Progress) -> io::Result<()> {
+pub(crate) fn capture_limit(p: maltoria_saves::Progress) -> io::Result<()> {
     if p.bytes > MAX_BYTES || p.files > MAX_ITEMS {
         Err(io::Error::other("per-title safety ceiling exceeded"))
     } else {
@@ -458,6 +461,13 @@ fn run(
 ) -> Result<Status, Failure> {
     let parent = old.parent().ok_or(Failure::Unsafe)?;
     let root = parent.join("repository-v1");
+    if let Some(current) = ctx.filter(|c| !matches!(action, Action::Exit)
+        && c.key.legacy_key() == old.file_name().unwrap_or_default().to_string_lossy())
+    {
+        report.shortcuts = identity::presets::shortcuts(current);
+        report.learned = identity::presets::learned(&root, current, &report.shortcuts)
+            .unwrap_or_default();
+    }
     if let Action::Discover | Action::Setup(..) | Action::PinSuggestion(_) = action {
         let Some(current) = ctx.filter(|c| {
             !matches!(c.backend.as_str(), "" | "legacy" | "unknown")
@@ -489,6 +499,15 @@ fn run(
     }
 
     let is_pin = matches!(action, Action::Pin(_) | Action::PinSetup(..));
+    if let Action::Pin(paths) | Action::PinSetup(paths, _) = action {
+        for path in paths {
+            let physical = path.canonicalize()?;
+            if report.shortcuts.iter().any(|r| r.root != "game"
+                && r.path.canonicalize().is_ok_and(|p| p.starts_with(&physical))) {
+                return Err(Failure::Unsafe);
+            }
+        }
+    }
     if !root.try_exists()? && !old.try_exists()? && !is_pin {
         return Ok(Status::Unconfigured);
     }

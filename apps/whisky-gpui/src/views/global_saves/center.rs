@@ -225,7 +225,7 @@ impl WhiskyApp {
                         })
                     }),
             )
-            .when(matches!(g.tab, Tab::Packs | Tab::Remote), |r| {
+            .when(g.plan.is_none() && matches!(g.tab, Tab::Packs | Tab::Remote), |r| {
                 let outgoing = g.outgoing;
                 r.child(Button::new("save-direction").small().label(if outgoing { h.find } else { h.copy })
                     .disabled(g.busy || self.save_restore.busy() || self.save_remote_in_flight.is_some())
@@ -251,7 +251,7 @@ impl WhiskyApp {
                 ))
             });
         if home {
-            header = header.child(
+            header = header.child(self.sync_controls(None, cx)).child(
                 row()
                     .items_center()
                     .flex_wrap()
@@ -407,7 +407,7 @@ impl WhiskyApp {
                         .disabled(active)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.run_global_batch([backup.clone()].into(), None, cx);
+                            this.collect_saves([backup.clone()].into(), None, true, cx);
                         })),
                 )
             })
@@ -506,6 +506,17 @@ impl WhiskyApp {
 
     pub(super) fn copy_summary(&self, cx: &Context<Self>) -> Div {
         let g = &self.global_saves;
+        if let Some(plan) = &g.plan {
+            let mut panel = col()
+                .child(muted(s().save_remote.destination_step))
+                .child(muted(s().save_remote.backup_games_progress(&plan.ids().len().to_string(), &plan.total.to_string())));
+            for (id, row) in &g.data.sets {
+                if (g.checked.is_empty() && row.container.is_some() || g.checked.contains(id)) && !plan.contains_set(id) {
+                    panel = panel.child(muted(format!("{} · {}", s().common.skipped, row.target.game.title)));
+                }
+            }
+            return panel;
+        }
         let ids: HashSet<_> = g.selected_snapshots().into_iter().collect();
         let mut panel = col()
             .gap(px(theme::SPACE_XS))
@@ -567,7 +578,7 @@ impl WhiskyApp {
             .filter(|(_, v)| v.container.is_some())
             .map(|(id, _)| id.clone())
             .collect();
-        self.run_global_batch(ids, None, cx)
+        self.collect_saves(ids, None, self.global_saves.tab == Tab::Library, cx)
     }
 
     /// Opens the destination page only. Uploading still needs a confirmation.

@@ -124,11 +124,11 @@ impl Consent {
         }
     }
 
-    fn complete(self, flag: Arc<AtomicBool>) -> io::Result<()> {
+    fn complete(self, flag: Arc<AtomicBool>) -> io::Result<Option<maltoria_saves::remote::cloud::Session>> {
         match self {
-            Self::Save(auth) => auth.complete().map(drop),
-            Self::Google(auth) => auth.finish(&flag).map(drop),
-            Self::One(auth) => auth.finish(&flag).map(drop),
+            Self::Save(auth) => auth.complete().map(Some),
+            Self::Google(auth) => auth.finish(&flag).map(|_| None),
+            Self::One(auth) => auth.finish(&flag).map(|_| None),
         }
     }
 }
@@ -397,6 +397,9 @@ impl WhiskyApp {
                 if result.is_ok() {
                     this.clear_cloud_role(role, cx);
                 }
+                if let Ok(Some(session)) = &result {
+                    this.discover_cloud_saves(session.clone(), cx);
+                }
                 let notice = result.err().map(|e| if matches!(role, Role::GoogleSaves | Role::GoogleArchives) {
                     super::google_setup::google_auth_hint(&e)
                 } else { s().cloud_accounts.sign_in_failed });
@@ -570,6 +573,9 @@ impl WhiskyApp {
             )
             .into_any_element(),
         ];
+        if let Some(card) = self.save_handoff_card(cx) {
+            content.insert(0, card);
+        }
         if let Some(card) = self.google_setup_card(GoogleSurface::Settings, cx) {
             content.push(card);
         }
@@ -635,7 +641,7 @@ impl WhiskyApp {
                     .min_w_0()
                     .gap(px(theme::SPACE_XS))
                     .child(label)
-                    .when_some(name, |body, account| {
+                    .when_some(name.clone(), |body, account| {
                         body.child(div().truncate().child(account))
                     })
                     .child(muted(status)),
@@ -649,6 +655,15 @@ impl WhiskyApp {
                             this.cancel_cloud_account_operation(cx)
                         })),
                 )
+            })
+            .when_some(name.filter(|_| index % 2 == 0), |body, account| {
+                body.child(Button::new(("discover-cloud-saves", index))
+                    .label(s().save_remote.handoff_title)
+                    .disabled(!allow || self.offline())
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        let provider = if index == 0 { Provider::GoogleDrive } else { Provider::OneDrive };
+                        app.check_save_account(provider, account.clone(), cx);
+                    })))
             })
             .when_some(connect, |body, text| {
                 body.child(

@@ -250,6 +250,7 @@ impl Render for WhiskyApp {
                     || this.clipboard_prompt.is_some()
                     || this.legacy_import_prompt
                     || this.legacy_fullscreen_prompt.is_some()
+                    || this.restore_failed()
                     || this.native_d3dx9_prompt.is_some()
                     || this.direct_draw_gdi_prompt.is_some()
                     || this.import_bottles.is_some()
@@ -349,6 +350,8 @@ impl Render for WhiskyApp {
                 } else if this.legacy_import_prompt {
                     #[cfg(target_os = "linux")]
                     this.decline_legacy_import_prompt(cx);
+                } else if this.restore_failed() {
+                    this.finish_save_launch(false, cx);
                 } else if this.legacy_fullscreen_prompt.is_some() {
                     this.dismiss_legacy_fullscreen(cx);
                 } else if this.native_d3dx9_prompt.is_some() {
@@ -508,6 +511,9 @@ impl Render for WhiskyApp {
         }
         if self.legacy_fullscreen_prompt.is_some() {
             root = root.child(self.legacy_fullscreen_dialog(ww, wh, cx));
+        }
+        if self.restore_failed() {
+            root = root.child(self.restore_failure_dialog(ww, wh, cx));
         }
         if self.native_d3dx9_prompt.is_some() {
             root = root.child(self.native_d3dx9_dialog(ww, wh, cx));
