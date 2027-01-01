@@ -1,11 +1,10 @@
 //! Desktop OAuth and deliberately small HTTPS transport for explicit cloud backups.
-use super::{bad, bounded};
+use super::bad;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream, ToSocketAddrs},
-    process::{Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -625,8 +624,10 @@ fn valid_save_scope(scope: Option<&str>, previously_attested: bool) -> bool {
     })
 }
 
-// Only existing append-only appDataFolder operations; never delete, patch,
-// trash, or update an existing file's contents. PUT is resumable-upload only.
+// appDataFolder save operations: GET/list/media, create via upload, and
+// DELETE of a single file ID. PATCH, trash, and content updates stay forbidden.
+// GoogleDrive::delete still verifies appDataFolder membership and the
+// maltoria-remote-v1-- name before issuing DELETE.
 fn allowed_google_save_request(method: &str, url: &Url) -> bool {
     let upload = url.path() == "/upload/drive/v3/files";
     match method {
@@ -638,6 +639,13 @@ fn allowed_google_save_request(method: &str, url: &Url) -> bool {
                     .query_pairs()
                     .any(|(k, v)| k == "upload_id" && !v.is_empty())
         }
+        "DELETE" => url.path().strip_prefix("/drive/v3/files/").is_some_and(|id| {
+            !id.is_empty()
+                && !id.contains('/')
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        }),
         _ => false,
     }
 }
@@ -1215,21 +1223,15 @@ fn call_with_range(
 ) -> io::Result<(Response, Option<String>)> {
     before_attempt()?;
     if !valid_https(url)
-        || !matches!(method, "GET" | "POST" | "PUT" | "PATCH")
+        || !matches!(method, "GET" | "POST" | "PUT" | "PATCH" | "DELETE")
         || cap > 32 * 1024 * 1024
         || rate == Some(0)
     {
         return Err(bad("invalid cloud transfer"));
     }
-    let mut cfg = Vec::new();
-    // Signed URL, authorization headers and OAuth credentials must not be in argv.
-    config_line(&mut cfg, "url", url.as_str())?;
+    let mut sent = Vec::new();
     if let Some(token) = bearer {
-        config_line(
-            &mut cfg,
-            "header",
-            &format!("Authorization: Bearer {token}"),
-        )?;
+        sent.push(("Authorization", format!("Bearer {token}")));
     }
     for (name, value) in headers {
         if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
@@ -1238,127 +1240,69 @@ fn call_with_range(
         {
             return Err(bad("invalid cloud transfer header"));
         }
-        config_line(&mut cfg, "header", &format!("{name}: {value}"))?;
+        sent.push((*name, (*value).to_owned()));
     }
-    let mut upload = None;
-    let length = match body {
-        Body::None => 0,
-        Body::Form(form) => {
-            config_line(&mut cfg, "data-raw", form)?;
-            form.len()
-        }
-        Body::Object(data) => {
-            let mut file = tempfile::NamedTempFile::new()?;
-            file.write_all(data)?;
-            file.flush()?;
-            config_line(
-                &mut cfg,
-                "upload-file",
-                file.path()
-                    .to_str()
-                    .ok_or_else(|| bad("invalid temp path"))?,
-            )?;
-            config_line(&mut cfg, "header", "Expect:")?;
-            upload = Some(file);
-            data.len()
-        }
+    let header_refs: Vec<(&str, &str)> = sent.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let payload = match body {
+        Body::None => None,
+        Body::Form(form) => Some(form.as_bytes()),
+        Body::Object(data) => Some(data),
     };
-    // Bound small control calls. Bulk transfers use an inactivity cutoff, not
-    // a fixed wall clock that rejects a healthy slow connection.
-    let bulk = headers
-        .iter()
-        .any(|(key, _)| key.eq_ignore_ascii_case("range"))
-        || cap > 1024 * 1024
-        || length > 1024 * 1024
-        || rate.is_some();
-    let curl = ["/usr/bin/curl", "/bin/curl", "/usr/local/bin/curl"]
-        .into_iter()
-        .find(|path| std::path::Path::new(path).is_file())
-        .ok_or_else(|| bad("curl unavailable"))?;
-    let mut cmd = Command::new(curl);
-    // Keep managed proxy and CA settings. Do not pass loader overrides or unrelated secrets.
-    cmd.env_clear();
-    for name in [
-        "https_proxy",
-        "HTTPS_PROXY",
-        "all_proxy",
-        "ALL_PROXY",
-        "no_proxy",
-        "NO_PROXY",
-        "CURL_CA_BUNDLE",
-        "SSL_CERT_FILE",
-        "SSL_CERT_DIR",
-        "LANG",
-        "TMPDIR",
-    ] {
-        if let Some(value) = std::env::var_os(name) {
-            cmd.env(name, value);
-        }
-    }
-    cmd.env_remove("SSLKEYLOGFILE").arg("--disable").args([
-        "--silent",
-        "--globoff",
-        "--proto",
-        "=https",
-        "--max-redirs",
-        "0",
-        "--connect-timeout",
-        "12",
-        "--speed-time",
-        "60",
-        "--speed-limit",
-        "1",
-        "--request",
+    let reply = cloud_client().request(
         method,
-        "--include",
-        "--suppress-connect-headers",
-        "--write-out",
-        "\n%{http_code}",
-        "--config",
-        "-",
-    ]);
-    if !bulk {
-        cmd.args(["--max-time", "90"]);
-    }
-    if let Some(r) = rate {
-        cmd.args(["--limit-rate", &r.to_string()]);
-    }
-    before_attempt()?;
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    // curl has no endpoint or credential until config reaches its stdin.
-    if let Err(e) = before_attempt() {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(e);
-    }
-    let write = child.stdin.take().unwrap().write_all(&cfg);
-    let result = if write.is_ok() {
-        bounded(child.stdout.take().unwrap(), cap + 64 * 1024 + 4)
-    } else {
-        Err(bad("cloud transport request failed"))
+        url,
+        &header_refs,
+        payload,
+        cap,
+        rate,
+        before_attempt,
+    )?;
+    let mut response = Response {
+        status: reply.status,
+        body: reply.body,
+        location: reply.location,
+        upload_range: reply.upload_range,
+        retry_after: reply.retry_after,
     };
-    if result.is_err() {
-        let _ = child.kill();
-    }
-    let exit = child.wait()?;
-    drop(upload);
-    let data = result?;
-    let (response, range) = parse_transfer_with_range(&data, cap, exit.success(), exit.code())?;
-    if matches!(body, Body::Form(_)) && token_rejected(method, url, response.status, &data) {
+    if matches!(body, Body::Form(_))
+        && token_rejected_body(method, url, response.status, &response.body)
+    {
         return Err(persist::reauthorize());
     }
     if matches!(
         url.host_str(),
         Some("www.googleapis.com" | "oauth2.googleapis.com")
-    ) && let Some(issue) = google_http_issue(response.status, &data)
+    ) && let Some(issue) = GoogleAuthIssue::from_response(response.status, &response.body)
     {
         return Err(issue.error());
     }
-    Ok((response, range))
+    if response.status >= 400 {
+        response.body.clear();
+    }
+    Ok((response, reply.content_range))
+}
+
+fn cloud_client() -> &'static super::http::Client {
+    static CLIENT: std::sync::OnceLock<super::http::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| super::http::Client::new(true))
+}
+
+fn token_rejected_body(method: &str, url: &Url, status: u16, body: &[u8]) -> bool {
+    if method != "POST"
+        || status != 400
+        || !matches!(
+            url.as_str(),
+            "https://oauth2.googleapis.com/token"
+                | "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
+        )
+        || body.len() > 65_536
+    {
+        return false;
+    }
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v["error"].as_str().map(|s| s == "invalid_grant"))
+        .unwrap_or(false)
 }
 
 // Fixed OAuth reasons only. Error bodies are still never returned.
@@ -1455,7 +1399,7 @@ fn http_retry_after(bytes: &[u8], status: u16) -> Option<u64> {
 /// Delta-seconds or IMF-fixdate → relative seconds. `None` / overflow → caller
 /// treats as unusable (`u64::MAX`). Fractional remaining seconds round up so a
 /// retry cannot fire before the advertised deadline.
-fn parse_retry_after_value(raw: &str, now: SystemTime) -> Option<u64> {
+pub(super) fn parse_retry_after_value(raw: &str, now: SystemTime) -> Option<u64> {
     if let Ok(seconds) = raw.parse::<u64>() {
         return (seconds != u64::MAX).then_some(seconds);
     }
@@ -1775,9 +1719,18 @@ mod tests {
             ));
         }
         let origin = Url::parse("https://www.googleapis.com/drive/v3/files/example").unwrap();
-        for method in ["PUT", "POST", "PATCH", "DELETE"] {
+        for method in ["PUT", "POST", "PATCH"] {
             assert!(!allowed_google_save_request(method, &origin));
         }
+        assert!(allowed_google_save_request("DELETE", &origin));
+        assert!(!allowed_google_save_request(
+            "DELETE",
+            &Url::parse("https://www.googleapis.com/drive/v3/files").unwrap()
+        ));
+        assert!(!allowed_google_save_request(
+            "DELETE",
+            &Url::parse("https://www.googleapis.com/drive/v3/files/example/extra").unwrap()
+        ));
         let upload = Url::parse("https://www.googleapis.com/upload/drive/v3/files").unwrap();
         assert!(!allowed_google_save_request("PUT", &upload));
         assert!(allowed_google_save_request(

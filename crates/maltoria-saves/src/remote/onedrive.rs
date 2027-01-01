@@ -11,7 +11,7 @@ use url::Url;
 use uuid::Uuid;
 
 const GRAPH: &str = "https://graph.microsoft.com";
-const ITEM_FIELDS: &str = "id,name,parentReference,file,folder,size,remoteItem,cTag";
+const ITEM_FIELDS: &str = "id,name,parentReference,file,folder,size,remoteItem,cTag,createdDateTime";
 const JSON_CAP: usize = 1 << 20;
 const PAGE_LIMIT: usize = 1_000;
 const COPY_LIMIT: usize = 32;
@@ -84,6 +84,8 @@ struct Item {
     size: Option<u64>,
     #[serde(rename = "cTag")]
     ctag: Option<String>,
+    #[serde(default)]
+    created_date_time: Option<String>,
 }
 
 struct Anchor {
@@ -481,11 +483,6 @@ impl OneDrive {
     }
 
     pub(super) fn get(&self, bucket: &str, key: &str, cap: usize) -> io::Result<Option<Vec<u8>>> {
-        check_bucket_key(bucket, key)?;
-        let generation = self.generation()?;
-        let Some(parent) = self.bucket(bucket, Some(key), false, generation.as_deref())? else {
-            return Ok(None);
-        };
         let expected = if bucket == "history" {
             Version::parse(key)
                 .ok_or_else(|| bad("invalid OneDrive receipt key"))?
@@ -494,6 +491,39 @@ impl OneDrive {
             key.to_owned()
         };
         let mut found: Option<Vec<u8>> = None;
+        self.visit(bucket, key, |item| {
+            let bytes = self.read(item, cap)?;
+            if sha(&bytes) != expected || found.as_ref().is_some_and(|prior| *prior != bytes) {
+                return Err(bad("OneDrive immutable object differs"));
+            }
+            found = Some(bytes);
+            Ok(())
+        })?;
+        Ok(found)
+    }
+
+    pub(super) fn contains_block(&self, key: &str, bytes: &[u8]) -> io::Result<bool> {
+        self.visit("data", key, |item| {
+            let digest = item.file.as_ref()
+                .and_then(|f| f.pointer("/hashes/sha256Hash"))
+                .and_then(|v| v.as_str());
+            if let (Some(size), Some(hash)) = (item.size, digest) {
+                if size != bytes.len() as u64 || !hash.eq_ignore_ascii_case(key) {
+                    return Err(bad("OneDrive block metadata mismatch"));
+                }
+            } else if self.read(item, bytes.len())? != bytes {
+                return Err(bad("OneDrive immutable object differs"));
+            }
+            Ok(())
+        })
+    }
+
+    fn visit(&self, bucket: &str, key: &str, mut check: impl FnMut(&Item) -> io::Result<()>) -> io::Result<bool> {
+        check_bucket_key(bucket, key)?;
+        let generation = self.generation()?;
+        let Some(parent) = self.bucket(bucket, Some(key), false, generation.as_deref())? else {
+            return Ok(false);
+        };
         let mut copies = 0;
         self.scan(
             &parent,
@@ -507,15 +537,10 @@ impl OneDrive {
                 {
                     return Err(bad("invalid OneDrive backup object identity"));
                 }
-                let bytes = self.read(&item, cap)?;
-                if sha(&bytes) != expected || found.as_ref().is_some_and(|prior| *prior != bytes) {
-                    return Err(bad("OneDrive immutable object differs"));
-                }
-                found = Some(bytes);
-                Ok(())
+                check(&item)
             },
         )?;
-        Ok(found)
+        Ok(copies != 0)
     }
 
     pub(super) fn put(&self, bucket: &str, key: &str, data: &[u8]) -> io::Result<()> {
@@ -599,6 +624,105 @@ impl OneDrive {
         })?;
         Ok(versions)
     }
+
+    pub(super) fn list_bucket(&self, bucket: &str) -> io::Result<Vec<super::RemoteObject>> {
+        if !matches!(bucket, "data" | "history") {
+            return Err(bad("invalid OneDrive object key"));
+        }
+        let Some(parent) = self.bucket(bucket, None, false, None)? else {
+            return Ok(vec![]);
+        };
+        let mut grouped = BTreeMap::<String, (u64, i64)>::new();
+        let mut ingest = |parent: &str, item: Item| -> io::Result<()> {
+            let Some(key) = decode_name(&item.name) else {
+                return Ok(());
+            };
+            if (bucket == "data" && !hash_ok(key))
+                || (bucket == "history" && Version::parse(key).is_none())
+            {
+                return Ok(());
+            }
+            if !accepted_item(&item, parent, &self.anchor.drive, false) {
+                return Err(bad("invalid OneDrive backup object identity"));
+            }
+            let size = item.size.ok_or_else(|| bad("missing OneDrive file size"))?;
+            let created_ms = item
+                .created_date_time
+                .as_deref()
+                .and_then(super::parse_created_ms)
+                .unwrap_or(i64::MAX);
+            grouped
+                .entry(key.to_owned())
+                .and_modify(|(prev_size, prev_created)| {
+                    if *prev_size != size {
+                        *prev_size = u64::MAX;
+                    }
+                    *prev_created = (*prev_created).max(created_ms);
+                })
+                .or_insert((size, created_ms));
+            Ok(())
+        };
+        if bucket == "history" {
+            self.scan(&parent, None, |item| ingest(&parent, item))?;
+        } else {
+            let mut shards = Vec::new();
+            self.scan(&parent, None, |item| {
+                if item.folder.as_ref().is_some_and(|v| v.is_object())
+                    && item.file.is_none()
+                    && item.name.len() == 2
+                    && item.name.bytes().all(|c| c.is_ascii_hexdigit())
+                    && identifier(&item.id)
+                {
+                    shards.push(item.id);
+                }
+                Ok(())
+            })?;
+            for shard in shards {
+                self.scan(&shard, None, |item| ingest(&shard, item))?;
+            }
+        }
+        let mut out = Vec::new();
+        for (key, (size, created_ms)) in grouped {
+            if size == u64::MAX {
+                return Err(bad("OneDrive immutable object differs"));
+            }
+            out.push(super::RemoteObject {
+                key,
+                size,
+                created_ms,
+            });
+        }
+        Ok(out)
+    }
+
+    pub(super) fn delete(&self, bucket: &str, key: &str) -> io::Result<()> {
+        check_bucket_key(bucket, key)?;
+        let generation = self.generation()?;
+        let Some(parent) = self.bucket(bucket, Some(key), false, generation.as_deref())? else {
+            return Ok(());
+        };
+        let mut ids = Vec::new();
+        self.scan(&parent, None, |item| {
+            if decode_name(&item.name) != Some(key) {
+                return Ok(());
+            }
+            if !accepted_item(&item, &parent, &self.anchor.drive, false) {
+                return Err(bad("invalid OneDrive backup object identity"));
+            }
+            ids.push(item.id);
+            Ok(())
+        })?;
+        for id in ids {
+            let response = self.call("DELETE", &self.item_url(&id, "")?, None, None, JSON_CAP)?;
+            if !matches!(response.status, 200 | 204 | 404) {
+                return Err(bad("OneDrive delete failed"));
+            }
+        }
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.pages.remove(&parent);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -673,6 +797,7 @@ mod tests {
                     let id = format!("new-file-{}", state.files.len());
                     let body = body.unwrap();
                     let meta = json!({"id": &id, "name": name, "file":{}, "size": body.len(),
+                        "createdDateTime": "2000-01-01T00:00:00Z",
                         "parentReference": {"driveId":"drive", "id": parent}});
                     state.files.insert(id, (meta.clone(), body.to_vec()));
                     let mut partial = meta;
@@ -687,14 +812,23 @@ mod tests {
                 if state.deny_listing {
                     return Ok(reply(403, json!({})));
                 }
-                let matches: Vec<_> = state
+                let mut matches: Vec<_> = state
                     .files
                     .values()
                     .filter_map(|(item, _)| {
-                        (item["parentReference"]["id"] == parent).then_some(item)
+                        (item["parentReference"]["id"] == parent).then_some(item.clone())
                     })
                     .collect();
+                if parent == "data" && matches.is_empty() && state.files.values().any(|(item, _)| {
+                    item["parentReference"]["id"] == "shard"
+                }) {
+                    matches.push(folder_meta("shard", "aa", "data"));
+                }
                 response = reply(200, json!({"value": matches}));
+            } else if method == "DELETE" {
+                if state.files.remove(entry).is_some() {
+                    response = reply(204, json!({}));
+                }
             } else if let Some(id) = entry.strip_suffix("/content") {
                 assert_eq!(method, "GET");
                 if state.files.contains_key(id) {
@@ -729,6 +863,24 @@ mod tests {
     }
 
     #[test]
+    fn existing_block_with_provider_hash_needs_no_content_request() {
+        let state = Arc::new(Mutex::new(Fixture::default()));
+        let store = OneDrive::with_transport(Box::new(Fake(state.clone())), None).unwrap();
+        store.init().unwrap();
+        let data = b"unchanged save";
+        let key = sha(data);
+        store.put("data", &key, data).unwrap();
+        for (item, body) in state.lock().unwrap().files.values_mut() {
+            item["file"]["hashes"]["sha256Hash"] = json!(key);
+            // A media read would now fail validation.
+            body.clear();
+        }
+        let client = OneDrive::with_transport(Box::new(Fake(state)), None).unwrap();
+        assert!(client.contains_block(&key, data).unwrap());
+        assert!(client.get("data", &key, data.len()).is_err());
+    }
+
+    #[test]
     fn fixture_roundtrip_preserves_account_namespace_and_immutable_reads() {
         let state = Arc::new(Mutex::new(Fixture::default()));
         let store = OneDrive::with_transport(Box::new(Fake(state.clone())), Some(4_000)).unwrap();
@@ -746,6 +898,7 @@ mod tests {
         );
         assert!(store.get("data", &key, data.len() - 1).is_err());
         let v = Version {
+            format: 1,
             created_ms: 1,
             device: Uuid::new_v4().to_string(),
             digest: key.clone(),
@@ -867,5 +1020,100 @@ mod tests {
         assert!(!accepted_item(&item, "parent", "drive", true));
         item.remote_item = Some(serde_json::json!({}));
         assert!(!accepted_item(&item, "parent", "drive", false));
+    }
+
+    #[test]
+    fn onedrive_gc_keeps_reachable_objects_and_honors_grace() {
+        use super::super::{Remote, Transport};
+        use crate::{Entry, GameIdentity, Location, Repository, Snapshot, Trigger};
+
+        let temp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let repo = Repository::open(temp.path().join("source")).unwrap();
+        let id = || Uuid::new_v4().to_string();
+        let make = |body: &[u8]| {
+            let object = sha(body);
+            let location = Location {
+                id: id(),
+                root: "custom".into(),
+                relative: String::new(),
+                label: "Fixture".into(),
+            };
+            let snapshot = Snapshot {
+                version: 1,
+                id: id(),
+                created_ms: 42,
+                trigger: Trigger::Manual,
+                game: GameIdentity {
+                    install_id: id(),
+                    set_id: id(),
+                    title: "Fixture".into(),
+                    source: "native".into(),
+                    backend: "native".into(),
+                    ..Default::default()
+                },
+                entries: vec![
+                    Entry {
+                        location_id: location.id.clone(),
+                        path: String::new(),
+                        object: None,
+                        size: 0,
+                    },
+                    Entry {
+                        location_id: location.id.clone(),
+                        path: "sample.sav".into(),
+                        object: Some(object.clone()),
+                        size: body.len() as u64,
+                    },
+                ],
+                locations: vec![location],
+            };
+            let guard = repo.lock().unwrap();
+            guard
+                .put_object(&body[..], &object, body.len() as u64)
+                .unwrap();
+            guard.publish_snapshot(&snapshot).unwrap();
+            snapshot
+        };
+        let first = make(b"onedrive-first-save");
+        let second = make(b"onedrive-second-save");
+        let state = Arc::new(Mutex::new(Fixture::default()));
+        let remote = Remote {
+            inner: Transport::OneDrive(
+                OneDrive::with_transport(Box::new(Fake(state.clone())), None).unwrap(),
+            ),
+        };
+        let device = id();
+        let v1 = remote
+            .publish(&repo, &device, std::slice::from_ref(&first.id))
+            .unwrap();
+        let v2 = remote
+            .publish(&repo, &device, std::slice::from_ref(&second.id))
+            .unwrap();
+        let before = remote.usage().unwrap();
+        assert_eq!(before.history, 2);
+
+        for (item, _) in state.lock().unwrap().files.values_mut() {
+            item["createdDateTime"] = json!("2099-01-01T00:00:00Z");
+        }
+        let keep = vec![v2.clone()];
+        let recent = remote.preview_gc(&keep).unwrap();
+        assert!(recent.reclaim_objects.is_empty());
+        assert!(recent.withheld_recent > 0);
+
+        for (item, _) in state.lock().unwrap().files.values_mut() {
+            item["createdDateTime"] = json!("2000-01-01T00:00:00Z");
+        }
+        let preview = remote.preview_gc(&keep).unwrap();
+        assert!(!preview.reclaim_objects.is_empty());
+        remote.apply_gc(&[v1], &preview).unwrap();
+        assert_eq!(remote.versions().unwrap(), vec![v2.clone()]);
+        assert!(remote.usage().unwrap().data_bytes < before.data_bytes);
+        let reader = Repository::open(temp.path().join("target")).unwrap();
+        assert_eq!(
+            remote.retrieve(&reader, &v2).unwrap(),
+            vec![second.id.clone()]
+        );
+        let store = OneDrive::with_transport(Box::new(Fake(state)), None).unwrap();
+        assert!(store.delete("data", "../unexpected").is_err());
     }
 }

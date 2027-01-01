@@ -11,6 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
+pub mod presets;
 
 fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
@@ -698,6 +699,15 @@ const PROFILES: [(&str, &str); 5] = [
     ("Saved Games", "saved_games"),
     ("Documents", "documents"),
 ];
+pub(crate) fn prefixes(ctx: &CatalogEntry) -> impl Iterator<Item = PathBuf> {
+    let bottle = Path::new(&ctx.key.container);
+    [
+        Some(bottle.to_owned()),
+        ctx.scope_path.as_ref().map(|p| p.join("wine")),
+        ctx.scope_path.as_ref().map(|p| p.join("wine64-prefix")),
+        Some(bottle.join("AdvRun Data/wine")),
+    ].into_iter().flatten()
+}
 /// A Steam user-data owner is identified by the actual install's app ID, not
 /// a metadata binding. Detect the account and app together so a different app
 /// can't accidentally be treated as an ordinary unscoped directory.
@@ -756,14 +766,8 @@ fn logical(ctx: &CatalogEntry, path: &Path, canonical: &Path) -> LogicalPath {
         roots.push(("steam_userdata", base.to_owned()));
     }
     let bottle = Path::new(&ctx.key.container);
-    for prefix in [
-        Some(bottle.to_path_buf()),
-        ctx.scope_path.as_ref().map(|p| p.join("wine")),
-        Some(bottle.join("AdvRun Data/wine")),
-    ]
-    .into_iter()
-    .flatten()
-    {
+    for prefix in prefixes(ctx) {
+        roots.push(("documents", prefix.join("Documents")));
         let users = prefix.join("drive_c/users");
         // No disk enumeration: inspect components of the path actually pinned.
         for selected in [path, canonical] {
@@ -927,10 +931,24 @@ pub fn resolve_current(
     ctx: &CatalogEntry,
     folders: &[PathBuf],
 ) -> io::Result<(GameIdentity, Vec<Source>)> {
+    resolve(root, ctx, folders, false)
+}
+
+fn resolve(
+    root: &Path,
+    ctx: &CatalogEntry,
+    folders: &[PathBuf],
+    new_only: bool,
+) -> io::Result<(GameIdentity, Vec<Source>)> {
     if matches!(ctx.backend.as_str(), "" | "unknown" | "legacy") {
         return Err(invalid("unknown save backend"));
     }
     Registry::update(root, |r| {
+        if new_only && current_install(r, ctx).is_some_and(|i| i.sets.iter().any(|s|
+            !s.imported_only && s.backend == ctx.backend && s.scope_path == ctx.scope_path
+        )) {
+            return Err(invalid("save profile already configured or explicitly removed"));
+        }
         let idx = if let Some(idx) = r
             .installations
             .iter()
@@ -951,6 +969,9 @@ pub fn resolve_current(
             r.installations.len() - 1
         };
         let verified = verified_folders(folders)?;
+        if new_only && verified.iter().any(|(p, real)| p.as_path() != real) {
+            return Err(invalid("automatic save target redirected"));
+        }
         let account = selection_account(ctx, &verified)?.or_else(|| ctx.account.clone());
         let existing = r.installations[idx].sets.iter().position(|s| {
             !s.imported_only

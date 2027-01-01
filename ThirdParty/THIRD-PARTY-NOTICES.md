@@ -44,6 +44,10 @@ whereas the desktop GPUI application (`apps/whisky-gpui`) uses Rust +
 - **`gpui-kit` 0.8.0** — <https://crates.io/crates/gpui-kit>; Apache-2.0, derived
   from Zed's GPUI (<https://github.com/zed-industries/zed>). Provides the native
   desktop UI framework for `apps/whisky-gpui`.
+- **`fastcdc` 3.2.1** — <https://crates.io/crates/fastcdc>; MIT. Content-defined
+  chunking for incremental game saves.
+- **`zstd` 0.13.3** — <https://crates.io/crates/zstd>; MIT. Compresses independent
+  save blocks using [Zstandard](https://github.com/facebook/zstd) (BSD-3-Clause).
 - **Locked Rust crate dependencies** — All direct and transitive Rust crate
   dependencies are pinned in `apps/whisky-gpui/Cargo.lock` (`chrono`, `image`,
   `metal` on macOS, `serde`, `serde_json`, `sha2`, `smol`, `uuid`, and their

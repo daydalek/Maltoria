@@ -36,7 +36,7 @@ fn label(name: &str) -> String {
         .flat_map(char::to_lowercase)
         .collect()
 }
-fn save_dir(s: &str) -> bool {
+pub(crate) fn save_dir(s: &str) -> bool {
     matches!(
         s,
         "save"
@@ -217,15 +217,7 @@ pub fn suggest(ctx: &CatalogEntry, repository: &Path) -> Vec<Candidate> {
     {
         search.inspect(dir, game.clone(), scope, 3, false);
     }
-    let bottle = Path::new(&ctx.key.container);
-    for prefix in [
-        Some(bottle.to_owned()),
-        ctx.scope_path.as_ref().map(|p| p.join("wine")),
-        Some(bottle.join("AdvRun Data/wine")),
-    ]
-    .into_iter()
-    .flatten()
-    {
+    for prefix in crate::identity::prefixes(ctx) {
         let Ok(dir) = open_abs(&prefix, true) else {
             continue;
         };

@@ -6,16 +6,23 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::{self, Read, Seek, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
 };
 use url::Url;
 use uuid::Uuid;
 
 pub mod cloud;
+mod blocks;
+use blocks::{Block, PackCache, Part};
+mod cache;
+pub use cache::clear_metadata_cache;
+mod guided;
+pub(crate) use guided::matches_game;
+pub use guided::StagedBackup;
 mod google_drive;
+mod http;
 mod onedrive;
 
 const CHUNK: usize = 4 * 1024 * 1024;
@@ -64,6 +71,101 @@ fn hash_ok(s: &str) -> bool {
         && s.bytes()
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
+
+fn civil_ms(y: i32, m: u32, d: u32, hh: u32, mm: u32, ss: u32, milli: u32) -> Option<i64> {
+    if !(1..=12).contains(&m) || d == 0 || d > 31 || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u32;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era as i64 * 146097 + doe as i64 - 719468;
+    Some((((days * 24 + i64::from(hh)) * 60 + i64::from(mm)) * 60 + i64::from(ss)) * 1000
+        + i64::from(milli))
+}
+
+pub(super) fn parse_created_ms(value: &str) -> Option<i64> {
+    parse_rfc3339_ms(value).or_else(|| parse_http_date_ms(value))
+}
+
+fn parse_rfc3339_ms(value: &str) -> Option<i64> {
+    let (date, rest) = value.split_once('T').or_else(|| value.split_once('t'))?;
+    let mut parts = date.split('-');
+    let y: i32 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let d: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let (time, offset_ms) = if let Some(t) = rest.strip_suffix('Z').or_else(|| rest.strip_suffix('z')) {
+        (t, 0i64)
+    } else {
+        let tz_pos = rest.rfind(['+', '-'])?;
+        let (t, tz) = rest.split_at(tz_pos);
+        let sign = if tz.starts_with('+') { 1i64 } else { -1i64 };
+        let (oh, om) = tz[1..].split_once(':')?;
+        if oh.len() != 2 || om.len() != 2 {
+            return None;
+        }
+        let oh: u32 = oh.parse().ok()?;
+        let om: u32 = om.parse().ok()?;
+        if oh > 23 || om > 59 {
+            return None;
+        }
+        (t, sign * (i64::from(oh) * 60 + i64::from(om)) * 60 * 1000)
+    };
+    let (hms, frac) = time.split_once('.').unwrap_or((time, "0"));
+    let mut t = hms.split(':');
+    let hh: u32 = t.next()?.parse().ok()?;
+    let mm: u32 = t.next()?.parse().ok()?;
+    let ss: u32 = t.next()?.parse().ok()?;
+    if t.next().is_some() {
+        return None;
+    }
+    let mut milli = 0u32;
+    for (i, c) in frac.chars().take(3).enumerate() {
+        milli += c.to_digit(10)? * 10u32.pow(2 - i as u32);
+    }
+    civil_ms(y, m, d, hh, mm, ss, milli)?.checked_sub(offset_ms)
+}
+
+fn parse_http_date_ms(value: &str) -> Option<i64> {
+    // IMF-fixdate: "Wed, 21 Oct 2015 07:28:00 GMT"
+    let rest = value.split_once(", ")?.1;
+    let mut parts = rest.split_ascii_whitespace();
+    let d: u32 = parts.next()?.parse().ok()?;
+    let month = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let y: i32 = parts.next()?.parse().ok()?;
+    let mut t = parts.next()?.split(':');
+    let hh: u32 = t.next()?.parse().ok()?;
+    let mm: u32 = t.next()?.parse().ok()?;
+    let ss: u32 = t.next()?.parse().ok()?;
+    if parts.next()? != "GMT" || parts.next().is_some() || t.next().is_some() {
+        return None;
+    }
+    civil_ms(y, month, d, hh, mm, ss, 0)
+}
+
+fn unknown_created_ms() -> i64 {
+    i64::MAX
+}
 fn id_ok(s: &str) -> bool {
     Uuid::parse_str(s).is_ok_and(|x| x.get_version_num() == 4 && x.to_string() == s)
 }
@@ -87,6 +189,7 @@ fn json<T: Serialize>(v: &T) -> io::Result<Vec<u8>> {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Version {
+    format: u32,
     pub created_ms: i64,
     pub device: String,
     pub digest: String,
@@ -96,15 +199,27 @@ impl Version {
         if !id_ok(&self.device) || !hash_ok(&self.digest) {
             return Err(bad("invalid remote receipt"));
         }
-        Ok(format!(
-            "{}_{}_{}",
-            self.created_ms, self.device, self.digest
-        ))
+        // Older readers ignore the non-numeric prefix instead of trying to
+        // restore an unsupported manifest. Both generations share data keys.
+        let prefix = match self.format {
+            3 => "v3_",
+            2 => "v2_",
+            _ => "",
+        };
+        Ok(format!("{prefix}{}_{}_{}", self.created_ms, self.device, self.digest))
     }
     fn parse(s: &str) -> Option<Self> {
-        let (t, rest) = s.split_once('_')?;
+        let (format, body) = if let Some(body) = s.strip_prefix("v3_") {
+            (3, body)
+        } else if let Some(body) = s.strip_prefix("v2_") {
+            (2, body)
+        } else {
+            (1, s)
+        };
+        let (t, rest) = body.split_once('_')?;
         let (a, b) = rest.split_once('_')?;
         let v = Self {
+            format,
             created_ms: t.parse().ok()?,
             device: a.into(),
             digest: b.into(),
@@ -125,6 +240,10 @@ struct LibraryRecord {
 #[serde(deny_unknown_fields)]
 pub struct RemoteGame {
     digest: String,
+    // V2 lets a launch rule out unrelated games before fetching manifests.
+    // Matching candidates still require a full, verified game record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<crate::GameIdentity>,
     pub title: String,
     pub snapshot_id: String,
     pub created_ms: i64,
@@ -134,7 +253,36 @@ pub struct RemoteGame {
 struct GameRecord {
     version: u32,
     snapshot: Snapshot,
-    objects: BTreeMap<String, Vec<String>>,
+    objects: BTreeMap<String, Vec<Block>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteUsage {
+    pub history: usize,
+    pub games: usize,
+    pub data_objects: usize,
+    pub data_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GcPreview {
+    pub reclaim_objects: Vec<String>,
+    pub reclaim_bytes: u64,
+    pub withheld_recent: usize,
+}
+
+pub(super) struct RemoteObject {
+    key: String,
+    size: u64,
+    created_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TransferStats {
+    /// Bytes newly published, including game and history manifests.
+    pub added: u64,
+    /// Uncompressed save bytes served by blocks already present.
+    pub reused: u64,
 }
 
 pub struct Remote {
@@ -213,9 +361,13 @@ impl Remote {
             .map_err(|_| bad("invalid remote path"))?;
         Ok(Self {
             inner: Transport::Dav(Dav {
+                http: http::Client::new(url.scheme() == "https"),
                 root,
                 credentials,
                 rate,
+                ready: std::sync::atomic::AtomicBool::new(false),
+                prefetched: std::sync::atomic::AtomicBool::new(false),
+                known: std::sync::Mutex::new(BTreeSet::new()),
             }),
         })
     }
@@ -234,42 +386,65 @@ impl Remote {
     fn get(&self, bucket: &str, key: &str, cap: usize) -> io::Result<Option<Vec<u8>>> {
         match &self.inner {
             Transport::Folder(f) => f.get(bucket, key, cap),
-            Transport::Dav(d) => d.get(bucket, key, cap),
+            Transport::Dav(d) => {
+                let found = d.get(bucket, key, cap)?;
+                if found.is_some() {
+                    d.remember(bucket, key);
+                }
+                Ok(found)
+            }
             Transport::Google(d) => d.get(bucket, key, cap),
             Transport::OneDrive(d) => d.get(bucket, key, cap),
         }
     }
-    fn put(&self, bucket: &str, key: &str, b: &[u8]) -> io::Result<()> {
-        if let Some(found) = self.get(bucket, key, b.len())? {
-            return if found == b {
-                Ok(())
-            } else {
-                Err(bad("immutable remote key collision"))
-            };
-        }
+    fn put(&self, bucket: &str, key: &str, b: &[u8]) -> io::Result<u64> {
+        let exists = match (&self.inner, bucket) {
+            (Transport::Google(d), "data") => d.contains_block(key, b)?,
+            (Transport::OneDrive(d), "data") => d.contains_block(key, b)?,
+            (Transport::Dav(d), _) if !d.known(bucket, key) => false,
+            _ => match self.get(bucket, key, b.len())? {
+                Some(found) if found != b => return Err(bad("immutable remote key collision")),
+                Some(_) => true,
+                None => false,
+            },
+        };
+        if exists { return Ok(0); }
         match &self.inner {
             Transport::Folder(f) => f.put(bucket, key, b)?,
-            Transport::Dav(d) => d.put(bucket, key, b)?,
+            Transport::Dav(d) => {
+                // Staging already verified the uploaded bytes. A successful
+                // MOVE commits those bytes; only a concurrent winner needs a
+                // final GET of the published name.
+                let status = d.put(bucket, key, b)?;
+                if status == 412 {
+                    if self.get(bucket, key, b.len())?.as_deref() != Some(b) {
+                        return Err(bad("remote readback mismatch"));
+                    }
+                    d.remember(bucket, key);
+                    return Ok(0);
+                }
+                d.remember(bucket, key);
+                return Ok(b.len() as u64);
+            }
             // Drive verifies both its pinned ID and all logical replicas.
-            Transport::Google(d) => return d.put(bucket, key, b),
+            Transport::Google(d) => return d.put(bucket, key, b).map(|_| b.len() as u64),
             Transport::OneDrive(d) => d.put(bucket, key, b)?,
         }
         if self.get(bucket, key, b.len())?.as_deref() != Some(b) {
             return Err(bad("remote readback mismatch"));
         }
-        Ok(())
+        Ok(b.len() as u64)
     }
     fn flush_chunks(
         &self,
-        chunks: &mut Vec<(String, Vec<u8>)>,
+        chunks: &mut Vec<(String, Vec<u8>, u64)>,
         cancel: &AtomicBool,
-        report: &mut impl FnMut(u64),
+        report: &mut impl FnMut(u64, u64),
     ) -> io::Result<()> {
         check_cancelled(cancel)?;
         if chunks.len() <= 1 {
-            if let Some((key, data)) = chunks.pop() {
-                self.put("data", &key, &data)?;
-                report(data.len() as u64);
+            if let Some((key, data, logical)) = chunks.pop() {
+                report(logical, self.put("data", &key, &data)?);
             }
             return Ok(());
         }
@@ -277,16 +452,17 @@ impl Remote {
         // before returning an error or publishing the game's manifest.
         std::thread::scope(|scope| {
             let (tx, rx) = std::sync::mpsc::channel();
-            for (key, data) in chunks.drain(..) {
+            for (key, data, logical) in chunks.drain(..) {
                 let tx = tx.clone();
                 std::thread::Builder::new().spawn_scoped(scope, move || {
                     let result = check_cancelled(cancel).and_then(|_| self.put("data", &key, &data));
-                    let _ = tx.send(result.map(|_| data.len() as u64));
+                    let _ = tx.send(result.map(|written| (logical, written)));
                 })?;
             }
             drop(tx);
             for result in rx {
-                report(result?);
+                let (logical, written) = result?;
+                report(logical, written);
                 check_cancelled(cancel)?;
             }
             Ok(())
@@ -301,6 +477,133 @@ impl Remote {
         }
         Ok(b)
     }
+    pub fn usage(&self) -> io::Result<RemoteUsage> {
+        self.usage_with(None)
+    }
+
+    pub fn usage_cached(&self, repo: &Repository) -> io::Result<RemoteUsage> {
+        self.usage_with(Some(repo))
+    }
+
+    fn usage_with(&self, repo: Option<&Repository>) -> io::Result<RemoteUsage> {
+        let history = self.versions()?;
+        let data = self.list_data()?;
+        let mut games = BTreeSet::new();
+        for version in &history {
+            for game in self.load_history(version, repo)?.games {
+                games.insert(game.title);
+            }
+        }
+        Ok(RemoteUsage {
+            history: history.len(),
+            games: games.len(),
+            data_objects: data.len(),
+            data_bytes: data.iter().map(|o| o.size).sum(),
+        })
+    }
+
+    pub fn preview_gc(&self, keep: &[Version]) -> io::Result<GcPreview> {
+        self.preview_gc_at(keep, crate::now_ms(), 24 * 60 * 60 * 1000, None)
+    }
+
+    pub fn preview_gc_cached(&self, repo: &Repository, keep: &[Version]) -> io::Result<GcPreview> {
+        self.preview_gc_at(keep, crate::now_ms(), 24 * 60 * 60 * 1000, Some(repo))
+    }
+
+    fn preview_gc_at(
+        &self,
+        keep: &[Version],
+        now: i64,
+        grace_ms: i64,
+        repo: Option<&Repository>,
+    ) -> io::Result<GcPreview> {
+        let keep: BTreeSet<_> = keep.iter().map(|v| v.digest.clone()).collect();
+        let mut reachable = BTreeSet::new();
+        for version in self.versions()? {
+            if !keep.contains(&version.digest) {
+                continue;
+            }
+            let lib = self.load_history(&version, repo)?;
+            for game in lib.games {
+                reachable.insert(game.digest.clone());
+                let rec = self.load_record(&version, &game, repo)?;
+                for blocks in rec.objects.values() {
+                    for block in blocks {
+                        reachable.insert(block.key().to_owned());
+                    }
+                }
+            }
+        }
+        let cutoff = now.saturating_sub(grace_ms);
+        let mut reclaim = Vec::new();
+        let mut bytes = 0u64;
+        let mut withheld = 0usize;
+        for object in self.list_data()? {
+            if reachable.contains(&object.key) {
+                continue;
+            }
+            if object.created_ms >= cutoff {
+                withheld += 1;
+                continue;
+            }
+            bytes = bytes.saturating_add(object.size);
+            reclaim.push(object.key);
+        }
+        Ok(GcPreview {
+            reclaim_objects: reclaim,
+            reclaim_bytes: bytes,
+            withheld_recent: withheld,
+        })
+    }
+
+    pub fn delete_history(&self, remove: &[Version]) -> io::Result<()> {
+        for version in remove {
+            self.delete_object("history", &version.name()?)?;
+        }
+        Ok(())
+    }
+
+    pub fn reclaim_gc(&self, preview: &GcPreview) -> io::Result<()> {
+        self.reclaim_gc_with(preview, None)
+    }
+
+    pub fn reclaim_gc_cached(&self, repo: &Repository, preview: &GcPreview) -> io::Result<()> {
+        self.reclaim_gc_with(preview, Some(repo))
+    }
+
+    fn reclaim_gc_with(&self, preview: &GcPreview, repo: Option<&Repository>) -> io::Result<()> {
+        let fresh = self.preview_gc_at(&self.versions()?, crate::now_ms(), 24 * 60 * 60 * 1000, repo)?;
+        for key in &preview.reclaim_objects {
+            if fresh.reclaim_objects.iter().any(|candidate| candidate == key) {
+                self.delete_object("data", key)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn apply_gc(&self, remove: &[Version], preview: &GcPreview) -> io::Result<()> {
+        self.delete_history(remove)?;
+        self.reclaim_gc(preview)
+    }
+
+    fn list_data(&self) -> io::Result<Vec<RemoteObject>> {
+        match &self.inner {
+            Transport::Folder(f) => f.list_bucket("data"),
+            Transport::Dav(d) => d.list_bucket("data"),
+            Transport::Google(d) => d.list_bucket("data"),
+            Transport::OneDrive(d) => d.list_bucket("data"),
+        }
+    }
+
+    fn delete_object(&self, bucket: &str, key: &str) -> io::Result<()> {
+        match &self.inner {
+            Transport::Folder(f) => f.delete(bucket, key),
+            Transport::Dav(d) => d.delete(bucket, key),
+            Transport::Google(d) => d.delete(bucket, key),
+            Transport::OneDrive(d) => d.delete(bucket, key),
+        }
+    }
+
     pub fn versions(&self) -> io::Result<Vec<Version>> {
         let mut v = match &self.inner {
             Transport::Folder(f) => f.versions()?,
@@ -317,7 +620,7 @@ impl Remote {
         v.dedup();
         Ok(v)
     }
-    fn distinct(&self, repo: &Repository) -> io::Result<()> {
+    pub fn distinct(&self, repo: &Repository) -> io::Result<()> {
         if let Transport::Folder(f) = &self.inner {
             f.verify_binding()?;
             let path = fs::canonicalize(repo.root())?;
@@ -367,9 +670,10 @@ impl Remote {
             device,
             ids,
             None,
+            None,
             &AtomicBool::new(false),
             &mut |_| {},
-        )
+        ).map(|(version, _)| version)
     }
     pub fn publish_batch(
         &self,
@@ -382,9 +686,10 @@ impl Remote {
             device,
             &[],
             Some(batch_id),
+            None,
             &AtomicBool::new(false),
             &mut |_| {},
-        )
+        ).map(|(version, _)| version)
     }
     pub fn publish_with_progress(
         &self,
@@ -394,7 +699,8 @@ impl Remote {
         cancel: &AtomicBool,
         mut progress: impl FnMut(PublishProgress),
     ) -> io::Result<Version> {
-        self.publish_selected(repo, device, ids, None, cancel, &mut progress)
+        self.publish_selected(repo, device, ids, None, None, cancel, &mut progress)
+            .map(|(version, _)| version)
     }
     pub fn publish_batch_with_progress(
         &self,
@@ -404,7 +710,18 @@ impl Remote {
         cancel: &AtomicBool,
         mut progress: impl FnMut(PublishProgress),
     ) -> io::Result<Version> {
-        self.publish_selected(repo, device, &[], Some(batch_id), cancel, &mut progress)
+        self.publish_selected(repo, device, &[], Some(batch_id), None, cancel, &mut progress)
+            .map(|(version, _)| version)
+    }
+    #[cfg(test)]
+    pub(super) fn publish_legacy(
+        &self,
+        repo: &Repository,
+        device: &str,
+        ids: &[String],
+    ) -> io::Result<Version> {
+        self.publish_selected_format(repo, device, ids, None, None, true, &AtomicBool::new(false), &mut |_| {})
+            .map(|(version, _)| version)
     }
     fn publish_selected(
         &self,
@@ -412,9 +729,23 @@ impl Remote {
         device: &str,
         ids: &[String],
         batch_id: Option<&str>,
+        staged: Option<&StagedBackup>,
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(PublishProgress),
-    ) -> io::Result<Version> {
+    ) -> io::Result<(Version, TransferStats)> {
+        self.publish_selected_format(repo, device, ids, batch_id, staged, false, cancel, progress)
+    }
+    fn publish_selected_format(
+        &self,
+        repo: &Repository,
+        device: &str,
+        ids: &[String],
+        batch_id: Option<&str>,
+        staged: Option<&StagedBackup>,
+        legacy: bool,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(PublishProgress),
+    ) -> io::Result<(Version, TransferStats)> {
         enum ObjectData {
             Bytes(Vec<u8>),
             File(File),
@@ -422,13 +753,11 @@ impl Remote {
         }
         struct PreparedObject {
             size: u64,
-            chunks: Vec<String>,
+            chunks: Vec<Part>,
             data: ObjectData,
         }
         struct PreparedGame {
-            title: String,
-            digest: String,
-            data: Vec<u8>,
+            snapshot: Snapshot,
             object_hashes: Vec<String>,
         }
         const INLINE_CAP: u64 = 256 * 1024;
@@ -442,7 +771,11 @@ impl Remote {
         }
 
         // Phase 1: hold repository lock only while reading and verifying local snapshots/objects.
-        let (prepared_games, mut known, total, v, library_data) = {
+        // New publications always use protocol 3. Protocol 1 remains readable
+        // and is emitted only by the legacy test helper.
+        let incremental = !legacy;
+        let format = if legacy { 1 } else { 3 };
+        let (prepared_games, mut known, total, duplicate_bytes, batch) = {
             let _guard = repo.lock()?;
             let batch = if let Some(id) = batch_id {
                 if !id_ok(id) {
@@ -480,16 +813,29 @@ impl Remote {
                 bytes_total: 0,
                 current_game: None,
             });
-            let mut games = Vec::new();
             let mut prepared_games = Vec::new();
             let mut known = BTreeMap::<String, PreparedObject>::new();
             let mut total = 0u64;
+            let mut duplicate_bytes = 0u64;
             let mut references = 0usize;
             let mut inline_used = 0u64;
             let mut pinned_fds = 0usize;
             for id in ids {
                 check_cancelled(cancel)?;
-                let snapshot = repo.read_snapshot(id)?;
+                let live = staged.and_then(|plan| plan.games.get(id));
+                let snapshot = if let Some((snapshot, sources)) = live {
+                    crate::restore::check_capture(repo.root(), &snapshot.game, sources)?;
+                    if repo.live_entries(sources, |p| {
+                        check_cancelled(cancel)?;
+                        if p.files >= 10_000 || p.bytes > 1 << 30 { return Err(bad("save grew")); }
+                        Ok(())
+                    })? != snapshot.entries {
+                        return Err(bad("save changed after preparation"));
+                    }
+                    snapshot.clone()
+                } else {
+                    repo.read_snapshot(id)?
+                };
                 references = references
                     .checked_add(snapshot.entries.len())
                     .filter(|v| *v <= MAX_REFERENCES)
@@ -498,7 +844,7 @@ impl Remote {
                 if snapshot.entries.len() > MAX_ITEMS || snapshot.game.title.len() > 8192 {
                     return Err(bad("game manifest exceeds remote limit"));
                 }
-                let mut objects = BTreeMap::new();
+                let mut objects = BTreeSet::new();
                 let mut object_hashes = Vec::new();
                 for e in &snapshot.entries {
                     check_cancelled(cancel)?;
@@ -510,8 +856,8 @@ impl Remote {
                         if existing.size != e.size {
                             return Err(bad("inconsistent object length"));
                         }
-                        if let std::collections::btree_map::Entry::Vacant(slot) = objects.entry(h.clone()) {
-                            slot.insert(existing.chunks.clone());
+                        duplicate_bytes += e.size;
+                        if objects.insert(h.clone()) {
                             object_hashes.push(h.clone());
                         }
                         continue;
@@ -520,14 +866,18 @@ impl Remote {
                         .checked_add(e.size)
                         .filter(|x| *x <= MAX_TOTAL)
                         .ok_or_else(|| bad("backup exceeds safety limit"))?;
-                    let obj_path = repo.object_path(h)?;
+                    let obj_path = if let Some((_, sources)) = live {
+                        sources.iter().find(|s| s.location.id == e.location_id)
+                            .ok_or_else(|| bad("missing save source"))?.physical.join(&e.path)
+                    } else {
+                        repo.object_path(h)?
+                    };
                     let mut file = crate::scan::open_abs(&obj_path, false)?;
                     if !file.metadata()?.is_file() {
                         return Err(bad("invalid local object type"));
                     }
                     let mut hasher = Sha256::new();
                     let mut chunks = Vec::new();
-                    let mut remaining = e.size;
                     let keep_inline =
                         e.size <= INLINE_CAP && inline_used.saturating_add(e.size) <= INLINE_BUDGET;
                     let mut inline_buf = if keep_inline {
@@ -535,18 +885,15 @@ impl Remote {
                     } else {
                         Vec::new()
                     };
-                    while remaining > 0 {
+                    blocks::scan(&mut file, e.size, incremental, |b| {
                         check_cancelled(cancel)?;
-                        let n = remaining.min(CHUNK as u64) as usize;
-                        let mut b = vec![0; n];
-                        file.read_exact(&mut b)?;
-                        hasher.update(&b);
-                        chunks.push(sha(&b));
+                        hasher.update(b);
+                        chunks.push(Part { digest: sha(b), len: b.len() });
                         if keep_inline {
-                            inline_buf.extend_from_slice(&b);
+                            inline_buf.extend_from_slice(b);
                         }
-                        remaining -= n as u64;
-                    }
+                        Ok(())
+                    })?;
                     if file.read(&mut [0])? != 0 || format!("{:x}", hasher.finalize()) != *h {
                         return Err(bad("local object changed or corrupt"));
                     }
@@ -560,7 +907,7 @@ impl Remote {
                     } else {
                         ObjectData::Path(obj_path)
                     };
-                    objects.insert(h.clone(), chunks.clone());
+                    objects.insert(h.clone());
                     object_hashes.push(h.clone());
                     known.insert(
                         h.clone(),
@@ -571,45 +918,12 @@ impl Remote {
                         },
                     );
                 }
-                let title = snapshot.game.title.clone();
-                let mut g = RemoteGame {
-                    digest: String::new(),
-                    title: title.clone(),
-                    snapshot_id: snapshot.id.clone(),
-                    created_ms: snapshot.created_ms,
-                };
-                let data = json(&GameRecord {
-                    version: 1,
-                    snapshot,
-                    objects,
-                })?;
-                let h = sha(&data);
-                g.digest = h.clone();
-                games.push(g);
                 prepared_games.push(PreparedGame {
-                    title,
-                    digest: h,
-                    data,
+                    snapshot,
                     object_hashes,
                 });
             }
-            let created_ms = batch
-                .as_ref()
-                .map(|b| b.created_ms)
-                .or_else(|| games.iter().map(|g| g.created_ms).max())
-                .ok_or_else(|| bad("empty remote history"))?;
-            let library_data = json(&LibraryRecord {
-                version: 1,
-                device: device.into(),
-                games,
-                batch,
-            })?;
-            let v = Version {
-                created_ms,
-                device: device.into(),
-                digest: sha(&library_data),
-            };
-            (prepared_games, known, total, v, library_data)
+            (prepared_games, known, total, duplicate_bytes, batch)
         };
 
         // Phase 2: repository lock is released; perform remote uploads with cancellation & progress.
@@ -617,7 +931,10 @@ impl Remote {
         let mut games_done = 0usize;
         let mut bytes_done = 0u64;
         let mut uploaded_objects = BTreeSet::new();
-        let mut seen_chunks = BTreeSet::new();
+        let mut seen_chunks = BTreeMap::<String, Block>::new();
+        let mut packed_blocks = BTreeMap::<String, Block>::new();
+        let mut stats = TransferStats { added: 0, reused: duplicate_bytes };
+        let mut games = Vec::new();
         check_cancelled(cancel)?;
         progress(PublishProgress {
             stage: PublishStage::Uploading,
@@ -625,18 +942,30 @@ impl Remote {
             games_total,
             bytes_done,
             bytes_total: total,
-            current_game: prepared_games.first().map(|g| g.title.clone()),
+            current_game: prepared_games.first().map(|g| g.snapshot.game.title.clone()),
         });
         self.init()?;
+        match &self.inner {
+            Transport::Google(d) => {
+                // Prefetch is an optimization. Listing failures fall back to the
+                // existing per-block queries without aborting the upload.
+                let _ = d.prefetch_data_index();
+            }
+            Transport::Dav(d) => {
+                let _ = d.prefetch_data_index();
+            }
+            _ => {}
+        }
         for game in prepared_games {
             check_cancelled(cancel)?;
+            let title = game.snapshot.game.title.clone();
             progress(PublishProgress {
                 stage: PublishStage::Uploading,
                 games_done,
                 games_total,
                 bytes_done,
                 bytes_total: total,
-                current_game: Some(game.title.clone()),
+                current_game: Some(title.clone()),
             });
             // Bound outstanding payload to three chunks. Preserve per-transfer
             // rate limits and serial semantics on local folders.
@@ -646,16 +975,19 @@ impl Remote {
                 Transport::Dav(d) if d.rate.is_none() => 3,
                 _ => 1,
             };
-            let mut pending = Vec::with_capacity(lanes);
-            let mut report = |n: u64| {
+            let mut pending: Vec<(String, Vec<u8>, u64)> = Vec::with_capacity(lanes);
+            let mut pack_files = Vec::<(String, Vec<u8>, u64)>::new();
+            let mut report = |n: u64, added: u64| {
                 bytes_done += n;
+                stats.added += added;
+                if added == 0 { stats.reused += n; }
                 progress(PublishProgress {
                     stage: PublishStage::Uploading,
                     games_done,
                     games_total,
                     bytes_done,
                     bytes_total: total,
-                    current_game: Some(game.title.clone()),
+                    current_game: Some(title.clone()),
                 });
             };
             for obj_hash in &game.object_hashes {
@@ -663,6 +995,29 @@ impl Remote {
                     continue;
                 }
                 let obj = known.get_mut(obj_hash).ok_or_else(|| bad("missing prepared object"))?;
+                if format == 3 && obj.size > 0 && obj.size < 128 * 1024 {
+                    let mut bytes = vec![0; obj.size as usize];
+                    match &mut obj.data {
+                        ObjectData::Bytes(all) => {
+                            if all.len() != bytes.len() {
+                                return Err(bad("local object changed during upload"));
+                            }
+                            bytes.copy_from_slice(all);
+                        }
+                        ObjectData::File(file) => {
+                            file.rewind()?;
+                            file.read_exact(&mut bytes)?;
+                        }
+                        ObjectData::Path(path) => {
+                            crate::scan::open_abs(path, false)?.read_exact(&mut bytes)?;
+                        }
+                    }
+                    if sha(&bytes) != *obj_hash {
+                        return Err(bad("local object changed during upload"));
+                    }
+                    pack_files.push((obj_hash.clone(), bytes, obj.size));
+                    continue;
+                }
                 let mut reopened;
                 let input: &mut dyn Read = match &mut obj.data {
                     ObjectData::Bytes(all) => &mut all.as_slice(),
@@ -675,38 +1030,105 @@ impl Remote {
                         &mut reopened
                     }
                 };
-                let mut remaining = obj.size;
-                for key in &obj.chunks {
+                for part in &obj.chunks {
                     check_cancelled(cancel)?;
-                    let n = remaining.min(CHUNK as u64);
-                    let mut bytes = vec![0; n as usize];
+                    let n = part.len as u64;
+                    let mut bytes = vec![0; part.len];
                     input.read_exact(&mut bytes)?;
-                    if sha(&bytes) != *key {
+                    if sha(&bytes) != part.digest {
                         return Err(bad("local object changed during upload"));
                     }
-                    remaining -= n;
-                    if !seen_chunks.insert(key.clone()) {
+                    if seen_chunks.contains_key(&part.digest) {
                         // A repeated chunk must be confirmed before counting it.
                         self.flush_chunks(&mut pending, cancel, &mut report)?;
-                        report(n);
+                        report(n, 0);
                         continue;
                     }
+                    let (block, bytes) = part.encode(bytes, incremental)?;
+                    let key = block.key().to_owned();
+                    seen_chunks.insert(part.digest.clone(), block);
                     // OneDrive caches listings per two-digit shard. Keep
                     // writes to the same listing ordered across invalidation.
                     if matches!(self.inner, Transport::OneDrive(_))
-                        && pending.iter().any(|(k, _)| k[..2] == key[..2])
+                        && pending.iter().any(|(k, ..)| k[..2] == key[..2])
                     {
                         self.flush_chunks(&mut pending, cancel, &mut report)?;
                     }
-                    pending.push((key.clone(), bytes));
+                    pending.push((key, bytes, n));
                     if pending.len() == lanes {
                         self.flush_chunks(&mut pending, cancel, &mut report)?;
                     }
                 }
             }
             self.flush_chunks(&mut pending, cancel, &mut report)?;
+            pack_files.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut pack = Vec::new();
+            let mut members = Vec::new();
+            let flush_pack = |remote: &Self,
+                              pack: &mut Vec<u8>,
+                              members: &mut Vec<(String, u32, u32, u32, u64)>,
+                              packed_blocks: &mut BTreeMap<String, Block>,
+                              report: &mut dyn FnMut(u64, u64)|
+             -> io::Result<()> {
+                if pack.is_empty() {
+                    return Ok(());
+                }
+                let key = sha(pack);
+                let added = remote.put("data", &key, pack)?;
+                let logical: u64 = members.iter().map(|m| m.4).sum();
+                report(logical, added);
+                for (hash, offset, stored, raw, _) in members.drain(..) {
+                    packed_blocks.insert(hash, Block::Packed(key.clone(), offset, stored, raw));
+                }
+                pack.clear();
+                Ok(())
+            };
+            for (hash, bytes, size) in pack_files {
+                check_cancelled(cancel)?;
+                let part = Part {
+                    digest: hash.clone(),
+                    len: bytes.len(),
+                };
+                let (_, stored) = part.encode(bytes, true)?;
+                if !pack.is_empty() && pack.len() + stored.len() > 2 * 1024 * 1024 {
+                    flush_pack(
+                        self,
+                        &mut pack,
+                        &mut members,
+                        &mut packed_blocks,
+                        &mut report,
+                    )?;
+                }
+                let offset = pack.len() as u32;
+                let stored_len = stored.len() as u32;
+                pack.extend_from_slice(&stored);
+                members.push((hash, offset, stored_len, size as u32, size));
+            }
+            flush_pack(
+                self,
+                &mut pack,
+                &mut members,
+                &mut packed_blocks,
+                &mut report,
+            )?;
             check_cancelled(cancel)?;
-            self.put("data", &game.digest, &game.data)?;
+            let mut objects = BTreeMap::new();
+            for hash in game.object_hashes {
+                if let Some(block) = packed_blocks.get(&hash) {
+                    objects.insert(hash, vec![block.clone()]);
+                    continue;
+                }
+                let parts = &known[&hash].chunks;
+                objects.insert(hash, parts.iter().map(|p| seen_chunks[&p.digest].clone()).collect());
+            }
+            let snapshot = game.snapshot;
+            let identity = incremental.then(|| snapshot.game.clone());
+            let snapshot_id = snapshot.id.clone();
+            let created_ms = snapshot.created_ms;
+            let data = json(&GameRecord { version: format, snapshot, objects })?;
+            let digest = sha(&data);
+            stats.added += self.put("data", &digest, &data)?;
+            games.push(RemoteGame { digest, identity, title: title.clone(), snapshot_id, created_ms });
             games_done += 1;
             progress(PublishProgress {
                 stage: PublishStage::Uploading,
@@ -714,7 +1136,7 @@ impl Remote {
                 games_total,
                 bytes_done,
                 bytes_total: total,
-                current_game: Some(game.title),
+                current_game: Some(title),
             });
         }
         check_cancelled(cancel)?;
@@ -726,54 +1148,166 @@ impl Remote {
             bytes_total: total,
             current_game: None,
         });
-        self.put("history", &v.name()?, &library_data)?;
-        Ok(v)
+        let created_ms = batch.as_ref().map(|b| b.created_ms)
+            .or_else(|| games.iter().map(|g| g.created_ms).max())
+            .ok_or_else(|| bad("empty remote history"))?;
+        let library_data = json(&LibraryRecord { version: format, device: device.into(), games, batch })?;
+        let v = Version { format, created_ms, device: device.into(), digest: sha(&library_data) };
+        stats.added += self.put("history", &v.name()?, &library_data)?;
+        Ok((v, stats))
     }
     fn history(&self, v: &Version) -> io::Result<LibraryRecord> {
-        let data = self.fetch("history", &v.name()?, &v.digest, META)?;
-        let lib: LibraryRecord = serde_json::from_slice(&data)?;
-        if lib.version != 1
-            || lib
-                .batch
-                .as_ref()
-                .map(|b| b.created_ms)
-                .or_else(|| lib.games.iter().map(|g| g.created_ms).max())
-                != Some(v.created_ms)
-            || lib.device != v.device
-            || lib.games.is_empty()
-            || lib.games.len() > MAX_GAMES
+        self.load_history(v, None)
+    }
+    fn load_history(&self, v: &Version, repo: Option<&Repository>) -> io::Result<LibraryRecord> {
+        if let Some(repo) = repo
+            && let Some(data) = cache::read(repo, "history", &v.digest)?
+            && let Ok(lib) = parse_history(v, &data)
         {
-            return Err(bad("unsupported remote history"));
+            return Ok(lib);
         }
-        if lib.games.iter().any(|g| {
-            !hash_ok(&g.digest)
-                || !id_ok(&g.snapshot_id)
-                || g.title.chars().any(char::is_control)
-                || g.title.len() > 8192
-        }) {
-            return Err(bad("invalid remote game summary"));
-        }
-        if let Some(b) = &lib.batch {
-            if !id_ok(&b.id) || b.version != 1 || b.items.len() > MAX_GAMES {
-                return Err(bad("invalid remote batch header"));
-            }
-            for i in &b.items {
-                identity_privacy(&i.game)?;
-            }
-            let refs: BTreeSet<_> = b
-                .items
-                .iter()
-                .filter_map(|i| i.snapshot_id.as_ref())
-                .collect();
-            let actual: BTreeSet<_> = lib.games.iter().map(|g| &g.snapshot_id).collect();
-            if refs != actual || actual.len() != lib.games.len() {
-                return Err(bad("remote batch references mismatch"));
-            }
+        let data = self.fetch("history", &v.name()?, &v.digest, META)?;
+        let lib = parse_history(v, &data)?;
+        if let Some(repo) = repo {
+            let _ = cache::write(repo, "history", &v.digest, &data);
         }
         Ok(lib)
     }
     pub fn inspect(&self, v: &Version) -> io::Result<Vec<RemoteGame>> {
         Ok(self.history(v)?.games)
+    }
+
+    fn load_manifest(
+        &self,
+        version: &Version,
+        summary: &RemoteGame,
+        repo: Option<&Repository>,
+    ) -> io::Result<Snapshot> {
+        if let Some(repo) = repo
+            && let Some(data) = cache::read(repo, "game", &summary.digest)?
+            && let Ok(snap) = parse_manifest(version, summary, &data)
+        {
+            return Ok(snap);
+        }
+        let data = self.fetch("data", &summary.digest, &summary.digest, META)?;
+        let snap = parse_manifest(version, summary, &data)?;
+        if let Some(repo) = repo {
+            let _ = cache::write(repo, "game", &summary.digest, &data);
+        }
+        Ok(snap)
+    }
+    fn load_record(
+        &self,
+        version: &Version,
+        summary: &RemoteGame,
+        repo: Option<&Repository>,
+    ) -> io::Result<GameRecord> {
+        if let Some(repo) = repo
+            && let Some(data) = cache::read(repo, "game", &summary.digest)?
+            && parse_manifest(version, summary, &data).is_ok()
+        {
+            return Ok(serde_json::from_slice(&data)?);
+        }
+        let data = self.fetch("data", &summary.digest, &summary.digest, META)?;
+        parse_manifest(version, summary, &data)?;
+        if let Some(repo) = repo {
+            let _ = cache::write(repo, "game", &summary.digest, &data);
+        }
+        Ok(serde_json::from_slice(&data)?)
+    }
+
+    /// Browse portable metadata only. Do not import snapshots, create pins,
+    /// or request any save payload until the user launches a game.
+    pub fn continuations(&self, device: &str) -> io::Result<Vec<crate::identity::presets::Preset>> {
+        self.browse_continuations(device, None)
+    }
+    pub fn continuations_cached(
+        &self,
+        repo: &Repository,
+        device: &str,
+    ) -> io::Result<Vec<crate::identity::presets::Preset>> {
+        self.browse_continuations(device, Some(repo))
+    }
+    fn browse_continuations(
+        &self,
+        device: &str,
+        repo: Option<&Repository>,
+    ) -> io::Result<Vec<crate::identity::presets::Preset>> {
+        use crate::identity::presets::Preset;
+        let mut latest = Vec::<Preset>::new();
+        let mut seen = BTreeSet::new();
+        let now = crate::now_ms();
+        for version in self.versions()? {
+            if version.device == device { continue; }
+            for summary in self.load_history(&version, repo)?.games {
+                if crate::ordering_ms(summary.created_ms, now).is_none()
+                    || !seen.insert(summary.digest.clone())
+                    || summary.identity.as_ref().is_some_and(|hint| latest.iter().any(|p|
+                        p.created_ms >= summary.created_ms && p.matches(hint)))
+                {
+                    continue;
+                }
+                if seen.len() > MAX_ITEMS { return Err(bad("remote catalog exceeds limits")); }
+                let snap = self.load_manifest(&version, &summary, repo)?;
+                if snap.trigger == crate::Trigger::Safety { continue; }
+                if let Some(old) = latest.iter_mut().find(|p| p.matches(&snap.game)) {
+                    if old.created_ms < snap.created_ms { *old = snap.into(); }
+                } else {
+                    if latest.len() == MAX_GAMES { return Err(bad("too many remote games")); }
+                    latest.push(snap.into());
+                }
+            }
+        }
+        latest.sort_by_key(|p| std::cmp::Reverse(p.created_ms));
+        Ok(latest)
+    }
+    /// Receipts are ordered by publication, not by the time each game changed.
+    /// Never infer identity from a display name or download unrelated payloads.
+    pub fn latest_for_game(
+        &self,
+        device: &str,
+        game: &crate::GameIdentity,
+        since: i64,
+    ) -> io::Result<Option<(Version, Snapshot)>> {
+        self.find_latest(device, game, since, None)
+    }
+    pub fn latest_for_game_cached(
+        &self,
+        repo: &Repository,
+        device: &str,
+        game: &crate::GameIdentity,
+        since: i64,
+    ) -> io::Result<Option<(Version, Snapshot)>> {
+        self.find_latest(device, game, since, Some(repo))
+    }
+    fn find_latest(
+        &self,
+        device: &str,
+        game: &crate::GameIdentity,
+        mut since: i64,
+        repo: Option<&Repository>,
+    ) -> io::Result<Option<(Version, Snapshot)>> {
+        let mut latest = None;
+        let now = crate::now_ms();
+        for version in self.versions()? {
+            if version.device == device || version.created_ms <= since {
+                continue;
+            }
+            for summary in self.load_history(&version, repo)?.games {
+                if summary.created_ms <= since || crate::ordering_ms(summary.created_ms, now).is_none() {
+                    continue;
+                }
+                if summary.identity.as_ref().is_some_and(|hint| !guided::matches_game(game, hint)) {
+                    continue;
+                }
+                let snap = self.load_manifest(&version, &summary, repo)?;
+                if snap.trigger != crate::Trigger::Safety && guided::matches_game(game, &snap.game) {
+                    since = snap.created_ms;
+                    latest = Some((version.clone(), snap));
+                }
+            }
+        }
+        Ok(latest)
     }
     /// Imports complete verified snapshots to the repository only. No account, directory
     /// association, launch, overwrite, or deletion on the destination machine.
@@ -790,7 +1324,7 @@ impl Remote {
         selected: Option<&str>,
     ) -> io::Result<Vec<String>> {
         self.distinct(repo)?;
-        let mut lib = self.history(v)?;
+        let mut lib = self.load_history(v, Some(repo))?;
         if let Some(id) = selected {
             lib.games.retain(|g| g.snapshot_id == id);
             if lib.games.len() != 1 {
@@ -799,10 +1333,193 @@ impl Remote {
             lib.batch = None;
         }
         let games = lib.games;
-        let guard = repo.lock()?;
-        let mut owners = BTreeMap::new();
+        let mut records = Vec::new();
+        for g in &games {
+            records.push(self.load_record(v, g, Some(repo))?);
+        }
+
         let owner =
             |g: &crate::GameIdentity| (g.install_id.clone(), g.backend.clone(), g.account.clone());
+        let mut missing = Vec::<MissingObject>::new();
+        let mut candidates = BTreeMap::<String, Vec<PathBuf>>::new();
+        {
+            let _guard = repo.lock()?;
+            let mut owners = BTreeMap::new();
+            let snapshots = repo.list_snapshots()?;
+            for old in &snapshots {
+                let who = owner(&old.game);
+                if owners
+                    .insert(old.game.set_id.clone(), who.clone())
+                    .is_some_and(|v| v != who)
+                {
+                    return Err(bad("inconsistent local save-set owner"));
+                }
+            }
+            let mut total = 0u64;
+            let mut references = 0usize;
+            let mut checked = BTreeSet::new();
+            let mut needs_local = BTreeSet::new();
+            for rec in &records {
+                let s = &rec.snapshot;
+                if rec.version != v.format || s.entries.len() > MAX_ITEMS || rec.objects.len() > MAX_ITEMS
+                {
+                    return Err(bad("unsupported remote game manifest"));
+                }
+                references = references
+                    .checked_add(s.entries.len())
+                    .filter(|v| *v <= MAX_REFERENCES)
+                    .ok_or_else(|| bad("remote history exceeds total entry limit"))?;
+                privacy_check(s)?;
+                let who = owner(&s.game);
+                if owners
+                    .insert(s.game.set_id.clone(), who.clone())
+                    .is_some_and(|v| v != who)
+                {
+                    return Err(bad("conflicting save-set owner"));
+                }
+                let mut seen = BTreeSet::new();
+                for e in &s.entries {
+                    let Some(h) = e.object.as_ref() else { continue };
+                    if !hash_ok(h) || e.size > MAX_OBJECT {
+                        return Err(bad("invalid remote object"));
+                    }
+                    let chunks = rec
+                        .objects
+                        .get(h)
+                        .ok_or_else(|| bad("missing chunk descriptor"))?;
+                    Block::validate_all(chunks, rec.version, e.size)?;
+                    seen.insert(h.clone());
+                    if !checked.insert((h.clone(), e.size)) {
+                        continue;
+                    }
+                    total = total
+                        .checked_add(e.size)
+                        .filter(|x| *x <= MAX_TOTAL)
+                        .ok_or_else(|| bad("retrieval exceeds safety limit"))?;
+                    if repo.verify_object(h, e.size).is_ok() {
+                        continue;
+                    }
+                    if batch::available_bytes(repo.root())? < e.size.saturating_add(4 << 20) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::StorageFull,
+                            "insufficient space for remote object",
+                        ));
+                    }
+                    if (rec.version == 2 || rec.version == 3)
+                        && chunks.iter().any(|b| matches!(b, Block::Content(..)))
+                    {
+                        needs_local.insert(s.game.set_id.clone());
+                    }
+                    missing.push(MissingObject {
+                        hash: h.clone(),
+                        size: e.size,
+                        chunks: chunks.clone(),
+                        format: rec.version,
+                        set_id: s.game.set_id.clone(),
+                    });
+                }
+                if seen.len() != rec.objects.len() {
+                    return Err(bad("unreferenced remote object descriptor"));
+                }
+            }
+            for rec in &records {
+                let s = &rec.snapshot;
+                if !needs_local.contains(&s.game.set_id) || candidates.contains_key(&s.game.set_id) {
+                    continue;
+                }
+                let mut matching: Vec<&Snapshot> = snapshots
+                    .iter()
+                    .filter(|old| {
+                        old.game.set_id == s.game.set_id || guided::matches_game(&old.game, &s.game)
+                    })
+                    .collect();
+                matching.sort_by_key(|old| std::cmp::Reverse(old.created_ms));
+                let mut paths = BTreeSet::new();
+                for old in matching.into_iter().take(3) {
+                    for entry in &old.entries {
+                        if let Some(prev) = &entry.object
+                            && entry.size > 64 * 1024
+                            && let Ok(path) = repo.object_path(prev)
+                            && path.is_file()
+                        {
+                            paths.insert(path);
+                        }
+                    }
+                }
+                if !paths.is_empty() {
+                    candidates.insert(s.game.set_id.clone(), paths.into_iter().collect());
+                }
+            }
+        }
+
+        let mut indexes = BTreeMap::new();
+        for (set_id, paths) in &candidates {
+            indexes.insert(set_id.clone(), LocalBlocks::scan(paths)?);
+        }
+        let packs = PackCache::default();
+        let empty = LocalBlocks::default();
+        let mut packed_or_multi = Vec::new();
+        let mut single_remote = Vec::new();
+        for object in missing {
+            let is_packed = matches!(object.chunks.first(), Some(Block::Packed(..)));
+            if is_packed || object.chunks.len() != 1 {
+                packed_or_multi.push(object);
+            } else {
+                single_remote.push(object);
+            }
+        }
+        packed_or_multi.sort_by(|a, b| {
+            fn pack_key(o: &MissingObject) -> Option<&str> {
+                match o.chunks.first() {
+                    Some(Block::Packed(k, ..)) => Some(k.as_str()),
+                    _ => None,
+                }
+            }
+            pack_key(a)
+                .cmp(&pack_key(b))
+                .then_with(|| a.hash.cmp(&b.hash))
+        });
+        let mut staged = BTreeMap::<String, tempfile::TempPath>::new();
+        for object in &packed_or_multi {
+            let local = indexes.get(&object.set_id).unwrap_or(&empty);
+            let path = self.assemble_object(object, local, &packs)?;
+            staged.insert(object.hash.clone(), path);
+        }
+        let lanes = self.download_lanes().max(1);
+        for batch in single_remote.chunks(lanes) {
+            if batch.len() <= 1 {
+                for object in batch {
+                    let local = indexes.get(&object.set_id).unwrap_or(&empty);
+                    let path = self.assemble_object(object, local, &packs)?;
+                    staged.insert(object.hash.clone(), path);
+                }
+            } else {
+                let results = std::thread::scope(|scope| {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    for object in batch {
+                        let tx = tx.clone();
+                        let local = indexes.get(&object.set_id).unwrap_or(&empty);
+                        let packs = &packs;
+                        std::thread::Builder::new().spawn_scoped(scope, move || {
+                            let res = self.assemble_object(object, local, packs);
+                            let _ = tx.send((object.hash.clone(), res));
+                        })?;
+                    }
+                    drop(tx);
+                    let mut out = Vec::with_capacity(batch.len());
+                    for item in rx {
+                        out.push(item);
+                    }
+                    Ok::<_, io::Error>(out)
+                })?;
+                for (hash, result) in results {
+                    staged.insert(hash, result?);
+                }
+            }
+        }
+
+        let guard = repo.lock()?;
+        let mut owners = BTreeMap::new();
         for old in repo.list_snapshots()? {
             let who = owner(&old.game);
             if owners
@@ -813,24 +1530,8 @@ impl Remote {
             }
         }
         let mut done = Vec::new();
-        let mut total = 0u64;
-        let mut references = 0usize;
-        let mut checked = BTreeSet::new();
-        for g in games {
-            let game = g.digest;
-            let rec: GameRecord = serde_json::from_slice(&self.fetch("data", &game, &game, META)?)?;
+        for rec in records {
             let s = rec.snapshot;
-            if rec.version != 1 || s.entries.len() > MAX_ITEMS || rec.objects.len() > MAX_ITEMS {
-                return Err(bad("unsupported remote game manifest"));
-            }
-            if s.id != g.snapshot_id || s.created_ms != g.created_ms || s.game.title != g.title {
-                return Err(bad("remote game summary mismatch"));
-            }
-            references = references
-                .checked_add(s.entries.len())
-                .filter(|v| *v <= MAX_REFERENCES)
-                .ok_or_else(|| bad("remote history exceeds total entry limit"))?;
-            privacy_check(&s)?;
             let who = owner(&s.game);
             if owners
                 .insert(s.game.set_id.clone(), who.clone())
@@ -838,48 +1539,16 @@ impl Remote {
             {
                 return Err(bad("conflicting save-set owner"));
             }
-            let mut seen = BTreeSet::new();
             for e in &s.entries {
                 let Some(h) = e.object.as_ref() else { continue };
-                if !hash_ok(h) || e.size > MAX_OBJECT {
-                    return Err(bad("invalid remote object"));
-                }
-                let chunks = rec
-                    .objects
-                    .get(h)
-                    .ok_or_else(|| bad("missing chunk descriptor"))?;
-                if chunks.len() as u64 != e.size.div_ceil(CHUNK as u64)
-                    || chunks.iter().any(|k| !hash_ok(k))
-                {
-                    return Err(bad("invalid remote chunk descriptor"));
-                }
-                seen.insert(h);
-                if !checked.insert((h.clone(), e.size)) {
-                    continue;
-                }
-                total = total
-                    .checked_add(e.size)
-                    .filter(|x| *x <= MAX_TOTAL)
-                    .ok_or_else(|| bad("retrieval exceeds safety limit"))?;
                 if repo.verify_object(h, e.size).is_ok() {
                     continue;
                 }
-                if batch::available_bytes(repo.root())? < e.size.saturating_add(4 << 20) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::StorageFull,
-                        "insufficient space for remote object",
-                    ));
-                }
-                let mut reader = ChunkReader {
-                    remote: self,
-                    chunks: chunks.iter(),
-                    remaining: e.size,
-                    buffer: io::Cursor::new(Vec::new()),
-                };
-                guard.put_object(&mut reader, h, e.size)?;
-            }
-            if seen.len() != rec.objects.len() {
-                return Err(bad("unreferenced remote object descriptor"));
+                let temp_path = staged
+                    .get(h)
+                    .ok_or_else(|| bad("missing staged remote object"))?;
+                let mut file = File::open(temp_path)?;
+                guard.put_object(&mut file, h, e.size)?;
             }
             crate::identity::Registry::update(repo.root(), |reg| {
                 for install in &reg.installations {
@@ -917,36 +1586,263 @@ impl Remote {
         }
         Ok(done)
     }
-}
 
-struct ChunkReader<'a> {
-    remote: &'a Remote,
-    chunks: std::slice::Iter<'a, String>,
-    remaining: u64,
-    buffer: io::Cursor<Vec<u8>>,
-}
-impl Read for ChunkReader<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
+    fn download_lanes(&self) -> usize {
+        match &self.inner {
+            Transport::Google(d) if d.rate.is_none() => 4,
+            Transport::OneDrive(d) if d.rate.is_none() => 4,
+            Transport::Dav(d) if d.rate.is_none() => 4,
+            _ => 1,
         }
-        let n = self.buffer.read(buf)?;
-        if n > 0 {
-            return Ok(n);
+    }
+
+    fn assemble_object(
+        &self,
+        object: &MissingObject,
+        local: &LocalBlocks,
+        packs: &PackCache,
+    ) -> io::Result<tempfile::TempPath> {
+        let mut tmp = tempfile::NamedTempFile::new()?;
+        let mut hasher = Sha256::new();
+        let mut remaining = object.size;
+        let lanes = self.download_lanes();
+        let mut index = 0usize;
+        while index < object.chunks.len() {
+            let window = (object.chunks.len() - index).min(lanes.max(1));
+            let mut decoded: Vec<Option<Vec<u8>>> = vec![None; window];
+            let mut remote_jobs = Vec::new();
+            let mut left = remaining;
+            for offset in 0..window {
+                let block = &object.chunks[index + offset];
+                let raw = block.len(left);
+                if (object.format == 2 || object.format == 3)
+                    && let Some(bytes) = local.reuse(block, raw)?
+                {
+                    decoded[offset] = Some(bytes);
+                } else {
+                    remote_jobs.push(offset);
+                }
+                left -= raw as u64;
+            }
+            if remote_jobs.len() <= 1 {
+                if let Some(&offset) = remote_jobs.first() {
+                    let mut left = remaining;
+                    for prev in 0..offset {
+                        left -= object.chunks[index + prev].len(left) as u64;
+                    }
+                    decoded[offset] =
+                        Some(object.chunks[index + offset].read(self, left, Some(packs))?);
+                }
+            } else {
+                let results = std::thread::scope(|scope| {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    for &offset in &remote_jobs {
+                        let tx = tx.clone();
+                        let block = object.chunks[index + offset].clone();
+                        let mut left = remaining;
+                        for prev in 0..offset {
+                            left -= object.chunks[index + prev].len(left) as u64;
+                        }
+                        std::thread::Builder::new().spawn_scoped(scope, move || {
+                            let _ = tx.send((offset, block.read(self, left, Some(packs))));
+                        })?;
+                    }
+                    drop(tx);
+                    let mut out = Vec::new();
+                    for item in rx {
+                        out.push(item);
+                    }
+                    Ok::<_, io::Error>(out)
+                })?;
+                for (offset, result) in results {
+                    decoded[offset] = Some(result?);
+                }
+            }
+            for bytes in decoded {
+                let bytes = bytes.ok_or_else(|| bad("incomplete chunk window"))?;
+                hasher.update(&bytes);
+                tmp.write_all(&bytes)?;
+                remaining -= bytes.len() as u64;
+            }
+            index += window;
         }
-        let Some(h) = self.chunks.next() else {
-            return Ok(0);
-        };
-        let n = self.remaining.min(CHUNK as u64) as usize;
-        let b = self.remote.fetch("data", h, h, n)?;
-        if b.len() != n {
-            return Err(bad("remote chunk length mismatch"));
+        if remaining != 0 || format!("{:x}", hasher.finalize()) != object.hash {
+            return Err(bad("retrieved object digest mismatch"));
         }
-        self.remaining -= n as u64;
-        self.buffer = io::Cursor::new(b);
-        self.buffer.read(buf)
+        tmp.as_file().sync_all()?;
+        Ok(tmp.into_temp_path())
     }
 }
+
+struct MissingObject {
+    hash: String,
+    size: u64,
+    chunks: Vec<Block>,
+    format: u32,
+    set_id: String,
+}
+
+#[derive(Clone)]
+struct LocalBlockRef {
+    path: PathBuf,
+    offset: u64,
+    raw_len: u32,
+    raw_digest: String,
+}
+
+#[derive(Default)]
+struct LocalBlocks {
+    raw: BTreeMap<String, LocalBlockRef>,
+    stored: BTreeMap<String, LocalBlockRef>,
+}
+
+impl LocalBlocks {
+    fn scan(paths: &[PathBuf]) -> io::Result<Self> {
+        let mut index = Self::default();
+        for path in paths {
+            let mut file = crate::scan::open_abs(path, false)?;
+            let size = file.metadata()?.len();
+            if size <= 64 * 1024 {
+                continue;
+            }
+            let mut offset = 0u64;
+            blocks::scan(&mut file, size, true, |bytes| {
+                let digest = sha(bytes);
+                let part = Part {
+                    digest: digest.clone(),
+                    len: bytes.len(),
+                };
+                let (block, _) = part.encode(bytes.to_vec(), true)?;
+                let entry = LocalBlockRef {
+                    path: path.clone(),
+                    offset,
+                    raw_len: bytes.len() as u32,
+                    raw_digest: digest.clone(),
+                };
+                index.raw.entry(digest).or_insert_with(|| entry.clone());
+                index
+                    .stored
+                    .entry(block.key().to_owned())
+                    .or_insert(entry);
+                offset += bytes.len() as u64;
+                Ok(())
+            })?;
+        }
+        Ok(index)
+    }
+
+    fn reuse(&self, block: &Block, raw: usize) -> io::Result<Option<Vec<u8>>> {
+        let found = match block {
+            Block::Fixed(_) | Block::Packed(..) => None,
+            Block::Content(key, len, stored) if *len as usize == raw => {
+                if stored == len {
+                    self.raw.get(key)
+                } else {
+                    self.stored.get(key)
+                }
+            }
+            Block::Content(..) => None,
+        };
+        let Some(found) = found else {
+            return Ok(None);
+        };
+        if found.raw_len as usize != raw {
+            return Ok(None);
+        }
+        let mut file = crate::scan::open_abs(&found.path, false)?;
+        file.seek(SeekFrom::Start(found.offset))?;
+        let mut bytes = vec![0; raw];
+        file.read_exact(&mut bytes)?;
+        if sha(&bytes) != found.raw_digest {
+            return Err(bad("local reused block digest mismatch"));
+        }
+        Ok(Some(bytes))
+    }
+}
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn parse_history(v: &Version, data: &[u8]) -> io::Result<LibraryRecord> {
+    let lib: LibraryRecord = serde_json::from_slice(data)?;
+    if lib.version != v.format
+        || lib
+            .batch
+            .as_ref()
+            .map(|b| b.created_ms)
+            .or_else(|| lib.games.iter().map(|g| g.created_ms).max())
+            != Some(v.created_ms)
+        || lib.device != v.device
+        || lib.games.is_empty()
+        || lib.games.len() > MAX_GAMES
+    {
+        return Err(bad("unsupported remote history"));
+    }
+    if lib.games.iter().any(|g| {
+        !hash_ok(&g.digest)
+            || !id_ok(&g.snapshot_id)
+            || g.title.chars().any(char::is_control)
+            || g.title.len() > 8192
+    }) {
+        return Err(bad("invalid remote game summary"));
+    }
+    if let Some(b) = &lib.batch {
+        if !id_ok(&b.id) || b.version != 1 || b.items.len() > MAX_GAMES {
+            return Err(bad("invalid remote batch header"));
+        }
+        for i in &b.items {
+            identity_privacy(&i.game)?;
+        }
+        let refs: BTreeSet<_> = b
+            .items
+            .iter()
+            .filter_map(|i| i.snapshot_id.as_ref())
+            .collect();
+        let actual: BTreeSet<_> = lib.games.iter().map(|g| &g.snapshot_id).collect();
+        if refs != actual || actual.len() != lib.games.len() {
+            return Err(bad("remote batch references mismatch"));
+        }
+    }
+    Ok(lib)
+}
+
+fn parse_manifest(version: &Version, summary: &RemoteGame, data: &[u8]) -> io::Result<Snapshot> {
+    let rec: GameRecord = serde_json::from_slice(data)?;
+    let snap = rec.snapshot;
+    if rec.version != version.format
+        || snap.id != summary.snapshot_id
+        || summary
+            .identity
+            .as_ref()
+            .is_some_and(|hint| hint != &snap.game)
+        || snap.created_ms != summary.created_ms
+        || snap.game.title != summary.title
+    {
+        return Err(bad("remote game summary mismatch"));
+    }
+    privacy_check(&snap)?;
+    Ok(snap)
+}
+
 fn identity_privacy(g: &crate::GameIdentity) -> io::Result<()> {
     // Avoid exporting path-shaped text under a pre-existing snapshot ID.
     fn label(x: &str) -> bool {
@@ -1135,6 +2031,59 @@ impl Folder {
         unsafe { libc::unlinkat(d.as_raw_fd(), temp.as_ptr(), 0) };
         r
     }
+    fn list_bucket(&self, bucket: &str) -> io::Result<Vec<RemoteObject>> {
+        self.verify_binding()?;
+        let _d = match self.bucket(bucket, false) {
+            Ok(d) => d,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => return Err(e),
+        };
+        let mut out = Vec::new();
+        for entry in fs::read_dir(self.path.join(NS).join(bucket))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if bucket == "data" && !hash_ok(name) {
+                continue;
+            }
+            if bucket == "history" && Version::parse(name).is_none() {
+                continue;
+            }
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let meta = entry.metadata()?;
+            let created_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or_else(unknown_created_ms);
+            out.push(RemoteObject {
+                key: name.into(),
+                size: meta.len(),
+                created_ms,
+            });
+        }
+        Ok(out)
+    }
+    fn delete(&self, bucket: &str, key: &str) -> io::Result<()> {
+        if (bucket == "data" && !hash_ok(key))
+            || (bucket == "history" && Version::parse(key).is_none())
+            || !matches!(bucket, "data" | "history")
+        {
+            return Err(bad("invalid remote object key"));
+        }
+        self.verify_binding()?;
+        let d = self.bucket(bucket, false)?;
+        if unsafe { libc::unlinkat(d.as_raw_fd(), leaf(key)?.as_ptr(), 0) } != 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::NotFound {
+                return Err(e);
+            }
+        }
+        d.sync_all()
+    }
     fn versions(&self) -> io::Result<Vec<Version>> {
         let d = match self.bucket("history", false) {
             Ok(d) => d,
@@ -1181,16 +2130,18 @@ impl Folder {
 }
 
 struct Dav {
+    http: http::Client,
     root: Url,
     credentials: Option<(String, String)>,
     rate: Option<u64>,
+    ready: std::sync::atomic::AtomicBool,
+    prefetched: std::sync::atomic::AtomicBool,
+    known: std::sync::Mutex<BTreeSet<String>>,
 }
 impl Dav {
     fn url(&self, path: &str) -> io::Result<Url> {
         self.root.join(path).map_err(|_| bad("invalid DAV path"))
     }
-    // Pass secrets via curl's config on stdin (never argv, environment, log, or tempfile).
-    // The upload temp file has restrictive permissions and contains only the object bytes.
     fn call(
         &self,
         method: &str,
@@ -1199,111 +2150,72 @@ impl Dav {
         body: Option<&[u8]>,
         cap: usize,
     ) -> io::Result<(u16, Vec<u8>)> {
-        let timeout = 90
-            + if let Some(rate) = self.rate {
-                ((body.map_or(0, <[u8]>::len) + cap) as u64).div_ceil(rate)
-            } else {
-                0
-            };
-        let mut cmd = Command::new("/usr/bin/curl");
-        // Do not let an inherited debugging environment expose TLS session keys.
-        cmd.env_remove("SSLKEYLOGFILE");
-        cmd.arg("--disable").args([
-            "--silent",
-            "--globoff",
-            "--path-as-is",
-            "--proto",
-            if self.root.scheme() == "https" {
-                "=https"
-            } else {
-                "=http"
-            },
-            "--max-redirs",
-            "0",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            &timeout.to_string(),
-            "--request",
-            method,
-            "--write-out",
-            "\n%{http_code}",
-            "--config",
-            "-",
-        ]);
-        // On GET, apply the cap to the successful body, not to an HTTP error's
-        // advertised Content-Length. Some curl versions check --max-filesize
-        // before --fail and lose the useful 404. --fail discards error bodies;
-        // bounded(stdout, cap + 4) below limits even lengthless successful
-        // responses and kills the transfer on overflow.
-        if method == "GET" {
-            cmd.arg("--fail");
-        } else {
-            cmd.arg("--max-filesize").arg(cap.max(1).to_string());
-        }
-        if self.root.scheme() == "http" {
-            cmd.args(["--noproxy", "127.0.0.1"]);
-        }
-        if let Some(rate) = self.rate {
-            cmd.args(["--limit-rate", &rate.to_string()]);
-        }
-        let mut config = Vec::new();
-        cloud::config_line(&mut config, "url", url.as_str())?;
+        let mut owned = Vec::new();
         for header in headers {
-            cloud::config_line(&mut config, "header", header)?;
+            let (name, value) = header
+                .split_once(':')
+                .ok_or_else(|| bad("invalid DAV header"))?;
+            owned.push((name.trim().to_owned(), value.trim().to_owned()));
         }
-        if let Some((u, p)) = &self.credentials {
-            cloud::config_line(&mut config, "user", &format!("{u}:{p}"))?;
+        if let Some((user, pass)) = &self.credentials {
+            let token = format!(
+                "Basic {}",
+                base64_encode(format!("{user}:{pass}").as_bytes())
+            );
+            owned.push(("Authorization".into(), token));
         }
-        let mut file = None;
-        if let Some(data) = body {
-            let mut f = tempfile::NamedTempFile::new()?;
-            f.write_all(data)?;
-            f.flush()?;
-            cmd.arg("--upload-file")
-                .arg(f.path())
-                .args(["--header", "Expect:"]);
-            file = Some(f);
+        let refs: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let reply = self.http.request(
+            method,
+            url,
+            &refs,
+            body,
+            cap,
+            self.rate,
+            &|| Ok(()),
+        )?;
+        Ok((reply.status, reply.body))
+    }
+    fn known(&self, bucket: &str, key: &str) -> bool {
+        self.known
+            .lock()
+            .map(|set| set.contains(&format!("{bucket}/{key}")))
+            .unwrap_or(false)
+    }
+    fn remember(&self, bucket: &str, key: &str) {
+        if let Ok(mut set) = self.known.lock() {
+            set.insert(format!("{bucket}/{key}"));
         }
-        // No diagnostic stderr or response text reaches logs/UI.
-        let mut child = cmd
-            .stdout(Stdio::piped())
-            .stdin(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let mut input = child.stdin.take().unwrap();
-        let config_ok = input.write_all(&config);
-        drop(input);
-        let response = bounded(child.stdout.take().unwrap(), cap + 4);
-        if response.is_err() || config_ok.is_err() {
-            let _ = child.kill();
+    }
+    fn prefetch_data_index(&self) -> io::Result<()> {
+        if self.prefetched.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
         }
-        let status = child.wait()?;
-        drop(file);
-        config_ok?;
-        let mut b = response?;
-        if b.len() < 4 || b[b.len() - 4] != b'\n' {
-            return Err(bad("WebDAV transport failed"));
+        let objects = self.list_bucket("data")?;
+        if let Ok(mut set) = self.known.lock() {
+            for obj in objects {
+                set.insert(format!("data/{}", obj.key));
+            }
         }
-        let code = std::str::from_utf8(&b[b.len() - 3..])
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| bad("invalid DAV response"))?;
-        if !status.success()
-            && !(method == "GET" && status.code() == Some(22) && (400..=599).contains(&code))
-        {
-            return Err(bad("WebDAV transport failed"));
-        }
-        b.truncate(b.len() - 4);
-        Ok((code, b))
+        self.prefetched
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
     }
     fn init(&self) -> io::Result<()> {
+        if self.ready.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
         for url in [self.root.clone(), self.url("data/")?, self.url("history/")?] {
             let (status, _) = self.call("MKCOL", &url, &[], None, 65536)?;
             if !matches!(status, 201 | 405) {
                 return Err(bad("WebDAV collection creation failed"));
             }
         }
+        self.ready
+            .store(true, std::sync::atomic::Ordering::Release);
         Ok(())
     }
     fn get(&self, bucket: &str, key: &str, cap: usize) -> io::Result<Option<Vec<u8>>> {
@@ -1321,7 +2233,7 @@ impl Dav {
             _ => Err(bad("WebDAV object read failed")),
         }
     }
-    fn put(&self, bucket: &str, key: &str, data: &[u8]) -> io::Result<()> {
+    fn put(&self, bucket: &str, key: &str, data: &[u8]) -> io::Result<u16> {
         let dst = self.url(&format!("{bucket}/{key}"))?;
         let tmp = self.url(&format!("{bucket}/.staging-{}", Uuid::new_v4()))?;
         let (status, _) =
@@ -1344,7 +2256,105 @@ impl Dav {
         if !matches!(status, 201 | 204 | 412) {
             return Err(bad("WebDAV immutable commit failed"));
         }
-        Ok(())
+        Ok(status)
+    }
+    fn list_bucket(&self, bucket: &str) -> io::Result<Vec<RemoteObject>> {
+        if !matches!(bucket, "data" | "history") {
+            return Err(bad("invalid remote object key"));
+        }
+        let base = self.url(&format!("{bucket}/"))?;
+        let (status, b) = self.call("PROPFIND", &base, &["Depth: 1".into()], None, META)?;
+        if status == 404 {
+            return Ok(vec![]);
+        }
+        if status != 207 {
+            return Err(bad("WebDAV listing failed"));
+        }
+        let xml = std::str::from_utf8(&b).map_err(|_| bad("invalid DAV listing"))?;
+        let doc = roxmltree::Document::parse(xml).map_err(|_| bad("invalid DAV listing"))?;
+        let mut out = Vec::new();
+        for entry in doc
+            .descendants()
+            .filter(|n| n.has_tag_name(("DAV:", "response")))
+        {
+            let Some(href) = entry
+                .descendants()
+                .find(|n| n.has_tag_name(("DAV:", "href")))
+                .and_then(|n| n.text())
+            else {
+                continue;
+            };
+            let Ok(url) = base.join(href.trim()) else { continue };
+            if url.origin() != base.origin()
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
+                continue;
+            }
+            let Some(name) = url
+                .path_segments()
+                .and_then(|mut s| s.next_back())
+                .map(|s| {
+                    percent_encoding::percent_decode_str(s)
+                        .decode_utf8_lossy()
+                        .into_owned()
+                })
+            else {
+                continue;
+            };
+            if bucket == "data" && !hash_ok(&name) {
+                continue;
+            }
+            if bucket == "history" && Version::parse(&name).is_none() {
+                continue;
+            }
+            let size = entry
+                .descendants()
+                .find(|n| n.has_tag_name(("DAV:", "getcontentlength")))
+                .and_then(|n| n.text())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let created_ms = entry
+                .descendants()
+                .find(|n| {
+                    n.has_tag_name(("DAV:", "creationdate"))
+                        || n.has_tag_name(("DAV:", "getlastmodified"))
+                })
+                .and_then(|n| n.text())
+                .and_then(parse_created_ms)
+                .unwrap_or_else(unknown_created_ms);
+            out.push(RemoteObject {
+                key: name,
+                size,
+                created_ms,
+            });
+        }
+        Ok(out)
+    }
+    fn delete(&self, bucket: &str, key: &str) -> io::Result<()> {
+        if (bucket == "data" && !hash_ok(key))
+            || (bucket == "history" && Version::parse(key).is_none())
+            || !matches!(bucket, "data" | "history")
+        {
+            return Err(bad("invalid remote object key"));
+        }
+        let (status, _) = self.call(
+            "DELETE",
+            &self.url(&format!("{bucket}/{key}"))?,
+            &[],
+            None,
+            65536,
+        )?;
+        if matches!(status, 200 | 204 | 404) {
+            if let Ok(mut set) = self.known.lock() {
+                set.remove(&format!("{bucket}/{key}"));
+            }
+            Ok(())
+        } else {
+            Err(bad("WebDAV delete failed"))
+        }
     }
     fn versions(&self) -> io::Result<Vec<Version>> {
         let base = self.url("history/")?;

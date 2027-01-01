@@ -14,8 +14,11 @@ tempfile = "=3.27.0"
 unicode-normalization = "=0.1.25"
 unicode-casefold = "=0.2.0"
 flate2 = "=1.1.10"
+fastcdc = "=3.2.1"
+zstd = { version = "=0.13.3", default-features = false }
 url = "=2.5.8"
 percent-encoding = { version = "=2.3.2", default-features = false, features = ["alloc"] }
+ureq = { version = "=3.6.1", default-features = false, features = ["rustls", "platform-verifier", "socks-proxy"] }
 roxmltree = "=0.21.1"
 zip = { version = "=9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 

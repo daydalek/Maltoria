@@ -44,6 +44,70 @@ fn dir(p: PathBuf) -> PathBuf {
     p.canonicalize().unwrap()
 }
 #[test]
+fn presets_rebase_without_copying_paths_or_overriding_manual_choices() {
+    let (_a, source, original) = fixture();
+    let old = dir(original.game_directory.as_ref().unwrap().join("Save"));
+    let (game, roots) = resolve_current(&source, &original, &[old.clone()]).unwrap();
+    let preset = presets::Preset {
+        game: game.clone(), created_ms: 10,
+        locations: roots.into_iter().map(|s| s.location).collect(),
+    };
+    let (_b, repo, ctx) = fixture();
+    let expected = ctx.game_directory.as_ref().unwrap().join("Save");
+    assert_eq!(presets::plan(&repo, &ctx, &preset).unwrap(), [expected.clone()]);
+    assert!(!expected.exists());
+    assert!(current(&repo, &ctx).unwrap().is_none());
+    let local = presets::bind(&repo, &ctx, &preset).unwrap();
+    assert_ne!(local.install_id, game.install_id);
+    assert_eq!(current(&repo, &ctx).unwrap().unwrap().1, [expected.clone()]);
+    assert!(expected.is_dir());
+    assert_ne!(old, expected);
+    resolve_current(&repo, &ctx, &[]).unwrap();
+    assert!(presets::bind(&repo, &ctx, &preset).is_err());
+    let shortcuts = presets::shortcuts(&ctx);
+    assert_eq!(presets::learned(&repo, &ctx, &shortcuts).unwrap(), [expected]);
+}
+
+#[test]
+fn container_shortcuts_distinguish_profiles_and_never_guess_a_user() {
+    let (_tmp, repo, ctx) = fixture();
+    let users = Path::new(&ctx.key.container).join("drive_c/users");
+    let docs = dir(users.join("alice/Documents"));
+    dir(users.join("alice/Saved Games"));
+    for sub in ["Local", "LocalLow", "Roaming"] {
+        dir(users.join("alice/AppData").join(sub));
+    }
+    dir(users.join("Public/Documents"));
+    let shortcuts = presets::shortcuts(&ctx);
+    assert_eq!(shortcuts.len(), 6);
+    assert!(shortcuts.iter().any(|s| s.path == docs && s.profile == "alice"));
+    let mut preset = presets::Preset {
+        game: maltoria_saves::GameIdentity {
+            install_id: maltoria_saves::new_id(), set_id: maltoria_saves::new_id(),
+            ..presets::lookup_identity(&ctx)
+        },
+        locations: vec![maltoria_saves::Location {
+            id: maltoria_saves::new_id(), root: "documents".into(), relative: "Same".into(), label: "Same".into(),
+        }],
+        created_ms: 1,
+    };
+    assert_eq!(presets::plan(&repo, &ctx, &preset).unwrap(), [docs.join("Same")]);
+    dir(users.join("bob/Documents"));
+    assert!(presets::plan(&repo, &ctx, &preset).is_err());
+    for (root, path) in [("game", "../Save"), ("game", "system32"), ("documents", "Browser"),
+        ("custom", "Save"), ("game", ""), ("game", "/Save")] {
+        preset.locations[0].root = root.into();
+        preset.locations[0].relative = path.into();
+        assert!(presets::plan(&repo, &ctx, &preset).is_err());
+    }
+    preset.locations[0].root = "game".into();
+    preset.locations[0].relative = "Save".into();
+    symlink(&docs, ctx.game_directory.as_ref().unwrap().join("Save")).unwrap();
+    assert!(presets::bind(&repo, &ctx, &preset).is_err());
+    assert!(current(&repo, &ctx).unwrap().is_none());
+}
+
+#[test]
 fn same_work_different_installs_rename_and_move_require_explicit_confirmation() {
     let (tmp, repo, mut a) = fixture();
     let path = dir(a.game_directory.as_ref().unwrap().join("save"));
@@ -128,6 +192,17 @@ fn logical_forms_and_portable_privacy_are_independent_of_host_roots() {
         let json = serde_json::to_string(&(&g, l)).unwrap();
         assert!(!json.contains("private-user") && !json.contains(&*base.display().to_string()));
     }
+}
+#[test]
+fn wine64_profile_keeps_the_existing_hitode_scope() {
+    let (_tmp, repo, mut c) = fixture();
+    let scope = Path::new(&c.key.container).join("AdvRun Data/game");
+    c.backend = "adv-run".into();
+    c.scope_path = Some(scope.clone());
+    let save = dir(scope.join("wine64-prefix/drive_c/users/Player/AppData/Roaming/VN"));
+    let (_, sources) = resolve_current(&repo, &c, &[save]).unwrap();
+    assert_eq!(sources[0].location.root, "roaming");
+    assert_eq!(sources[0].location.relative, "VN");
 }
 #[test]
 fn verified_shared_and_isolated_backends_keep_independent_ownership() {

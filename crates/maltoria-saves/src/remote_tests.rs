@@ -7,6 +7,39 @@ use std::{
     thread,
     time::Duration,
 };
+fn dav_http_date(ms: i64) -> String {
+    let secs = (ms / 1000).max(0) as u64;
+    let days = secs / 86400;
+    let tod = secs % 86400;
+    let (hh, mm, ss) = (tod / 3600, (tod % 3600) / 60, tod % 60);
+    // Civil date from Unix days; sufficient for fixture timestamps.
+    let z = days as i64 + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    let month = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ][(m as usize).saturating_sub(1).min(11)];
+    format!("Thu, {d:02} {month} {y} {hh:02}:{mm:02}:{ss:02} GMT")
+}
+fn age_folder_objects(dest: &std::path::Path) {
+    for bucket in ["data", "history"] {
+        let dir = dest.join("maltoria-remote-v1").join(bucket);
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
+                .unwrap();
+        }
+    }
+}
 fn scratch() -> tempfile::TempDir {
     // Darwin TMPDIR typically begins with the /var -> /private/var alias.
     tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
@@ -59,6 +92,126 @@ fn game() -> GameIdentity {
         ..Default::default()
     }
 }
+#[test]
+fn guided_backups_reuse_receipts_and_chunks_without_local_payloads() {
+    let t = scratch();
+    let repo = Repository::open(t.path().join("repo")).unwrap();
+    let dest = t.path().join("external");
+    let live = t.path().join("game");
+    fs::create_dir(&dest).unwrap();
+    fs::create_dir(&live).unwrap();
+    let mut game = game();
+    game.steam_app_id = Some("1234".into());
+    let target = batch::Target {
+        game: game.clone(),
+        sources: Ok(vec![crate::Source {
+            location: Location { id: id(), root: "custom".into(), ..Default::default() },
+            physical: live.clone(),
+        }]),
+    };
+    let remote = Remote::folder(&dest).unwrap();
+    let cancel = AtomicBool::new(false);
+    let plan = || StagedBackup::prepare(&repo, std::slice::from_ref(&target), &cancel, |_| Ok(()), |_,_,_| {}).unwrap();
+    let deliver = |plan: &StagedBackup| plan.deliver(&repo, &remote, "folder-a", &cancel, &mut |_| {});
+    let path = live.join("slot");
+    let mut bytes = vec![1; CHUNK + 1];
+    fs::write(&path, &bytes).unwrap();
+    let (first, stats) = deliver(&plan()).unwrap();
+    assert!(stats.added < 64 << 10);
+    let repeated = plan();
+    assert!(repeated.current_at("folder-a"));
+    assert!(!repeated.current_at("folder-b"));
+    let (again, stats) = deliver(&repeated).unwrap();
+    assert_eq!(first, again);
+    assert_eq!(stats.added, 0);
+    assert_eq!(stats.reused, bytes.len() as u64);
+    let data = dest.join(NS).join("data");
+    let count = || fs::read_dir(&data).unwrap().count();
+    let before = count();
+    bytes[CHUNK] = 2;
+    fs::write(&path, &bytes).unwrap();
+    assert!(deliver(&repeated).is_err());
+    let (second, stats) = deliver(&plan()).unwrap();
+    assert_eq!(stats.reused, CHUNK as u64);
+    assert_eq!(count(), before + 2, "one changed block plus one manifest");
+    assert_eq!(remote.versions().unwrap().len(), 2);
+    assert!(repo.list_snapshots().unwrap().is_empty());
+    assert!(!repo.object_path(&sha(&bytes)).unwrap().exists());
+    let mut other = game.clone();
+    other.install_id = id();
+    other.set_id = id();
+    let (latest, snap) = remote.latest_for_game(&id(), &other, 0).unwrap().unwrap();
+    assert_eq!(latest, second);
+    let catalog = remote.continuations(&id()).unwrap();
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog[0].created_ms, snap.created_ms);
+    assert_eq!(catalog[0].locations, snap.locations);
+    assert!(catalog[0].matches(&other));
+    assert!(remote.continuations(&first.device).unwrap().is_empty());
+    assert!(remote.latest_for_game(&first.device, &other, 0).unwrap().is_none());
+    other.account = Some("other".into());
+    assert!(remote.latest_for_game(&id(), &other, 0).unwrap().is_none());
+    let new_device = Repository::open(t.path().join("other")).unwrap();
+    remote.retrieve_selection(&new_device, &latest, Some(&snap.id)).unwrap();
+    assert_eq!(fs::read(new_device.object_path(&sha(&bytes)).unwrap()).unwrap(), bytes);
+}
+
+#[test]
+fn prefix_insert_reuses_incompressible_tail_and_both_protocols_restore_independently() {
+    let tmp = scratch();
+    let repo = Repository::open(tmp.path().join("repo")).unwrap();
+    let dest = tmp.path().join("external");
+    let live = tmp.path().join("live");
+    fs::create_dir(&dest).unwrap();
+    fs::create_dir(&live).unwrap();
+    let remote = Remote::folder(&dest).unwrap();
+    let old = snapshot(&repo, &game(), b"legacy");
+    let legacy = remote
+        .publish_legacy(&repo, &device_id(&repo).unwrap(), &[old.id.clone()])
+        .unwrap();
+    let target = batch::Target {
+        game: game(),
+        sources: Ok(vec![crate::Source {
+            location: Location { id: id(), root: "custom".into(), ..Default::default() },
+            physical: live.clone(),
+        }]),
+    };
+    let cancel = AtomicBool::new(false);
+    let deliver = || {
+        let plan = StagedBackup::prepare(&repo, std::slice::from_ref(&target), &cancel, |_| Ok(()), |_, _, _| {}).unwrap();
+        plan.deliver(&repo, &remote, "folder", &cancel, &mut |_| {}).unwrap()
+    };
+    // Deterministic high-entropy data: compression cannot hide bad boundaries.
+    let mut state = 9173u64;
+    let mut data = vec![0; 5 << 20];
+    for chunk in data.chunks_exact_mut(8) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        chunk.copy_from_slice(&state.to_le_bytes());
+    }
+    let slot = live.join("slot");
+    fs::write(&slot, &data).unwrap();
+    let (first, base) = deliver();
+    assert!(base.added >= data.len() as u64);
+    data.insert(0, 42);
+    fs::write(&slot, &data).unwrap();
+    let (second, delta) = deliver();
+    assert!(delta.reused >= 3 << 20, "{delta:?}");
+    assert!(delta.added < 2 << 20, "{delta:?}");
+    eprintln!("prefix insertion: {base:?} -> {delta:?}");
+    assert_eq!(remote.versions().unwrap(), [second.clone(), first.clone(), legacy.clone()]);
+    assert!(second.name().unwrap().starts_with("v3_"));
+    assert!(!legacy.name().unwrap().starts_with("v2_"));
+    // No previous receipts or previous snapshots are required by a new device.
+    fs::remove_file(dest.join(NS).join("history").join(first.name().unwrap())).unwrap();
+    let receiver = Repository::open(tmp.path().join("receiver")).unwrap();
+    remote.retrieve(&receiver, &second).unwrap();
+    assert_eq!(fs::read(receiver.object_path(&sha(&data)).unwrap()).unwrap(), data);
+    remote.retrieve(&receiver, &legacy).unwrap();
+    assert_eq!(receiver.read_snapshot(&old.id).unwrap(), old);
+}
+
 #[test]
 fn folder_divergence_corruption_and_opt_in() {
     let t = scratch();
@@ -149,8 +302,14 @@ fn dav_rejects_cleartext_embedded_credentials_query_fragment_and_header_injectio
 struct State {
     calls: usize,
     files: BTreeMap<String, Vec<u8>>,
+    mtimes: BTreeMap<String, i64>,
     puts: BTreeMap<String, usize>,
+    gets: BTreeMap<String, usize>,
+    data_get_bytes: u64,
+    corrupt_data_get: bool,
+    slow_get: bool,
     fail_history: bool,
+    fail_move_conflict: bool,
     disconnect_digest: Option<String>,
     require_auth: bool,
     not_found_size: usize,
@@ -232,10 +391,26 @@ fn serve(mut stream: TcpStream, state: &mut State) {
     } else {
         match method {
             "MKCOL" => (201, vec![]),
-            "GET" => match state.files.get(path) {
-                Some(data) => (200, data.clone()),
-                None => (404, vec![b'x'; state.not_found_size]),
-            },
+            "GET" => {
+                *state.gets.entry(path.into()).or_default() += 1;
+                if state.slow_get {
+                    thread::sleep(Duration::from_millis(40));
+                }
+                match state.files.get(path) {
+                    Some(data) => {
+                        if path.contains("/data/") {
+                            state.data_get_bytes += data.len() as u64;
+                        }
+                        let mut body = data.clone();
+                        if state.corrupt_data_get && path.contains("/data/") && !body.is_empty() {
+                            body[0] ^= 0xff;
+                            state.corrupt_data_get = false;
+                        }
+                        (200, body)
+                    }
+                    None => (404, vec![b'x'; state.not_found_size]),
+                }
+            }
             "PUT" => {
                 assert!(path.contains("/.staging-"));
                 assert_eq!(headers["if-none-match"], "*");
@@ -244,6 +419,7 @@ fn serve(mut stream: TcpStream, state: &mut State) {
                     state.disconnect_digest = None;
                     return; // close socket before staging or returning status
                 }
+                state.mtimes.insert(path.into(), crate::now_ms());
                 state.files.insert(path.into(), data);
                 (201, vec![])
             }
@@ -253,11 +429,20 @@ fn serve(mut stream: TcpStream, state: &mut State) {
                 let dst = u.path();
                 if state.fail_history && dst.contains("/history/") {
                     (503, vec![])
+                } else if state.fail_move_conflict {
+                    if !state.files.contains_key(dst) {
+                        if let Some(bytes) = state.files.get(path).cloned() {
+                            state.files.insert(dst.into(), bytes);
+                        }
+                    }
+                    (412, vec![])
                 } else if state.files.contains_key(dst) {
                     (412, vec![])
                 } else {
                     let b = state.files.remove(path).unwrap();
+                    let stamp = state.mtimes.remove(path).unwrap_or_else(crate::now_ms);
                     state.files.insert(dst.into(), b);
+                    state.mtimes.insert(dst.into(), stamp);
                     (201, vec![])
                 }
             }
@@ -265,10 +450,23 @@ fn serve(mut stream: TcpStream, state: &mut State) {
                 assert_eq!(headers["depth"], "1");
                 let mut x = String::from("<d:multistatus xmlns:d='DAV:'>");
                 for key in state.files.keys().filter(|k| k.starts_with(path)) {
-                    x.push_str(&format!("<d:response><d:href>{key}</d:href></d:response>"))
+                    let size = state.files[key].len();
+                    let stamp = state.mtimes.get(key).copied().unwrap_or(0);
+                    let date = dav_http_date(stamp);
+                    x.push_str(&format!(
+                        "<d:response><d:href>{key}</d:href><d:propstat><d:prop><d:getcontentlength>{size}</d:getcontentlength><d:getlastmodified>{date}</d:getlastmodified></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+                    ))
                 }
                 x.push_str("</d:multistatus>");
                 (207, x.into_bytes())
+            }
+            "DELETE" => {
+                if state.files.remove(path).is_some() {
+                    state.mtimes.remove(path);
+                    (204, vec![])
+                } else {
+                    (404, vec![])
+                }
             }
             _ => (405, vec![]),
         }
@@ -284,6 +482,41 @@ fn serve(mut stream: TcpStream, state: &mut State) {
         written.unwrap();
     } // A client may discard an error page without reading the body.
 }
+#[test]
+fn guided_dav_retry_only_retransmits_uncommitted_history() {
+    let server = Server::start();
+    let tmp = scratch();
+    let repo = Repository::open(tmp.path().join("repo")).unwrap();
+    let live = tmp.path().join("live");
+    fs::create_dir(&live).unwrap();
+    fs::write(live.join("slot"), vec![b'x'; 512 << 10]).unwrap();
+    let target = batch::Target {
+        game: game(),
+        sources: Ok(vec![crate::Source {
+            location: Location { id: id(), root: "custom".into(), ..Default::default() },
+            physical: live,
+        }]),
+    };
+    let remote = Remote::dav(&server.url, Some(("u".into(), "p".into())), None, true).unwrap();
+    let cancel = AtomicBool::new(false);
+    let plan = StagedBackup::prepare(&repo, std::slice::from_ref(&target), &cancel, |_| Ok(()), |_, _, _| {}).unwrap();
+    let deliver = || plan.deliver(&repo, &remote, "dav", &cancel, &mut |_| {});
+    server.state.lock().unwrap().fail_history = true;
+    assert!(deliver().is_err());
+    assert!(remote.versions().unwrap().is_empty());
+    assert!(repo.last_delivery(&target.game).unwrap().is_none());
+    server.state.lock().unwrap().fail_history = false;
+    let (version, stats) = deliver().unwrap();
+    assert_eq!(stats.reused, 512 << 10);
+    let writes = server.state.lock().unwrap().puts.clone();
+    for (hash, count) in &writes {
+        assert_eq!(*count, if hash == &version.digest { 2 } else { 1 });
+    }
+    assert_eq!(deliver().unwrap().1.added, 0);
+    assert_eq!(server.state.lock().unwrap().puts, writes);
+    assert_eq!(remote.versions().unwrap(), [version]);
+}
+
 #[test]
 fn loopback_dav_lost_history_commit_retries_verified_chunks_and_keeps_previous() {
     let srv = Server::start();
@@ -311,8 +544,11 @@ fn loopback_dav_lost_history_commit_retries_verified_chunks_and_keeps_previous()
     srv.state.lock().unwrap().fail_history = false;
     let second = r.publish(&a, &d, &[new.id.clone()]).unwrap();
     let uploaded = srv.state.lock().unwrap().puts.clone();
-    assert_eq!(uploaded[&sha(&bytes[..CHUNK])], 1);
-    assert_eq!(uploaded[&sha(&bytes[CHUNK..])], 1);
+    for (hash, count) in &uploaded {
+        if hash != &second.digest {
+            assert_eq!(*count, 1, "retry retransmitted committed object {hash}");
+        }
+    }
     assert_eq!(r.versions().unwrap().len(), 2);
     assert_eq!(r.retrieve(&b, &second).unwrap(), vec![new.id.clone()]);
     b.verify_object(&sha(&bytes), bytes.len() as u64).unwrap();
@@ -359,11 +595,24 @@ fn loopback_small_file_request_cost() {
     r.publish(&repo, &d, &[changed.id.clone()]).unwrap();
     let duration = now.elapsed();
     let next = srv.state.lock().unwrap().calls - first;
-    assert_eq!((first, next), (173, 49));
+    assert!(first <= 15, "first publish used {first} requests");
+    assert!(next <= 10, "incremental publish used {next} requests");
     eprintln!(
         "32 tiny files: first {first} requests/{:?}; one changed: {next}/{duration:?}",
         now.duration_since(start)
     );
+    assert!(
+        remote_receipt_is_v3(&r, &d),
+        "manual publish must emit a protocol 3 receipt"
+    );
+}
+
+fn remote_receipt_is_v3(remote: &Remote, device: &str) -> bool {
+    remote
+        .versions()
+        .unwrap()
+        .iter()
+        .any(|v| v.device == device && v.name().unwrap().starts_with("v3_"))
 }
 
 #[test]
@@ -445,12 +694,14 @@ fn loopback_disconnect_during_second_chunk_does_not_reupload_first() {
     data.extend_from_slice(b"tail");
     let old = snapshot(&a, &game(), b"previous");
     let device = id();
-    let v = r.publish(&a, &device, &[old.id]).unwrap();
+    let v = r.publish_legacy(&a, &device, &[old.id]).unwrap();
     let s = snapshot(&a, &old.game, &data);
     srv.state.lock().unwrap().disconnect_digest = Some(sha(b"tail"));
-    assert!(r.publish(&a, &device, std::slice::from_ref(&s.id)).is_err());
+    assert!(r
+        .publish_legacy(&a, &device, std::slice::from_ref(&s.id))
+        .is_err());
     assert_eq!(r.versions().unwrap(), vec![v]);
-    r.publish(&a, &device, &[s.id]).unwrap();
+    r.publish_legacy(&a, &device, &[s.id]).unwrap();
     let calls = &srv.state.lock().unwrap().puts;
     assert_eq!(calls[&sha(&data[..CHUNK])], 1);
     assert_eq!(calls[&sha(b"tail")], 2);
@@ -480,6 +731,7 @@ fn retrieval_refuses_reused_set_uuid_with_different_owner() {
 fn dav_history_accepts_equivalent_paths_and_only_successful_entries() {
     let base = Url::parse("https://example.invalid/%E4%BF%9D%E5%AD%98/history/").unwrap();
     let good = Version {
+        format: 1,
         created_ms: 31,
         device: id(),
         digest: sha(b"fixture"),
@@ -677,4 +929,423 @@ fn publish_releases_repository_lock_before_upload_and_supports_cancellation() {
         .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::Interrupted);
     assert!(remote_cancel.versions().unwrap().is_empty());
+}
+
+#[test]
+fn dav_successful_move_skips_second_readback_conflict_still_reads() {
+    let srv = Server::start();
+    let t = scratch();
+    let repo = Repository::open(t.path().join("a")).unwrap();
+    let r = Remote::dav(&srv.url, Some(("u".into(), "p".into())), None, true).unwrap();
+    let body = b"dav-readback";
+    let snap = snapshot(&repo, &game(), body);
+    let device = id();
+    r.publish(&repo, &device, &[snap.id.clone()]).unwrap();
+    let key = sha(body);
+    let dest = format!("/chosen/{NS}/data/{key}");
+    let dest_gets = srv
+        .state
+        .lock()
+        .unwrap()
+        .gets
+        .get(&dest)
+        .copied()
+        .unwrap_or(0);
+    assert_eq!(dest_gets, 0, "MOVE 201 must not GET the published object again");
+
+    // A concurrent winner is reported as MOVE 412; the published bytes must
+    // still be fetched and compared.
+    let other = snapshot(&repo, &game(), b"conflict-bytes");
+    let conflict_key = sha(b"conflict-bytes");
+    let conflict_dest = format!("/chosen/{NS}/data/{conflict_key}");
+    srv.state.lock().unwrap().fail_move_conflict = true;
+    r.publish(&repo, &device, &[other.id]).unwrap();
+    let conflict_gets = srv
+        .state
+        .lock()
+        .unwrap()
+        .gets
+        .get(&conflict_dest)
+        .copied()
+        .unwrap_or(0);
+    assert!(
+        conflict_gets >= 1,
+        "MOVE 412 must still GET the published winner, got {conflict_gets}"
+    );
+}
+
+fn incompressible(len: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed;
+    let mut data = vec![0; len];
+    for chunk in data.chunks_exact_mut(8) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        chunk.copy_from_slice(&state.to_le_bytes());
+    }
+    data
+}
+
+#[test]
+fn incremental_retrieve_reuses_local_fastcdc_blocks() {
+    let srv = Server::start();
+    let t = scratch();
+    let source = Repository::open(t.path().join("a")).unwrap();
+    let dest_repo = Repository::open(t.path().join("b")).unwrap();
+    let live = t.path().join("live");
+    fs::create_dir(&live).unwrap();
+    let remote = Remote::dav(&srv.url, Some(("u".into(), "p".into())), None, true).unwrap();
+    let mut game = game();
+    let target = |game: GameIdentity| batch::Target {
+        game,
+        sources: Ok(vec![crate::Source {
+            location: Location {
+                id: id(),
+                root: "custom".into(),
+                ..Default::default()
+            },
+            physical: live.clone(),
+        }]),
+    };
+    let cancel = AtomicBool::new(false);
+    let mut bytes = incompressible(8 << 20, 9173);
+    fs::write(live.join("slot"), &bytes).unwrap();
+    let first_target = target(game.clone());
+    let plan = StagedBackup::prepare(
+        &source,
+        std::slice::from_ref(&first_target),
+        &cancel,
+        |_| Ok(()),
+        |_, _, _| {},
+    )
+    .unwrap();
+    let (first, _) = plan
+        .deliver(&source, &remote, "dav", &cancel, &mut |_| {})
+        .unwrap();
+    remote.retrieve(&dest_repo, &first).unwrap();
+    bytes[..4096].fill(7);
+    fs::write(live.join("slot"), &bytes).unwrap();
+    let plan = StagedBackup::prepare(
+        &source,
+        std::slice::from_ref(&first_target),
+        &cancel,
+        |_| Ok(()),
+        |_, _, _| {},
+    )
+    .unwrap();
+    let (second, _) = plan
+        .deliver(&source, &remote, "dav", &cancel, &mut |_| {})
+        .unwrap();
+    srv.state.lock().unwrap().data_get_bytes = 0;
+    remote.retrieve(&dest_repo, &second).unwrap();
+    let downloaded = srv.state.lock().unwrap().data_get_bytes;
+    assert!(
+        downloaded < 1 << 20,
+        "incremental retrieve downloaded {downloaded} bytes"
+    );
+    dest_repo
+        .verify_object(&sha(&bytes), bytes.len() as u64)
+        .unwrap();
+    assert_eq!(
+        fs::read(dest_repo.object_path(&sha(&bytes)).unwrap()).unwrap(),
+        bytes
+    );
+    let _ = &mut game;
+}
+
+#[test]
+fn concurrent_retrieve_rejects_corruption_and_releases_lock() {
+    let srv = Server::start();
+    let t = scratch();
+    let source = Repository::open(t.path().join("a")).unwrap();
+    let dest = Repository::open(t.path().join("b")).unwrap();
+    let live = t.path().join("live");
+    fs::create_dir(&live).unwrap();
+    let bytes = incompressible(3 << 20, 4242);
+    fs::write(live.join("slot"), &bytes).unwrap();
+    let remote = Remote::dav(&srv.url, Some(("u".into(), "p".into())), None, true).unwrap();
+    let target = batch::Target {
+        game: game(),
+        sources: Ok(vec![crate::Source {
+            location: Location {
+                id: id(),
+                root: "custom".into(),
+                ..Default::default()
+            },
+            physical: live,
+        }]),
+    };
+    let cancel = AtomicBool::new(false);
+    let plan = StagedBackup::prepare(
+        &source,
+        std::slice::from_ref(&target),
+        &cancel,
+        |_| Ok(()),
+        |_, _, _| {},
+    )
+    .unwrap();
+    let (version, _) = plan
+        .deliver(&source, &remote, "dav", &cancel, &mut |_| {})
+        .unwrap();
+    srv.state.lock().unwrap().corrupt_data_get = true;
+    assert!(remote.retrieve(&dest, &version).is_err());
+    assert!(dest.list_snapshots().unwrap().is_empty());
+
+    srv.state.lock().unwrap().slow_get = true;
+    let dest2 = Repository::open(t.path().join("c")).unwrap();
+    let remote2 = Remote::dav(&srv.url, Some(("u".into(), "p".into())), None, true).unwrap();
+    let worker = thread::spawn(move || remote2.retrieve(&dest2, &version));
+    thread::sleep(Duration::from_millis(30));
+    let observer = Repository::open(t.path().join("c")).unwrap();
+    let locked = observer.lock();
+    assert!(locked.is_ok(), "download must release the repository lock");
+    drop(locked);
+    worker.join().unwrap().unwrap();
+}
+
+#[test]
+fn remote_metadata_cache_hits_and_rejects_corruption() {
+    let srv = Server::start();
+    let t = scratch();
+    let repo = Repository::open(t.path().join("a")).unwrap();
+    let remote = Remote::dav(&srv.url, Some(("u".into(), "p".into())), None, true).unwrap();
+    let device = id();
+    let mut ids = Vec::new();
+    let mut games = Vec::new();
+    for i in 0..50 {
+        let mut g = game();
+        g.title = format!("Fixture {i}");
+        let snap = snapshot(&repo, &g, format!("save-{i}").as_bytes());
+        ids.push(snap.id);
+        games.push(g);
+    }
+    remote.publish(&repo, &device, &ids).unwrap();
+    let reader = Repository::open(t.path().join("cache")).unwrap();
+    let foreign = id();
+    remote
+        .continuations_cached(&reader, &foreign)
+        .unwrap();
+    remote
+        .latest_for_game_cached(&reader, &foreign, &games[0], 0)
+        .unwrap();
+    let history_gets = |state: &State| {
+        state
+            .gets
+            .iter()
+            .filter(|(path, _)| path.contains("/history/") || path.contains("/data/"))
+            .map(|(_, n)| *n)
+            .sum::<usize>()
+    };
+    let before = history_gets(&srv.state.lock().unwrap());
+    remote
+        .continuations_cached(&reader, &foreign)
+        .unwrap();
+    remote
+        .latest_for_game_cached(&reader, &foreign, &games[0], 0)
+        .unwrap();
+    let after = history_gets(&srv.state.lock().unwrap());
+    assert_eq!(after, before, "cached metadata must not refetch history or manifests");
+
+    let cache = reader.root().join("remote-cache-v1");
+    for kind in ["history", "game"] {
+        for entry in fs::read_dir(cache.join(kind)).unwrap() {
+            fs::write(entry.unwrap().path(), b"{}").unwrap();
+        }
+    }
+    remote
+        .latest_for_game_cached(&reader, &foreign, &games[0], 0)
+        .unwrap();
+    let recovered = history_gets(&srv.state.lock().unwrap());
+    assert!(recovered > after, "tampered cache must fall back to the remote");
+}
+
+#[test]
+fn folder_gc_keeps_shared_blocks_respects_grace_and_restores_remaining() {
+    let t = scratch();
+    let repo = Repository::open(t.path().join("repo")).unwrap();
+    let dest = t.path().join("external");
+    fs::create_dir(&dest).unwrap();
+    let remote = Remote::folder(&dest).unwrap();
+    let g = game();
+    let first = snapshot(&repo, &g, b"shared-and-first");
+    let v1 = remote.publish(&repo, &id(), std::slice::from_ref(&first.id)).unwrap();
+    let second = snapshot(&repo, &g, b"shared-and-second");
+    let v2 = remote.publish(&repo, &id(), std::slice::from_ref(&second.id)).unwrap();
+    let usage = remote.usage().unwrap();
+    assert_eq!(usage.history, 2);
+    assert!(usage.data_objects > 0 && usage.data_bytes > 0);
+
+    // Fresh orphans must stay inside the 24h grace window.
+    let keep = vec![v2.clone()];
+    let remove = vec![v1.clone()];
+    let fresh = remote.preview_gc(&keep).unwrap();
+    assert!(fresh.reclaim_objects.is_empty());
+    assert!(fresh.withheld_recent > 0);
+
+    age_folder_objects(&dest);
+    let preview = remote.preview_gc(&keep).unwrap();
+    assert!(!preview.reclaim_objects.is_empty());
+    remote.apply_gc(&remove, &preview).unwrap();
+    assert_eq!(remote.versions().unwrap(), vec![v2.clone()]);
+    let after = remote.usage().unwrap();
+    assert_eq!(after.history, 1);
+    assert!(after.data_bytes < usage.data_bytes);
+    let reader = Repository::open(t.path().join("reader")).unwrap();
+    assert_eq!(remote.retrieve(&reader, &v2).unwrap(), vec![second.id.clone()]);
+    reader
+        .verify_object(&sha(b"shared-and-second"), b"shared-and-second".len() as u64)
+        .unwrap();
+}
+
+#[test]
+fn loopback_dav_gc_deletes_aged_orphans_only() {
+    let srv = Server::start();
+    let t = scratch();
+    let repo = Repository::open(t.path().join("repo")).unwrap();
+    let remote = Remote::dav(&srv.url, Some(("u".into(), "p".into())), None, true).unwrap();
+    let g = game();
+    let first = snapshot(&repo, &g, b"dav-first");
+    let v1 = remote.publish(&repo, &id(), std::slice::from_ref(&first.id)).unwrap();
+    let second = snapshot(&repo, &g, b"dav-second");
+    let v2 = remote.publish(&repo, &id(), std::slice::from_ref(&second.id)).unwrap();
+    let keep = vec![v2.clone()];
+    let recent = remote.preview_gc(&keep).unwrap();
+    assert!(recent.reclaim_objects.is_empty());
+    {
+        let mut state = srv.state.lock().unwrap();
+        for stamp in state.mtimes.values_mut() {
+            *stamp = 1_000;
+        }
+    }
+    let preview = remote.preview_gc(&keep).unwrap();
+    assert!(!preview.reclaim_objects.is_empty());
+    remote.apply_gc(&[v1], &preview).unwrap();
+    assert_eq!(remote.versions().unwrap(), vec![v2.clone()]);
+    let reader = Repository::open(t.path().join("reader")).unwrap();
+    remote.retrieve(&reader, &v2).unwrap();
+}
+
+#[test]
+fn multi_game_shared_small_file_publishes_and_restores_without_panic() {
+    let t = scratch();
+    let a = Repository::open(t.path().join("a")).unwrap();
+    let b = Repository::open(t.path().join("b")).unwrap();
+    let dst = t.path().join("remote");
+    fs::create_dir(&dst).unwrap();
+    let r = Remote::folder(&dst).unwrap();
+    let shared = b"shared-small-save-payload";
+    let s1 = snapshot(&a, &game(), shared);
+    let s2 = snapshot(&a, &game(), shared);
+    let v = r
+        .publish(&a, &id(), &[s1.id.clone(), s2.id.clone()])
+        .unwrap();
+    let imported = r.retrieve(&b, &v).unwrap();
+    assert_eq!(imported.len(), 2);
+    b.verify_object(&sha(shared), shared.len() as u64).unwrap();
+}
+
+#[test]
+fn zero_byte_file_with_small_file_publishes_and_restores_cleanly() {
+    let t = scratch();
+    let a = Repository::open(t.path().join("a")).unwrap();
+    let b = Repository::open(t.path().join("b")).unwrap();
+    let dst = t.path().join("remote");
+    fs::create_dir(&dst).unwrap();
+    let r = Remote::folder(&dst).unwrap();
+    let mut s = snapshot(&a, &game(), b"small-non-empty");
+    let empty_hash = sha(b"");
+    let guard = a.lock().unwrap();
+    guard.put_object(&b""[..], &empty_hash, 0).unwrap();
+    s.id = id();
+    s.entries.push(Entry {
+        location_id: s.locations[0].id.clone(),
+        path: "empty.flag".into(),
+        object: Some(empty_hash.clone()),
+        size: 0,
+    });
+    guard.publish_snapshot(&s).unwrap();
+    drop(guard);
+    let v = r.publish(&a, &id(), std::slice::from_ref(&s.id)).unwrap();
+    assert_eq!(r.retrieve(&b, &v).unwrap(), vec![s.id]);
+    b.verify_object(&empty_hash, 0).unwrap();
+    b.verify_object(&sha(b"small-non-empty"), b"small-non-empty".len() as u64)
+        .unwrap();
+}
+
+#[test]
+fn packed_small_files_retrieve_fetches_pack_once() {
+    let srv = Server::start();
+    let t = scratch();
+    let a = Repository::open(t.path().join("a")).unwrap();
+    let b = Repository::open(t.path().join("b")).unwrap();
+    let r = Remote::dav(&srv.url, Some(("u".into(), "p".into())), None, true).unwrap();
+    let mut s = snapshot(&a, &game(), b"slot-0");
+    s.id = id();
+    let guard = a.lock().unwrap();
+    for i in 1..12 {
+        let payload = format!("packed-small-file-{i}");
+        let h = sha(payload.as_bytes());
+        guard
+            .put_object(payload.as_bytes(), &h, payload.len() as u64)
+            .unwrap();
+        s.entries.push(Entry {
+            location_id: s.locations[0].id.clone(),
+            path: format!("slot-{i}.dat"),
+            object: Some(h),
+            size: payload.len() as u64,
+        });
+    }
+    guard.publish_snapshot(&s).unwrap();
+    drop(guard);
+    let v = r.publish(&a, &id(), std::slice::from_ref(&s.id)).unwrap();
+    srv.state.lock().unwrap().gets.clear();
+    r.retrieve(&b, &v).unwrap();
+    let data_gets: usize = srv
+        .state
+        .lock()
+        .unwrap()
+        .gets
+        .iter()
+        .filter(|(path, _)| path.contains("/data/"))
+        .map(|(_, n)| *n)
+        .sum();
+    // 1 GET for the game manifest + 1 GET for the shared pack (not 12).
+    assert_eq!(data_gets, 2, "expected 1 manifest + 1 pack GET, got {data_gets}");
+}
+
+#[test]
+fn dav_fresh_session_incremental_publish_deduplicates_existing_blocks() {
+    let srv = Server::start();
+    let t = scratch();
+    let a = Repository::open(t.path().join("a")).unwrap();
+    let g = game();
+    let payload = incompressible(512 << 10, 7777);
+    let s = snapshot(&a, &g, &payload);
+    let device = id();
+    let first_session = Remote::dav(&srv.url, Some(("u".into(), "p".into())), None, true).unwrap();
+    first_session
+        .publish(&a, &device, std::slice::from_ref(&s.id))
+        .unwrap();
+    let puts_after_first = srv.state.lock().unwrap().puts.clone();
+    // Fresh Remote::dav instance simulates an app restart.
+    let second_session = Remote::dav(&srv.url, Some(("u".into(), "p".into())), None, true).unwrap();
+    let s2 = snapshot(&a, &g, &payload);
+    second_session.publish(&a, &device, &[s2.id]).unwrap();
+    let puts_after_second = srv.state.lock().unwrap().puts.clone();
+    // All existing data blocks must not be re-uploaded.
+    for (hash, count) in &puts_after_first {
+        if let Some(after) = puts_after_second.get(hash) {
+            assert_eq!(*after, *count, "fresh DAV session re-uploaded existing block {hash}");
+        }
+    }
+}
+
+#[test]
+fn parse_rfc3339_ms_supports_timezone_offsets() {
+    let utc = parse_rfc3339_ms("2026-01-01T00:00:00Z").unwrap();
+    assert_eq!(parse_rfc3339_ms("2026-01-01T00:00:00z"), Some(utc));
+    assert_eq!(parse_rfc3339_ms("2026-01-01T08:00:00+08:00"), Some(utc));
+    assert_eq!(parse_rfc3339_ms("2025-12-31T19:00:00-05:00"), Some(utc));
+    assert_eq!(parse_rfc3339_ms("2026-01-01T00:00:00.250+00:00"), Some(utc + 250));
+    assert!(parse_rfc3339_ms("2026-01-01T00:00:00+25:00").is_none());
 }
