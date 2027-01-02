@@ -1,12 +1,14 @@
 //! The save catalog outlives the visible library, and imported snapshots may
 //! have no installation at all. Never derive the inventory from visible cards.
 mod center;
+#[cfg(all(test, feature = "visual-test", target_os = "linux"))]
+mod visual_tests;
 mod status;
 pub(super) use status::record_uploads;
 use status::{Check, minute};
 use crate::{
     controls::{
-        TypeExt, col, divider_line, filter_chip, icon, muted, pill_badge, row, section_card,
+        FocusableExt, TypeExt, col, divider_line, filter_chip, icon, muted, pill_badge, row, section_card,
     },
     i18n::s,
     state::WhiskyApp,
@@ -314,9 +316,9 @@ impl GlobalSaves {
     }
 }
 enum ResultPage {
-    Prepared(maltoria_saves::remote::StagedBackup, HashSet<String>),
+    Prepared(maltoria_saves::remote::StagedBackup, HashSet<String>, Vec<String>),
     Data(Inventory),
-    Completed(Inventory, Batch, BTreeMap<String, batch::WarningReview>),
+    Completed(Inventory, Batch, BTreeMap<String, batch::WarningReview>, Vec<String>),
     Reviewed(Review),
     Audited(maltoria_saves::Inventory),
 }
@@ -413,7 +415,8 @@ impl WhiskyApp {
                 }
                 let mut check = false;
                 match result {
-                    Ok(ResultPage::Prepared(plan, ids)) => {
+                    Ok(ResultPage::Prepared(plan, ids, details)) => {
+                        if !details.is_empty() {g.error=Some(details.join("\n"));}
                         if this.preview.sheet == Some(crate::state::PreviewSheet::GlobalSaves)
                             && g.tab == Tab::Library
                         {
@@ -457,7 +460,8 @@ impl WhiskyApp {
                             g.note_input = None;
                         }
                     }
-                    Ok(ResultPage::Completed(data, b, warnings)) => {
+                    Ok(ResultPage::Completed(data, b, warnings, details)) => {
+                        if !details.is_empty() {g.error=Some(details.join("\n"));}
                         g.last_warnings = Some((b.id.clone(), warnings));
                         g.data = data;
                         g.apply_batch_checks(&b);
@@ -563,7 +567,7 @@ impl WhiskyApp {
                 });
             }
         }
-        let mut probe = self.bridge.restore_probe();
+        let mut probe = self.bridge.targeted_restore_probe();
         let cancel = Arc::new(AtomicBool::new(false));
         self.global_saves.cancel = Some(cancel.clone());
         let progress = self.global_saves.progress.clone();
@@ -641,8 +645,10 @@ impl WhiskyApp {
                 if running.contains(id) {
                     target.sources = Err(Reason::Running)
                 }
+                let paths = target.sources.as_ref().ok().map(|v| v.iter().map(|s|s.physical.clone()).collect::<Vec<_>>()).unwrap_or_default();
+                let owner = row.container.as_ref().zip(row.entry.as_ref()).map(|(c,e)| maltoria_saves::identity::EntryKey { container:c.to_string_lossy().into_owned(),entry:e.clone() });
                 targets.push(target);
-                containers.insert(id.clone(), row.container.clone());
+                containers.insert(id.clone(), (row.container.clone(), owner, paths));
             }
             let opts = Options {
                 confirm_large: confirmation
@@ -650,6 +656,7 @@ impl WhiskyApp {
                     .map(|ticket| (ticket.set_id().to_owned(), ticket))
                     .collect(),
             };
+            let mut details = BTreeMap::<String,String>::new();
             let mut checked: Option<(String, Instant)> = None;
             let ready = |g: &GameIdentity| {
                 if checked.as_ref().is_some_and(|(id, t)| {
@@ -657,11 +664,12 @@ impl WhiskyApp {
                 }) {
                     return Ok(());
                 }
-                let p = containers
-                    .get(&g.set_id)
-                    .and_then(Option::as_ref)
-                    .ok_or(Reason::Unbound)?;
-                probe(p).map_err(|_| Reason::Unknown)?;
+                let (p, owner, paths) = containers.get(&g.set_id).ok_or(Reason::Unbound)?;
+                let path = p.as_ref().ok_or(Reason::Unbound)?;
+                if let Err(e) = probe(path, owner.as_ref(), paths) {
+                    details.insert(g.set_id.clone(), format!("{}: {}", g.title, e));
+                    return Err(Reason::Unknown);
+                }
                 checked = Some((g.set_id.clone(), Instant::now()));
                 Ok(())
             };
@@ -671,12 +679,18 @@ impl WhiskyApp {
                 }
             };
             if guided {
-                return maltoria_saves::remote::StagedBackup::prepare(
+                let staged = maltoria_saves::remote::StagedBackup::prepare(
                     &repo, &targets, &cancel, ready, observe,
-                ).map(|plan| ResultPage::Prepared(plan, ids));
+                );
+                let problems = details.into_values().collect::<Vec<_>>();
+                return match staged {
+                    Ok(plan) => Ok(ResultPage::Prepared(plan, ids, problems)),
+                    Err(_) if !problems.is_empty() => Err(io::Error::other(problems.join("\n"))),
+                    Err(e) => Err(e),
+                };
             }
             let (b, warnings) = batch::run_reviewed(&repo, &targets, &opts, &cancel, ready, observe)?;
-            Ok(ResultPage::Completed(inventory(&repo)?, b, warnings))
+            Ok(ResultPage::Completed(inventory(&repo)?, b, warnings, details.into_values().collect()))
         })
     }
     fn mark_global_version(&mut self, id: String, mark: Mark, cx: &mut Context<Self>) {
@@ -764,9 +778,7 @@ impl WhiskyApp {
                     .px(px(theme::SPACE_LG))
                     .py(px(theme::SPACE_MD))
                     .rounded(px(theme::RADIUS_SM))
-                    .bg(rgba(theme::accent_subtle_bg()))
-                    .border_1()
-                    .border_color(rgba(theme::accent_subtle_border()))
+                    .bg(rgb(theme::surface_container_low()))
                     .items_center()
                     .child(Spinner::new().with_size(px(14.)))
                     .child(
@@ -784,7 +796,7 @@ impl WhiskyApp {
                             .when_some(progress_detail, |col, detail| {
                                 col.child(
                                     muted(detail)
-                                        .font_family("monospace")
+                                        .font_features(theme::tabular_figures())
                                         .typ(theme::TypeRole::LabelLarge),
                                 )
                             }),
@@ -848,10 +860,13 @@ impl WhiskyApp {
             Tab::Restore => body = body.child(self.save_restore_controls(cx)),
             Tab::Remote => body = body.child(self.save_remote_controls(cx)),
             Tab::Library => {
-                body = body.children(self.save_handoff_card(cx));
+                // Global switches live with their cloud destination, but an
+                // interrupted setup/reconnect remains actionable from the home list.
+                body = body.children(self.save_handoff_card(cx)).children(self.sync_setup_controls(false, cx));
                 let has_cloud = self.global_saves.remembered().is_some();
                 let has_configured = !self.global_saves.data.sets.is_empty();
                 let has_autosync = self.save_sync.automatic || self.save_sync.restore_enabled();
+                let mut setup_guide = None;
                 if !has_cloud || !has_configured || !has_autosync {
                     let h = &s().save_center;
                     let step_state = |done: bool, prev_done: bool| {
@@ -882,9 +897,7 @@ impl WhiskyApp {
                     let cta = if !has_cloud {
                         Some(
                             Button::new("saves-onboard-connect")
-                                .small()
-                                .primary()
-                                .icon(icon("cloud", theme::ICON_SM))
+                                .small().outline()
                                 .label(h.step_connect_cloud)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.navigate_saves(Tab::Remote, cx);
@@ -893,14 +906,11 @@ impl WhiskyApp {
                     } else {
                         None
                     };
-                    body = body.child(
+                    setup_guide = Some(
                         col()
                             .gap(px(theme::SPACE_SM))
-                            .p(px(theme::SPACE_LG))
-                            .rounded(px(theme::RADIUS_MD))
-                            .bg(rgb(theme::surface_container_low()))
-                            .border_1()
-                            .border_color(rgba(theme::card_border()))
+                            .py(px(theme::SPACE_MD))
+                            .border_b_1().border_color(rgba(theme::divider()))
                             .child(
                                 row()
                                     .items_center()
@@ -910,6 +920,9 @@ impl WhiskyApp {
                             ),
                     );
                 }
+                // First-time setup leads an empty workspace; once saves exist the
+                // list leads and optional setup remains available below it.
+                if !has_configured { body = body.children(setup_guide.take()); }
                 if self.global_saves.data.pending || self.save_restore.has_queue() {
                     body = body.child(
                         Button::new("global-recover")
@@ -964,7 +977,7 @@ impl WhiskyApp {
                     self.save_relink.search_input = Some(relink_input);
                 }
                 let field_enter = field.clone();
-                let field_click = field.clone();
+
 
                 let eta_label = {
                     let ids = &self.global_saves.checked;
@@ -1019,14 +1032,6 @@ impl WhiskyApp {
                                         .cleanable(true),
                                 ),
                             )
-                            .child(Button::new("global-find").ghost().label(c.search).on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.global_saves.filter =
-                                        field_click.read(cx).value().trim().to_lowercase();
-                                    this.global_saves.page = 0;
-                                    cx.notify()
-                                }),
-                            ))
                             .child(
                                 Button::new("global-reload")
                                     .ghost()
@@ -1074,13 +1079,6 @@ impl WhiskyApp {
                                 Tab::History,
                                 cx,
                             ))
-                            .child(self.route_button(
-                                "global-tools",
-                                hub.tools,
-                                "sliders-horizontal",
-                                Tab::Tools,
-                                cx,
-                            )),
                     )
                     .when(!g.checked.is_empty(), |d| {
                         d.child(
@@ -1107,26 +1105,12 @@ impl WhiskyApp {
                                     Tab::Copy,
                                     cx,
                                 ))
-                                .child(
-                                    Button::new("global-selected")
-                                        .primary()
-                                        .label(t.backup_selected)
-                                        .disabled(busy)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.collect_saves(
-                                                this.global_saves.checked.clone(),
-                                                None,
-                                                true,
-                                                cx,
-                                            )
-                                        })),
-                                ),
                         )
                     });
                 body = body.child(toolbar);
 
                 let f = &self.global_saves.filter;
-                let mut list = col().gap(px(theme::SPACE_SM));
+                let mut list = col();
                 let game_indices: BTreeMap<_, _> = self
                     .games()
                     .iter()
@@ -1186,6 +1170,10 @@ impl WhiskyApp {
                     if self.global_saves.show_paths {
                         label.push_str(&format!(" · {}", short_id(key)));
                     }
+                    if let Some(on) = v.automatic.filter(|_| v.container.is_some()) {
+                        label.push_str(" · ");
+                        label.push_str(if on { hub.auto_on } else { hub.auto_off });
+                    }
                     let mut card_col = col()
                         .flex_1()
                         .min_w_0()
@@ -1208,9 +1196,9 @@ impl WhiskyApp {
                         || self.global_saves.backup_state(key, v),
                         |p| (reason(p), theme::warning_fg()),
                     );
-                    let automatic = v.automatic.filter(|_| v.container.is_some());
                     let status = col()
-                        .gap(px(theme::SPACE_XS))
+                        .gap(px(theme::SPACE_XXS))
+                        .font_features(theme::tabular_figures())
                         .w(px(184.))
                         .child(
                             div()
@@ -1220,12 +1208,6 @@ impl WhiskyApp {
                                 .child(state),
                         )
                         .when(v.latest_ms.is_some() || problem.is_some(), |d| d.child(muted(stamp).typ(theme::TypeRole::LabelMedium)))
-                        .when_some(automatic, |d, on| {
-                            d.child(
-                                muted(if on { hub.auto_on } else { hub.auto_off })
-                                    .typ(theme::TypeRole::LabelMedium),
-                            )
-                        })
                         .when_some(v.upload_label(), |d, label| {
                             d.child(muted(label).typ(theme::TypeRole::LabelMedium))
                         });
@@ -1252,36 +1234,11 @@ impl WhiskyApp {
                     list = list.child(
                         row()
                             .id(("global-set", n))
-                            .w_full()
-                            .gap(px(theme::SPACE_MD))
-                            .p(px(theme::SPACE_LG))
-                            .rounded(px(theme::RADIUS_SM))
-                            .bg(rgba(if checked {
-                                theme::accent_subtle_bg()
-                            } else {
-                                theme::card_bg_subtle()
-                            }))
-                            .border_1()
-                            .border_color(rgba(if checked {
-                                theme::accent_subtle_border()
-                            } else {
-                                theme::card_border()
-                            }))
-                            .items_center()
-                            .flex_wrap()
-                            .cursor_pointer()
-                            .hover(|d| {
-                                d.bg(rgba(if checked {
-                                    theme::accent_subtle_hover()
-                                } else {
-                                    theme::hover()
-                                }))
-                                .border_color(rgba(if checked {
-                                    theme::accent_subtle_border()
-                                } else {
-                                    theme::hover_strong()
-                                }))
-                            })
+                            .w_full().items_center().flex_wrap().gap(px(theme::SPACE_XL))
+                            .px(px(theme::SPACE_LG)).py(px(theme::SPACE_LG))
+                            .border_b_1().border_color(rgba(theme::divider()))
+                            .when(checked, |d| d.bg(rgba(theme::accent_subtle_bg())))
+                            .cursor_pointer().hover(|d| d.bg(rgba(if checked { theme::accent_subtle_hover() } else { theme::hover() })))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let g = &mut this.global_saves;
                                 if !g.checked.remove(&id) {
@@ -1321,7 +1278,8 @@ impl WhiskyApp {
                             .child(self.save_cover(installed, cx))
                             .child(card_col.min_w(px(120.)))
                             .child(status)
-                            .child(self.profile_actions(n, key, v, installed, cx)),
+                            .child(self.profile_actions(n, key, v, installed, cx))
+                            .key_focus(SharedString::from(format!("save-work-focus-{key}"))),
                     );
                 }
 
@@ -1341,10 +1299,9 @@ impl WhiskyApp {
                     list = list.child(
                         row()
                             .items_center()
-                            .gap(px(theme::SPACE_MD))
-                            .p(px(theme::SPACE_LG))
-                            .rounded(px(theme::RADIUS_SM))
-                            .bg(rgba(theme::card_bg_subtle()))
+                            .gap(px(theme::SPACE_XL))
+                            .px(px(theme::SPACE_LG)).py(px(theme::SPACE_LG))
+                            .border_b_1().border_color(rgba(theme::divider()))
                             .child(div().w(px(18.)))
                             .child(self.save_cover(Some(index), cx))
                             .child(
@@ -1358,7 +1315,7 @@ impl WhiskyApp {
                                             .truncate()
                                             .child(game.title.clone()),
                                     )
-                                    .child(muted(format!("{} · {}", hub.unset, label))),
+                                    .child(muted(if label.is_empty() { hub.unset.to_owned() } else { format!("{} · {}", hub.unset, label) })),
                             )
                             .child(self.setup_button(index, cx)),
                     );
@@ -1375,7 +1332,8 @@ impl WhiskyApp {
                         d.child(self.save_relink_controls(cx))
                     })
                     .child(list)
-                    .child(self.save_pager(Pager::Main, total, cx));
+                    .child(self.save_pager(Pager::Main, total, cx))
+                    .children(setup_guide);
             }
             Tab::History => {
                 // 1. Batches section
@@ -2106,12 +2064,20 @@ impl WhiskyApp {
             }
         }
 
+        let motion = self.motion_enabled(cx);
+        let page = gpui_kit::base::Presence::new(ElementId::from(("save-task-enter", self.global_saves.tab as usize)), true)
+            .transition(self.timing(theme::DURATION_SHORT_4, cx)).sample(window, cx);
+        let progress = gpui_kit::base::Presence::new("save-progress", busy)
+            .transition(self.timing(theme::DURATION_SHORT_4, cx)).sample(window,cx);
+        let task_body = if motion && page.progress < 1.0 {
+            gpui_kit::base::MotionReveal::new("save-task-mask", page.progress, body.opacity(page.progress).into_any_element()).into_any_element()
+        } else { body.into_any_element() };
         col()
             .size_full()
             .min_h_0()
             .child(header_band)
-            .children(banners)
-            .child(self.flex_scroll(self.global_saves.tab.scroll_id(), body, cx))
+            .child(div().when(busy, |b| b.opacity(progress.progress)).children(banners))
+            .child(self.flex_scroll(self.global_saves.tab.scroll_id(), task_body, cx))
             .into_any_element()
     }
     fn save_pager(&self, section: Pager, count: usize, cx: &Context<Self>) -> AnyElement {

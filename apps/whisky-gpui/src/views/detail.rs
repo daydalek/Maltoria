@@ -382,25 +382,24 @@ fn compute_detail_layout(
     // is a budget, not a mandatory text height: sparse titles stay with their art.
     let identity_h = lerp_f32(102.0, 120.0, h_t).round();
 
-    let actions_h = if demo {
-        cta_h
-    } else {
-        cta_h + action_gap + sec_cta_h + action_gap + (rail_row_h * 3.0 + 4.0)
-    };
-    let actions_h_budget = if demo {
-        cta_h + action_gap + sec_cta_h + action_gap + (rail_row_h * 3.0 + 4.0)
-    } else {
-        actions_h
-    };
+    // Account for the real sync-status row between the utility controls and
+    // the three settings links. Omitting it clips the final link on laptops.
+    let native_actions_h = cta_h + sec_cta_h + 26. + rail_row_h * 3. + 4. + action_gap * 3.;
+    let actions_h = if demo { cta_h } else { native_actions_h };
+    let actions_h_budget = native_actions_h;
 
     let min_right_w = (avail_w * 0.54).clamp(400.0, 560.0);
     let stage_w_by_w = (avail_w - split_gap - min_right_w).clamp(240.0, 400.0);
     let target_stage_w = lerp_f32(276.0, 400.0, w_t);
     let stage_w = target_stage_w.min(stage_w_by_w);
 
-    let max_stage_h =
-        (content_h - actions_h_budget - stage_gap - identity_h - art_to_title_gap - 8.0).max(160.0);
-    let stage_h = (stage_w * 0.925).min(max_stage_h).clamp(160.0, 370.0);
+    // In short windows spend vertical space on tasks rather than a blank
+    // letterbox above a panoramic cover. Never vary this budget by artwork:
+    // switching games, or learning their dimensions, must not move Play.
+    let compact_clearance = 48. * ((820. - height) / 170.).clamp(0., 1.);
+    let max_stage_h = (content_h - actions_h_budget - stage_gap - identity_h
+        - art_to_title_gap - compact_clearance - 8.).max(112.);
+    let stage_h = (stage_w * 0.925).min(max_stage_h).clamp(112., 370.);
 
     let left_total_h = stage_h + art_to_title_gap + identity_h + stage_gap + actions_h;
     let left_scrolls = left_total_h > content_h + 1.0;
@@ -1045,7 +1044,7 @@ impl WhiskyApp {
                     })
                     .font_weight(FontWeight::BOLD)
                     .line_height(relative(1.16))
-                    .line_clamp(2)
+                    .line_clamp(2).whitespace_normal().text_ellipsis()
                     .text_color(rgb(tokens.text))
                     .tooltip(text_tip(g.title.clone()))
                     .child(g.title.clone()),
@@ -1140,8 +1139,9 @@ impl WhiskyApp {
                         (crate::controls::SyncPillTone::Syncing, h.cloud_syncing_short)
                     } else if self.offline() {
                         (crate::controls::SyncPillTone::Offline, crate::i18n::s().saves.title)
-                    } else if self.global_saves.remembered().is_some()
-                        && (self.save_sync.automatic || self.save_sync.restore_enabled())
+                    } else if self.save_sync.setup_problem().is_some() {
+                        (crate::controls::SyncPillTone::Attention,crate::i18n::s().save_remote.reconnect_action)
+                    } else if self.save_sync.checked_for(&sync_key)
                     {
                         (crate::controls::SyncPillTone::Synced, h.cloud_synced_short)
                     } else {
@@ -1152,7 +1152,7 @@ impl WhiskyApp {
                         .rotating_icon(launching_saves)
                         .motion(self.motion_enabled(cx))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_preview_sheet(PreviewSheet::Saves(sync_key.clone()), cx);
+                            if this.save_sync.setup_problem().is_some(){this.reconnect_save_automation(cx)}else{this.open_preview_sheet(PreviewSheet::Saves(sync_key.clone()),cx)}
                         }))
                 };
                 let utility = |id: &'static str, symbol: &'static str, tip: &'static str| {
@@ -1278,30 +1278,22 @@ impl WhiskyApp {
         // Share the upper inset across the artwork and reading columns. On
         // a tall, sparsely populated page they should not appear to belong
         // to two unrelated screens; on compact windows, give the space back.
-        let page_inset = (layout.content_h - layout.left_total_h).clamp(0., 96.) * 0.25;
-        let left_rail = if layout.left_scrolls {
-            col()
-                .id("detail-left-scroll")
-                .w(px(layout.stage_w))
-                .h_full()
-                .flex_shrink_0()
-                .items_center()
-                .justify_start()
-                .overflow_y_scroll()
-                .pb(px(12.))
-                .child(left_inner)
-                .into_any_element()
-        } else {
-            col()
-                .w(px(layout.stage_w))
-                .h_full()
-                .flex_shrink_0()
-                .items_center()
-                .justify_start()
-                .pt(px(page_inset))
-                .child(left_inner)
-                .into_any_element()
+        let page_inset = if height < 700. { 0. } else {
+            (layout.content_h - layout.left_total_h).clamp(0., 96.) * 0.25
         };
+        let left_rail = col()
+            .id("detail-left-scroll")
+            .w(px(layout.stage_w))
+            .h_full()
+            .flex_shrink_0()
+            .items_center()
+            .justify_start()
+            .pt(px(if layout.left_scrolls { 0. } else { page_inset }))
+            // The asynchronous save status can acquire an extra alert after
+            // layout. A scroll viewport costs no clicks when everything fits.
+            .overflow_y_scroll()
+            .pb(px(theme::SPACE_MD))
+            .child(left_inner);
 
         // Segmented tab bar.
         let tab_bar = row()

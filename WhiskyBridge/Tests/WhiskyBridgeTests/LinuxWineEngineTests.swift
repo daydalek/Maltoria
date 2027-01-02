@@ -460,12 +460,12 @@ struct LinuxWineEngineTests {
         #expect(esyncOnlyConfig.environment["WINEESYNC"] == "1")
         #expect(esyncOnlyConfig.environment["DXVK_ASYNC"] == nil)
 
-        // Approving dxvkAsync unlocks DXVK_ASYNC too.
+        // A single group confirmation can include an existing approval.
         _ = try await services.call(
             "wine.engines.setFeatureOverride",
             params: [
                 "container": .string(bottle.path),
-                "feature": .string("dxvkAsync"),
+                "features": .array([.string("esync"), .string("dxvkAsync")]),
                 "enabled": .bool(true),
                 "confirmed": .bool(true),
                 "fingerprint": .string(fingerprint)

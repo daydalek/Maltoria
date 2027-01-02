@@ -70,6 +70,8 @@ pub(crate) struct Report {
     pub shortcuts: Vec<identity::presets::Shortcut>,
     pub learned: Vec<PathBuf>,
     pub file_paths: std::collections::BTreeSet<PathBuf>,
+    pub captured: Option<String>,
+    pub upload_notice: Option<String>,
     pub delivery: Option<maltoria_saves::remote::TransferStats>,
     pub game: Option<GameIdentity>,
     pub settings: Settings,
@@ -155,6 +157,7 @@ pub(crate) enum Action {
         approval: Option<maltoria_saves::EmptyConfirmation>,
     },
     Exit,
+    CloudExit,
 }
 pub(crate) fn bgi_pairs(candidates: &[maltoria_saves::discovery::Candidate]) -> Vec<(usize, usize)> {
     let mut pairs = Vec::new();
@@ -544,7 +547,7 @@ fn run(
 ) -> Result<Status, Failure> {
     let parent = old.parent().ok_or(Failure::Unsafe)?;
     let root = parent.join("repository-v1");
-    if let Some(current) = ctx.filter(|c| !matches!(action, Action::Exit)
+    if let Some(current) = ctx.filter(|c| !matches!(action, Action::Exit | Action::CloudExit)
         && c.key.legacy_key() == old.file_name().unwrap_or_default().to_string_lossy())
     {
         report.shortcuts = identity::presets::shortcuts(current);
@@ -652,7 +655,7 @@ fn run(
     }
     report.history = history(&repo, old, info.as_ref().map(|p| &p.0))?;
     let Some(ctx) = ctx.filter(|c| !matches!(c.backend.as_str(), "" | "unknown" | "legacy")) else {
-        if matches!(action, Action::Inspect | Action::Exit) {
+        if matches!(action, Action::Inspect | Action::Exit | Action::CloudExit) {
             return Ok(Status::Unconfigured);
         }
         return Err(Failure::Io(
@@ -723,11 +726,11 @@ fn run(
         return Ok(status);
     }
     if matches!(action, Action::Backup | Action::BackupConfirmedEmpty(_))
-        || (matches!(action, Action::Exit)
-            && report.settings.automatic
+        || (matches!(action, Action::Exit | Action::CloudExit)
+            && (report.settings.automatic || matches!(action, Action::CloudExit))
             && !identity::account_ambiguous(repo.root(), ctx)?)
     {
-        let trigger = if matches!(action, Action::Exit) {
+        let trigger = if matches!(action, Action::Exit | Action::CloudExit) {
             Trigger::Exit
         } else {
             Trigger::Manual
@@ -743,6 +746,7 @@ fn run(
         let update = match result {
             Err(e) => record_empty_or_fail(report, e)?,
             Ok(o) => {
+                report.captured = Some(o.snapshot.id.clone());
                 if o.created {
                     Status::Created
                 } else {
@@ -769,6 +773,27 @@ fn record_empty_or_fail(report: &mut Report, e: io::Error) -> Result<Status, Fai
         Err(e.into())
     }
 }
+/// Use the same live v1 registry as capture, not the per-game legacy import
+/// directory. Look up pins afresh on each attempt; a retry is not permission
+/// to reuse yesterday's selected files or username.
+pub(crate) fn probe_capture(
+    legacy: &Path, ctx: Option<&CatalogEntry>, local_auto_only: bool,
+    mut check: impl FnMut(&Path, &[PathBuf]) -> io::Result<()>,
+) -> io::Result<()> {
+    let ctx = ctx.ok_or_else(|| io::Error::other(crate::i18n::s().saves.context_unavailable))?;
+    let root = legacy.parent().ok_or(io::ErrorKind::InvalidInput)?.join("repository-v1");
+    if root.try_exists()? && let Some((game, paths)) = identity::current(&root, ctx)? {
+        if paths.is_empty() || local_auto_only && !preference(&Repository::open(&root)?, &game.set_id, None)? {
+            return Ok(());
+        }
+        return check(Path::new(&ctx.key.container), &paths);
+    }
+    // Legacy import can bind previously unregistered files. Do not guess
+    // private paths for it. A new, unconfigured game performs no capture.
+    if legacy.is_dir() { check(Path::new(&ctx.key.container), &[])?; }
+    Ok(())
+}
+
 pub(crate) fn execute_for_game(
     repo: io::Result<PathBuf>,
     action: Action,
@@ -978,6 +1003,7 @@ mod tests {
         };
         let old = root.join("backups").join(ctx.key.legacy_key());
         let run = |a| execute_for_game(Ok(old.clone()), a, Some(&ctx));
+        probe_capture(&old, Some(&ctx), false, |_, _| panic!("unconfigured game must not probe")).unwrap();
         let candidate = run(Action::Discover).suggestions.unwrap().remove(0);
         assert_eq!(candidate.path, dir);
         assert!(!root.join("backups").exists());
@@ -1000,6 +1026,16 @@ mod tests {
         assert_eq!(report.state, Status::Created);
         assert!(report.settings.automatic);
         assert_eq!(report.history.len(), 1);
+        for local_auto_only in [true, false] {
+            let mut calls = 0;
+            probe_capture(&old, Some(&ctx), local_auto_only, |container, paths| {
+                calls += 1;
+                assert_eq!(container, Path::new(&ctx.key.container));
+                assert_eq!(paths, std::slice::from_ref(&dir));
+                Ok(())
+            }).unwrap();
+            assert_eq!(calls, 1, "manual and automatic preflight must both read the live v1 pins");
+        }
         assert_eq!(report.settings.folders, vec![dir]);
         assert!(report.history[0].id.is_some());
         assert_eq!(

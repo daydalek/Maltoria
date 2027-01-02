@@ -586,6 +586,7 @@ impl WhiskyApp {
                             state: policy.state.clone(),
                             can_override: policy.can_override,
                             feature: policy.feature.clone(),
+                            approvals: policy.approvals.clone(),
                         });
                     }
                     None

@@ -149,7 +149,7 @@ impl WhiskyApp {
                 .child(
                     row()
                         .gap(px(5.))
-                        .child(icon("cloud", theme::ICON_SM).text_color(rgb(theme::accent_fg())))
+                        .child(icon("cloud", theme::ICON_SM).text_color(rgb(theme::subtext())))
                         .child(div().min_w_0().flex_1().truncate().text_xs().child(title))
                         .child(icon(
                             if self.cloud_library.expanded { "chevron-down" } else { "chevron-up" },
@@ -331,7 +331,7 @@ pub(super) fn render_snapshot_progress(
     detailed: bool,
     cx: &Context<WhiskyApp>,
 ) -> Div {
-    let mut progress = col().gap(px(5.));
+    let mut progress = col().gap(px(theme::SPACE_XS)).font_features(theme::tabular_figures());
     if matches!(task.stage, Stage::Activity(_) | Stage::Restoring)
         || (task.stage == Stage::Running && !task.verified_progress)
     {
@@ -339,12 +339,9 @@ pub(super) fn render_snapshot_progress(
             .child(Spinner::new().with_size(px(14.)))
             .when(matches!(task.stage, Stage::Activity(_)), |r| r.child(muted(stage_label(task)))));
     }
-    if task.stage == Stage::WaitingForSpace {
-        let mut msg = s().cloud_archive.volume_busy.to_owned();
-        if let Some(sf) = task.space_shortfall {
-            msg = format!("{msg} ({} / {})", bytes(sf.available), bytes(sf.required));
-        }
-        return progress.child(div().text_xs().text_color(rgb(theme::warning_fg())).child(msg));
+    if matches!(task.stage, Stage::WaitingForSpace | Stage::Failed(Phase::LowSpace)) {
+        let n = StorageNotice { target: SpaceTarget::Cache, reserved: task.stage == Stage::WaitingForSpace, shortfall: task.space_shortfall };
+        return progress.child(div().text_xs().text_color(rgb(theme::warning_fg())).child(n.message(None)));
     }
     if let Stage::Failed(phase) = task.stage {
         return progress.child(muted(super::durable::phase_label(phase)));
@@ -363,7 +360,7 @@ pub(super) fn render_snapshot_progress(
                         .color(tone(&task.stage))
                         .motion(app.motion_enabled(cx)),
                 )
-                .child(muted(format!("{} / {}", bytes(done), bytes(total))));
+                .child(muted(format!("{} / {}", bytes(done), bytes(total))).typ(theme::TypeRole::LabelMedium));
         }
         None => return progress.child(muted(s().cloud_library.download_unverified)),
     }
@@ -390,6 +387,16 @@ pub(super) fn stage_label(task: &DownloadJobUi) -> String {
     task.stage.label(percent).to_string()
 }
 
+pub(super) fn cache_button(container: &str, cx: &Context<WhiskyApp>) -> Button {
+    let container = container.to_owned();
+    Button::new("archive-open-download-cache").small().outline().label(s().cloud_archive.space_cache)
+        .on_click(cx.listener(move |this, _, _, _| {
+            if let Ok(root) = data_root() && let Some(path) = root.join("downloads").to_str() {
+                this.bridge.open(&container, path);
+            }
+        }))
+}
+
 fn list_height_cap(height: f32) -> f32 {
     // Keep the popover within the app even in a short window. At the default
     // height both active downloads are visible at once; more rows scroll.
@@ -406,19 +413,18 @@ fn download_panel(
 ) -> AnyElement {
     let count = rows.len();
     let list = col()
-        .gap(px(6.))
-        .pr(px(10.))
+        .pr(px(theme::SPACE_MD))
         .children(rows.into_iter().map(|r| task_card(app, r, cx)));
     col()
         .id("download-queue-panel")
         .absolute()
         .bottom(px(78.))
         .left(px(left))
-        .w(px(width.min(360.)))
+        .w(px(width.min(420.)))
         .occlude()
-        .p(px(10.))
-        .gap(px(8.))
-        .rounded(px(12.))
+        .p(px(theme::SPACE_2XL))
+        .gap(px(theme::SPACE_MD))
+        .rounded(px(theme::RADIUS_XL))
         .border_1()
         .border_color(rgba(theme::toast_border()))
         .shadow_lg()
@@ -430,7 +436,7 @@ fn download_panel(
                 .gap(px(8.))
                 .cursor_pointer()
                 .px(px(3.))
-                .child(icon("cloud", theme::ICON_MD).text_color(rgb(theme::accent_fg())))
+
                 .child(
                     div()
                         .flex_1()
@@ -451,6 +457,7 @@ fn download_panel(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CardAction {
     None,
+    Recheck,
     Pause,
     Resume,
     Cancel,
@@ -461,7 +468,8 @@ fn task_action(task: &DownloadJobUi) -> CardAction {
     match task.stage {
         Stage::Running if task.can_pause => CardAction::Pause,
         Stage::Paused if task.can_pause => CardAction::Resume,
-        Stage::Queued | Stage::WaitingForSpace if task.can_cancel => CardAction::Cancel,
+        Stage::WaitingForSpace => CardAction::Recheck,
+        Stage::Queued if task.can_cancel => CardAction::Cancel,
         Stage::Activity(_) | Stage::Pausing | Stage::Restoring | Stage::Stopping | Stage::Installing => CardAction::None,
         Stage::Review => CardAction::Import,
         _ => CardAction::Open,
@@ -474,9 +482,10 @@ fn task_card(app: &WhiskyApp, task: DownloadJobUi, cx: &Context<WhiskyApp>) -> A
     let key = task.key.clone();
     let pause_key = key.clone();
     let cancel_key = key.clone();
-    let mut actions = row().gap(px(6.)).flex_wrap();
+    let mut actions = row().gap(px(theme::SPACE_XS)).flex_wrap();
     let primary = task_action(&task);
     let label = match primary {
+        CardAction::Recheck => s().cloud_archive.space_recheck,
         CardAction::Pause => t.pause,
         CardAction::Resume => t.resume,
         CardAction::Cancel => s().common.cancel,
@@ -489,15 +498,15 @@ fn task_card(app: &WhiskyApp, task: DownloadJobUi, cx: &Context<WhiskyApp>) -> A
             Button::new("queue-task-action")
                 .small()
                 .map(|b| match primary {
-                    CardAction::Import => b.primary(),
-                    CardAction::Cancel => b,
-                    _ => b.outline(),
+                    CardAction::Import | CardAction::Resume | CardAction::Recheck => b.outline(),
+                    _ => b.ghost(),
                 })
                 .label(label)
                 .on_click(cx.listener(move |this, _, window, cx| match primary {
                     CardAction::Pause | CardAction::Resume => {
                         this.toggle_archive_task_pause(&pause_key, id, cx)
                     }
+                    CardAction::Recheck => this.recheck_archive_space(&pause_key, id, cx),
                     CardAction::Cancel => this.cancel_archive_task(&pause_key, id, cx),
                     CardAction::Import | CardAction::Open => {
                         this.dismiss_archive_download_details(window, cx);
@@ -507,7 +516,7 @@ fn task_card(app: &WhiskyApp, task: DownloadJobUi, cx: &Context<WhiskyApp>) -> A
                 })),
         );
     }
-    if matches!(primary, CardAction::Pause | CardAction::Resume | CardAction::Cancel) {
+    if matches!(primary, CardAction::Pause | CardAction::Resume | CardAction::Cancel | CardAction::Recheck) {
         let open_key = task.key.clone();
         actions = actions.child(Button::new("queue-open-task").small().ghost()
             .label(t.download_open_task)
@@ -532,10 +541,9 @@ fn task_card(app: &WhiskyApp, task: DownloadJobUi, cx: &Context<WhiskyApp>) -> A
     }
     let body = col()
         .id(SharedString::from(task.key.clone()))
-        .gap(px(5.))
-        .p(px(10.))
-        .rounded(px(8.))
-        .bg(rgba(theme::card_bg_subtle()))
+        .gap(px(theme::SPACE_SM))
+        .py(px(theme::SPACE_XL))
+        .border_t_1().border_color(rgba(theme::divider()))
         .child(
             row()
                 .items_center()
@@ -551,7 +559,8 @@ fn task_card(app: &WhiskyApp, task: DownloadJobUi, cx: &Context<WhiskyApp>) -> A
                 .when(!matches!(task.stage, Stage::Activity(_)), |r| r.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(tone(&task.stage)))
+                        .font_features(theme::tabular_figures())
+                        .text_color(rgb(match task.stage { Stage::Failed(_) | Stage::WaitingForSpace | Stage::NeedsLogin | Stage::Attention => theme::warning_fg(), _ => theme::subtext() }))
                         .child(stage_label(&task)),
                 )),
         );
@@ -613,6 +622,7 @@ mod tests {
         for (stage, action) in [
             (Stage::Queued, CardAction::Cancel),
             (Stage::Running, CardAction::Pause),
+            (Stage::WaitingForSpace, CardAction::Recheck),
             (Stage::Pausing, CardAction::None),
             (Stage::Paused, CardAction::Resume),
             (Stage::Restoring, CardAction::None),

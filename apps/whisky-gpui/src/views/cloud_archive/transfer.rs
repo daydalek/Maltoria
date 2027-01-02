@@ -1,7 +1,7 @@
 //! The app owns the job. Sheet navigation affects only its presentation.
 use super::*;
 use crate::{
-    controls::text_tip,
+    controls::{FocusableExt, text_tip},
     translation::{format_bytes_human as bytes, format_eta_human, format_speed_human},
 };
 use std::{collections::VecDeque, sync::Mutex, time::{Duration, Instant}};
@@ -286,7 +286,7 @@ pub(super) fn render_part_breakdown(
     detailed: bool,
     cx: &Context<WhiskyApp>,
 ) -> Div {
-    let mut panel = col().gap(px(6.));
+    let mut panel = col().gap(px(theme::SPACE_XS)).font_features(theme::tabular_figures());
     let t = &s().cloud_archive;
     if parts.len() > 1 {
         let active_count = parts
@@ -331,7 +331,7 @@ pub(super) fn render_part_breakdown(
             };
             let toggle_id = SharedString::from(format!("{id}-toggle-{}", toggle_key.unwrap_or("")));
             let mut header = row()
-                .id(toggle_id)
+                .id(toggle_id.clone())
                 .items_center()
                 .gap(px(6.))
                 .px(px(2.))
@@ -352,7 +352,7 @@ pub(super) fn render_part_breakdown(
                     this.toggle_download_card_parts(&key, cx);
                 }));
             }
-            panel = panel.child(header);
+            panel = panel.child(header.key_focus(toggle_id));
             if expanded {
                 let row_prefix = toggle_key.map_or_else(|| id.to_owned(), |k| format!("{id}-{k}"));
                 panel = panel.child(
@@ -378,14 +378,21 @@ pub(super) fn render_part_breakdown(
         return panel;
     }
     if let Some(part) = part {
-        if !inactive { panel = panel.child(div().text_sm().child(part.label())); }
         let pct = (part.done.saturating_mul(100) / part.total.max(1)).min(100);
-        panel = panel
-            .child(div().id(id).truncate().text_sm().tooltip(text_tip(part.name.clone()))
-                .child(part.name.clone()))
-            .child(div().h(px(4.)).rounded_full().overflow_hidden().bg(rgb(theme::surface_container_highest()))
-                .child(div().h_full().w(relative(pct as f32 / 100.)).bg(rgb(theme::accent_fg()))))
-            .child(muted(t.active_file_progress(&bytes(part.done), &pct.to_string(), &bytes(part.total))));
+        let file = div().id(id).flex_1().min_w_0().truncate()
+            .typ(theme::TypeRole::LabelLarge).tooltip(text_tip(part.name.clone())).child(part.name.clone());
+        panel = panel.child(row().items_center().gap(px(theme::SPACE_SM))
+            .when(!inactive, |r| r.child(muted(part.label()).typ(theme::TypeRole::LabelMedium)))
+            .child(file));
+        // The queue already has a job-level meter. Per-volume bars are only
+        // useful in the expanded, detailed view; retain file bytes in both.
+        if detailed {
+            panel=panel.child(div().h(px(theme::SPACE_XXS)).rounded_full().overflow_hidden()
+                .bg(rgb(theme::surface_container_highest()))
+                .child(div().h_full().w(relative(pct as f32/100.)).bg(rgb(theme::subtext()))));
+        }
+        panel=panel.child(muted(t.active_file_progress(&bytes(part.done), &pct.to_string(), &bytes(part.total)))
+            .typ(theme::TypeRole::LabelMedium));
         let eta = eta.filter(|_|!inactive);
         let hint = eta.map_or_else(||t.download_set_eta_unknown.into(),
             |seconds|t.download_set_eta(&format_eta_human(Some(seconds))));

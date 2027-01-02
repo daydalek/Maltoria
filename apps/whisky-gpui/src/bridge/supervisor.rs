@@ -36,6 +36,25 @@ impl ProbeDirectory {
     }
 }
 
+fn restore_status_params(container: &str, entry: Option<&str>, paths: &[PathBuf]) -> serde_json::Value {
+    match entry {
+        Some(id) => serde_json::json!({"container": container, "entryID": id, "savePaths": paths}),
+        None => serde_json::json!({"container": container}),
+    }
+}
+
+#[cfg(test)]
+mod save_probe_wire_tests {
+    use super::*;
+    #[test]
+    fn scoped_probe_contains_actual_entry_and_physical_targets() {
+        let file = PathBuf::from("/games/A/bgi.gdb");
+        assert_eq!(restore_status_params("/bottle", Some("game-A"), &[file]),
+                   json!({"container":"/bottle", "entryID":"game-A", "savePaths":["/games/A/bgi.gdb"]}));
+        assert_eq!(restore_status_params("/foreign", None, &[]), json!({"container":"/foreign"}));
+    }
+}
+
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::json;
@@ -472,47 +491,8 @@ pub(crate) enum BridgeEvent {
         /// the launch fell back onto `backend` because it cannot run.
         backend_from: Option<String>,
     },
-    /// A finished run's log recorded a failed display-mode change and the
-    /// program still qualifies for the legacy fullscreen prompt: the fix is
-    /// not forced on and the user never permanently dismissed it.
-    LegacyFullscreenPrompt {
-        container: String,
-        executable: String,
-        program_name: String,
-        /// The library entry the finished run belongs to, so the prompt can
-        /// relaunch it directly after enabling the override.
-        entry_id: String,
-        /// Monotonic generation captured when the probe was dispatched so
-        /// stale replies from a previous game never hijack a newer selection.
-        generation: u64,
-    },
-    /// A 32-bit executable on Apple Silicon imports a Microsoft-native
-    /// `d3dx9_XX.dll` without a Wine builtin override, which triggers slow
-    /// Rosetta 2 x87 floating-point emulation.
-    NativeD3dx9Prompt {
-        container: String,
-        executable: String,
-        program_name: String,
-        entry_id: String,
-        dlls: Vec<String>,
-        existing_overrides: Vec<crate::program_settings::DllOverrideDto>,
-        /// Monotonic generation captured when the probe was dispatched so
-        /// stale replies from a previous game never hijack a newer selection.
-        generation: u64,
-    },
-    /// A 32-bit DirectDraw-only executable on macOS ran without an explicit
-    /// `WINE_D3D_CONFIG` renderer, where WineD3D's default OpenGL renderer can
-    /// present a black screen on double-buffered `GL_FRONT` blits.
-    DirectDrawGdiPrompt {
-        container: String,
-        executable: String,
-        program_name: String,
-        entry_id: String,
-        existing_environment: BTreeMap<String, String>,
-        /// Monotonic generation captured when the probe was dispatched so
-        /// stale replies from a previous game never hijack a newer selection.
-        generation: u64,
-    },
+    PostRunReview { review: Box<crate::program_settings::PostRunReview>, generation: u64 },
+    RestartAfterFixes { container: String, executable: String, entry_id: String, generation: u64 },
     /// The helper stopped before launching and needs a clipboard decision.
     ClipboardPrompt(ClipboardPrompt),
     /// Something the runtime refused. Shown on the existing error surface; a
@@ -916,7 +896,7 @@ enum Command {
         entry_id: String,
         reply: smol::channel::Sender<Option<maltoria_saves::identity::CatalogEntry>>,
     },
-    RestoreProbe { container: String, reply: mpsc::Sender<Result<(), String>> },
+    RestoreProbe { container: String, entry: Option<String>, paths: Vec<PathBuf>, reply: mpsc::Sender<Result<(), String>> },
     RemoveOwnedArchive { params: serde_json::Value, attempt: uuid::Uuid, reply: mpsc::Sender<ArchiveRemovalAck> },
     DiscoverContainers { request: u64, root: Option<String> },
     ImportCandidates { request: u64, candidates: Vec<crate::container_import::Candidate> },
@@ -1116,7 +1096,7 @@ enum Command {
     /// `wine.engines.setFeatureOverride` — approve/revoke an unverified feature.
     SetEngineFeatureOverride {
         container: String,
-        feature: String,
+        features: Vec<String>,
         enabled: bool,
         confirmed: bool,
         fingerprint: String,
@@ -1142,6 +1122,7 @@ enum Command {
         generation: u64,
     },
     SaveProgramSettings {
+        restart: Option<(String, u64)>,
         container: String,
         executable: String,
         patch: serde_json::Value,
@@ -1435,12 +1416,32 @@ impl BridgeSupervisor {
     /// Blocking callback for a background save worker only. The same live helper
     /// that manages launches must give affirmative, container-bound evidence.
     pub(crate) fn restore_probe(&self) -> impl FnMut(&Path) -> std::io::Result<()> + Send + 'static {
+        let mut probe = self.targeted_restore_probe();
+        move |path| probe(path, None, &[])
+    }
+
+    pub(crate) fn game_restore_probe(&self, owner: Option<maltoria_saves::identity::EntryKey>)
+        -> impl FnMut(&Path, &[PathBuf]) -> std::io::Result<()> + Send + 'static {
+        let mut probe = self.targeted_restore_probe();
+        move |p, targets| probe(p, owner.as_ref(), targets)
+    }
+
+    /// Entry identity is valid only in its own physical container. Cross-container
+    /// coordination and recovery without an owner retain full-container probes.
+    pub(crate) fn targeted_restore_probe(&self) -> impl FnMut(
+        &Path, Option<&maltoria_saves::identity::EntryKey>, &[PathBuf]
+    ) -> std::io::Result<()> + Send + 'static {
         let commands = self.commands.clone();
-        move |path| {
+        move |path, owner, targets| {
             let before = ProbeDirectory::resolve(path)?;
             let container = before.physical.to_str().ok_or_else(|| std::io::Error::other("invalid container path"))?.to_owned();
+            let entry = match owner {
+                Some(key) if ProbeDirectory::resolve(Path::new(&key.container))? == before => Some(key.entry.clone()),
+                _ => None,
+            };
+            let paths = if entry.is_some() { targets.to_vec() } else { vec![] };
             let (reply, result) = mpsc::channel();
-            commands.send(Command::RestoreProbe { container, reply }).map_err(|_| std::io::Error::other("helper unavailable"))?;
+            commands.send(Command::RestoreProbe { container, entry, paths, reply }).map_err(|_| std::io::Error::other("helper unavailable"))?;
             result.recv_timeout(Duration::from_secs(45)).map_err(std::io::Error::other)?.map_err(std::io::Error::other)?;
             if ProbeDirectory::resolve(path)? != before {
                 return Err(std::io::Error::other("container changed during the runtime check"));
@@ -1469,6 +1470,28 @@ impl BridgeSupervisor {
             commands,
             _thread: None,
         }
+    }
+
+    /// Headless save flow with exactly one locally installed game. No helper
+    /// process, developer profile or real game is accessed.
+    #[cfg(test)]
+    pub(crate) fn for_save_fixture(ctx: maltoria_saves::identity::CatalogEntry) -> Self {
+        let (commands, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    Command::SaveContext { container, entry_id, reply } => {
+                        let _ = reply.try_send((ctx.key.container == container && ctx.key.entry == entry_id).then(|| ctx.clone()));
+                    }
+                    Command::RestoreProbe { container, entry, paths, reply } => {
+                        let _ = reply.send(if container == ctx.key.container && entry.as_deref() == Some(ctx.key.entry.as_str()) && !paths.is_empty() { Ok(()) } else { Err("fixture requires the current game and its save targets".into()) });
+                    }
+                    Command::Shutdown | Command::ShutdownApplication { .. } => break,
+                    _ => (),
+                }
+            }
+        });
+        Self { commands, _thread: Some(worker) }
     }
 
     #[cfg(test)]
@@ -1918,14 +1941,14 @@ impl BridgeSupervisor {
     pub(crate) fn set_engine_feature_override(
         &self,
         container: &str,
-        feature: &str,
+        features: &[String],
         enabled: bool,
         confirmed: bool,
         fingerprint: &str,
     ) {
         let _ = self.commands.send(Command::SetEngineFeatureOverride {
             container: container.to_owned(),
-            feature: feature.to_owned(),
+            features: features.to_vec(),
             enabled,
             confirmed,
             fingerprint: fingerprint.to_owned(),
@@ -1978,7 +2001,13 @@ impl BridgeSupervisor {
         executable: &str,
         patch: serde_json::Value,
     ) {
+        self.save_program_settings_then_restart(container, executable, patch, None);
+    }
+
+    pub(crate) fn save_program_settings_then_restart(&self, container: &str, executable: &str,
+        patch: serde_json::Value, restart: Option<(String, u64)>) {
         let _ = self.commands.send(Command::SaveProgramSettings {
+            restart,
             container: container.to_owned(),
             executable: executable.to_owned(),
             patch,
@@ -2624,14 +2653,15 @@ fn run_with_spawner_and_backoff<F, B>(
             };
             let mut reconnect: Option<String> = None;
             match command {
-                Some(Command::RestoreProbe { container, reply }) => {
-                    let result = client.call("runtime.restoreStatus", json!({"container": &container}))
+                Some(Command::RestoreProbe { container, entry, paths, reply }) => {
+                    let result = client.call("runtime.restoreStatus", restore_status_params(&container, entry.as_deref(), &paths))
                         .map_err(|e| match classify(e) {
                             CallFailure::Remote(reason) => reason,
                             CallFailure::Session(reason) => { reconnect = Some(reason.clone()); reason }
                         })
                         .and_then(|v| if v.get("stopped").and_then(|v| v.as_bool()) == Some(true)
-                            && v.get("container").and_then(|v| v.as_str()) == Some(container.as_str()) {
+                            && v.get("container").and_then(|v| v.as_str()) == Some(container.as_str())
+                            && v.get("entryID").and_then(|v| v.as_str()) == entry.as_deref() {
                             Ok(())
                         } else { Err("helper did not verify the requested container is stopped".to_owned()) });
                     let _ = reply.send(result);
@@ -4848,7 +4878,7 @@ fn run_with_spawner_and_backoff<F, B>(
                 }
                 Some(Command::SetEngineFeatureOverride {
                     container,
-                    feature,
+                    features,
                     enabled,
                     confirmed,
                     fingerprint,
@@ -4858,7 +4888,8 @@ fn run_with_spawner_and_backoff<F, B>(
                             "wine.engines.setFeatureOverride",
                             json!({
                                 "container": container,
-                                "feature": feature,
+                                "features": features,
+                                "feature": features.first(),
                                 "enabled": enabled,
                                 "confirmed": confirmed,
                                 "fingerprint": fingerprint,
@@ -5028,58 +5059,22 @@ fn run_with_spawner_and_backoff<F, B>(
                         // A probe that finds nothing actionable stays silent;
                         // failures never surface since this runs unattended.
                         Ok(settings) => {
-                            if settings.legacy_fullscreen_suggested() {
-                                emit_event(
-                                    &events,
-                                    BridgeEvent::LegacyFullscreenPrompt {
-                                        container,
-                                        executable,
-                                        program_name: settings.program_name,
-                                        entry_id,
-                                        generation,
-                                    },
-                                );
-                            } else if settings.direct_draw_gdi_suggested() {
-                                emit_event(
-                                    &events,
-                                    BridgeEvent::DirectDrawGdiPrompt {
-                                        container,
-                                        executable,
-                                        program_name: settings.program_name,
-                                        entry_id,
-                                        existing_environment: settings.environment,
-                                        generation,
-                                    },
-                                );
-                            } else if settings.native_d3dx9_suggested() {
-                                let existing_overrides = settings
-                                    .overrides
-                                    .and_then(|o| o.dll_overrides)
-                                    .unwrap_or_default();
-                                emit_event(
-                                    &events,
-                                    BridgeEvent::NativeD3dx9Prompt {
-                                        container,
-                                        executable,
-                                        program_name: settings.program_name,
-                                        entry_id,
-                                        dlls: settings.native_d3dx9_dlls,
-                                        existing_overrides,
-                                        generation,
-                                    },
-                                );
+                            if let Some(review) = crate::program_settings::PostRunReview::new(entry_id, settings) {
+                                emit_event(&events, BridgeEvent::PostRunReview { review: Box::new(review), generation });
                             }
                         }
                         Err(CallFailure::Remote(_)) => {}
                         Err(CallFailure::Session(reason)) => reconnect = Some(reason),
                     }
                 }
-                Some(Command::SaveProgramSettings { container, executable, patch }) => {
+                Some(Command::SaveProgramSettings { container, executable, patch, restart }) => {
                     match write_program_settings(&mut client, &container, &executable, patch) {
-                        Ok(settings) => emit_event(
-                            &events,
-                            BridgeEvent::ProgramSettings { settings },
-                        ),
+                        Ok(settings) => {
+                            emit_event(&events, BridgeEvent::ProgramSettings { settings });
+                            if let Some((entry_id, generation)) = restart {
+                                emit_event(&events, BridgeEvent::RestartAfterFixes { container, executable, entry_id, generation });
+                            }
+                        }
                         Err(CallFailure::Remote(reason)) => emit_event(
                             &events,
                             BridgeEvent::ProgramSettingsFailed {

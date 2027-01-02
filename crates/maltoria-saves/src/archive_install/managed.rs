@@ -66,6 +66,7 @@ pub enum ManagedIssue {
     NoEntrypoint,
     Unsupported,
     Cancelled,
+    WorkspaceSpace(io::Error),
     Other(io::Error),
 }
 impl From<io::Error> for ManagedIssue {
@@ -282,6 +283,7 @@ fn prepare<'a, B: StagingBudget>(
             &mut make_budget(),
         ).map_err(|e| match e.kind() {
             io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => ManagedIssue::InputChanged,
+            io::ErrorKind::StorageFull | io::ErrorKind::WouldBlock => ManagedIssue::WorkspaceSpace(e),
             _ => e.into(),
         })?;
         let path = inputs.path()?;

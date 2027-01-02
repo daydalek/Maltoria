@@ -303,6 +303,58 @@ struct RuntimeLaunchRegistrationTests {
         #expect(probe.checked == 2)
     }
 
+    @Test @MainActor func restoreStatusChecksOnlySelectedGameAndEchoesIdentity() async throws {
+        let fixture = try RegistrationFixture()
+        defer { fixture.remove() }
+        let selected = try await fixture.addEntry("steam")
+        let unrelated = try await fixture.addEntry("folder")
+        let unrelatedExe = fixture.container.appendingPathComponent("drive_c/Test Game/play.exe")
+        let settings = ProgramStorageLayout.locations(for: unrelatedExe, containerURL: fixture.container).identity
+        try FileManager.default.createDirectory(at: settings.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("invalid unrelated settings".utf8).write(to: settings)
+        let processes = RestoreProcessProbe()
+        let runtime = RuntimeService(driver: RegistrationDriver())
+        defer { runtime.stopTracking() }
+        let service = ApplicationService(workspace: fixture.workspace, runtime: runtime, processes: ProcessService(host: processes))
+        let dir = try #require(selected.gameDirectoryURL)
+        let file = dir.appendingPathComponent("bgi.gdb")
+        let entries = [selected, unrelated]
+        #expect(SaveLaunchLease.independentTargets([file], game: selected, entries: entries, container: fixture.container))
+        #expect(!SaveLaunchLease.independentTargets([fixture.container.appendingPathComponent("drive_c/users/Player/Documents/saves")],
+                                                   game: selected, entries: entries, container: fixture.container))
+        var params: [String: JSONValue] = ["container": .string(fixture.container.path), "entryID": .string(selected.id),
+                                           "savePaths": .array([.string(file.path)])]
+        let reply = try await service.call("runtime.restoreStatus", params: params)
+        #expect(reply.object?["stopped"] == .bool(true))
+        #expect(reply.object?["entryID"] == .string(selected.id))
+        #expect(processes.checked == 1)
+        processes.stopped = false
+        let busy = await service.respond(.init(id: "busy", method: "runtime.restoreStatus", params: params))
+        #expect(busy.error?.code == "save_scope_busy")
+        #expect(busy.error?.message.contains("Wine") == true)
+        params["entryID"] = .string("missing")
+        let missing = await service.respond(.init(id: "missing", method: "runtime.restoreStatus", params: params))
+        #expect(missing.error?.code == "unknown_entry")
+        #expect(processes.checked == 2)
+    }
+
+    @Test func hitodeProcessUsesExactArgvAndPhysicalScope() {
+        let roots: Set<String> = ["/bottles/A/AdvRun Data/Game One", "/games/Game One"]
+        #expect(SaveLaunchLease.hitodeConflict(arguments: ["adv-run", "--data-dir", "/bottles/B/AdvRun Data/Game Two"],
+                                               scopes: roots) == false)
+        #expect(SaveLaunchLease.hitodeConflict(arguments: ["adv-run", "--data-dir=/bottles/A/AdvRun Data/Game One"],
+                                               scopes: roots) == true)
+        #expect(SaveLaunchLease.hitodeConflict(arguments: ["adv-run", "--data-dir", "/bottles/B/Data", "--exe", "/games/Game One/BGI.exe"],
+                                               scopes: roots) == true)
+        #expect(SaveLaunchLease.hitodeConflict(arguments: ["adv-run", "--data-dir", "/external/scopes/other"], scopes: roots,
+                                               targets: [URL(fileURLWithPath: "/external/scopes/wine/drive_c/users/Player/AppData/slot")]) == true)
+        #expect(SaveLaunchLease.hitodeConflict(arguments: ["adv-run", "--data-dir", "relative"], scopes: roots) == nil)
+        #expect(SaveLaunchLease.hitodeConflict(arguments: ["adv-run", "--exe", "Game Two.exe"], scopes: roots,
+                                               cwd: URL(fileURLWithPath: "/games/Game Two")) == false)
+        #expect(SaveLaunchLease.hitodeConflict(arguments: ["adv-run", "--exe", "BGI.exe"], scopes: roots,
+                                               cwd: URL(fileURLWithPath: "/games/Game One")) == true)
+    }
+
     @Test @MainActor func unknownEntryKeepsWorkspaceValidation() async throws {
         let fixture = try RegistrationFixture()
         defer { fixture.remove() }

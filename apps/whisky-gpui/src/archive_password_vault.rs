@@ -16,6 +16,8 @@ pub(crate) struct Entry {
     pub(crate) id: Uuid,
     pub(crate) label: String,
     password: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    games: Vec<String>,
 }
 impl Entry {
     #[cfg(test)]
@@ -24,21 +26,20 @@ impl Entry {
             id: Uuid::new_v4(),
             label: label.into(),
             password: password.into(),
+            games: Vec::new(),
         }
     }
     /// Match only committed user input; no trimming, normalization or guessing.
     pub(crate) fn matches_prefix(&self, prefix: &str) -> bool {
         self.password.starts_with(prefix)
     }
-    /// Match either an exact prefix on the stored password or a case-insensitive
-    /// substring on the human-readable label. Never trims, normalizes, or alters
-    /// the stored secret.
-    pub(crate) fn matches_query(&self, query: &str) -> bool {
-        if query.is_empty() || self.matches_prefix(query) {
-            return true;
-        }
-        let needle = query.trim();
-        !needle.is_empty() && self.label.to_lowercase().contains(&needle.to_lowercase())
+    /// Only the public label is searched. Secret typing may reorder suggestions,
+    /// but neither a typo nor a partial secret hides a saved entry.
+    pub(crate) fn matches_label(&self, query: &str) -> bool {
+        self.label.to_lowercase().contains(&query.trim().to_lowercase())
+    }
+    pub(crate) fn used_for(&self, game: &str) -> bool {
+        self.games.iter().any(|key| key == game)
     }
     pub(crate) fn password(&self) -> &str {
         &self.password
@@ -213,20 +214,33 @@ fn clean_label(label: &str) -> Option<String> {
 }
 
 /// Called only after successful use with an explicit local-save choice.
+#[cfg(test)]
 pub(crate) fn remember(label: &str, password: &str) -> io::Result<()> {
+    record_use("", label, password, None, true)
+}
+
+/// Persist after verified extraction only. Picking a stored item updates its
+/// usage, not its secret; an edited/new secret needs separate save consent.
+pub(crate) fn record_use(game: &str, label: &str, password: &str, picked: Option<Uuid>, save: bool) -> io::Result<()> {
     if !valid_password(password) {
         return Err(invalid());
     }
-    let label = clean_label(label).ok_or_else(invalid)?;
     edit(|entries| {
-        if entries.iter().any(|e| e.password == password) {
+        let mut entry = if let Some(i) = entries.iter().position(|e| e.password == password) {
+            if !save && picked != Some(entries[i].id) { return Ok(false); }
+            entries.remove(i)
+        } else if save {
+            Entry { id: Uuid::new_v4(), label: clean_label(label).ok_or_else(invalid)?,
+                password: password.to_owned(), games: Vec::new() }
+        } else {
             return Ok(false);
+        };
+        if !game.is_empty() {
+            entry.games.retain(|key| key != game);
+            entry.games.insert(0, game.to_owned());
+            entry.games.truncate(8);
         }
-        entries.push(Entry {
-            id: Uuid::new_v4(),
-            label,
-            password: password.to_owned(),
-        });
+        entries.insert(0, entry);
         Ok(true)
     })
 }
@@ -280,22 +294,21 @@ mod tests {
     }
 
     #[test]
-    fn matches_query_matches_label_substring_or_exact_secret_prefix() {
-        let entry = Entry::fixture("My Circle 作品集", "  夏日Ｂ  ");
-        assert!(entry.matches_query(""));
-        assert!(entry.matches_query("circle"));
-        assert!(entry.matches_query("MY CIRCLE"));
-        assert!(entry.matches_query("作品"));
-        assert!(entry.matches_query("  circle  "));
-        assert!(entry.matches_query("  夏日"));
-        assert!(entry.matches_query("  "));
-        // Preserves exact Unicode/whitespace fidelity on secret prefix.
-        assert!(!entry.matches_query("夏日"));
-        assert!(!entry.matches_query("  夏日B"));
-        assert!(!entry.matches_query("unrelated"));
-        // Whitespace-only query must not falsely match labels when secret lacks it.
-        let no_leading_space = Entry::fixture("My Circle", "secret");
-        assert!(!no_leading_space.matches_query("   "));
+    fn label_search_never_matches_a_secret_and_verified_use_ranks_by_game_then_recency() {
+        let first = Entry::fixture("My Circle 作品集", "  夏日Ｂ  ");
+        assert!(first.matches_label(" CiRcLe "));
+        assert!(!first.matches_label("夏日"));
+        let pw = "fixture for saved selection";
+        record_use("work-a", "original label", pw, None, true).unwrap();
+        let id = load().unwrap().into_iter().find(|e| e.password() == pw).unwrap().id;
+        record_use("work-b", "ignored", "typed different secret", Some(id), false).unwrap();
+        assert!(!load().unwrap().iter().any(|e| e.password() == "typed different secret"));
+        record_use("work-b", "ignored", pw, Some(id), false).unwrap();
+        let rows = load().unwrap();
+        let item = rows.iter().find(|e| e.id == id).unwrap();
+        assert!(item.used_for("work-a") && item.used_for("work-b"));
+        assert_eq!(item.label, "original label");
+        forget(id).unwrap();
     }
 
     #[test]

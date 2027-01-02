@@ -93,12 +93,15 @@ impl WhiskyApp {
         if tab != Tab::Remote {
             self.leave_remote_panel();
         }
+        if tab != Tab::Remote { self.global_saves_focus_entry = None; }
         if tab != Tab::Library {
             self.save_relink.cancel();
         }
-        self.preview
-            .form_scroll_handle(tab.scroll_id())
-            .set_offset(point(px(0.), px(0.)));
+        // Returning to the works list restores the same page, selection and
+        // scroll anchor. An explicit second click on its tab still goes home.
+        if tab != Tab::Library || self.global_saves.tab == Tab::Library {
+            self.preview.form_scroll_handle(tab.scroll_id()).set_offset(point(px(0.), px(0.)));
+        }
         let g = &mut self.global_saves;
         let previous = g.tab;
         if previous == Tab::Library { g.home_page = g.page; }
@@ -153,7 +156,7 @@ impl WhiskyApp {
         }
         self.global_saves.clear_selection();
         self.global_saves.selected_version = Some(id);
-        if self.preview.sheet != Some(PreviewSheet::GlobalSaves) {
+        if !self.global_saves_open() {
             self.open_preview_sheet(PreviewSheet::GlobalSaves, cx);
         }
         self.navigate_saves(if restore { Tab::Restore } else { Tab::Copy }, cx);
@@ -190,105 +193,38 @@ impl WhiskyApp {
             g.tab,
             Tab::Tools | Tab::Packs | Tab::Transfer | Tab::History | Tab::Clean
         );
-        let seg_btn = |id: &'static str,
-                       label: &'static str,
-                       glyph: &'static str,
-                       active: bool,
-                       target: Tab| {
-            Button::new(id)
-                .small()
-                .when(active, |b| b.primary())
-                .when(!active, |b| b.ghost())
-                .icon(icon(glyph, theme::ICON_SM))
-                .label(label)
-                .disabled(g.busy || self.save_restore.busy())
-                .on_click(cx.listener(move |this, _, _, cx| this.navigate_saves(target, cx)))
+        // Navigation is neutral; the single accent action is the backup itself.
+        // Keep its anchor fixed when the user switches between all/selected games.
+        let tab = |id: &'static str, label: &'static str, active: bool, target: Tab| {
+            col().border_b_2().border_color(if active { rgb(theme::accent_fg()) } else { rgba(0) })
+                .child(Button::new(id).small().ghost().label(label)
+                    .disabled(g.busy || self.save_restore.busy())
+                    .on_click(cx.listener(move |this, _, _, cx| this.navigate_saves(target, cx))))
         };
-        let top_tabs = row()
-            .items_center()
-            .gap(px(theme::SPACE_XS))
-            .p(px(theme::SPACE_XXS))
-            .rounded(px(theme::RADIUS_MD))
-            .bg(rgb(theme::surface_container_high()))
-            .border_1()
-            .border_color(rgba(theme::card_border()))
-            .child(seg_btn(
-                "saves-tab-games",
-                h.tab_games,
-                "gamepad-2",
-                is_games_group,
-                Tab::Library,
-            ))
-            .child(seg_btn(
-                "saves-tab-cloud",
-                h.tab_cloud,
-                "cloud",
-                is_cloud_group,
-                Tab::Remote,
-            ))
-            .child(seg_btn(
-                "saves-tab-tools",
-                h.tab_tools,
-                "wrench",
-                is_tools_group,
-                Tab::Tools,
-            ));
+        let tabs = row().items_center().flex_wrap().gap(px(theme::SPACE_MD))
+            .child(tab("saves-tab-games", h.tab_games, is_games_group, Tab::Library))
+            .child(tab("saves-tab-cloud", h.tab_cloud, is_cloud_group, Tab::Remote))
+            .child(tab("saves-tab-tools", h.tab_tools, is_tools_group, Tab::Tools));
 
-        let mut header = col()
+        let title = if home { h.home.to_owned() }
+            else if matches!(g.tab, Tab::Packs | Tab::Remote) {
+                format!("{} · {}", g.tab.label(), if g.outgoing { h.copy } else { h.find })
+            } else { g.tab.label().to_owned() };
+        let header = col()
             .flex_shrink_0()
-            .bg(rgb(theme::surface_container()))
-            .border_b_1()
-            .border_color(rgba(theme::divider()))
-            .px(px(theme::SPACE_3XL))
-            .py(px(theme::SPACE_LG))
-            .gap(px(theme::SPACE_MD))
-            .child(
-                row()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(px(theme::SPACE_MD))
-                    .child(top_tabs)
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w(px(145.))
-                            .gap(px(theme::SPACE_XXS))
-                            .when(home, |d| {
-                                d.child(
-                                    muted(h.coverage(&unset.to_string(), &count.to_string()))
-                                        .typ(theme::TypeRole::LabelMedium),
-                                )
-                                .when_some(g.backup_summary(), |d, (text, warn)| {
-                                    d.child(
-                                        div()
-                                            .typ(theme::TypeRole::LabelMedium)
-                                            .text_color(rgb(if warn {
-                                                theme::warning_fg()
-                                            } else {
-                                                theme::subtext()
-                                            }))
-                                            .child(text),
-                                    )
-                                })
-                            })
-                            .when(!home, |d| {
-                                d.child(
-                                    div()
-                                        .typ(theme::TypeRole::TitleMedium)
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(theme::text()))
-                                        .child(if matches!(g.tab, Tab::Packs | Tab::Remote) {
-                                            format!(
-                                                "{} · {}",
-                                                g.tab.label(),
-                                                if g.outgoing { h.copy } else { h.find }
-                                            )
-                                        } else {
-                                            g.tab.label().to_owned()
-                                        }),
-                                )
-                            }),
-                    )
+            .bg(rgb(theme::surface()))
+            .border_b_1().border_color(rgba(theme::divider()))
+            .px(px(theme::SPACE_4XL)).pt(px(theme::SPACE_2XL)).pb(px(theme::SPACE_MD))
+            .gap(px(theme::SPACE_LG))
+            .child(row().w_full().items_center().flex_wrap().gap(px(theme::SPACE_LG))
+                .child(col().flex_1().min_w(px(128.)).gap(px(theme::SPACE_XXS))
+                    .child(div().typ(theme::TypeRole::TitleLarge)
+                        .font_weight(FontWeight::SEMIBOLD).text_color(rgb(theme::text())).child(title))
+                    .when(home, |d| d.child(row().flex_wrap().gap(px(theme::SPACE_MD))
+                        .child(muted(h.coverage(&unset.to_string(), &count.to_string()))
+                            .font_features(theme::tabular_figures()).typ(theme::TypeRole::LabelMedium))
+                        .when_some(g.backup_summary(), |r, (text,warn)| r.child(
+                            div().typ(theme::TypeRole::LabelMedium).text_color(rgb(if warn {theme::warning_fg()} else {theme::subtext()})).child(text))))))
                     .when(
                         g.plan.is_none() && matches!(g.tab, Tab::Packs | Tab::Remote),
                         |r| {
@@ -334,27 +270,19 @@ impl WhiskyApp {
                             Some(theme::warning_border()),
                         ))
                     })
-                    .when(!home, |r| r.child(muted(t.free_space(&bytes(g.data.free)))))
-                    .when(home && g.checked.is_empty(), |r| {
-                        r.child(
-                            Button::new("global-all")
-                                .primary()
-                                .icon(icon("shield-check", theme::ICON_SM))
-                                .label(t.backup_all)
+                    .when(matches!(g.tab, Tab::Transfer | Tab::Packs | Tab::Clean), |r| r.child(muted(t.free_space(&bytes(g.data.free))).font_features(theme::tabular_figures())))
+                    .when(home, |r| {
+                        if g.checked.is_empty() {
+                            r.child(Button::new("global-all").primary().label(t.backup_all)
                                 .disabled(g.busy || count == 0)
-                                .on_click(cx.listener(|this, _, _, cx| this.backup_configured(cx))),
-                        )
-                    }),
-            );
-        if home {
-            header = header.child(
-                row()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(px(theme::SPACE_MD))
-                    .child(self.sync_controls(None, cx)),
-            );
-        }
+                                .on_click(cx.listener(|this, _, _, cx| this.backup_configured(cx))))
+                        } else {
+                            r.child(Button::new("global-selected").primary().label(t.backup_selected)
+                                .disabled(g.busy || self.save_restore.busy())
+                                .on_click(cx.listener(|this, _, _, cx| this.collect_saves(this.global_saves.checked.clone(), None, true, cx))))
+                        }
+                    }))
+            .child(tabs);
         header
     }
 
@@ -375,20 +303,20 @@ impl WhiskyApp {
 
     pub(super) fn save_cover(&self, index: Option<usize>, cx: &Context<Self>) -> Div {
         let cover = div()
-            .w(px(36.))
-            .h(px(46.))
+            .w(px(40.))
+            .h(px(52.))
             .rounded(px(theme::RADIUS_SM))
             .overflow_hidden()
             .flex()
             .items_center()
             .justify_center()
             .flex_shrink_0()
-            .bg(rgba(theme::accent_subtle_bg()));
+            .bg(rgb(theme::surface_container_high()));
         if let Some(path) = index.and_then(|i| self.artwork(i)) {
             cover.child(
                 self.cover_image(path, cx)
-                    .w(px(36.))
-                    .h(px(46.))
+                    .w(px(40.))
+                    .h(px(52.))
                     .object_fit(ObjectFit::Cover)
                     .with_fallback(crate::views::cover_placeholder(theme::ICON_MD)),
             )
@@ -526,12 +454,16 @@ impl WhiskyApp {
         self.load_relink(set, cx);
     }
 
-    pub(crate) fn show_imported_saves(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+    pub(in crate::views) fn focused_restore_target(&self) -> Option<maltoria_saves::identity::EntryKey> {
         let preferred=match &self.preview.sheet{
             Some(PreviewSheet::Saves(k))=>Some(maltoria_saves::identity::EntryKey{container:k.container.clone(),entry:k.id.clone()}),
             _=>None,
         };
-        self.show_imported_saves_for(ids,preferred,cx)
+        preferred.or_else(|| self.global_saves_focus_entry.as_ref().map(|(container, entry)|
+            maltoria_saves::identity::EntryKey {container: container.clone(), entry: entry.clone()}))
+    }
+    pub(crate) fn show_imported_saves(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        self.show_imported_saves_for(ids,self.focused_restore_target(),cx)
     }
     pub(crate) fn show_imported_saves_for(&mut self,ids:Vec<String>,preferred:Option<maltoria_saves::identity::EntryKey>,cx:&mut Context<Self>){
         if self.demo || self.save_restore.busy() || ids.is_empty() {
@@ -540,7 +472,7 @@ impl WhiskyApp {
         self.leave_remote_panel();
         self.global_saves.home();
         self.global_saves.tab = Tab::Restore;
-        if self.preview.sheet != Some(PreviewSheet::GlobalSaves) {
+        if !self.global_saves_open() {
             self.open_preview_sheet(PreviewSheet::GlobalSaves, cx);
         }
         self.restore_ids_for(ids,preferred,cx);

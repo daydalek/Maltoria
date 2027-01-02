@@ -375,6 +375,23 @@ impl Lease {
     pub fn remembered(&self) -> bool {
         self.check().is_ok() && self.grant.remembered.load(Ordering::Acquire)
     }
+    /// Upgrade this exact, still-active grant only on explicit device-storage consent.
+    pub(super) fn remember_on_device(&self) -> io::Result<()> {
+        let mut live = self.role.state().gate.lock().map_err(|_| unavailable())?;
+        self.check()?;
+        if !live.active.as_ref().is_some_and(|g| Arc::ptr_eq(g, &self.grant)) {
+            return Err(stale());
+        }
+        if self.remembered() { return Ok(()); }
+        if self.grant.refresh.lock().map_err(|_| unavailable())?.is_none() {
+            return Err(reauthorize());
+        }
+        self.save()?;
+        live.suppress_restore = false;
+        live.pending = false;
+        self.grant.remembered.store(true, Ordering::Release);
+        Ok(())
+    }
     pub fn cache_access(&self, access: &str, expires: Instant) -> io::Result<()> {
         self.check()?;
         if !checked(access, 16384) {
@@ -535,6 +552,21 @@ mod tests {
         let role = Role::OneDriveSaves;
         let ticket = |role, client| Ticket::new(role, client, true).unwrap();
         let reopen = || *role.state().gate.lock().unwrap() = Live::default();
+        // A temporary login remains RAM-only across a failed upgrade. A successful
+        // explicit upgrade survives an actual empty in-memory session on restart.
+        let temporary = Ticket::new(role, "client", false).unwrap().bind("account", Some("upgrade-fixture")).unwrap();
+        assert!(!temporary.remembered());
+        fake.locked.store(true, Ordering::Release);
+        assert!(temporary.remember_on_device().is_err());
+        assert!(!temporary.remembered());
+        fake.locked.store(false, Ordering::Release);
+        temporary.remember_on_device().unwrap();
+        assert!(temporary.remembered());
+        reopen();
+        assert!(ticket(role, "client").restore(Some("account")).unwrap().unwrap().1.remembered());
+        forget(role).unwrap();
+        let no_refresh = Ticket::new(role, "client", false).unwrap().bind("account", None).unwrap();
+        assert!(needs_reauthorization(&no_refresh.remember_on_device().unwrap_err()));
         let first = ticket(role, "client")
             .bind("account", Some("old-fixture"))
             .unwrap();

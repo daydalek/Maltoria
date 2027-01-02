@@ -629,6 +629,7 @@ private enum WineProcessQueryFailurePlaceholder: Error {
     #expect(dxvkAsync["feature"] == .string("dxvk"))
     #expect(dxvkAsync["canOverride"] == .bool(true))
 
+    #expect(dxvkAsync["approvals"] == .array([.string("dxvk"), .string("dxvkAsync")]))
     // Approving the parent: dxvkAsync itself becomes the blocker — its own
     // approval is still required, the parent's is not re-asked.
     var approve = containerParam(fixture)

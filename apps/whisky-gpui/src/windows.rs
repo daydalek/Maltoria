@@ -10,7 +10,7 @@ use crate::controls::{col, gradient, icon, nav_row, row};
 use crate::platform;
 use crate::state::{DetachedWindow, SettingsSection, WhiskyApp};
 use crate::theme::{
-    self, ACCENT, AppearanceMode, NOTICE_MS, divider, muted_color,
+    self, ACCENT, AppearanceMode, NOTICE_MS, divider,
     sidebar_gradient, text, toast_bg, toast_border, toolbar_bg,
 };
 use crate::{

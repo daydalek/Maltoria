@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 #[derive(Default)]
 enum Entries {
     #[default]
+    Initial,
     Closed,
     Loading(Uuid),
     Ready(Vec<Entry>),
@@ -20,6 +21,9 @@ pub(super) struct Picker {
     entries: Entries,
     confirm_forget: Option<Uuid>,
     remember: bool,
+    pub(super) search: Option<Entity<InputState>>,
+    picked: Option<Uuid>,
+    selected_groups: BTreeMap<usize, Uuid>,
     // Never store another copy of a secret while waiting. The decoder owns it.
     opt_ins: BTreeMap<usize, String>,
     pub(super) save_failed: bool,
@@ -40,12 +44,12 @@ impl Picker {
         let Entries::Ready(entries) = &self.entries else {
             return false;
         };
-        let Some(query) = password_input::committed_archive_password(field, window, cx) else {
+        if password_input::is_composing(field, window, cx) {
             return false;
-        };
+        }
         let Some(entry) = entries
             .iter()
-            .find(|e| e.id == id && (query.is_empty() || e.matches_query(&query)))
+            .find(|e| e.id == id && self.search.as_ref().is_none_or(|q| e.matches_label(q.read(cx).value().as_ref())))
         else {
             return false;
         };
@@ -53,6 +57,8 @@ impl Picker {
             s.set_value(entry.password().to_owned(), window, cx)
         });
         self.entries = Entries::Closed;
+        self.search = None;
+        self.picked = Some(id);
         self.confirm_forget = None;
         true
     }
@@ -62,17 +68,20 @@ impl Picker {
     }
 
     pub(super) fn submit(&mut self, group: usize, name: &str) {
+        if let Some(id) = self.picked.take() { self.selected_groups.insert(group, id); }
         if self.remember {
             self.opt_ins.insert(group, name.to_owned());
         } else {
             self.opt_ins.remove(&group);
         }
-        self.entries = Entries::Closed;
+        self.entries = Entries::Initial;
+        self.search = None;
         self.confirm_forget = None;
     }
 
     pub(super) fn discard_rejected(&mut self, group: usize) {
         self.opt_ins.remove(&group);
+        self.selected_groups.remove(&group);
     }
 }
 
@@ -84,18 +93,18 @@ pub(super) fn save_verified(
     mut verified: BTreeMap<usize, SessionSecret>,
     cx: &mut Context<WhiskyApp>,
 ) {
-    let selected: Vec<_> = std::mem::take(&mut view.passwords.picker.opt_ins)
-        .into_iter()
-        .filter_map(|(group, label)| verified.remove(&group).map(|secret| (label, secret)))
-        .collect();
-    if selected.is_empty() {
-        return;
-    }
+    let opt_ins = std::mem::take(&mut view.passwords.picker.opt_ins);
+    let picked = std::mem::take(&mut view.passwords.picker.selected_groups);
+    let game = view.key.clone();
+    verified.retain(|group, _| opt_ins.contains_key(group) || picked.contains_key(group));
+    if verified.is_empty() { return; }
     let id = view.id;
     let task = cx.background_executor().spawn(async move {
         let mut failed = false;
-        for (label, secret) in selected {
-            failed |= vault::remember(&label, secret.validated_text()).is_err();
+        for (group, secret) in verified {
+            let label = opt_ins.get(&group);
+            failed |= vault::record_use(&game, label.map_or("", String::as_str),
+                secret.validated_text(), picked.get(&group).copied(), label.is_some()).is_err();
         }
         failed
     });
@@ -137,7 +146,7 @@ impl WhiskyApp {
     ) {
         if self
             .password_prompt_view(&field)
-            .is_some_and(|v| matches!(v.passwords.picker.entries, Entries::Closed))
+            .is_some_and(|v| matches!(v.passwords.picker.entries, Entries::Initial))
         {
             self.fetch_archive_passwords(field, None, cx);
         }
@@ -237,7 +246,7 @@ impl WhiskyApp {
         );
         let opener = field.clone();
         match &picker.entries {
-            Entries::Closed | Entries::Unavailable => {
+            Entries::Initial | Entries::Closed | Entries::Unavailable => {
                 if matches!(picker.entries, Entries::Unavailable) {
                     card = card.child(muted(t.vault_unavailable));
                 }
@@ -277,13 +286,18 @@ impl WhiskyApp {
                 let Some(prefix) = prefix else {
                     return card;
                 };
+                let search = picker.search.as_ref();
+                let query = search.map(|f| f.read(cx).value().to_string()).unwrap_or_default();
+                if let Some(search) = search {
+                    card = card.child(Input::new(search).id("archive-password-label-search"));
+                }
+                let mut matches: Vec<_> = entries.iter().enumerate()
+                    .filter(|(_, e)| e.matches_label(&query)).collect();
+                // Stable sort keeps the vault's verified-use recency for ties.
+                matches.sort_by_key(|(_, e)| (!e.used_for(&v.key), !e.matches_prefix(prefix)));
                 let mut list = col().gap(px(theme::SPACE_XS));
                 let mut found = false;
-                for (i, e) in entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| e.matches_query(prefix))
-                {
+                for (i, e) in matches {
                     found = true;
                     let id = e.id;
                     let select = field.clone();
@@ -351,11 +365,17 @@ impl WhiskyApp {
                     list = list.child(line);
                 }
                 if !found {
-                    return card.child(muted(if entries.is_empty() {
-                        t.vault_empty
-                    } else {
-                        t.vault_no_match
-                    }));
+                    if entries.is_empty() { return card.child(muted(t.vault_empty)); }
+                    card = card.child(muted(t.vault_no_match));
+                    if let Some(search) = search.cloned() {
+                        card = card.child(Button::new("archive-password-show-all")
+                            .small().outline().label(t.vault_show_all)
+                            .on_click(cx.listener(move |_, _, w, cx| {
+                                search.update(cx, |f, cx| f.set_value("", w, cx));
+                                cx.notify();
+                            })));
+                    }
+                    return card;
                 }
                 card.child(
                     div()
@@ -395,9 +415,15 @@ mod tests {
             field.update(cx, |input, cx| {
                 input.replace_text_in_range(None, "冬", window, cx)
             });
-            picker.fill(chosen_id, &field, window, cx);
+            // Label search is its own buffer. Clearing an unmatched query
+            // reveals the entries without changing the user's password.
+            let search = password_input::new_field(window, cx);
+            search.update(cx, |f, cx| f.set_value("no matching label", window, cx));
+            picker.search = Some(search.clone());
+            assert!(!picker.fill(chosen_id, &field, window, cx));
+            search.update(cx, |f, cx| f.set_value("", window, cx));
+            // Typing the wrong password does not disqualify a manual selection.
             assert!(field.read(cx).value().as_ref() == "冬" && picker.showing_entries());
-            field.update(cx, |input, cx| input.set_value("夏日", window, cx));
             picker.fill(chosen_id, &field, window, cx);
             assert!(field.read(cx).value().as_ref() == "夏日Ｂ  ");
             assert!(field.read(cx).presentation().is_masked());

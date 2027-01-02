@@ -303,7 +303,7 @@ impl WhiskyApp {
                 .line_height(relative(1.15))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(HERO_TEXT))
-                .line_clamp(2)
+                .line_clamp(2).whitespace_normal().text_ellipsis()
                 .child(game.title.clone()),
         );
         let mut meta: Vec<String> = Vec::new();

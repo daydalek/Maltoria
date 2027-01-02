@@ -85,15 +85,18 @@ extension LinuxApplicationServices {
 
         case "wine.engines.setFeatureOverride":
             let container = try workspace.resolve(params)
-            let featureRaw = try params.text("feature")
-            guard let feature = LinuxWineEngineFeature(rawValue: featureRaw) else {
-                throw BridgeFailure("invalid_params", "Unknown Wine engine feature '\(featureRaw)'")
+            let features = try requestedWineFeatures(params).map { id in
+                guard let feature = LinuxWineEngineFeature(rawValue: id) else { throw BridgeFailure("invalid_params", "Unknown engine feature") }
+                return feature
             }
             let enabled = params["enabled"] == nil ? true : try params.flag("enabled")
             let confirmed = params["confirmed"] == nil ? false : try params.flag("confirmed")
             let fingerprint = params["fingerprint"]?.string
+            if enabled && params["features"] != nil && (fingerprint?.isEmpty ?? true) {
+                throw BridgeFailure("fingerprint_mismatch", "The engine must be confirmed with its current fingerprint")
+            }
             return try await setFeatureOverride(
-                feature: feature,
+                features: features,
                 enabled: enabled,
                 confirmed: confirmed,
                 expectedFingerprint: fingerprint,
@@ -172,7 +175,7 @@ extension LinuxApplicationServices {
     }
 
     private func setFeatureOverride(
-        feature: LinuxWineEngineFeature,
+        features: [LinuxWineEngineFeature],
         enabled: Bool,
         confirmed: Bool,
         expectedFingerprint: String?,
@@ -192,45 +195,48 @@ extension LinuxApplicationServices {
         }
 
         var overrides = binding.featureOverrides
-        if enabled {
-            guard confirmed else {
-                throw BridgeFailure(
-                    "unverified",
-                    "Explicit user confirmation is required before enabling \(feature.rawValue)"
-                )
-            }
-            let status = engine.featureStatus(feature)
-            switch status.state {
-            case .unavailable:
-                throw BridgeFailure(
-                    "engine_unavailable",
-                    status.reason ?? "\(feature.rawValue) is not available on this Wine engine"
-                )
-            case .supported:
-                break
-            case .unverified:
-                guard status.canOverride else {
+        for feature in features {
+            if enabled {
+                guard confirmed else {
+                    throw BridgeFailure(
+                        "unverified",
+                        "Explicit user confirmation is required before enabling \(feature.rawValue)"
+                    )
+                }
+                let status = engine.featureStatus(feature)
+                switch status.state {
+                case .unavailable:
                     throw BridgeFailure(
                         "engine_unavailable",
-                        status.reason ?? "\(feature.rawValue) cannot be overridden on this Wine engine"
+                        status.reason ?? "\(feature.rawValue) is not available on this Wine engine"
                     )
+                case .supported:
+                    break
+                case .unverified:
+                    guard status.canOverride else {
+                        throw BridgeFailure(
+                            "engine_unavailable",
+                            status.reason ?? "\(feature.rawValue) cannot be overridden on this Wine engine"
+                        )
+                    }
+                    guard let fingerprint = engine.fingerprint, !fingerprint.isEmpty else {
+                        throw BridgeFailure(
+                            "engine_unavailable",
+                            "Cannot verify engine fingerprint for \(feature.rawValue)"
+                        )
+                    }
+                    if let expectedFingerprint, expectedFingerprint != fingerprint {
+                        throw BridgeFailure(
+                            "fingerprint_mismatch",
+                            "This Wine engine changed on disk; reopen settings and confirm again"
+                        )
+                    }
+                    overrides[feature.rawValue] = fingerprint
                 }
-                guard let fingerprint = engine.fingerprint, !fingerprint.isEmpty else {
-                    throw BridgeFailure(
-                        "engine_unavailable",
-                        "Cannot verify engine fingerprint for \(feature.rawValue)"
-                    )
-                }
-                if let expectedFingerprint, expectedFingerprint != fingerprint {
-                    throw BridgeFailure(
-                        "fingerprint_mismatch",
-                        "This Wine engine changed on disk; reopen settings and confirm again"
-                    )
-                }
-                overrides[feature.rawValue] = fingerprint
+            } else {
+                overrides.removeValue(forKey: feature.rawValue)
             }
-        } else {
-            overrides.removeValue(forKey: feature.rawValue)
+
         }
 
         try await file.updateWineEngineBinding(engineID: binding.engineID, featureOverrides: overrides)

@@ -401,9 +401,10 @@ extension MacOSApplicationServices {
             "invalid_container",
             "Wine settings are unreadable"
         ) }
-        let featureID = try params.text("feature")
-        guard let feature = WineEngineFeature(rawValue: featureID) else {
-            throw BridgeFailure("invalid_params", "Unknown engine feature")
+        let ids = try requestedWineFeatures(params)
+        let features = try ids.map { id in
+            guard let feature = WineEngineFeature(rawValue: id) else { throw BridgeFailure("invalid_params", "Unknown engine feature") }
+            return feature
         }
         let enabled = params["enabled"]?.bool ?? true
         let engine: WineEngine
@@ -427,37 +428,39 @@ extension MacOSApplicationServices {
         defer { WineEngineLease.release(lease) }
 
         var overrides = bottle.settings.wineFeatureOverrides
-        if enabled {
-            let status = engine.status(of: feature)
-            switch status.state {
-            case .unavailable:
-                throw BridgeFailure(
-                    "feature_unavailable",
-                    status.reason ?? "This feature is unavailable on the selected engine"
-                )
-            case .unverified:
-                guard status.canOverride else {
+        for feature in features {
+            if enabled {
+                let status = engine.status(of: feature)
+                switch status.state {
+                case .unavailable:
                     throw BridgeFailure(
                         "feature_unavailable",
-                        status.reason ?? "This feature cannot be enabled"
+                        status.reason ?? "This feature is unavailable on the selected engine"
                     )
+                case .unverified:
+                    guard status.canOverride else {
+                        throw BridgeFailure(
+                            "feature_unavailable",
+                            status.reason ?? "This feature cannot be enabled"
+                        )
+                    }
+                    guard params["confirmed"]?.bool == true else {
+                        throw BridgeFailure("confirmation_required", "Explicit confirmation is required")
+                    }
+                    guard params["fingerprint"]?.string == engine.fingerprint, !engine.fingerprint.isEmpty else {
+                        throw BridgeFailure(
+                            "stale_fingerprint",
+                            "The engine changed since this confirmation; confirm again"
+                        )
+                    }
+                    overrides[feature.rawValue] = engine.fingerprint
+                case .supported:
+                    // Already permitted — nothing to approve.
+                    break
                 }
-                guard params["confirmed"]?.bool == true else {
-                    throw BridgeFailure("confirmation_required", "Explicit confirmation is required")
-                }
-                guard params["fingerprint"]?.string == engine.fingerprint, !engine.fingerprint.isEmpty else {
-                    throw BridgeFailure(
-                        "stale_fingerprint",
-                        "The engine changed since this confirmation; confirm again"
-                    )
-                }
-                overrides[feature.rawValue] = engine.fingerprint
-            case .supported:
-                // Already permitted — nothing to approve.
-                break
+            } else {
+                overrides.removeValue(forKey: feature.rawValue)
             }
-        } else {
-            overrides.removeValue(forKey: feature.rawValue)
         }
         bottle.settings.wineFeatureOverrides = overrides
         bottle.saveBottleSettings()
@@ -529,9 +532,12 @@ private struct FieldPolicyEvaluator {
                 "feature": .string(blocker.rawValue)
             ])
         }
-        // Every unmet prerequisite is unverified: the first one is the
-        // feature the next confirmation approves.
-        let blocker = unmet[0]
+        // A child can be effectively off solely because its parent is off.
+        // Ask only for missing per-feature approvals, not already-approved children.
+        let needed = unmet.filter { status(of: $0)?.state == .unverified && overrides[$0.rawValue] != engine?.fingerprint }
+        guard let blocker = needed.first else {
+            return .object(["disabled": .bool(true), "state": .string("unavailable"), "canOverride": .bool(false)])
+        }
         let blockerStatus = status(of: blocker)
         return .object([
             "disabled": .bool(true),
@@ -540,7 +546,8 @@ private struct FieldPolicyEvaluator {
                     ?? "The selected engine does not support this option"
             ),
             "state": .string("unverified"),
-            "canOverride": .bool(blockerStatus?.canOverride ?? false),
+            "canOverride": .bool(needed.allSatisfy { status(of: $0)?.canOverride == true }),
+            "approvals": .array(needed.map { .string($0.rawValue) }),
             "feature": .string(blocker.rawValue)
         ])
     }

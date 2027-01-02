@@ -175,6 +175,87 @@ pub(crate) struct ProgramSettingsDto {
     pub(crate) direct_draw_gdi_suggested: bool,
 }
 
+/// Every suggestion comes from one settings read for one finished executable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PostRunFix {
+    Fullscreen,
+    NativeD3dx9,
+    DirectDraw,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FixChoice {
+    Apply,
+    Skip,
+    Ignore,
+}
+#[derive(Debug, Clone)]
+pub(crate) struct PostRunReview {
+    pub(crate) entry_id: String,
+    pub(crate) settings: ProgramSettingsDto,
+    pub(crate) rows: Vec<(PostRunFix, FixChoice)>,
+}
+impl PostRunReview {
+    pub(crate) fn new(entry_id: String, settings: ProgramSettingsDto) -> Option<Self> {
+        let rows: Vec<_> = [
+            (
+                PostRunFix::Fullscreen,
+                settings.legacy_fullscreen_suggested(),
+            ),
+            (PostRunFix::NativeD3dx9, settings.native_d3dx9_suggested()),
+            (PostRunFix::DirectDraw, settings.direct_draw_gdi_suggested()),
+        ]
+        .into_iter()
+        .filter(|(_, active)| *active)
+        .map(|(kind, _)| (kind, FixChoice::Apply))
+        .collect();
+        (!rows.is_empty()).then_some(Self {
+            entry_id,
+            settings,
+            rows,
+        })
+    }
+    pub(crate) fn patch(&self) -> serde_json::Value {
+        let mut patch = json!({});
+        for &(kind, choice) in &self.rows {
+            match (kind, choice) {
+                (_, FixChoice::Skip) => (),
+                (PostRunFix::Fullscreen, FixChoice::Ignore) => {
+                    patch["legacyFullscreenDismissed"] = json!(true)
+                }
+                (PostRunFix::NativeD3dx9, FixChoice::Ignore) => {
+                    patch["nativeD3dx9Dismissed"] = json!(true)
+                }
+                (PostRunFix::DirectDraw, FixChoice::Ignore) => {
+                    patch["directDrawGdiDismissed"] = json!(true)
+                }
+                (PostRunFix::Fullscreen, FixChoice::Apply) => {
+                    patch["overrides"]["emulateModeset"] = json!(true)
+                }
+                (PostRunFix::NativeD3dx9, FixChoice::Apply) => {
+                    let old = self
+                        .settings
+                        .overrides
+                        .as_ref()
+                        .and_then(|o| o.dll_overrides.as_deref())
+                        .unwrap_or_default();
+                    patch["overrides"]["dllOverrides"] =
+                        json!(ProgramSettingsDto::merge_builtin_dll_overrides(
+                            old,
+                            &self.settings.native_d3dx9_dlls
+                        ));
+                }
+                (PostRunFix::DirectDraw, FixChoice::Apply) => {
+                    patch["environment"] =
+                        json!(ProgramSettingsDto::merge_wined3d_gdi_environment(
+                            &self.settings.environment
+                        ));
+                }
+            }
+        }
+        patch
+    }
+}
+
 impl ProgramSettingsDto {
     pub(crate) fn effective_backend(&self) -> &'static str {
         match self.execution_backend.as_deref().map(str::trim) {
@@ -1458,5 +1539,35 @@ mod tests {
         assert!(adv.d3d9_sm3);
         assert_eq!(adv.upscaler, "off");
         assert_eq!(adv.scaling, "fit");
+    }
+}
+
+#[cfg(test)]
+mod combined_fix_tests {
+    use super::*;
+    #[test]
+    fn one_exit_merges_all_three_independent_suggestions() {
+        let mut review = PostRunReview::new(
+            "game".into(),
+            ProgramSettingsDto {
+                display_mode_change_failed: true,
+                native_d3dx9_dlls: vec!["d3dx9_43".into()],
+                direct_draw_gdi_suggested: true,
+                environment: BTreeMap::from([("LANG".into(), "ja".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(review.rows.len(), 3);
+        let patch = review.patch();
+        assert_eq!(patch["overrides"]["emulateModeset"], true);
+        assert!(patch["overrides"]["dllOverrides"].is_array());
+        assert_eq!(patch["environment"]["LANG"], "ja");
+        review.rows[0].1 = FixChoice::Skip;
+        review.rows[1].1 = FixChoice::Ignore;
+        let patch = review.patch();
+        assert_eq!(patch["nativeD3dx9Dismissed"], true);
+        assert!(patch.get("overrides").is_none());
+        assert_eq!(patch["environment"]["WINE_D3D_CONFIG"], "renderer=gdi");
     }
 }

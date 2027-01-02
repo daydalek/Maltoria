@@ -198,3 +198,118 @@ fn cloud_panels_render_in_native_gpui() {
             .expect("write native screenshot");
     }
 }
+
+/// Paired real-widget compositions for comparing the save workspace and the queue.
+/// Data are simulated and never interpreted as acceptance of a real provider.
+#[test]
+#[ignore = "native offscreen renderer; set WHISKY_CAPTURE_OUTPUT"]
+fn save_workspace_and_queue_compositions() {
+    let out = PathBuf::from(std::env::var_os("WHISKY_CAPTURE_OUTPUT").unwrap());
+    assert!(out.is_absolute());
+    std::fs::create_dir_all(&out).unwrap();
+    for (mode, tag) in [
+        (AppearanceMode::Light, "light"),
+        (AppearanceMode::Dark, "dark"),
+    ] {
+        for (width, height, scenes) in [
+            (
+                1280.,
+                820.,
+                &["games", "cloud", "empty", "loading", "failure", "parallel"][..],
+            ),
+            (900., 660., &["attention"][..]),
+        ] {
+            // The theme is app-wide. Native windows of different appearances
+            // must not keep repainting each other in the same test app.
+            let text = gpui_kit::platform::current_platform(true).text_system();
+            let mut cx = HeadlessAppContext::with_platform(
+                text,
+                Arc::new(AllAssets),
+                gpui_kit::platform::current_headless_renderer,
+            );
+            cx.update(|app| {
+                gpui_kit::init(app);
+                i18n::init(LanguageMode::ZhHans);
+                crate::bind_shortcuts(app);
+            });
+            let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
+            let (_tx, rx) = smol::channel::unbounded();
+            let h = cx
+                .open_window(size(px(width), px(height)), |w, app| {
+                    app.new(|cx| WhiskyApp::new_with_bridge(w, cx, bridge, rx, true))
+                })
+                .unwrap();
+            cx.update(|app| {
+                app.set_window_appearance(mode.window_override());
+            });
+            for &scene in scenes {
+                let compact = scene == "attention";
+                h.update(&mut cx, |app, w, cx| {
+                    app.settings = false;
+                    app.motion = false;
+                    app.onboarding = None;
+                    app.preview.sheet = None;
+                    app.appearance = mode;
+                    theme::sync_theme(mode, Some(w), cx);
+                    assert_eq!(w.viewport_size(), size(px(width), px(height)));
+                    app.collapse_archive_download_details();
+                    app.clear_capture_cloud_transfer_fixture();
+                    if scene == "parallel" || compact {
+                        app.demo = true;
+                        app.preview.page = PreviewPage::Library;
+                        app.sidebar = SidebarMode::Expanded;
+                        if compact {
+                            app.capture_cloud_unverified_transfers_fixture(
+                                "海辺の記憶 — After the Last Train".into(),
+                            )
+                        } else {
+                            app.capture_cloud_transfer_fixture(
+                                "海辺の記憶 — After the Last Train".into(),
+                                true,
+                            )
+                        }
+                        app.toggle_archive_download_details(cx);
+                    } else {
+                        app.capture_save_workspace(scene);
+                    }
+                    cx.notify();
+                })
+                .unwrap();
+                settle(&mut cx, h.into(), 8);
+                let image = cx.capture_screenshot(h.into()).unwrap();
+                assert!(
+                    image
+                        .pixels()
+                        .step_by(91)
+                        .map(|p| p.0)
+                        .collect::<HashSet<_>>()
+                        .len()
+                        > 45
+                );
+                image.save(out.join(format!("{tag}-{scene}.png"))).unwrap();
+                if scene == "games" {
+                    // Native events through the actual navigation buttons, not model assignments.
+                    cx.update_window(h.into(), |_, w, cx| {
+                        w.click("saves-tab-cloud", cx);
+                        assert!(w.find("remote-folder").visible());
+                        w.click("saves-tab-games", cx);
+                        assert!(w.find("global-all").visible());
+                        let all = w.find("global-all").bounds();
+                        w.click(("profile-history", 0usize), cx);
+                        w.click("saves-tab-games", cx);
+                        let selected = w.find("global-selected");
+                        assert!(selected.visible());
+                        assert!(
+                            (f32::from(selected.bounds().right()) - f32::from(all.right())).abs()
+                                < 2.
+                        );
+                        w.hover("global-selected", cx);
+                        w.press("tab", cx);
+                        w.press("shift-tab", cx);
+                    })
+                    .unwrap();
+                }
+            }
+        }
+    }
+}

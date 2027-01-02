@@ -782,7 +782,7 @@ pub(crate) enum TranslationTab {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PostSaveAction {
+pub(crate) enum DraftProbe {
     TestConnection,
     DiscoverModels,
 }
@@ -819,7 +819,6 @@ pub(crate) struct TranslationPage {
     selection_generation: u64,
     draft_generation: u64,
     settings_edit_generation: u64,
-    pending_post_save: Option<PostSaveAction>,
     pub(crate) error: Option<String>,
     pub(crate) message: Option<String>,
 }
@@ -857,7 +856,6 @@ impl Default for TranslationPage {
             selection_generation: 0,
             draft_generation: 0,
             settings_edit_generation: 0,
-            pending_post_save: None,
             error: None,
             message: None,
         }
@@ -896,7 +894,7 @@ impl TranslationPage {
         self.pending.values().any(|request| {
             matches!(
                 request.method.as_str(),
-                "translation.models" | "translation.modelInfo" | "translation.testConnection"
+                "translation.models" | "translation.modelInfo" | "translation.testConnection" | "translation.draft.models" | "translation.draft.testConnection"
             )
         })
     }
@@ -1060,24 +1058,17 @@ impl TranslationPage {
                                     }
                                 } else {
                                     self.message = Some(crate::i18n::s().translation.msg_provider_saved.into());
-                                    if let Some(action) = self.pending_post_save.take() {
-                                        match action {
-                                            PostSaveAction::TestConnection => self.test_connection(bridge),
-                                            PostSaveAction::DiscoverModels => self.discover(bridge),
-                                        }
-                                    }
                                 }
                             }
                         }
                         Err(error) if selection_current && draft_current => {
                             self.pending_credential.clear();
-                            self.pending_post_save = None;
                             self.error = Some(crate::i18n::s().translation.invalid_provider_response(error))
                         }
                         Err(_) => {}
                     }
                 }
-                "translation.models" => {
+                "translation.models" | "translation.draft.models" => {
                     match serde_json::from_value::<Vec<ModelDescriptorDto>>(value) {
                         Ok(models) if current_provider_request => {
                             self.update_models(models);
@@ -1118,12 +1109,6 @@ impl TranslationPage {
                             .unwrap_or(&self.credential_storage)
                             .to_owned();
                         self.message = Some(crate::i18n::s().translation.msg_cred_saved.into());
-                        if let Some(action) = self.pending_post_save.take() {
-                            match action {
-                                PostSaveAction::TestConnection => self.test_connection(bridge),
-                                PostSaveAction::DiscoverModels => self.discover(bridge),
-                            }
-                        }
                     }
                 }
                 "translation.credential.delete" => {
@@ -1154,7 +1139,7 @@ impl TranslationPage {
                         self.error = Some(crate::i18n::s().translation.err_provider_not_deleted.into());
                     }
                 }
-                "translation.testConnection" => {
+                "translation.testConnection" | "translation.draft.testConnection" => {
                     if selection_current && draft_current && provider_current {
                         self.message = value
                             .get("translation")
@@ -1285,11 +1270,6 @@ impl TranslationPage {
         cx.notify();
     }
 
-    pub(crate) fn discover(&mut self, bridge: &BridgeSupervisor) {
-        if let Some(id) = &self.selected_id {
-            self.request(bridge, "translation.models", json!({"providerID":id}));
-        }
-    }
     fn update_models(&mut self, models: Vec<ModelDescriptorDto>) {
         self.models = models;
     }
@@ -1448,15 +1428,6 @@ impl TranslationPage {
         .detach();
     }
 
-    pub(crate) fn test_connection(&mut self, bridge: &BridgeSupervisor) {
-        if let Some(id) = &self.selected_id {
-            self.request(
-                bridge,
-                "translation.testConnection",
-                json!({"providerID":id}),
-            );
-        }
-    }
     pub(crate) fn inspect_model(&mut self, bridge: &BridgeSupervisor, cx: &Context<WhiskyApp>) {
         if let Some(id) = &self.selected_id {
             self.model_info = None;
@@ -2254,13 +2225,13 @@ impl TranslationPage {
         self.submit_provider_draft(bridge);
     }
 
-    fn submit_provider_draft(&mut self, bridge: &BridgeSupervisor) {
+    fn provider_payload(&self) -> ProviderWriteDto {
         let thinking_level = if supports_thinking_level(&self.draft.kind) {
             normalize_thinking_level(&self.draft.thinking_level)
         } else {
             default_thinking_level()
         };
-        let draft = ProviderWriteDto {
+        ProviderWriteDto {
             id: self.draft.id.clone().unwrap_or_else(new_profile_id),
             name: self.draft.name.trim().to_owned(),
             kind: self.draft.kind.clone(),
@@ -2272,8 +2243,11 @@ impl TranslationPage {
             model_metadata: self.draft.model_metadata.clone(),
             open_ai_chat_token_limit_field: self.draft.token_limit_field.clone(),
             thinking_level,
-        };
-        match serde_json::to_value(draft) {
+        }
+    }
+
+    fn submit_provider_draft(&mut self, bridge: &BridgeSupervisor) {
+        match serde_json::to_value(self.provider_payload()) {
             Ok(provider) => {
                 self.request(
                     bridge,
@@ -2343,19 +2317,39 @@ impl TranslationPage {
         self.submit_provider_draft(bridge);
     }
 
-    pub(crate) fn save_and_run_provider_action(
+    /// Test the displayed editor, never the persisted provider. A failed request
+    /// leaves all input fields (including an unsaved key) available for editing.
+    pub(crate) fn probe_provider_draft(
         &mut self,
-        action: PostSaveAction,
+        action: DraftProbe,
         bridge: &BridgeSupervisor,
-        window: &mut Window,
-        cx: &mut Context<WhiskyApp>,
+        cx: &Context<WhiskyApp>,
     ) {
-        self.pending_post_save = Some(action);
-        self.error = None;
-        self.save_provider(bridge, window, cx);
-        if self.error.is_some() {
-            self.pending_post_save = None;
-        }
+        let mut draft = self.provider_payload();
+        draft.name = self.field("name", cx).trim().to_owned();
+        draft.base_url = if draft.kind == "localBuiltIn" {
+            default_endpoint("localBuiltIn").into()
+        } else {
+            self.field("endpoint", cx).trim().to_owned()
+        };
+        let model = self
+            .inputs
+            .get("model")
+            .map(|v| v.read(cx).value().to_string())
+            .unwrap_or_else(|| self.draft.model_id.clone());
+        draft.model_id =
+            (draft.kind != "deepL" && !model.trim().is_empty()).then(|| model.trim().to_owned());
+        draft.default_source_language = self.field("provider-source-language", cx);
+        draft.default_target_language = self.field("provider-target-language", cx);
+        let key = self.field("credential", cx);
+        self.request(
+            bridge,
+            match action {
+                DraftProbe::TestConnection => "translation.draft.testConnection",
+                DraftProbe::DiscoverModels => "translation.draft.models",
+            },
+            json!({"providerID":self.selected_id, "draft":draft, "key":key}),
+        );
     }
 
     pub(crate) fn delete_provider(&mut self, bridge: &BridgeSupervisor) {
@@ -3193,6 +3187,20 @@ mod tests {
                     this.translation_page
                         .input("credential", "sk-secret-key", "Cred", window, cx);
 
+                let (probe, sent) = BridgeSupervisor::recording_for_tests();
+                this.translation_page.probe_provider_draft(DraftProbe::DiscoverModels, &probe, cx);
+                let calls = sent();
+                assert_eq!(calls.len(), 1, "no preceding save or credential write");
+                assert_eq!(calls[0].0, "translation.draft.models");
+                assert_eq!(calls[0].1["draft"]["baseURL"], "https://api.openai.com/v1");
+                assert_eq!(calls[0].1["key"], "sk-secret-key");
+                // A failing draft probe is read-only even when its text fields contain a new key.
+                let probe_bridge = BridgeSupervisor::disconnected_for_tests();
+                this.translation_page.probe_provider_draft(DraftProbe::TestConnection, &probe_bridge, cx);
+                assert!(this.translation_page.error.is_some());
+                assert_eq!(cred_input.read(cx).value().as_ref(), "sk-secret-key");
+                assert!(this.translation_page.pending_credential.is_empty());
+                assert!(this.translation_page.selected_id.is_none());
                 // Disconnected bridge clears pending_credential when request fails immediately.
                 let disconnected = BridgeSupervisor::disconnected_for_tests();
                 this.translation_page.save_provider(&disconnected, window, cx);

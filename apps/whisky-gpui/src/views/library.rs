@@ -1998,7 +1998,7 @@ impl WhiskyApp {
                             .font_weight(FontWeight::SEMIBOLD)
                             .line_height(relative(1.25))
                             .text_color(rgb(text()))
-                            .line_clamp(2)
+                            .line_clamp(2).whitespace_normal().text_ellipsis()
                             .when(center_wide, |d| d.text_center())
                             .child(title),
                     )
@@ -2062,7 +2062,7 @@ impl WhiskyApp {
                 fade_rgb(0xffffff, 0.28),
                 amount,
             )))
-            .text_color(rgb(mix_rgb(art_control_fg(), 0xffffff, amount)))
+            .text_color(rgb(if amount >= 0.5 { ON_MALT } else { art_control_fg() }))
             .shadow_md()
             .opacity(amount)
             .child(icon("play", theme::ICON_LG));
@@ -2070,7 +2070,7 @@ impl WhiskyApp {
             let view = cx.entity().downgrade();
             circle = circle
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(ACCENT_HOVER)).text_color(rgb(0xffffff)))
+                .hover(|s| s.bg(rgb(ACCENT_HOVER)).text_color(rgb(ON_MALT)))
                 .on_click(move |_, _, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.perform_runtime_action(index, Some(action), cx)
@@ -2439,9 +2439,9 @@ impl WhiskyApp {
             let hover_rgb = if is_destructive { 0xff736b } else { ACCENT_HOVER };
             button = button
                 .bg(rgba(mix_rgba(hover_strong(), fade_rgb(active_rgb, 1.), lit)))
-                .text_color(rgb(mix_rgb(subtext(), 0xffffff, lit)))
+                .text_color(rgb(if lit >= 0.5 { ON_MALT } else { subtext() }))
                 .cursor_pointer()
-                .hover(move |s| s.bg(rgb(hover_rgb)).text_color(rgb(0xffffff)))
+                .hover(move |s| s.bg(rgb(hover_rgb)).text_color(rgb(ON_MALT)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.demo {
                         this.show_notice(crate::state::demo_notice(), cx);

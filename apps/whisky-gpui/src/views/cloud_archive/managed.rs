@@ -32,14 +32,13 @@ fn decoder()->io::Result<PathBuf>{
     if dir.exists() && dir.canonicalize()?!=dir {return Err(io::ErrorKind::InvalidInput.into());}
     Ok(dir.join("7zz"))
 }
-fn io_notice(e: &io::Error, fallback: Notice) -> Notice {
+pub(super) fn io_notice(e: &io::Error, fallback: Notice) -> Notice {
     if archive::is_incomplete_volumes(e) {
         Notice::IncompleteVolumes
-    } else if archive::space_budget::stage_waiting_for_space(e) {
-        Notice::VolumeBusy
+    } else if let Some(n) = StorageNotice::from_error(e, SpaceTarget::Library) {
+        Notice::Space(n)
     } else {
         match e.kind() {
-            io::ErrorKind::StorageFull => Notice::LowSpace,
             io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => Notice::ManagedAccess,
             io::ErrorKind::Interrupted => Notice::ManagedCancelled,
             _ => fallback,
@@ -55,6 +54,13 @@ impl WhiskyApp {
         let v=self.cloud_archive_view.as_mut()?;
         let (scope,_,_)=v.passwords.waiting.as_ref()?;
         if Some(scope)!=extraction::Scope::current(v).as_ref(){v.passwords=Passwords::default();return None;}
+        v.passwords.picker.search.get_or_insert_with(|| {
+            let search = cx.new(|cx| InputState::new(window, cx).placeholder(s().cloud_archive.vault_label_search));
+            cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) { cx.notify(); }
+            }).detach();
+            search
+        });
         Some(v.passwords.field.get_or_insert_with(||super::password_input::new_field(window,cx)).clone())
     }
     pub(super) fn accept_archive_password(&mut self,password:String,cx:&mut Context<Self>){
@@ -134,6 +140,7 @@ impl WhiskyApp {
                 Err((_,ManagedIssue::InvalidManifest))=>Notice::ManagedManifest,
                 Err((_,ManagedIssue::DecodeFailed))=>Notice::ManagedDecode,
                 Err((_,ManagedIssue::NoEntrypoint))=>Notice::ManagedNoExe,
+                Err((_, ManagedIssue::WorkspaceSpace(e))) => StorageNotice::from_error(&e, SpaceTarget::Cache).map(Notice::Space).unwrap_or(Notice::ManagedCache),
                 Err((_,ManagedIssue::Other(e)))=>io_notice(&e, Notice::ManagedInvalid),
                 Err(_)=>Notice::ManagedInvalid,
             });

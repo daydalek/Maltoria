@@ -850,6 +850,8 @@ impl Session {
     pub fn remembered(&self) -> bool {
         self.lease.remembered()
     }
+    /// For an explicit "remember this sign-in" action, never an implicit login.
+    pub fn remember_on_device(&self) -> io::Result<()> { self.lease.remember_on_device() }
     pub fn account(&self) -> &str {
         &self.binding
     }

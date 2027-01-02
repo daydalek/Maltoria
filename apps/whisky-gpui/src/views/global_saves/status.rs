@@ -111,7 +111,7 @@ impl GlobalSaves {
             return (s().saves.no_history, theme::subtext());
         }
         match self.checks.get(id) {
-            Some(Check::Current) => (h.saved, theme::installed_fg()),
+            Some(Check::Current) => (h.saved, theme::subtext()),
             Some(Check::Changed) => (h.unsaved, theme::warning_fg()),
             Some(Check::Empty) => (s().saves.empty, theme::warning_fg()),
             None if self.checking && row.target.sources.is_ok() => (h.checking, theme::subtext()),

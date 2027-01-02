@@ -963,13 +963,7 @@ impl WhiskyApp {
                         v.prepared = Some(stage);
                         v.result = Some(Notice::BeforeInstall);
                     }
-                    Err(e) if archive::space_budget::stage_waiting_for_space(&e) => {
-                        v.result = Some(Notice::VolumeBusy)
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::StorageFull => {
-                        v.result = Some(Notice::LowSpace)
-                    }
-                    Err(_) => v.result = Some(Notice::Failed),
+                    Err(e) => v.result = Some(managed::io_notice(&e, Notice::Failed)),
                 }
                 cx.notify()
             },

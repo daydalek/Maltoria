@@ -9,7 +9,7 @@ use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::{prelude::*, *};
 
 use crate::controls::{
-    brand_mark, col, energy_banner, energy_gradient_fill, energy_ribbon, icon, muted, pill_badge,
+    brand_mark, col, energy_banner, energy_gradient_fill, icon, muted, pill_badge,
     row,
 };
 use crate::translation::credential_storage_label;
@@ -404,7 +404,7 @@ impl WhiskyApp {
                 .or_else(|| {
                     self.desktop_status
                         .as_ref()
-                        .map(|status| status.path.clone())
+                        .map(|status| crate::create_bottle::display_bottle_location(&status.path))
                 })
                 .unwrap_or_else(|| s.desktop_reading.into())
         };
@@ -513,8 +513,14 @@ impl WhiskyApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.restore_settings_reading_position(section.scroll_id(), window, cx);
         let sections = match section {
-            SettingsSection::General => vec![self.general_section(cx), self.app_icon_section(cx)],
+            SettingsSection::General => vec![
+                self.general_section(cx),
+                // The native application icon/Dock settings already belong to macOS.
+                #[cfg(target_os = "macos")]
+                self.app_icon_section(cx),
+            ],
             SettingsSection::Library => vec![self.library_prefs_section(cx)],
             SettingsSection::Translation => vec![self.translation_entry_section(cx)],
             SettingsSection::Metadata => vec![self.metadata_section(window, cx)],
@@ -591,7 +597,7 @@ impl WhiskyApp {
                     .gap(px(theme::SPACE_2XL))
                     .child(div().flex_1().min_w_0().child(s.default_bottle_location))
                     .child(
-                        muted(bottle_location)
+                        muted(crate::create_bottle::display_bottle_location(&bottle_location))
                             .max_w(relative(0.5))
                             .truncate(),
                     )
@@ -1025,53 +1031,13 @@ impl WhiskyApp {
 
     fn translation_entry_section(&self, cx: &Context<Self>) -> AnyElement {
         let s = &crate::i18n::s().settings;
-        self.preference_group(
-            "translation-settings",
-            s.translation_title,
-            vec![
-                col()
-                    .overflow_hidden()
-                    .rounded(px(RADIUS_MD))
-                    .bg(rgba(energy_surface_bg()))
-                    .border_1()
-                    .border_color(rgba(energy_surface_border()))
-                    .child(energy_ribbon(2.5, true))
-                    .child(
-                        col()
-                            .p(px(theme::SPACE_2XL))
-                            .gap(px(theme::SPACE_LG))
-                            .child(
-                                row()
-                                    .gap(px(theme::SPACE_MD))
-                                    .items_start()
-                                    .child(
-                                        icon("sparkles", theme::ICON_MD)
-                                            .mt(px(theme::SPACE_XXS))
-                                            .text_color(rgb(module_translation_fg())),
-                                    )
-                                    .child(
-                                        muted(s.translation_desc)
-                                            .flex_1()
-                                            .min_w_0()
-                                            .line_height(relative(1.45)),
-                                    ),
-                            )
-                            .child(
-                                row().child(
-                                    Button::new("translation-settings-open")
-                                        .icon(icon("sparkles", theme::ICON_SM))
-                                        .label(s.translation_open)
-                                        .primary()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.open_translation_settings(cx)
-                                        })),
-                                ),
-                            ),
-                    )
-                    .into_any_element(),
-            ],
-            cx,
-        )
+        self.preference_group("translation-settings", s.translation_title, vec![
+            row().flex_wrap().gap(px(theme::SPACE_2XL)).py(px(theme::SPACE_2XL))
+                .child(muted(s.translation_desc).flex_1().min_w(px(172.)))
+                .child(Button::new("translation-settings-open").small().outline().label(s.translation_open)
+                    .on_click(cx.listener(|this,_,_,cx| this.open_translation_settings(cx))))
+                .into_any_element(),
+        ], cx)
     }
 
     fn metadata_section(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {

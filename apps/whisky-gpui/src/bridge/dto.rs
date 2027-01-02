@@ -2248,6 +2248,8 @@ pub(crate) struct EnginePolicyDto {
     /// The `wine.engines.setFeatureOverride` feature this entry confirms.
     #[serde(default)]
     pub(crate) feature: Option<String>,
+    #[serde(default)]
+    pub(crate) approvals: Vec<String>,
 }
 
 /// Field-level policy may also carry per-choice entries.
@@ -2265,6 +2267,8 @@ pub(crate) struct EngineFieldPolicyDto {
     /// The `wine.engines.setFeatureOverride` feature this field confirms.
     #[serde(default)]
     pub(crate) feature: Option<String>,
+    #[serde(default)]
+    pub(crate) approvals: Vec<String>,
     #[serde(default)]
     pub(crate) choices: BTreeMap<String, EnginePolicyDto>,
 }
