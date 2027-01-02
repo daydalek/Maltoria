@@ -262,23 +262,25 @@ impl WhiskyApp {
         // The helper excludes a folder, not an individual executable entry.
         // Never promise to remove only the selected acknowledged cloud card
         // when that command also affects an unselected entry in the bottle.
-        if self
+        let mut conflicts = BTreeSet::new();
+        for g in self
             .games()
             .iter()
             .filter(|g| selected.contains(&key(g)) && cloud_id(g).is_none())
-            .any(|g| {
-                shares_unselected_exclusion_folder(
-                    &selected,
-                    g,
-                    self.bottle_entries
-                        .get(&g.container)
-                        .into_iter()
-                        .flatten()
-                        .chain(self.games()),
-                )
-            })
         {
-            self.show_notice(s().cloud_remove.shared_folder, cx);
+            conflicts.extend(shared_exclusion_conflicts(
+                &selected,
+                g,
+                self.bottle_entries
+                    .get(&g.container)
+                    .into_iter()
+                    .flatten()
+                    .chain(self.games()),
+            ));
+        }
+        if !conflicts.is_empty() {
+            let names = conflicts.into_iter().collect::<Vec<_>>().join(", ");
+            self.show_warning_notice(format!("{} ({names})", s().cloud_remove.shared_folder), cx);
             return;
         }
         if self.remove_cards_keep_only(selected, cx) {

@@ -2524,6 +2524,16 @@ busy_notice = "已有另一项 Winetricks 安装任务正在进行。"
 background_complete_notice = "「{title}」已安装到容器「{bottle}」。"
 
 [save_remote]
+keep_local_upload = "保留本地并上传"
+uploading_local_progress = "正在上传本地存档…"
+cloud_copy_title = "云端存档"
+local_copy_title = "本机存档"
+files_and_size = "{files} 个文件 · {size}"
+reconnect_action = "重新连接"
+download_and_restore = "下载并恢复"
+privacy_details_title = "隐私与存储说明"
+cloud_cleanup_title = "云端空间清理"
+sync_paused_destination_forgot = "已忘记备份目标，自动云同步已暂停。"
 handoff_title = "云存档接续"
 handoff_enable = "开启云存档接续"
 handoff_counts = "其他设备有 {total} 款游戏的存档，本机已安装 {installed} 款。已匹配 {automatic} 款，需选择位置 {manual} 款。"
@@ -2602,6 +2612,8 @@ error_webdav = "WebDAV 地址或凭据无效，请检查服务器地址和账号
 error_integrity = "备份数据校验未通过或已损坏，请重试。"
 
 [save_restore]
+safety_copy_guaranteed = "写入前自动保留安全副本"
+undo_restore = "撤销恢复"
 new_folder_hint = "输入游戏使用的存档文件名或文件夹名。"
 preparations_retained = "保留了 {count} 份未完成的恢复准备记录。这些记录与备份历史分开存放，不是可用的恢复点。"
 unverified_stage = "恢复已暂停。Maltoria 保留了一个无法验证的文件：{path}。请保持游戏关闭、暂停云同步，在确认中断原因前请勿移动或删除该文件及安全副本。"
@@ -2856,6 +2868,14 @@ authorization_failed = "无法连接 Google Drive。请检查网络后重试，�
 callback_failed = "无法启动本机登录流程，请重试。"
 
 [save_center]
+tab_games = "游戏存档"
+tab_cloud = "云端同步"
+tab_tools = "工具与迁移"
+step_connect_cloud = "连接云盘"
+step_find_saves = "设置存档位置"
+step_auto_sync = "开启自动同步"
+cloud_synced_short = "已同步"
+cloud_syncing_short = "同步中…"
 presets_hint = "存档位置预设 · 请选择游戏的存档子目录"
 container_documents = "容器文档"
 home = "我的存档"

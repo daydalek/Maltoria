@@ -136,6 +136,7 @@ pub(crate) struct MetadataEditor {
     pub(crate) textareas: BTreeMap<&'static str, Entity<TextareaState>>,
     pub(crate) message: Option<String>,
     pub(crate) characters_expanded: bool,
+    pub(crate) refresh_after_save: bool,
 }
 
 impl Default for MetadataEditor {
@@ -154,6 +155,7 @@ impl Default for MetadataEditor {
             textareas: BTreeMap::new(),
             message: None,
             characters_expanded: false,
+            refresh_after_save: false,
         }
     }
 }
@@ -724,7 +726,14 @@ impl WhiskyApp {
     }
 
     pub(crate) fn refresh_metadata_editor(&mut self, cx: &mut Context<Self>) {
-        if !self.service_available("metadata.refresh") || self.metadata_editor_dirty(cx) || self.flag("offline") {
+        if !self.service_available("metadata.refresh") || self.flag("offline") {
+            return;
+        }
+        if self.metadata_editor_dirty(cx) {
+            if let Some(page) = self.game_info.as_mut() {
+                page.editor.refresh_after_save = true;
+            }
+            self.save_metadata_editor(cx);
             return;
         }
         let sources = self.metadata_sources();
@@ -741,6 +750,29 @@ impl WhiskyApp {
         self.bridge.metadata_record(&page.container, &page.entry_id,
             page.editor.generation, "refresh", None, Some(sources));
         cx.notify();
+    }
+
+    /// Smart Enter handler for the metadata search input: if the user pasted a
+    /// direct VNDB / Bangumi / Steam / YMGal URL, auto-select that provider and
+    /// bind by ID instead of running a text search on the URL.
+    pub(crate) fn submit_metadata_search_or_url(&mut self, cx: &mut Context<Self>) {
+        let query = self.preview.inputs.get("metadata-search")
+            .map(|input| input.read(cx).value().to_string())
+            .unwrap_or_default();
+        let trimmed = query.trim();
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            let detected = PROVIDERS
+                .into_iter()
+                .find(|source| platform_id(source, trimmed).is_some());
+            if let Some(source) = detected {
+                if let Some(page) = self.game_info.as_mut() {
+                    page.editor.search_source = source.into();
+                }
+                self.bind_metadata_id(cx);
+                return;
+            }
+        }
+        self.command(crate::views::Command::MetadataSearch, cx);
     }
 
     pub(crate) fn metadata_record_result(
@@ -797,6 +829,9 @@ impl WhiskyApp {
             page.container == container && page.entry_id == entry_id
                 && page.editor.generation == generation) else { return; };
         page.editor.busy = false;
+        let chain_refresh = operation == "save"
+            && std::mem::take(&mut page.editor.refresh_after_save)
+            && result.is_ok();
         match result {
             Ok(reply) => {
                 if let Err(reason) = page.editor.accept_reply(&reply) {
@@ -817,7 +852,14 @@ impl WhiskyApp {
                     m.msg_refreshed_by_id.into()
                 } else { m.msg_saved.into() });
             }
-            Err(reason) => page.error = Some(reason),
+            Err(reason) => {
+                page.editor.refresh_after_save = false;
+                page.error = Some(reason);
+            }
+        }
+        if chain_refresh {
+            self.refresh_metadata_editor(cx);
+            return;
         }
         cx.notify();
     }

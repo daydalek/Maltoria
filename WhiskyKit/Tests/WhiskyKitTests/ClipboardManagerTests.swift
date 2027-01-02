@@ -147,7 +147,7 @@ final class ClipboardManagerTests: XCTestCase {
     }
 
     func testIsLarge() {
-        let largeText = String(repeating: "A", count: 11_000) // > 10 KB
+        let largeText = String(repeating: "A", count: 550_000) // > 512 KB
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(largeText, forType: .string)
@@ -167,8 +167,8 @@ final class ClipboardManagerTests: XCTestCase {
     func testLargeContentThreshold() {
         XCTAssertEqual(
             ClipboardManager.largeContentThreshold,
-            10 * 1_024,
-            "Large content threshold should be 10 KB"
+            512 * 1_024,
+            "Large content threshold should be 512 KB"
         )
     }
 

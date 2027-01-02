@@ -10,6 +10,7 @@ use gpui_kit::{
     component::{
         Disableable, Sizable,
         button::{Button, ButtonVariants},
+        input::{Input, InputEvent, InputState},
     },
     prelude::*,
     *,
@@ -26,7 +27,9 @@ pub(crate) struct RelinkState {
     original: Option<Installation>,
     archived: Option<Snapshot>,
     list: bool,
-    page: usize,
+    pub(super) page: usize,
+    pub(super) search: String,
+    pub(super) search_input: Option<Entity<InputState>>,
     candidate: Option<CatalogEntry>,
     folder: Option<(String, PathBuf)>,
     picker: Option<(String, String)>,
@@ -74,6 +77,7 @@ impl WhiskyApp {
         self.save_relink = RelinkState {
             set: set.clone(),
             busy: true,
+            list: true,
             generation,
             ..Default::default()
         };
@@ -432,7 +436,18 @@ impl WhiskyApp {
         );
 
         if w.list {
-            let mut candidates: Vec<_> = self.bottle_entries.values().flatten().collect();
+            let query = w.search.trim().to_lowercase();
+            let mut candidates: Vec<_> = self
+                .bottle_entries
+                .values()
+                .flatten()
+                .filter(|g| {
+                    query.is_empty()
+                        || g.title.to_lowercase().contains(&query)
+                        || g.id.to_lowercase().contains(&query)
+                        || g.container.to_lowercase().contains(&query)
+                })
+                .collect();
             candidates.sort_by_key(|g| {
                 let current = i
                     .key
@@ -461,6 +476,13 @@ impl WhiskyApp {
                 )
             });
             let mut cand_list = col().gap(px(theme::SPACE_XS));
+            if let Some(search_field) = &w.search_input {
+                cand_list = cand_list.child(
+                    Input::new(search_field)
+                        .prefix(icon("search", theme::ICON_SM).text_color(rgb(theme::muted_color())))
+                        .cleanable(true),
+                );
+            }
             for (idx, g) in candidates.iter().enumerate().skip(w.page * 15).take(15) {
                 let key = g.id.clone();
                 let bottle = g.container.clone();

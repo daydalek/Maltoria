@@ -556,27 +556,44 @@ fn run(
             !matches!(c.backend.as_str(), "" | "legacy" | "unknown")
                 && c.key.legacy_key() == old.file_name().unwrap_or_default().to_string_lossy()
         }) else {
-            return Err(Failure::Io("library.saveContext".into()));
+            return Err(Failure::Io(
+                crate::i18n::s().saves.context_unavailable.to_owned(),
+            ));
         };
         let candidates = maltoria_saves::discovery::suggest(current, &root);
         if let Action::SetupPair(file, dir, _) | Action::PinSuggestionPair(file, dir) = action {
-            if !bgi_pairs(&candidates).iter().any(|&(i, j)| &candidates[i] == file && &candidates[j] == dir) {
+            // Confirm both discovered paths still belong to a valid BGI pair at the
+            // exact same filesystem nodes (inodes, non-symlinks), tolerating ordinary
+            // timestamp/content updates (e.g. flushing saves on game exit).
+            let matched_pair = bgi_pairs(&candidates)
+                .into_iter()
+                .find(|&(i, j)| candidates[i].same_node(file) && candidates[j].same_node(dir));
+            let Some((i, j)) = matched_pair else {
+                return Err(Failure::Unstable);
+            };
+            if file.verify_node().is_err() || dir.verify_node().is_err() {
                 return Err(Failure::Unstable);
             }
+            let fresh_file = candidates[i].clone();
+            let fresh_dir = candidates[j].clone();
             let automatic = matches!(action, Action::SetupPair(_, _, true));
             let capture = matches!(action, Action::SetupPair(..));
-            return run(old, Some(current), &Action::PinMixed(vec![file.clone(), dir.clone()], automatic, capture), report);
+            return run(old, Some(current), &Action::PinMixed(vec![fresh_file, fresh_dir], automatic, capture), report);
         }
         if let Action::Setup(candidate, _) | Action::PinSuggestion(candidate) = action {
             // Never upgrade a suggestion to an ongoing backup until both
-            // identity and directory evidence have been checked again.
-            if !candidates.contains(candidate) {
+            // identity and directory/inode evidence have been checked again,
+            // while tolerating ordinary file writes/timestamp updates in place.
+            let Some(fresh) = candidates.iter().find(|c| c.same_node(candidate)).cloned() else {
+                return Err(Failure::Unstable);
+            };
+            if candidate.verify_node().is_err() {
                 return Err(Failure::Unstable);
             }
             return match action {
                 Action::Setup(_, automatic) =>
-                    run(old, Some(current), &Action::PinMixed(vec![candidate.clone()], *automatic, true), report),
-                _ => run(old, Some(current), &Action::PinMixed(vec![candidate.clone()], false, false), report),
+                    run(old, Some(current), &Action::PinMixed(vec![fresh], *automatic, true), report),
+                _ => run(old, Some(current), &Action::PinMixed(vec![fresh], false, false), report),
             };
         }
         report.suggestions = Some(candidates);
@@ -638,7 +655,9 @@ fn run(
         if matches!(action, Action::Inspect | Action::Exit) {
             return Ok(Status::Unconfigured);
         }
-        return Err(Failure::Io("library.saveContext".into()));
+        return Err(Failure::Io(
+            crate::i18n::s().saves.context_unavailable.to_owned(),
+        ));
     };
     if let Action::BackupBeforeRemoval { expected, approval } = action {
         return capture_before_removal(old, &repo, ctx, expected, approval.as_ref(), report);
@@ -962,13 +981,21 @@ mod tests {
         let candidate = run(Action::Discover).suggestions.unwrap().remove(0);
         assert_eq!(candidate.path, dir);
         assert!(!root.join("backups").exists());
-        fs::write(&p, b"new progress").unwrap();
+        // Replacing the directory inode must still fail closed as Unstable.
+        let moved_dir = dir.with_extension("moved");
+        fs::rename(&dir, &moved_dir).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("save.dat"), b"replaced inode").unwrap();
         assert_eq!(
             run(Action::Setup(candidate, true)).state,
             Status::Failed(Failure::Unstable)
         );
         assert_eq!(run(Action::Inspect).state, Status::Unconfigured);
+        fs::remove_dir_all(&dir).unwrap();
+        fs::rename(&moved_dir, &dir).unwrap();
+        // In-place file writes on the same verified directory inode succeed cleanly.
         let candidate = run(Action::Discover).suggestions.unwrap().remove(0);
+        fs::write(&p, b"new progress").unwrap();
         let report = run(Action::Setup(candidate.clone(), true));
         assert_eq!(report.state, Status::Created);
         assert!(report.settings.automatic);
@@ -1144,17 +1171,30 @@ mod tests {
             assert!(bgi_pairs(&different_parent).is_empty());
             assert_eq!(run(Action::SetupPair(candidates[f].clone(), candidates[other_d].clone(), false)).state,
                 Status::Failed(Failure::Unstable));
-            fs::write(candidates[d].path.join("001.sud"), b"changed slot").unwrap();
+            // Replacing the discovered directory or file inode must fail closed.
+            let moved_d = candidates[d].path.with_extension("moved");
+            fs::rename(&candidates[d].path, &moved_d).unwrap();
+            fs::create_dir(&candidates[d].path).unwrap();
+            fs::write(candidates[d].path.join("001.sud"), b"replaced dir").unwrap();
             assert_eq!(run(Action::SetupPair(candidates[f].clone(), candidates[d].clone(), false)).state,
                 Status::Failed(Failure::Unstable));
             assert_eq!(run(Action::Inspect).state, Status::Unconfigured);
+            fs::remove_dir_all(&candidates[d].path).unwrap();
+            fs::rename(&moved_d, &candidates[d].path).unwrap();
             let candidates = run(Action::Discover).suggestions.unwrap();
             let (f, d) = bgi_pairs(&candidates)[0];
-            fs::write(&candidates[f].path, b"changed global").unwrap();
+            let moved_f = candidates[f].path.with_extension("moved");
+            fs::rename(&candidates[f].path, &moved_f).unwrap();
+            fs::write(&candidates[f].path, b"replaced file inode").unwrap();
             assert_eq!(run(Action::PinSuggestionPair(candidates[f].clone(), candidates[d].clone())).state,
                 Status::Failed(Failure::Unstable));
+            fs::remove_file(&candidates[f].path).unwrap();
+            fs::rename(&moved_f, &candidates[f].path).unwrap();
+            // In-place save writes on the exact same inodes succeed cleanly.
             let candidates = run(Action::Discover).suggestions.unwrap();
             let (f, d) = bgi_pairs(&candidates)[0];
+            fs::write(candidates[d].path.join("001.sud"), b"changed slot").unwrap();
+            fs::write(&candidates[f].path, b"changed global").unwrap();
             let action = if pin_only {
                 Action::PinSuggestionPair(candidates[f].clone(), candidates[d].clone())
             } else {

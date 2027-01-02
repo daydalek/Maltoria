@@ -2524,6 +2524,16 @@ busy_notice = "다른 Winetricks 설치 작업이 이미 진행 중입니다."
 background_complete_notice = "'{title}'이(가) '{bottle}' 보틀에 설치되었습니다."
 
 [save_remote]
+keep_local_upload = "로컬 유지 및 업로드"
+uploading_local_progress = "로컬 세이브 업로드 중…"
+cloud_copy_title = "클라우드 세이브"
+local_copy_title = "이 컴퓨터"
+files_and_size = "파일 {files}개 · {size}"
+reconnect_action = "다시 연결"
+download_and_restore = "다운로드 후 복원"
+privacy_details_title = "개인정보 및 저장소 안내"
+cloud_cleanup_title = "클라우드 저장소 정리"
+sync_paused_destination_forgot = "백업 대상을 해제했습니다. 자동 클라우드 동기화가 일시 중지되었습니다."
 handoff_title = "클라우드 저장"
 handoff_enable = "클라우드 저장 켜기"
 handoff_counts = "다른 기기의 게임: {total} · 설치됨: {installed} · 연결됨: {automatic} · 폴더 선택 필요: {manual}"
@@ -2602,6 +2612,8 @@ error_webdav = "WebDAV URL 또는 자격 증명이 올바르지 않습니다. �
 error_integrity = "백업 데이터 검증에 실패했거나 손상되었습니다. 다시 시도하세요."
 
 [save_restore]
+safety_copy_guaranteed = "쓰기 전 안전 복사본 생성"
+undo_restore = "복원 실행 취소"
 new_folder_hint = "게임에서 사용하는 저장 파일 또는 폴더 이름을 입력하세요."
 preparations_retained = "이전 복원 준비 기록 {count}개를 백업 기록과 별도로 보관했습니다. 이 기록으로는 복원할 수 없으며, Maltoria는 이를 삭제하지 않았습니다."
 unverified_stage = "복원 복구를 일시 중지했습니다. Maltoria는 검증할 수 없는 파일을 보관했습니다: {path}. 게임을 닫고 클라우드 동기화를 일시 중지한 상태로 두세요. 중단 원인을 확인할 때까지 이 파일과 안전 사본을 옮기거나 삭제하지 마세요."
@@ -2856,6 +2868,14 @@ authorization_failed = "Google Drive에 연결하지 못했습니다. 연결 상
 callback_failed = "이 기기에서 로그인 절차를 시작할 수 없습니다. 다시 시도하세요."
 
 [save_center]
+tab_games = "게임"
+tab_cloud = "클라우드 및 기기"
+tab_tools = "도구 및 마이그레이션"
+step_connect_cloud = "클라우드 연결"
+step_find_saves = "세이브 찾기"
+step_auto_sync = "자동 동기화 켜기"
+cloud_synced_short = "동기화됨"
+cloud_syncing_short = "동기화 중…"
 presets_hint = "저장 위치 프리셋 · 게임의 저장 하위 폴더를 선택하세요"
 container_documents = "컨테이너 문서"
 home = "내 세이브"

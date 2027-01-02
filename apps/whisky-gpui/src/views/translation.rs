@@ -996,23 +996,48 @@ impl WhiskyApp {
                                     .icon(icon("plug-zap", theme::ICON_SM))
                                     .label(crate::i18n::s().translation.test_connection)
                                     .tooltip(test_tooltip)
-                                    .disabled(!selected || probes_blocked)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.translation_page.test_connection(&this.bridge);
+                                    .disabled(probes_blocked)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.translation_page.save_and_run_provider_action(
+                                            crate::translation::PostSaveAction::TestConnection,
+                                            &this.bridge,
+                                            window,
+                                            cx,
+                                        );
                                         cx.notify();
                                     })),
                             )
                             .when(selected, |d| {
+                                let confirm_key = format!(
+                                    "delete-provider:{}",
+                                    self.translation_page.selected_id.as_deref().unwrap_or("")
+                                );
+                                let req_key = confirm_key.clone();
+                                let ok_key = confirm_key.clone();
                                 d.child(
-                                    Button::new("translation-delete")
-                                        .small()
-                                        .danger()
-                                        .icon(icon("delete", theme::ICON_MD))
-                                        .tooltip(crate::i18n::s().translation.delete_provider_tip)
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                    crate::controls::InlineConfirm::new(
+                                        "translation-delete",
+                                        self.is_inline_confirming(&confirm_key),
+                                        crate::i18n::s().common.delete,
+                                        crate::i18n::s().common.cancel,
+                                    )
+                                    .idle_icon("delete")
+                                    .tooltip(crate::i18n::s().translation.delete_provider_tip)
+                                    .danger(true)
+                                    .small(true)
+                                    .motion(self.motion_enabled(cx))
+                                    .on_request(cx.listener(move |this, _, _, cx| {
+                                        this.begin_inline_confirm(req_key.clone(), cx);
+                                    }))
+                                    .on_confirm(cx.listener(move |this, _, _, cx| {
+                                        if this.take_inline_confirm(&ok_key, cx) {
                                             this.translation_page.delete_provider(&this.bridge);
                                             cx.notify();
-                                        })),
+                                        }
+                                    }))
+                                    .on_cancel(cx.listener(|this, _, _, cx| {
+                                        this.cancel_inline_confirm(cx);
+                                    })),
                                 )
                             }),
                     ),
@@ -1601,9 +1626,14 @@ impl WhiskyApp {
                                     .icon(icon("search", theme::ICON_SM))
                                     .label(crate::i18n::s().translation.discover_models)
                                     .tooltip(discover_tip)
-                                    .disabled(!selected || !model_discovery || probes_blocked)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.translation_page.discover(&this.bridge);
+                                    .disabled(!model_discovery || probes_blocked)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.translation_page.save_and_run_provider_action(
+                                            crate::translation::PostSaveAction::DiscoverModels,
+                                            &this.bridge,
+                                            window,
+                                            cx,
+                                        );
                                         cx.notify();
                                     })),
                             )
@@ -1690,9 +1720,14 @@ impl WhiskyApp {
                             .icon(icon("plug-zap", theme::ICON_MD))
                             .label(crate::i18n::s().translation.test_connection)
                             .tooltip(test_tooltip)
-                            .disabled(!selected || probes_blocked)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.translation_page.test_connection(&this.bridge);
+                            .disabled(probes_blocked)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.translation_page.save_and_run_provider_action(
+                                    crate::translation::PostSaveAction::TestConnection,
+                                    &this.bridge,
+                                    window,
+                                    cx,
+                                );
                                 cx.notify();
                             })),
                     ),
@@ -2099,17 +2134,34 @@ impl WhiskyApp {
                             cx.notify();
                         }))
                 };
+                let confirm_key = format!("delete-local-model:{del_id}");
+                let req_key = confirm_key.clone();
+                let ok_key = confirm_key.clone();
                 d.child(select_btn).child(
-                    Button::new(format!("translation-local-del:{del_id}"))
-                        .small()
-                        .danger()
-                        .icon(icon("delete", theme::ICON_SM))
-                        .tooltip(crate::i18n::s().translation.delete_model_tip)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                    crate::controls::InlineConfirm::new(
+                        format!("translation-local-del:{del_id}"),
+                        self.is_inline_confirming(&confirm_key),
+                        crate::i18n::s().common.delete,
+                        crate::i18n::s().common.cancel,
+                    )
+                    .idle_icon("delete")
+                    .tooltip(crate::i18n::s().translation.delete_model_tip)
+                    .danger(true)
+                    .small(true)
+                    .motion(self.motion_enabled(cx))
+                    .on_request(cx.listener(move |this, _, _, cx| {
+                        this.begin_inline_confirm(req_key.clone(), cx);
+                    }))
+                    .on_confirm(cx.listener(move |this, _, _, cx| {
+                        if this.take_inline_confirm(&ok_key, cx) {
                             this.translation_page
                                 .delete_local_model(&this.bridge, &del_id);
                             cx.notify();
-                        })),
+                        }
+                    }))
+                    .on_cancel(cx.listener(|this, _, _, cx| {
+                        this.cancel_inline_confirm(cx);
+                    })),
                 )
             });
 

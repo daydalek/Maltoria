@@ -38,6 +38,10 @@ impl SaveSync {
             .copied()
             .unwrap_or(self.restore)
     }
+
+    pub(crate) fn restore_enabled(&self) -> bool {
+        self.restore
+    }
 }
 
 enum ResumeOutcome {
@@ -54,6 +58,9 @@ pub(crate) struct PendingLaunch {
     executable: Option<String>,
     failed: bool,
     overwriting: bool,
+    uploading_local: bool,
+    error_message: Option<String>,
+    needs_reconnect: bool,
     conflict: Option<crate::views::save_restore::ConflictDetails>,
     custom_snapshot: Option<String>,
 }
@@ -265,18 +272,34 @@ impl WhiskyApp {
                         .is_some_and(|k| !self.save_sync.overrides.contains_key(&k.legacy_key())),
                 )
                 .on_change(cx.listener(move |this, on, _, cx| {
+                    let target = if key.is_none() && *on {
+                        this.global_saves
+                            .remembered()
+                            .and_then(|d| d.target_id().ok())
+                    } else {
+                        None
+                    };
                     this.edit_sync(
                         |prefs| {
                             if let Some(k) = &key {
                                 prefs.overrides.insert(k.legacy_key(), *on);
                             } else {
                                 prefs.restore = *on;
+                                if let Some(binding) = target {
+                                    prefs.preset_target = Some(binding);
+                                }
                             }
                         },
                         cx,
                     )
                 })),
         ))
+    }
+
+    pub(crate) fn is_launching_with_saves(&self, container: &str, entry: &str) -> bool {
+        self.pending_launch.as_ref().is_some_and(|p| {
+            !p.failed && p.key.container == container && p.key.entry == entry
+        })
     }
 
     pub(crate) fn launch_with_saves(
@@ -308,6 +331,9 @@ impl WhiskyApp {
             executable: executable.map(str::to_owned),
             failed: false,
             overwriting: false,
+            uploading_local: false,
+            error_message: None,
+            needs_reconnect: false,
             conflict: None,
             custom_snapshot: None,
         });
@@ -357,16 +383,22 @@ impl WhiskyApp {
                 Ok(ResumeOutcome::Skipped) => {
                     this.finish_save_launch(true, cx);
                 }
-                Ok(ResumeOutcome::RestoredAcrossBackend(old,new)) => {
-                    this.finish_save_launch(true,cx);
-                    this.show_notice(format!("{} · {old} → {new}",s().save_remote.restored_notice),cx);
+                Ok(ResumeOutcome::RestoredAcrossBackend(old, new)) => {
+                    this.finish_save_launch(true, cx);
+                    this.show_success_notice(
+                        format!("{} · {old} → {new}", s().save_remote.restored_notice),
+                        cx,
+                    );
                 }
                 Ok(ResumeOutcome::Restored) => {
                     this.finish_save_launch(true, cx);
-                    this.show_notice(s().save_remote.restored_notice, cx);
+                    this.show_success_notice(s().save_remote.restored_notice, cx);
                 }
-                Ok(ResumeOutcome::CustomMapping(snapshot))=>{
-                    if let Some(p)=&mut this.pending_launch{p.failed=true;p.custom_snapshot=Some(snapshot);}
+                Ok(ResumeOutcome::CustomMapping(snapshot)) => {
+                    if let Some(p) = &mut this.pending_launch {
+                        p.failed = true;
+                        p.custom_snapshot = Some(snapshot);
+                    }
                     cx.notify();
                 }
                 Ok(ResumeOutcome::Conflict(conflict)) => {
@@ -376,16 +408,38 @@ impl WhiskyApp {
                     }
                     cx.notify();
                 }
-                Err(_) => {
+                Err(error) => {
+                    log_remote_error(&error);
+                    let needs_reconnect = error.kind() == io::ErrorKind::NotConnected
+                        || maltoria_saves::remote::cloud::persist::needs_reauthorization(&error)
+                        || maltoria_saves::remote::cloud::GoogleAuthIssue::from_io(&error)
+                            .is_some();
+                    let message = remote_error_message(&error);
                     if let Some(pending) = &mut this.pending_launch {
                         pending.failed = true;
                         pending.conflict = None;
+                        pending.needs_reconnect = needs_reconnect;
+                        pending.error_message = Some(message);
                     }
                     cx.notify();
                 }
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    fn retry_launch_with_saves(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = self.pending_launch.take() else {
+            return;
+        };
+        self.launch_with_saves(
+            &p.key.container,
+            &p.key.entry,
+            &p.title,
+            p.executable.as_deref(),
+            cx,
+        );
     }
 
     pub(crate) fn restore_failed(&self) -> bool {
@@ -425,21 +479,25 @@ impl WhiskyApp {
         let Some(pending) = self.pending_launch.as_mut() else {
             return;
         };
-        if pending.overwriting {
+        if pending.overwriting || pending.uploading_local {
             return;
         }
         let Some(conflict) = pending.conflict.clone() else {
             return;
         };
-        let ctx=conflict.context().clone();
-        let rx=self.bridge.save_context(&ctx.key.container,&ctx.key.entry);
+        let ctx = conflict.context().clone();
+        let rx = self.bridge.save_context(&ctx.key.container, &ctx.key.entry);
         pending.overwriting = true;
         let probe = self.bridge.restore_probe();
         cx.notify();
         let job = cx.background_executor().spawn(async move {
             let repo = saves::store()?;
-            if rx.recv().await.ok().flatten().as_ref()!=Some(&ctx){return Err(io::Error::other("current game runtime changed; review again"));}
-            conflict.apply(&repo,probe)?;
+            if rx.recv().await.ok().flatten().as_ref() != Some(&ctx) {
+                return Err(io::Error::other(
+                    "current game runtime changed; review again",
+                ));
+            }
+            conflict.apply(&repo, probe)?;
             Ok::<(), io::Error>(())
         });
         cx.spawn(async move |this, cx| {
@@ -447,14 +505,65 @@ impl WhiskyApp {
             let _ = this.update(cx, |this, cx| match result {
                 Ok(()) => {
                     this.finish_save_launch(true, cx);
-                    this.show_notice(s().save_remote.restored_notice, cx);
+                    this.show_success_notice(s().save_remote.restored_notice, cx);
                 }
                 Err(e) => {
                     if let Some(pending) = &mut this.pending_launch {
                         pending.overwriting = false;
                         pending.conflict = None;
+                        pending.error_message = Some(saves::describe_error(&e));
                     }
-                    this.show_notice(saves::describe_error(&e), cx);
+                    this.show_error_notice(saves::describe_error(&e), cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn keep_local_and_upload(&mut self, cx: &mut Context<Self>) {
+        let offline = self.offline();
+        let Some(pending) = self.pending_launch.as_mut() else {
+            return;
+        };
+        if pending.overwriting || pending.uploading_local {
+            return;
+        }
+        let Some(conflict) = pending.conflict.clone() else {
+            return;
+        };
+        let ctx = conflict.context().clone();
+        pending.uploading_local = true;
+        let mut probe = self.bridge.restore_probe();
+        cx.notify();
+        let job = cx.background_executor().spawn(async move {
+            let repo = saves::store()?;
+            let last = Remembered::load(repo.root()).ok_or(io::ErrorKind::NotConnected)?;
+            let container = Path::new(&ctx.key.container);
+            probe(container)?;
+            conflict.publish_binding(&repo)?;
+            let target = conflict.keep_local_target();
+            let cancel = AtomicBool::new(false);
+            let plan = StagedBackup::prepare(&repo, &[target], &cancel, |_| Ok(()), |_, _, _| {})?;
+            let target_id = last.target_id()?;
+            let remote = open(&last, offline)?;
+            probe(container).map_err(|_| io::Error::other("runtime changed"))?;
+            let (_, stats) = plan.deliver(&repo, &remote, &target_id, &cancel, &mut |_| {})?;
+            Ok::<_, io::Error>(stats)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(stats) => {
+                    this.finish_save_launch(true, cx);
+                    this.show_success_notice(delivery_notice(&stats), cx);
+                }
+                Err(e) => {
+                    if let Some(pending) = &mut this.pending_launch {
+                        pending.uploading_local = false;
+                        pending.error_message = Some(remote_error_message(&e));
+                    }
+                    this.show_error_notice(remote_error_message(&e), cx);
                     cx.notify();
                 }
             });
@@ -467,38 +576,182 @@ impl WhiskyApp {
         let title = pending.map_or("", |p| p.title.as_str());
         let conflict = pending.and_then(|p| p.conflict.as_ref());
         let overwriting = pending.is_some_and(|p| p.overwriting);
+        let uploading_local = pending.is_some_and(|p| p.uploading_local);
+        let busy = overwriting || uploading_local;
+        let error_message = pending.and_then(|p| p.error_message.clone());
+        let needs_reconnect = pending.is_some_and(|p| p.needs_reconnect);
         let t = &s().save_remote;
-        let custom=pending.and_then(|p|p.custom_snapshot.as_ref().map(|id|(id.clone(),p.key.clone())));
-        let body_text = if let Some(c) = conflict {
-            let time = chrono::DateTime::from_timestamp_millis(c.cloud_created_ms)
+        let sr = &s().save_restore;
+        let motion = self.motion_enabled(cx);
+        let custom = pending.and_then(|p| {
+            p.custom_snapshot
+                .as_ref()
+                .map(|id| (id.clone(), p.key.clone()))
+        });
+        let format_ts = |ms: i64| {
+            chrono::DateTime::from_timestamp_millis(ms)
                 .map(|d| {
                     d.with_timezone(&chrono::Local)
                         .format("%Y-%m-%d %H:%M")
                         .to_string()
                 })
-                .unwrap_or_default();
-            {
-                let mut text=t.conflict_detail(&c.add_count.to_string(), &c.replace_count.to_string(), &time);
-                if let Some(pair)=c.candidate_label(){text.push_str(&format!("\n{}: {pair}",s().save_identity.choose_target));}
-                if let Some((from,to))=c.backend_change(){text.push_str(&format!("\n{from} → {to}"));}
-                if c.changed_bindings() {text.push_str(&format!("\n{}",s().save_identity.relink));}
-                text.push_str(&format!("\n{}",c.summary_paths()));
-                text
-            }
-        } else if custom.is_some() {s().saves.pin_hint.to_owned()} else {
-            t.failure_detail.to_owned()
+                .unwrap_or_else(|| s().common.unknown.to_owned())
         };
         let dialog_size = if conflict.is_some() {
-            (520_f32.min(w - 48.), 250_f32.min(h - 48.))
+            (620_f32.min(w - 48.), 420_f32.min(h - 48.))
         } else {
-            (460_f32.min(w - 48.), 225_f32.min(h - 48.))
+            (500_f32.min(w - 48.), 280_f32.min(h - 48.))
         };
         dialog_frame_pinned("save-launch-failure", dialog_size, (w, h), |card| {
+            let mut body = col().gap(px(theme::SPACE_LG));
+            if let Some(c) = conflict {
+                let cloud_time = format_ts(c.cloud_created_ms);
+                let local_time = c
+                    .local_modified_ms
+                    .map(format_ts)
+                    .unwrap_or_else(|| s().common.unknown.to_owned());
+                let cloud_metrics = t.files_and_size(
+                    &c.cloud_file_count.to_string(),
+                    &format_bytes_human(c.cloud_bytes),
+                );
+                let local_metrics = t.files_and_size(
+                    &c.local_file_count.to_string(),
+                    &format_bytes_human(c.local_bytes),
+                );
+                let cloud_newer = c
+                    .local_modified_ms
+                    .is_none_or(|local_ms| c.cloud_created_ms >= local_ms);
+
+                let mut cloud_card = crate::controls::ComparisonCard::new(
+                    "conflict-cloud-card",
+                    t.cloud_copy_title,
+                )
+                .icon("cloud")
+                .timestamp(cloud_time.clone())
+                .metric(cloud_metrics)
+                .highlighted(cloud_newer)
+                .motion(motion);
+                if let Some((from, to)) = c.backend_change() {
+                    cloud_card = cloud_card.detail(format!("{from} → {to}"));
+                }
+
+                let mut local_card = crate::controls::ComparisonCard::new(
+                    "conflict-local-card",
+                    t.local_copy_title,
+                )
+                .icon("hard-drive")
+                .timestamp(local_time)
+                .metric(local_metrics)
+                .highlighted(!cloud_newer)
+                .motion(motion);
+                for path in c.target_paths().into_iter().take(2) {
+                    local_card = local_card.detail(path);
+                }
+
+                let mut diff = crate::controls::RiskDiffSummary::new()
+                    .safety_badge(sr.safety_copy_guaranteed);
+                if c.add_count > 0 {
+                    diff = diff.added(format!("+{} {}", c.add_count, s().common.add));
+                }
+                if c.replace_count > 0 {
+                    diff = diff.replaced(format!("↻ {} {}", c.replace_count, sr.replace));
+                }
+
+                body = body
+                    .child(
+                        row()
+                            .gap(px(theme::SPACE_MD))
+                            .items_stretch()
+                            .child(cloud_card)
+                            .child(local_card),
+                    )
+                    .child(diff);
+                if let Some(pair) = c.candidate_label() {
+                    body = body.child(
+                        crate::controls::AlertBanner::new(
+                            "conflict-candidate-note",
+                            crate::controls::CalloutTone::Info,
+                            format!("{}: {pair}", s().save_identity.choose_target),
+                        )
+                        .compact(true)
+                        .motion(motion),
+                    );
+                }
+                if c.changed_bindings() {
+                    body = body.child(
+                        crate::controls::AlertBanner::new(
+                            "conflict-relink-note",
+                            crate::controls::CalloutTone::Warning,
+                            s().save_identity.relink,
+                        )
+                        .compact(true)
+                        .motion(motion),
+                    );
+                }
+                if let Some(msg) = &error_message {
+                    body = body.child(
+                        crate::controls::AlertBanner::new(
+                            "conflict-error-banner",
+                            crate::controls::CalloutTone::Danger,
+                            msg.clone(),
+                        )
+                        .compact(true)
+                        .motion(motion),
+                    );
+                }
+            } else if custom.is_some() {
+                body = body.child(
+                    crate::controls::AlertBanner::new(
+                        "launch-custom-mapping",
+                        crate::controls::CalloutTone::Info,
+                        s().saves.pin_hint,
+                    )
+                    .motion(motion),
+                );
+            } else {
+                let reason = error_message.unwrap_or_else(|| t.failure_detail.to_owned());
+                let mut banner = crate::controls::AlertBanner::new(
+                    "launch-sync-error",
+                    crate::controls::CalloutTone::Warning,
+                    reason,
+                )
+                .title(t.failure_detail)
+                .motion(motion);
+                if needs_reconnect {
+                    banner = banner.action(
+                        Button::new("launch-sync-reconnect")
+                            .small()
+                            .primary()
+                            .icon(icon("cloud", theme::ICON_SM))
+                            .label(t.reconnect_action)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.finish_save_launch(false, cx);
+                                this.open_global_saves(cx);
+                                this.navigate_saves(
+                                    crate::views::global_saves::Tab::Remote,
+                                    cx,
+                                );
+                            })),
+                    );
+                }
+                banner = banner.action(
+                    Button::new("launch-sync-retry")
+                        .small()
+                        .ghost()
+                        .icon(icon("refresh-cw", theme::ICON_SM))
+                        .label(s().common.retry)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.retry_launch_with_saves(cx);
+                        })),
+                );
+                body = body.child(banner);
+            }
+
             let mut footer = dialog_footer()
                 .child(
                     Button::new("save-cancel-launch")
                         .label(s().common.cancel)
-                        .disabled(overwriting)
+                        .disabled(busy)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.finish_save_launch(false, cx)
                         })),
@@ -510,38 +763,66 @@ impl WhiskyApp {
                         } else {
                             s().runtime.launch
                         })
-                        .disabled(overwriting)
-                        .when(conflict.is_none(), |b| b.primary())
+                        .disabled(busy)
+                        .when(conflict.is_none() && custom.is_none(), |b| b.primary())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.finish_save_launch(true, cx)
                         })),
                 );
-            if let Some((id,key))=custom {
-                footer=footer.child(Button::new("choose-custom-location").primary().label(s().save_identity.assign_folders)
-                    .on_click(cx.listener(move|this,_,_,cx|{this.finish_save_launch(false,cx);this.show_imported_saves_for(vec![id.clone()],Some(key.clone()),cx);})));
+            if let Some((id, key)) = custom {
+                footer = footer.child(
+                    Button::new("choose-custom-location")
+                        .primary()
+                        .label(s().save_identity.assign_folders)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.finish_save_launch(false, cx);
+                            this.show_imported_saves_for(
+                                vec![id.clone()],
+                                Some(key.clone()),
+                                cx,
+                            );
+                        })),
+                );
             }
             if conflict.is_some() {
-                footer = footer.child(
-                    Button::new("save-overwrite-launch")
-                        .primary()
-                        .label(if overwriting {
-                            t.overwrite_progress
-                        } else if conflict.is_some_and(|c|c.replace_count==0){
-                            t.confirm_restore_launch
-                        } else {
-                            t.overwrite_and_launch
-                        })
-                        .disabled(overwriting)
-                        .on_click(cx.listener(|this, _, _, cx| this.overwrite_and_launch(cx))),
-                );
+                footer = footer
+                    .child(
+                        Button::new("save-keep-local-upload")
+                            .label(if uploading_local {
+                                t.uploading_local_progress
+                            } else {
+                                t.keep_local_upload
+                            })
+                            .disabled(busy || self.offline())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.keep_local_and_upload(cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("save-overwrite-launch")
+                            .primary()
+                            .label(if overwriting {
+                                t.overwrite_progress
+                            } else if conflict.is_some_and(|c| c.replace_count == 0) {
+                                t.confirm_restore_launch
+                            } else {
+                                t.overwrite_and_launch
+                            })
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.overwrite_and_launch(cx)
+                            })),
+                    );
             }
             card.child(dialog_header(title.to_owned()))
                 .child(
                     div()
                         .id("save-restore-review-body")
-                        .flex_1().min_h_0().overflow_y_scroll()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
                         .p(px(theme::SPACE_2XL))
-                        .child(muted(body_text)),
+                        .child(body),
                 )
                 .child(footer)
         })

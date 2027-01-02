@@ -404,10 +404,39 @@ impl WhiskyApp {
                 if automatic && let Ok(ref path) = repo {
                     return smol::block_on(saves::retry_contended_exit(
                         || {
-                            if deliver && let Some(ctx) = &ctx {
-                                return super::save_remote::deliver_exit(ctx, offline, &mut delivery_probe);
+                            // Local-first: always capture a fast local snapshot first so
+                            // Version History stays up to date and offline exits keep
+                            // local protection, then push the delta to cloud if enabled.
+                            let mut local = saves::execute_for_game(
+                                Ok(path.clone()),
+                                Action::Exit,
+                                ctx.as_ref(),
+                            );
+                            if deliver
+                                && !offline
+                                && let Some(ctx) = &ctx
+                                && !matches!(
+                                    local.state,
+                                    Status::Failed(Failure::RepositoryBusy)
+                                        | Status::Empty
+                                        | Status::Unconfigured
+                                )
+                            {
+                                let cloud = super::save_remote::deliver_exit(
+                                    ctx,
+                                    offline,
+                                    &mut delivery_probe,
+                                );
+                                local.delivery = cloud.delivery;
+                                if matches!(cloud.state, Status::Failed(_)) {
+                                    local.state = cloud.state;
+                                } else if matches!(cloud.state, Status::Created)
+                                    && matches!(local.state, Status::Current)
+                                {
+                                    local.state = Status::Created;
+                                }
                             }
-                            saves::execute_for_game(Ok(path.clone()), Action::Exit, ctx.as_ref())
+                            local
                         },
                         || probe(&container),
                         async |delay| {
@@ -752,6 +781,12 @@ impl WhiskyApp {
                     })),
             );
 
+        let entry_key = maltoria_saves::identity::EntryKey {
+            container: page.key.container.clone(),
+            entry: page.key.id.clone(),
+        };
+        let cloud_sync_controls = self.sync_controls(Some(entry_key), cx);
+
         let mut overview_body = col()
             .gap(px(theme::SPACE_LG))
             .when(removal, |d| {
@@ -762,7 +797,11 @@ impl WhiskyApp {
             .child(actions)
             .child(presets)
             .when(setup, |d| d.child(muted(hub.scan_hint)))
-            .when(!removal, |d| d.child(divider_line()).child(auto_row))
+            .when(!removal, |d| {
+                d.child(divider_line())
+                    .child(auto_row)
+                    .child(cloud_sync_controls)
+            })
             .when(active, |d| {
                 d.child(warning_callout("triangle-alert", t.running))
             })
@@ -873,108 +912,33 @@ impl WhiskyApp {
                 );
             }
         }
-        if page.confirm_empty && empty_history {
-            let mut review = col()
-                .gap(px(theme::SPACE_SM))
-                .p(px(theme::SPACE_LG))
-                .rounded(px(theme::RADIUS_SM))
-                .bg(rgba(theme::warning_bg()))
-                .border_1()
-                .border_color(rgba(theme::warning_border()))
-                .child(
-                    row()
-                        .gap(px(theme::SPACE_SM))
-                        .items_center()
-                        .child(
-                            icon("triangle-alert", theme::ICON_SM)
-                                .text_color(rgb(theme::warning_fg())),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .typ_leading(theme::TypeRole::LabelLarge)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(theme::warning_fg()))
-                                .child(s().save_identity.empty_hint),
-                        ),
-                );
-            if let Some(ticket) = &report.empty_review {
-                for (i, src) in ticket.sources().iter().enumerate() {
-                    let id = src.location.id.clone();
-                    let checked = page.confirmed_empty_ids.contains(&id);
-                    review = review.child(
-                        row()
-                            .id(("confirm-empty-location", i))
-                            .w_full()
-                            .gap(px(theme::SPACE_MD))
-                            .px(px(theme::SPACE_MD))
-                            .py(px(theme::SPACE_SM))
-                            .rounded(px(theme::RADIUS_SM))
-                            .bg(rgba(if checked {
-                                theme::accent_subtle_bg()
-                            } else {
-                                theme::card_bg()
-                            }))
-                            .border_1()
-                            .border_color(rgba(if checked {
-                                theme::accent_subtle_border()
-                            } else {
-                                theme::card_border()
-                            }))
-                            .items_center()
-                            .cursor_pointer()
-                            .hover(|d| d.bg(rgba(theme::hover())))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(page) = &mut this.save_page
-                                    && page.confirm_empty
-                                    && !page.confirmed_empty_ids.remove(&id)
-                                {
-                                    page.confirmed_empty_ids.insert(id.clone());
-                                }
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .size(px(16.))
-                                    .flex_shrink_0()
-                                    .rounded(px(theme::RADIUS_XS))
-                                    .border_1()
-                                    .border_color(rgba(if checked {
-                                        theme::accent_subtle_border()
-                                    } else {
-                                        theme::surface_border()
-                                    }))
-                                    .bg(rgba(if checked {
-                                        theme::accent_subtle_hover()
-                                    } else {
-                                        theme::card_bg_subtle()
-                                    }))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .when(checked, |b| {
-                                        b.child(
-                                            icon("check", theme::ICON_XS)
-                                                .text_color(rgb(theme::accent_fg())),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .font_family("monospace")
-                                    .typ(theme::TypeRole::LabelLarge)
-                                    .text_color(rgb(theme::text()))
-                                    .truncate()
-                                    .child(src.physical.display().to_string()),
-                            ),
-                    );
-                }
-            }
-            review = review.child(
-                row().justify_end().child(
+        if empty_history && let Some(ticket) = &report.empty_review {
+            let ticket_clone = ticket.clone();
+            let paths = ticket
+                .sources()
+                .iter()
+                .map(|src| src.physical.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut banner = crate::controls::AlertBanner::new(
+                "save-empty-review-banner",
+                crate::controls::CalloutTone::Warning,
+                format!("{} ({paths})", s().save_identity.empty_hint),
+            )
+            .title(t.empty)
+            .motion(self.motion_enabled(cx))
+            .action(
+                Button::new("save-confirm-empty-now")
+                    .small()
+                    .primary()
+                    .label(s().save_identity.confirm_empty)
+                    .disabled(busy || !known_backend || active)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.save_action(Action::BackupConfirmedEmpty(ticket_clone.clone()), cx);
+                    })),
+            );
+            if page.confirm_empty {
+                banner = banner.action(
                     Button::new("cancel-empty-review")
                         .ghost()
                         .small()
@@ -986,9 +950,9 @@ impl WhiskyApp {
                             }
                             cx.notify();
                         })),
-                ),
-            );
-            overview_body = overview_body.child(review);
+                );
+            }
+            overview_body = overview_body.child(banner);
         }
 
         let mut history = col().gap(px(theme::SPACE_SM));

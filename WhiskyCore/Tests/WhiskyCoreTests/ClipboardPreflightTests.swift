@@ -45,7 +45,7 @@ final class MemoryClipboard: ClipboardAccess {
 @Suite("Portable clipboard preflight")
 @MainActor
 struct ClipboardPreflightTests {
-    private func clipboard(size: Int = 20_000) -> MemoryClipboard {
+    private func clipboard(size: Int = 600_000) -> MemoryClipboard {
         MemoryClipboard(ClipboardSnapshot(kind: .text, sizeBytes: size, textPreview: "preview", version: "1"))
     }
 
@@ -62,10 +62,10 @@ struct ClipboardPreflightTests {
         let board = clipboard()
         let result = ClipboardPreflight.checkBeforeLaunch(clipboard: board, launcher: launcher, policy: .auto)
         if [.steam, .epicGames, .battleNet].contains(launcher) {
-            #expect(result == .autoCleared(contentType: "text", sizeBytes: 20_000))
+            #expect(result == .autoCleared(contentType: "text", sizeBytes: 600_000))
             #expect(board.clears == 1)
         } else {
-            #expect(result == .needsUserDecision(contentType: "text", sizeBytes: 20_000, textPreview: "preview"))
+            #expect(result == .needsUserDecision(contentType: "text", sizeBytes: 600_000, textPreview: "preview"))
             #expect(board.clears == 0)
         }
     }
@@ -86,7 +86,7 @@ struct ClipboardPreflightTests {
     @Test func asynchronousPromptProtectsReplacedClipboardContent() async {
         let board = clipboard()
         let result = await ClipboardPreflight.checkWithPrompt(clipboard: board, policy: .alwaysWarn) { _ in
-            board.content = ClipboardSnapshot(kind: .text, sizeBytes: 30_000, version: "2")
+            board.content = ClipboardSnapshot(kind: .text, sizeBytes: 700_000, version: "2")
             return .clear
         }
         #expect(result == .safe)
@@ -97,7 +97,7 @@ struct ClipboardPreflightTests {
     @Test func clearAndCancellationReportOnlyCompletedOperations() async {
         let board = clipboard()
         let result = await ClipboardPreflight.checkWithPrompt(clipboard: board, policy: .alwaysWarn) { _ in .clear }
-        #expect(result == .autoCleared(contentType: "text", sizeBytes: 20_000))
+        #expect(result == .autoCleared(contentType: "text", sizeBytes: 600_000))
         #expect(board.clears == 1)
         let cancelled = clipboard()
         let task = Task {

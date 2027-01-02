@@ -9,6 +9,7 @@ mod tests;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DownloadStage {
     Queued,
+    WaitingForSpace,
     Restoring,
     Running,
     Pausing,
@@ -40,6 +41,7 @@ impl DownloadStage {
                 |n| t.download_running(&n.to_string()).into(),
             ),
             Self::Queued => t.download_queued,
+            Self::WaitingForSpace => t.download_no_space,
             Self::Restoring => t.download_restoring,
             Self::Pausing => t.download_pausing,
             Self::Paused => t.paused,
@@ -73,6 +75,7 @@ pub(super) struct DownloadJobUi {
     pub(super) parts: Vec<PartProgressView>,
     pub(super) can_pause: bool,
     pub(super) can_cancel: bool,
+    pub(super) space_shortfall: Option<archive::space_budget::SpaceShortfall>,
 }
 
 struct DownloadTask {
@@ -101,6 +104,8 @@ impl DownloadTask {
             DownloadStage::Paused
         } else if running {
             DownloadStage::Running
+        } else if self.waiting_for_space.is_some() {
+            DownloadStage::WaitingForSpace
         } else {
             DownloadStage::Queued
         }
@@ -755,6 +760,7 @@ impl WhiskyApp {
                     parts,
                     can_pause: !matches!(stage, DownloadStage::Stopping | DownloadStage::Pausing),
                     can_cancel: !matches!(stage, DownloadStage::Stopping | DownloadStage::Pausing),
+                    space_shortfall: task.waiting_for_space.and_then(|w| w.shortfall()),
                 }
             })
             .collect::<Vec<_>>();
@@ -766,6 +772,7 @@ impl WhiskyApp {
                 stage: DownloadStage::Activity(activity),
                 done: 0, total: 0, verified_progress: false, rate: 0, eta: None,
                 part: None, parts: Vec::new(), can_pause: false, can_cancel: false,
+                space_shortfall: None,
             });
         };
         for (key, task) in &self.cloud_library.cleaning {
@@ -845,6 +852,7 @@ impl WhiskyApp {
                         parts: Vec::new(),
                         can_pause: false,
                         can_cancel: j.phase.cancellable_download() && stage != DownloadStage::Restoring,
+                        space_shortfall: None,
                     })
                 }),
         );
@@ -867,6 +875,7 @@ impl WhiskyApp {
                 parts,
                 can_pause: true,
                 can_cancel: true,
+                space_shortfall: None,
             });
         }
         rows

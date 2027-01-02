@@ -89,7 +89,7 @@ impl GlobalSaves {
 }
 
 impl WhiskyApp {
-    pub(super) fn navigate_saves(&mut self, tab: Tab, cx: &mut Context<Self>) {
+    pub(in crate::views) fn navigate_saves(&mut self, tab: Tab, cx: &mut Context<Self>) {
         if tab != Tab::Remote {
             self.leave_remote_panel();
         }
@@ -184,84 +184,158 @@ impl WhiskyApp {
         let t = &s().global_saves;
         let g = &self.global_saves;
         let home = g.tab == Tab::Library;
-        let mut header = row()
+        let is_games_group = matches!(g.tab, Tab::Library | Tab::Restore);
+        let is_cloud_group = matches!(g.tab, Tab::Remote | Tab::Find | Tab::Copy);
+        let is_tools_group = matches!(
+            g.tab,
+            Tab::Tools | Tab::Packs | Tab::Transfer | Tab::History | Tab::Clean
+        );
+        let seg_btn = |id: &'static str,
+                       label: &'static str,
+                       glyph: &'static str,
+                       active: bool,
+                       target: Tab| {
+            Button::new(id)
+                .small()
+                .when(active, |b| b.primary())
+                .when(!active, |b| b.ghost())
+                .icon(icon(glyph, theme::ICON_SM))
+                .label(label)
+                .disabled(g.busy || self.save_restore.busy())
+                .on_click(cx.listener(move |this, _, _, cx| this.navigate_saves(target, cx)))
+        };
+        let top_tabs = row()
             .items_center()
-            .flex_wrap()
-            .gap(px(theme::SPACE_MD))
-            .px(px(theme::SPACE_3XL))
-            .py(px(theme::SPACE_LG))
+            .gap(px(theme::SPACE_XS))
+            .p(px(theme::SPACE_XXS))
+            .rounded(px(theme::RADIUS_MD))
+            .bg(rgb(theme::surface_container_high()))
+            .border_1()
+            .border_color(rgba(theme::card_border()))
+            .child(seg_btn(
+                "saves-tab-games",
+                h.tab_games,
+                "gamepad-2",
+                is_games_group,
+                Tab::Library,
+            ))
+            .child(seg_btn(
+                "saves-tab-cloud",
+                h.tab_cloud,
+                "cloud",
+                is_cloud_group,
+                Tab::Remote,
+            ))
+            .child(seg_btn(
+                "saves-tab-tools",
+                h.tab_tools,
+                "wrench",
+                is_tools_group,
+                Tab::Tools,
+            ));
+
+        let mut header = col()
             .flex_shrink_0()
             .bg(rgb(theme::surface_container()))
             .border_b_1()
             .border_color(rgba(theme::divider()))
-            .when(!home, |r| {
-                r.child(self.route_button("save-home", h.home, "house", Tab::Library, cx))
-            })
+            .px(px(theme::SPACE_3XL))
+            .py(px(theme::SPACE_LG))
+            .gap(px(theme::SPACE_MD))
             .child(
-                col()
-                    .flex_1()
-                    .min_w(px(145.))
-                    .gap(px(theme::SPACE_XS))
-                    .child(
-                        div()
-                            .typ(theme::TypeRole::TitleLarge)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::text()))
-                            .child(if matches!(g.tab, Tab::Packs | Tab::Remote) {
-                                format!("{} · {}", g.tab.label(), if g.outgoing { h.copy } else { h.find })
-                            } else { g.tab.label().to_owned() }),
-                    )
-                    .when(home, |d| {
-                        d.child(
-                            muted(h.coverage(&unset.to_string(), &count.to_string()))
-                                .typ(theme::TypeRole::LabelMedium),
-                        )
-                        .when_some(g.backup_summary(), |d, (text, warn)| {
-                            d.child(
-                                div()
-                                    .typ(theme::TypeRole::LabelMedium)
-                                    .text_color(rgb(if warn {
-                                        theme::warning_fg()
-                                    } else {
-                                        theme::subtext()
-                                    }))
-                                    .child(text),
-                            )
-                        })
-                    }),
-            )
-            .when(g.plan.is_none() && matches!(g.tab, Tab::Packs | Tab::Remote), |r| {
-                let outgoing = g.outgoing;
-                r.child(Button::new("save-direction").small().label(if outgoing { h.find } else { h.copy })
-                    .disabled(g.busy || self.save_restore.busy() || self.save_remote_in_flight.is_some())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.leave_remote_panel();
-                        this.save_packs.reset_export();
-                        if outgoing {
-                            this.global_saves.outgoing = false;
-                            this.global_saves.just_imported = !this.global_saves.incoming.is_empty();
-                            cx.notify();
-                        } else {
-                            let tab = if this.global_saves.selected_snapshots().is_empty() { Tab::History } else { Tab::Copy };
-                            this.navigate_saves(tab, cx);
-                        }
-                    })))
-            })
-            .when(g.data.damaged > 0, |r| {
-                r.child(pill_badge(
-                    t.legacy_damaged(g.data.damaged),
-                    theme::warning_bg(),
-                    theme::warning_fg(),
-                    Some(theme::warning_border()),
-                ))
-            });
-        if home {
-            header = header.child(self.sync_controls(None, cx)).child(
                 row()
                     .items_center()
                     .flex_wrap()
-                    .gap(px(theme::SPACE_SM))
-                    .when(g.checked.is_empty(), |r| {
+                    .gap(px(theme::SPACE_MD))
+                    .child(top_tabs)
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w(px(145.))
+                            .gap(px(theme::SPACE_XXS))
+                            .when(home, |d| {
+                                d.child(
+                                    muted(h.coverage(&unset.to_string(), &count.to_string()))
+                                        .typ(theme::TypeRole::LabelMedium),
+                                )
+                                .when_some(g.backup_summary(), |d, (text, warn)| {
+                                    d.child(
+                                        div()
+                                            .typ(theme::TypeRole::LabelMedium)
+                                            .text_color(rgb(if warn {
+                                                theme::warning_fg()
+                                            } else {
+                                                theme::subtext()
+                                            }))
+                                            .child(text),
+                                    )
+                                })
+                            })
+                            .when(!home, |d| {
+                                d.child(
+                                    div()
+                                        .typ(theme::TypeRole::TitleMedium)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::text()))
+                                        .child(if matches!(g.tab, Tab::Packs | Tab::Remote) {
+                                            format!(
+                                                "{} · {}",
+                                                g.tab.label(),
+                                                if g.outgoing { h.copy } else { h.find }
+                                            )
+                                        } else {
+                                            g.tab.label().to_owned()
+                                        }),
+                                )
+                            }),
+                    )
+                    .when(
+                        g.plan.is_none() && matches!(g.tab, Tab::Packs | Tab::Remote),
+                        |r| {
+                            let outgoing = g.outgoing;
+                            r.child(
+                                Button::new("save-direction")
+                                    .small()
+                                    .label(if outgoing { h.find } else { h.copy })
+                                    .disabled(
+                                        g.busy
+                                            || self.save_restore.busy()
+                                            || self.save_remote_in_flight.is_some(),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.leave_remote_panel();
+                                        this.save_packs.reset_export();
+                                        if outgoing {
+                                            this.global_saves.outgoing = false;
+                                            this.global_saves.just_imported =
+                                                !this.global_saves.incoming.is_empty();
+                                            cx.notify();
+                                        } else {
+                                            let tab = if this
+                                                .global_saves
+                                                .selected_snapshots()
+                                                .is_empty()
+                                            {
+                                                Tab::History
+                                            } else {
+                                                Tab::Copy
+                                            };
+                                            this.navigate_saves(tab, cx);
+                                        }
+                                    })),
+                            )
+                        },
+                    )
+                    .when(g.data.damaged > 0, |r| {
+                        r.child(pill_badge(
+                            t.legacy_damaged(g.data.damaged),
+                            theme::warning_bg(),
+                            theme::warning_fg(),
+                            Some(theme::warning_border()),
+                        ))
+                    })
+                    .when(!home, |r| r.child(muted(t.free_space(&bytes(g.data.free)))))
+                    .when(home && g.checked.is_empty(), |r| {
                         r.child(
                             Button::new("global-all")
                                 .primary()
@@ -270,18 +344,16 @@ impl WhiskyApp {
                                 .disabled(g.busy || count == 0)
                                 .on_click(cx.listener(|this, _, _, cx| this.backup_configured(cx))),
                         )
-                    })
-                    .child(self.route_button("save-find", h.find, "refresh-cw", Tab::Find, cx))
-                    .child(self.route_button(
-                        "save-move",
-                        h.transfer,
-                        "package",
-                        Tab::Transfer,
-                        cx,
-                    )),
+                    }),
             );
-        } else {
-            header = header.child(muted(t.free_space(&bytes(g.data.free))));
+        if home {
+            header = header.child(
+                row()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(theme::SPACE_MD))
+                    .child(self.sync_controls(None, cx)),
+            );
         }
         header
     }

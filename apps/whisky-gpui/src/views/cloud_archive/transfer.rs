@@ -340,7 +340,13 @@ pub(super) fn render_part_breakdown(
                 .cursor_pointer()
                 .hover(|d| d.bg(rgba(theme::accent_subtle_bg())))
                 .child(div().min_w_0().flex_1().truncate().text_xs().text_color(rgb(theme::subtext())).child(summary_text))
-                .child(div().text_xs().text_color(rgb(theme::subtext())).child(if expanded { "⌄" } else { "›" }));
+                .child(
+                    icon(
+                        if expanded { "chevron-down" } else { "chevron-right" },
+                        theme::ICON_XS,
+                    )
+                    .text_color(rgb(theme::subtext())),
+                );
             if let Some(key) = toggle_key.map(str::to_owned) {
                 header = header.on_click(cx.listener(move |this, _, _, cx| {
                     this.toggle_download_card_parts(&key, cx);

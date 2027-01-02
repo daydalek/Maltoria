@@ -155,13 +155,17 @@ impl WhiskyApp {
         }
     }
     pub(super) fn forget_remembered(&mut self, cx: &mut Context<Self>) {
+        let had_sync = self.save_sync.automatic || self.save_sync.restore_enabled();
         match self.global_store_root().and_then(|root| Remembered::forget(&root)) {
             Ok(()) => {
                 self.save_handoff = None;
                 self.global_saves.set_remembered(None);
                 self.disable_handoff(cx);
+                if had_sync {
+                    self.show_warning_notice(s().save_remote.sync_paused_destination_forgot, cx);
+                }
             }
-            Err(e) => self.show_notice(crate::saves::describe_error(&e), cx),
+            Err(e) => self.show_error_notice(crate::saves::describe_error(&e), cx),
         }
         cx.notify();
     }

@@ -124,7 +124,10 @@ impl WhiskyApp {
         cx.notify();
     }
 
-    pub(super) fn archive_password_settings_card(&self, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn archive_password_settings_card(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.demo && matches!(self.cloud_accounts.archive_passwords.entries, Entries::Closed) {
+            self.manage_archive_passwords(None, cx);
+        }
         let t = &s().archive_password_settings;
         let p = &s().cloud_archive;
         let manager = &self.cloud_accounts.archive_passwords;

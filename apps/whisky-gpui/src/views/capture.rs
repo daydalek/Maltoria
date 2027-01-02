@@ -375,15 +375,22 @@ impl WhiskyApp {
                         .gap(px(theme::SPACE_SM))
                         .child(field_label(crate::i18n::s().capture.translation_provider))
                         .child(if provider_pills.is_empty() {
-                            row()
-                                .gap(px(theme::SPACE_MD))
-                                .p(px(theme::SPACE_LG))
-                                .rounded(px(theme::RADIUS_SM))
-                                .bg(rgba(card_bg()))
-                                .border_1()
-                                .border_color(rgba(card_border()))
-                                .child(muted(crate::i18n::s().capture.no_provider_configured))
-                                .into_any_element()
+                            crate::controls::AlertBanner::new(
+                                "capture-no-provider-banner",
+                                crate::controls::CalloutTone::Warning,
+                                crate::i18n::s().capture.no_provider_configured,
+                            )
+                            .compact(true)
+                            .motion(self.motion_enabled(cx))
+                            .action(
+                                Button::new("capture-open-provider-settings")
+                                    .primary()
+                                    .label(crate::i18n::s().translation.tab_providers)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_translation_settings(cx);
+                                    })),
+                            )
+                            .into_any_element()
                         } else {
                             row().gap(px(theme::SPACE_SM)).flex_wrap().children(provider_pills).into_any_element()
                         }),

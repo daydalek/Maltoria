@@ -392,7 +392,6 @@ impl WhiskyApp {
             || self.offline()
             || self.settings
             || self.preview.sheet.is_some()
-            || self.cloud_library.expanded
             || self.cloud_archive_view.as_ref().is_some_and(|v| {
                 v.blocks_coordinator_switch() || v.recovery_warning
             })

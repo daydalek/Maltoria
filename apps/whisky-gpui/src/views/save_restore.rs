@@ -56,6 +56,7 @@ pub(crate) struct SaveRestore {
     generation: u64,
     busy: bool,
     message: Option<String>,
+    last_safety_snapshot: Option<(String, Option<maltoria_saves::identity::EntryKey>)>,
 }
 fn safe_folder_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 200 && s.trim() == s && !s.ends_with('.')
@@ -589,21 +590,41 @@ impl WhiskyApp {
         let root=self.global_store_root();
         let state=&mut self.save_restore;
         state.busy=true;let generation=state.generation;
-        let job=cx.background_executor().spawn(async move{
-            if rx.recv().await.ok().flatten().as_ref()!=Some(&ctx){return Err(invalid("current game runtime changed; review the restore again"));}
-            let repo=maltoria_saves::Repository::open(root?)?;
-            review.apply(&repo,probe)
+        let key = ctx.key.clone();
+        let job = cx.background_executor().spawn(async move {
+            if rx.recv().await.ok().flatten().as_ref() != Some(&ctx) {
+                return Err(invalid("current game runtime changed; review the restore again"));
+            }
+            let repo = maltoria_saves::Repository::open(root?)?;
+            review.apply_with_safety_id(&repo, probe)
         });
-        cx.spawn(async move|this,cx|{
-            let result=job.await;
-            let _=this.update(cx,|this,cx|{
-                let w=&mut this.save_restore;
-                if w.generation!=generation{return}
-                w.busy=false;w.selected_review=None;
-                w.message=Some(match result{Ok(())=>s().save_remote.restored_notice.to_owned(),Err(e)=>describe_restore_error(&e)});
-                this.refresh_global_saves(cx);this.refresh_visible_save(cx);cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                let w = &mut this.save_restore;
+                if w.generation != generation {
+                    return;
+                }
+                w.busy = false;
+                w.selected_review = None;
+                match result {
+                    Ok(safety_id) => {
+                        w.last_safety_snapshot = safety_id.map(|id| (id, Some(key.clone())));
+                        w.message = Some(s().save_remote.restored_notice.to_owned());
+                        this.show_success_notice(s().save_remote.restored_notice, cx);
+                    }
+                    Err(e) => {
+                        let msg = describe_restore_error(&e);
+                        w.message = Some(msg.clone());
+                        this.show_error_notice(msg, cx);
+                    }
+                }
+                this.refresh_global_saves(cx);
+                this.refresh_visible_save(cx);
+                cx.notify();
             });
-        }).detach();
+        })
+        .detach();
         cx.notify();
     }
     fn restore_preview_job(&mut self, recover: bool, cx: &mut Context<Self>) {
@@ -854,59 +875,193 @@ impl WhiskyApp {
                 .into_any_element();
         }
 
-        if let Some((ctx,ids))=&w.custom_setup && let Some(snapshot)=w.version.and_then(|i|w.versions.get(i)){
-            let mut card=col().gap(px(theme::SPACE_MD)).child(muted(ctx.work.title.clone()));
-            for (i,l) in snapshot.locations.iter().filter(|l|ids.contains(&l.id)).enumerate(){
-                let id=l.id.clone();let file=l.single_file;let name=l.label.clone();
-                let start=ctx.game_directory.as_ref().map(|p|p.display().to_string());
-                card=card.child(muted(w.paths.get(&id).map_or_else(||name.clone(),|p|p.display().to_string())))
-                    .child(Button::new(("custom-save-map",i)).label(if file{s().saves.pin_file}else{t.choose_folder})
-                        .on_click(cx.listener(move|this,_,_,_|{
-                            let token=format!("save-restore-{}",Uuid::new_v4());
-                            this.save_restore.picker=Some((token.clone(),id.clone(),None));
-                            this.bridge.choose_path(&token,if file{"save"}else{"folder"},start.as_deref(),file.then_some(name.as_str()),&[]);
-                        })));
+        if let Some((ctx, ids)) = &w.custom_setup
+            && let Some(snapshot) = w.version.and_then(|i| w.versions.get(i))
+        {
+            let mut card = col().gap(px(theme::SPACE_MD));
+            for (i, l) in snapshot
+                .locations
+                .iter()
+                .filter(|l| ids.contains(&l.id))
+                .enumerate()
+            {
+                let id = l.id.clone();
+                let file = l.single_file;
+                let name = l.label.clone();
+                let start = ctx.game_directory.as_ref().map(|p| p.display().to_string());
+                let mapped = w
+                    .paths
+                    .get(&id)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| name.clone());
+                card = card.child(
+                    row()
+                        .gap(px(theme::SPACE_MD))
+                        .px(px(theme::SPACE_LG))
+                        .py(px(theme::SPACE_MD))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(rgba(theme::card_bg_subtle()))
+                        .border_1()
+                        .border_color(rgba(theme::card_border()))
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family("monospace")
+                                .typ(theme::TypeRole::LabelLarge)
+                                .text_color(rgb(theme::text()))
+                                .truncate()
+                                .child(mapped),
+                        )
+                        .child(
+                            Button::new(("custom-save-map", i))
+                                .small()
+                                .primary()
+                                .label(if file { s().saves.pin_file } else { t.choose_folder })
+                                .on_click(cx.listener(move |this, _, _, _| {
+                                    let token = format!("save-restore-{}", Uuid::new_v4());
+                                    this.save_restore.picker =
+                                        Some((token.clone(), id.clone(), None));
+                                    this.bridge.choose_path(
+                                        &token,
+                                        if file { "save" } else { "folder" },
+                                        start.as_deref(),
+                                        file.then_some(name.as_str()),
+                                        &[],
+                                    );
+                                })),
+                        ),
+                );
             }
-            if let Some(msg)=&w.message{card=card.child(muted(msg.clone()));}
-            return body.child(card).into_any_element();
+            if let Some(msg) = &w.message {
+                card = card.child(
+                    crate::controls::AlertBanner::new(
+                        "custom-setup-error",
+                        crate::controls::CalloutTone::Warning,
+                        msg.clone(),
+                    )
+                    .compact(true)
+                    .motion(self.motion_enabled(cx)),
+                );
+            }
+            return body
+                .child(section_card(ctx.work.title.clone(), None, card))
+                .into_any_element();
         }
-        if let Some(review)=&w.selected_review{
-            let when=date(review.cloud_created_ms);
-            let detail=s().save_remote.conflict_detail(&review.add_count.to_string(),&review.replace_count.to_string(),&when);
-            let mut title=review.context().work.title.clone();
-            if let Some(pair)=review.candidate_label(){title=pair;}
-            let mut card=col().gap(px(theme::SPACE_MD)).child(muted(title)).child(muted(detail)).child(muted(review.summary_paths()));
-            if let Some((from,to))=review.backend_change(){card=card.child(muted(format!("{from} → {to}")));}
-            return body.child(card).child(row().gap(px(theme::SPACE_SM))
-                .child(Button::new("cancel-selected-save").label(c.cancel).on_click(cx.listener(|this,_,_,cx|{
-                    this.save_restore.selected_review=None;this.save_restore.select_version(0);cx.notify();
-                })))
-                .child(Button::new("apply-selected-save").primary().disabled(self.global_saves.busy).label(s().save_center.apply)
-                    .on_click(cx.listener(|this,_,_,cx|this.apply_selected_review(cx)))))
+        if let Some(review) = &w.selected_review {
+            let when = date(review.cloud_created_ms);
+            let detail = s().save_remote.conflict_detail(
+                &review.add_count.to_string(),
+                &review.replace_count.to_string(),
+                &when,
+            );
+            let mut title = review.context().work.title.clone();
+            if let Some(pair) = review.candidate_label() {
+                title = pair;
+            }
+            let mut diff =
+                crate::controls::RiskDiffSummary::new().safety_badge(t.safety_copy_guaranteed);
+            if review.add_count > 0 {
+                diff = diff.added(format!("+{} {}", review.add_count, c.add));
+            }
+            if review.replace_count > 0 {
+                diff = diff.replaced(format!("↻ {} {}", review.replace_count, t.replace));
+            }
+            let mut card = col()
+                .gap(px(theme::SPACE_MD))
+                .child(diff)
+                .child(muted(detail));
+            if let Some((from, to)) = review.backend_change() {
+                card = card.child(pill_badge(
+                    format!("{from} → {to}"),
+                    theme::accent_subtle_bg(),
+                    theme::accent_fg(),
+                    Some(theme::accent_subtle_border()),
+                ));
+            }
+            for path in review.target_paths() {
+                card = card.child(
+                    row()
+                        .gap(px(theme::SPACE_SM))
+                        .px(px(theme::SPACE_MD))
+                        .py(px(theme::SPACE_SM))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(rgba(theme::card_bg_subtle()))
+                        .border_1()
+                        .border_color(rgba(theme::card_border()))
+                        .items_center()
+                        .child(icon("folder", theme::ICON_SM).text_color(rgb(theme::subtext())))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family("monospace")
+                                .typ(theme::TypeRole::LabelMedium)
+                                .text_color(rgb(theme::text()))
+                                .truncate()
+                                .child(path),
+                        ),
+                );
+            }
+            card = card.child(
+                row()
+                    .gap(px(theme::SPACE_SM))
+                    .justify_end()
+                    .child(
+                        Button::new("cancel-selected-save")
+                            .ghost()
+                            .label(c.cancel)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_restore.selected_review = None;
+                                this.save_restore.select_version(0);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("apply-selected-save")
+                            .primary()
+                            .icon(icon("check", theme::ICON_SM))
+                            .disabled(self.global_saves.busy)
+                            .label(s().save_center.apply)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.apply_selected_review(cx)
+                            })),
+                    ),
+            );
+            return body
+                .child(section_card(title, Some(when.into()), card))
                 .into_any_element();
         }
         if let Some(m) = &w.message {
-            body = body.child(
-                row()
-                    .gap(px(theme::SPACE_MD))
-                    .px(px(theme::SPACE_LG))
-                    .py(px(theme::SPACE_MD))
-                    .rounded(px(theme::RADIUS_SM))
-                    .bg(rgba(theme::card_bg_subtle()))
-                    .border_1()
-                    .border_color(rgba(theme::card_border()))
-                    .items_start()
-                    .child(icon("info", theme::ICON_SM).text_color(rgb(theme::subtext())))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .font_family("monospace")
-                            .typ_leading(theme::TypeRole::LabelLarge)
-                            .text_color(rgb(theme::text()))
-                            .child(m.clone()),
-                    ),
-            );
+            let mut banner = crate::controls::AlertBanner::new(
+                "restore-status-banner",
+                if w.last_safety_snapshot.is_some() {
+                    crate::controls::CalloutTone::Success
+                } else {
+                    crate::controls::CalloutTone::Info
+                },
+                m.clone(),
+            )
+            .motion(self.motion_enabled(cx));
+            if let Some((safety_id, preferred_key)) = w.last_safety_snapshot.clone() {
+                banner = banner.action(
+                    Button::new("restore-undo-safety")
+                        .small()
+                        .icon(icon("undo-2", theme::ICON_SM))
+                        .label(t.undo_restore)
+                        .disabled(w.busy || self.global_saves.busy)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.save_restore.last_safety_snapshot = None;
+                            this.restore_ids_for(
+                                vec![safety_id.clone()],
+                                preferred_key.clone(),
+                                cx,
+                            );
+                        })),
+                );
+            }
+            body = body.child(banner);
         }
 
         for (index, (txn, title, input)) in w.recovery.iter().enumerate() {
@@ -1394,35 +1549,35 @@ impl WhiskyApp {
                         ),
                 );
             }
-            let mut counts = row().gap(px(theme::SPACE_SM)).items_center().flex_wrap();
-            for (kind, label, color) in [
-                (Kind::Add, c.add, theme::installed_fg()),
-                (Kind::Replace, t.replace, theme::accent_fg()),
-                (Kind::Keep, t.keep, theme::subtext()),
-                (Kind::Remove, c.remove, theme::danger_fg()),
-            ] {
-                let n = p.changes().iter().filter(|x| x.kind == kind).count();
-                if n > 0 {
-                    counts = counts.child(pill_badge(
-                        format!("{label} · {n}"),
-                        theme::badge_bg(),
-                        color,
-                        None,
-                    ));
-                }
+            let counts = p.counts();
+            let mut risk_summary =
+                crate::controls::RiskDiffSummary::new().safety_badge(t.safety_copy_guaranteed);
+            if counts.add > 0 {
+                risk_summary = risk_summary.added(format!("+{} {}", counts.add, c.add));
+            }
+            if counts.replace > 0 {
+                risk_summary = risk_summary.replaced(format!("↻ {} {}", counts.replace, t.replace));
+            }
+            if counts.remove > 0 {
+                risk_summary = risk_summary.removed(format!("−{} {}", counts.remove, c.remove));
             }
             diff_col = diff_col.child(
-                counts.child(
-                    Button::new("restore-details")
-                        .small()
-                        .ghost()
-                        .label(if w.expanded { c.collapse } else { c.details })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.save_restore.expanded = !this.save_restore.expanded;
-                            this.save_restore.page = 0;
-                            cx.notify()
-                        })),
-                ),
+                row()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(theme::SPACE_SM))
+                    .child(risk_summary)
+                    .child(
+                        Button::new("restore-details")
+                            .small()
+                            .ghost()
+                            .label(if w.expanded { c.collapse } else { c.details })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_restore.expanded = !this.save_restore.expanded;
+                                this.save_restore.page = 0;
+                                cx.notify()
+                            })),
+                    ),
             );
             if w.expanded || p.changes().iter().any(|c| c.kind == Kind::Remove) {
                 let visible = p.changes().iter().enumerate().filter(|(_, c)| w.expanded || c.kind == Kind::Remove);
@@ -1567,6 +1722,7 @@ impl WhiskyApp {
                         .border_color(rgba(theme::card_border()))
                         .items_center()
                         .flex_wrap()
+                        .child(icon("folder", theme::ICON_SM).text_color(rgb(theme::subtext())))
                         .child(
                             div()
                                 .flex_1()
@@ -1576,17 +1732,19 @@ impl WhiskyApp {
                                 .text_color(rgb(theme::text()))
                                 .child(l.target.display().to_string()),
                         )
-                        .child(
-                            Button::new(("restore-risk", i))
-                                .small()
-                                .label(t.confirm_risk)
-                                .disabled(accepted && risk_accepted)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.save_restore.approval.confirmed.insert(id);
-                                    this.save_restore.approval.sensitive.insert(id);
-                                    cx.notify()
-                                })),
-                        ),
+                        .when(!w.queued.is_empty(), |r| {
+                            r.child(
+                                Button::new(("restore-risk", i))
+                                    .small()
+                                    .label(t.confirm_risk)
+                                    .disabled(accepted && risk_accepted)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.save_restore.approval.confirmed.insert(id);
+                                        this.save_restore.approval.sensitive.insert(id);
+                                        cx.notify()
+                                    })),
+                            )
+                        }),
                 );
             }
 
@@ -1597,11 +1755,14 @@ impl WhiskyApp {
                     .justify_end()
                     .child(
                         Button::new("restore-queue")
+                            .ghost()
                             .label(t.queue)
-                            .disabled(!w.approved())
+                            .disabled(!w.removals_approved())
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.save_restore.enqueue();
-                                cx.notify()
+                                if this.save_restore.approve_locations_for_overwrite() {
+                                    this.save_restore.enqueue();
+                                    cx.notify();
+                                }
                             })),
                     )
                     .when(w.queued.is_empty(), |r| {

@@ -2,7 +2,10 @@
 //! Configuration stays on this device; connecting each feature is a separate
 //! consent flow. Never surface paths, OAuth parameters, or raw provider errors.
 use crate::{
-    controls::{col, muted, row, section_card},
+    controls::{
+        AlertBanner, CalloutTone, GuidedStepper, StepState, StepperStep, col, muted, row,
+        section_card,
+    },
     google_byoc::{self, DesktopClient, Error},
     i18n::s,
     state::{PreviewSheet, WhiskyApp},
@@ -10,7 +13,7 @@ use crate::{
 };
 use gpui_kit::{
     component::{
-        Disableable,
+        Disableable, Sizable,
         button::{Button, ButtonVariants},
         spinner::Spinner,
     },
@@ -29,6 +32,7 @@ pub(crate) enum GoogleUse {
     Saves,
     Archive { view: Uuid, fetch: bool },
     Settings { archives: bool },
+    SettingsConfigure,
 }
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum GoogleSurface {
@@ -41,16 +45,13 @@ impl GoogleUse {
     fn surface(self) -> GoogleSurface {
         match self {
             Self::Saves => GoogleSurface::Saves,
-            Self::Settings { .. } => GoogleSurface::Settings,
+            Self::Settings { .. } | Self::SettingsConfigure => GoogleSurface::Settings,
             Self::Archive { view, .. } => GoogleSurface::Archive(view),
         }
     }
     fn current(self, app: &WhiskyApp) -> bool {
         match self {
-            Self::Saves => {
-                app.preview.sheet == Some(PreviewSheet::GlobalSaves)
-                    && app.global_saves.remote_tab_active()
-            }
+            Self::Saves => app.global_saves_open() && app.global_saves.remote_tab_active(),
             Self::Archive { view, .. } => {
                 app.preview.sheet == Some(PreviewSheet::CloudArchive)
                     && app
@@ -58,7 +59,7 @@ impl GoogleUse {
                         .as_ref()
                         .is_some_and(|v| v.id == view)
             }
-            Self::Settings { .. } => app.cloud_accounts_open(),
+            Self::Settings { .. } | Self::SettingsConfigure => app.cloud_accounts_open(),
         }
     }
 }
@@ -223,15 +224,14 @@ impl WhiskyApp {
                 let role = if archives { Role::GoogleArchives } else { Role::GoogleSaves };
                 self.start_cloud_account(role, Some(client), cx);
             }
+            GoogleUse::SettingsConfigure => {
+                self.refresh_cloud_accounts(cx);
+            }
         }
     }
 
     fn pick_google_json(&mut self, target: GoogleUse, cx: &mut Context<Self>) {
-        if self.google_setup.busy()
-            || self
-                .current_google_card(target)
-                .is_none_or(|p| p.configured == Some(true))
-        {
+        if self.google_setup.busy() || self.current_google_card(target).is_none() {
             return;
         }
         let id = Uuid::new_v4();
@@ -360,16 +360,43 @@ impl WhiskyApp {
         }
         let t = &s().google_setup;
         let busy = self.google_setup.busy();
+        let configured = card.configured == Some(true);
+        let motion = self.motion_enabled(cx);
+        let stepper = GuidedStepper::new(
+            "google-setup-stepper",
+            vec![
+                StepperStep::new(
+                    t.create_personal,
+                    if configured { StepState::Done } else { StepState::Active },
+                ),
+                StepperStep::new(
+                    t.enable_drive,
+                    if configured { StepState::Done } else { StepState::Pending },
+                ),
+                StepperStep::new(
+                    t.import_json,
+                    if configured { StepState::Active } else { StepState::Pending },
+                ),
+            ],
+        )
+        .motion(motion);
+
         let mut body = col()
-            .gap(px(theme::SPACE_SM))
+            .gap(px(theme::SPACE_MD))
+            .child(stepper)
             .child(muted(t.personal_hint))
             .child(muted(match target {
                 GoogleUse::Saves | GoogleUse::Settings { archives: false } => t.save_hint,
-                GoogleUse::Archive { .. } | GoogleUse::Settings { archives: true } => t.archive_hint,
+                GoogleUse::Archive { .. }
+                | GoogleUse::Settings { archives: true }
+                | GoogleUse::SettingsConfigure => t.archive_hint,
             }));
-        let configured = card.configured == Some(true);
         if configured {
-            body = body.child(muted(t.configured));
+            body = body.child(
+                AlertBanner::new("google-setup-configured-banner", CalloutTone::Success, t.configured)
+                    .compact(true)
+                    .motion(motion),
+            );
         } else {
             body = body.child(muted(t.create_hint));
         }
@@ -393,37 +420,42 @@ impl WhiskyApp {
                         .disabled(busy)
                         .on_click(cx.listener(|_, _, _, cx| cx.open_url(DRIVE))),
                 )
-                .when(matches!(surface, GoogleSurface::Archive(_)) || matches!(target, GoogleUse::Settings { archives: true }), |r| {
-                    r.child(
-                        Button::new("google-enable-picker")
-                            .ghost()
-                            .label(t.enable_picker)
-                            .disabled(busy)
-                            .on_click(cx.listener(|_, _, _, cx| cx.open_url(PICKER))),
-                    )
-                }),
+                .child(
+                    Button::new("google-enable-picker")
+                        .ghost()
+                        .label(t.enable_picker)
+                        .disabled(busy)
+                        .on_click(cx.listener(|_, _, _, cx| cx.open_url(PICKER))),
+                ),
         );
         if !configured {
             body = body.child(muted(t.migrate_hint));
         }
         if let Some(error) = card.error {
-            body = body.child(div().text_color(rgb(theme::danger_fg())).child(error));
+            body = body.child(
+                AlertBanner::new("google-setup-error", CalloutTone::Danger, error)
+                    .compact(true)
+                    .motion(motion),
+            );
         }
         if card.confirm_forget {
-            body = body.child(muted(t.forget_hint)).child(
-                row()
-                    .flex_wrap()
-                    .gap(px(theme::SPACE_XS))
-                    .child(
+            body = body.child(
+                AlertBanner::new("google-setup-forget-banner", CalloutTone::Warning, t.forget_hint)
+                    .compact(true)
+                    .motion(motion)
+                    .action(
                         Button::new("google-confirm-forget")
+                            .small()
+                            .danger()
                             .label(t.forget)
                             .disabled(busy)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.forget_google_setup(target, cx)
                             })),
                     )
-                    .child(
+                    .action(
                         Button::new("google-keep")
+                            .small()
                             .ghost()
                             .label(s().common.cancel)
                             .disabled(busy)
@@ -436,61 +468,85 @@ impl WhiskyApp {
                     ),
             );
         } else {
-            body = body.child(
-                row()
-                    .flex_wrap()
-                    .gap(px(theme::SPACE_XS))
-                    .when(!configured, |r| {
-                        r.child(
-                            Button::new("google-import-json")
-                                .label(t.import_json)
-                                .disabled(busy)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.pick_google_json(target, cx)
-                                })),
-                        )
-                    })
-                    .when(configured, |r| {
-                        r.child(
-                            Button::new("google-setup-continue")
+            let mut actions = row().flex_wrap().gap(px(theme::SPACE_XS));
+            if configured {
+                if target == GoogleUse::SettingsConfigure {
+                    actions = actions
+                        .child(
+                            Button::new("google-setup-connect-saves")
                                 .primary()
-                                .label(match target {
-                                    GoogleUse::Saves => t.connect_saves,
-                                    GoogleUse::Archive { fetch: false, .. } => t.choose_archives,
-                                    GoogleUse::Archive { fetch: true, .. } => t.find_bound_archives,
-                                    GoogleUse::Settings { .. } => s().cloud_accounts.connect,
-                                })
-                                .disabled(busy)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.connect_google_from(target, cx);
+                                .label(t.connect_saves)
+                                .disabled(busy || self.offline())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.connect_google_from(
+                                        GoogleUse::Settings { archives: false },
+                                        cx,
+                                    );
                                 })),
                         )
-                    })
-                    .when(configured || card.corrupt, |r| {
-                        r.child(
-                            Button::new("google-forget")
-                                .ghost()
-                                .label(t.forget)
-                                .disabled(busy)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(p) = this.current_google_card(target) {
-                                        p.confirm_forget = true;
-                                        cx.notify();
-                                    }
+                        .child(
+                            Button::new("google-setup-connect-archives")
+                                .label(s().cloud_accounts.archives)
+                                .disabled(busy || self.offline())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.connect_google_from(
+                                        GoogleUse::Settings { archives: true },
+                                        cx,
+                                    );
                                 })),
-                        )
-                    })
-                    .child(
-                        Button::new("google-setup-close")
-                            .ghost()
-                            .label(t.close)
+                        );
+                } else {
+                    actions = actions.child(
+                        Button::new("google-setup-continue")
+                            .primary()
+                            .label(match target {
+                                GoogleUse::Saves => t.connect_saves,
+                                GoogleUse::Archive { fetch: false, .. } => t.choose_archives,
+                                GoogleUse::Archive { fetch: true, .. } => t.find_bound_archives,
+                                GoogleUse::Settings { .. } => s().cloud_accounts.connect,
+                                GoogleUse::SettingsConfigure => unreachable!(),
+                            })
+                            .disabled(busy || self.offline())
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.dismiss_google_setup(surface);
-                                cx.notify();
+                                this.connect_google_from(target, cx);
                             })),
-                    )
-                    .when(busy, |r| r.child(Spinner::new())),
-            );
+                    );
+                }
+            }
+            // Allow importing / directly replacing the OAuth JSON without forcing Forget first.
+            let import_btn = Button::new("google-import-json")
+                .label(t.import_json)
+                .disabled(busy)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.pick_google_json(target, cx)
+                }));
+            actions = actions.child(if configured { import_btn.ghost() } else { import_btn });
+            if configured || card.corrupt {
+                actions = actions.child(
+                    Button::new("google-forget")
+                        .ghost()
+                        .label(t.forget)
+                        .disabled(busy)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(p) = this.current_google_card(target) {
+                                p.confirm_forget = true;
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            actions = actions
+                .child(
+                    Button::new("google-setup-close")
+                        .ghost()
+                        .label(t.close)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.dismiss_google_setup(surface);
+                            cx.notify();
+                        })),
+                )
+                .when(busy, |r| r.child(Spinner::new()));
+            body = body.child(actions);
         }
 
         Some(section_card(t.title, None, body).into_any_element())

@@ -2524,6 +2524,16 @@ busy_notice = "È già in corso un'altra installazione di Winetricks."
 background_complete_notice = "{title} è stato installato in {bottle}."
 
 [save_remote]
+keep_local_upload = "Mantieni locale e carica"
+uploading_local_progress = "Caricamento salvataggi locali…"
+cloud_copy_title = "Salvataggio cloud"
+local_copy_title = "Questo computer"
+files_and_size = "{files} file · {size}"
+reconnect_action = "Riconnetti"
+download_and_restore = "Scarica e ripristina"
+privacy_details_title = "Dettagli su privacy e archiviazione"
+cloud_cleanup_title = "Pulizia archivio cloud"
+sync_paused_destination_forgot = "Destinazione rimossa. La sincronizzazione cloud automatica è stata messa in pausa."
 handoff_title = "Salvataggi cloud"
 handoff_enable = "Attiva salvataggi cloud"
 handoff_counts = "Giochi su altri dispositivi: {total} · Installati: {installed} · Associati: {automatic} · Cartella da scegliere: {manual}"
@@ -2602,6 +2612,8 @@ error_webdav = "URL o credenziali WebDAV non valide. Controlla l'indirizzo del s
 error_integrity = "Verifica dei dati di backup non riuscita o dati danneggiati. Riprova."
 
 [save_restore]
+safety_copy_guaranteed = "Copia di sicurezza creata prima della scrittura"
+undo_restore = "Annulla ripristino"
 new_folder_hint = "Inserisci il nome del file o della cartella che il gioco si aspetta."
 preparations_retained = "Preparazioni di ripristino conservate fuori dalla cronologia: {count}. Non sono pronte per il ripristino e Maltoria non le ha eliminate."
 unverified_stage = "Il ripristino è in pausa. Maltoria ha conservato un file che non è riuscita a verificare: {path}. Tieni chiuso il gioco e in pausa la sincronizzazione cloud. Non spostare o eliminare il file o la copia di sicurezza finché non hai verificato l’interruzione."
@@ -2856,6 +2868,14 @@ authorization_failed = "Impossibile connettersi a Google Drive. Controlla la con
 callback_failed = "Impossibile avviare l’accesso locale. Riprova."
 
 [save_center]
+tab_games = "Giochi"
+tab_cloud = "Cloud e dispositivi"
+tab_tools = "Strumenti e migrazione"
+step_connect_cloud = "Connetti cloud"
+step_find_saves = "Trova salvataggi"
+step_auto_sync = "Attiva sincronizzazione"
+cloud_synced_short = "Sincronizzato"
+cloud_syncing_short = "Sincronizzazione…"
 presets_hint = "Posizioni predefinite · Scegli la sottocartella dei salvataggi del gioco"
 container_documents = "Documenti del contenitore"
 home = "I miei salvataggi"

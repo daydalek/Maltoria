@@ -30,24 +30,31 @@ impl Picker {
         matches!(self.entries, Entries::Ready(_))
     }
 
-    fn fill(&mut self, id: Uuid, field: &Entity<InputState>, window: &mut Window, cx: &mut App) {
+    fn fill(
+        &mut self,
+        id: Uuid,
+        field: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
         let Entries::Ready(entries) = &self.entries else {
-            return;
+            return false;
         };
-        let Some(prefix) = password_input::committed_archive_password(field, window, cx) else {
-            return;
+        let Some(query) = password_input::committed_archive_password(field, window, cx) else {
+            return false;
         };
         let Some(entry) = entries
             .iter()
-            .find(|e| e.id == id && e.matches_prefix(&prefix))
+            .find(|e| e.id == id && (query.is_empty() || e.matches_query(&query)))
         else {
-            return;
+            return false;
         };
         field.update(cx, |s, cx| {
             s.set_value(entry.password().to_owned(), window, cx)
         });
         self.entries = Entries::Closed;
         self.confirm_forget = None;
+        true
     }
 
     pub(super) fn set_remember(&mut self, consent: bool) {
@@ -55,7 +62,7 @@ impl Picker {
     }
 
     pub(super) fn submit(&mut self, group: usize, name: &str) {
-        if std::mem::take(&mut self.remember) {
+        if self.remember {
             self.opt_ins.insert(group, name.to_owned());
         } else {
             self.opt_ins.remove(&group);
@@ -123,6 +130,19 @@ impl WhiskyApp {
         })
     }
 
+    pub(super) fn preload_archive_passwords(
+        &mut self,
+        field: Entity<InputState>,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .password_prompt_view(&field)
+            .is_some_and(|v| matches!(v.passwords.picker.entries, Entries::Closed))
+        {
+            self.fetch_archive_passwords(field, None, cx);
+        }
+    }
+
     fn fetch_archive_passwords(
         &mut self,
         field: Entity<InputState>,
@@ -174,13 +194,18 @@ impl WhiskyApp {
         &mut self,
         id: Uuid,
         field: &Entity<InputState>,
+        submit: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(v) = self.password_prompt_view(field) else {
             return;
         };
-        v.passwords.picker.fill(id, field, window, cx);
+        let filled = v.passwords.picker.fill(id, field, window, cx);
+        if filled && submit {
+            password_input::submit(self, field, window, cx);
+            return;
+        }
         cx.notify();
     }
 
@@ -257,21 +282,34 @@ impl WhiskyApp {
                 for (i, e) in entries
                     .iter()
                     .enumerate()
-                    .filter(|(_, e)| e.matches_prefix(prefix))
+                    .filter(|(_, e)| e.matches_query(prefix))
                 {
                     found = true;
                     let id = e.id;
                     let select = field.clone();
+                    let extract = field.clone();
                     let remove = field.clone();
-                    let mut line = row().items_center().gap(px(theme::SPACE_XS)).child(
-                        Button::new(("archive-password-choice", i))
-                            .small()
-                            .ghost()
-                            .label(t.vault_candidate(&e.label))
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                this.fill_archive_password(id, &select, w, cx)
-                            })),
-                    );
+                    let mut line = row()
+                        .items_center()
+                        .gap(px(theme::SPACE_XS))
+                        .child(
+                            Button::new(("archive-password-choice", i))
+                                .small()
+                                .ghost()
+                                .label(t.vault_candidate(&e.label))
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.fill_archive_password(id, &select, false, w, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new(("archive-password-use", i))
+                                .small()
+                                .primary()
+                                .label(t.managed_prepare)
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.fill_archive_password(id, &extract, true, w, cx)
+                                })),
+                        );
                     if picker.confirm_forget == Some(id) {
                         let cancel = field.clone();
                         line = line

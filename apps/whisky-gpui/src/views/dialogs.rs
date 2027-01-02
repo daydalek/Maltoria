@@ -3081,7 +3081,6 @@ impl WhiskyApp {
                 tabs = tabs.child(button.on_click(move |_, _, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.winetricks.category = Some(next.clone());
-                        this.winetricks.selected = None;
                         cx.notify();
                     });
                 }));
@@ -3283,9 +3282,21 @@ impl WhiskyApp {
         }
         if job.running() {
             rows.push(
-                Button::new("trick-cancel")
-                    .label(crate::i18n::s().dialogs.cancel_install)
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel_winetricks_install(cx)))
+                row()
+                    .gap(px(theme::SPACE_MD))
+                    .child(
+                        Button::new("trick-minimize")
+                            .ghost()
+                            .label(crate::i18n::s().cloud_library.background)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.minimize_winetricks_install(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("trick-cancel")
+                            .label(crate::i18n::s().dialogs.cancel_install)
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel_winetricks_install(cx))),
+                    )
                     .into_any_element(),
             );
         }
@@ -3298,7 +3309,8 @@ impl WhiskyApp {
         installed: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let selected = self.winetricks.selected.as_deref() == Some(verb.name.as_str());
+        let selected = self.winetricks.selected_verbs.contains(&verb.name)
+            || self.winetricks.selected.as_deref() == Some(verb.name.as_str());
         let view = cx.entity().downgrade();
         let name = verb.name.clone();
         row()
@@ -3324,7 +3336,7 @@ impl WhiskyApp {
             .on_click(move |_, _, cx| {
                 let name = name.clone();
                 let _ = view.update(cx, |this, cx| {
-                    this.winetricks.selected = Some(name);
+                    this.winetricks.toggle_verb(&name);
                     cx.notify();
                 });
             })
@@ -4385,7 +4397,7 @@ impl WhiskyApp {
             .py(px(theme::SPACE_XS))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "enter" {
-                    this.command(Command::MetadataSearch, cx);
+                    this.submit_metadata_search_or_url(cx);
                 }
             }))
             .child(
@@ -5545,7 +5557,7 @@ impl WhiskyApp {
                                     bindings.keys().any(|source| allowed.contains(source)
                                         && page.editor.capabilities[source]["refresh"].as_bool() == Some(true))));
                         d.child(Button::new("metadata-refresh-bound").label(crate::i18n::s().dialogs.refresh_bound_btn)
-                            .disabled(!can_refresh || self.metadata_editor_dirty(cx) || self.flag("offline")
+                            .disabled(!can_refresh || self.flag("offline")
                                 || !self.service_available("metadata.refresh"))
                             .on_click(cx.listener(|this, _, _, cx| this.refresh_metadata_editor(cx))))
                             .child(div().flex_1())
@@ -5556,6 +5568,22 @@ impl WhiskyApp {
                                     this.restore_preview_sheet_focus(window, cx);
                                 })))
                     })
+                    .when(
+                        matches!(sheet, PreviewSheet::CreateBottle)
+                            && self
+                                .create_bottle
+                                .as_ref()
+                                .is_some_and(|s| s.finished && s.error.is_some()),
+                        |d| {
+                            d.child(
+                                Button::new("create-bottle-edit-retry")
+                                    .label(crate::i18n::s().common.retry)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.create_bottle_edit_retry(cx);
+                                    })),
+                            )
+                        },
+                    )
                     .when(cfg!(target_os = "linux") && !self.demo
                         && matches!(sheet, PreviewSheet::CreateBottle), |d| {
                         d.child(Button::new("import-existing-bottle")
@@ -5674,6 +5702,8 @@ impl WhiskyApp {
                                         d.installing_btn.to_owned()
                                     } else if job.is_some_and(|job| job.finished) {
                                         c.close.to_owned()
+                                    } else if self.winetricks.selected_verbs.len() > 1 {
+                                        format!("{} ({})", d.install_selected_btn, self.winetricks.selected_verbs.len())
                                     } else {
                                         d.install_selected_btn.to_owned()
                                     }
@@ -5709,6 +5739,7 @@ impl WhiskyApp {
                                     || (!self.demo
                                         && matches!(sheet, PreviewSheet::Winetricks)
                                         && !self.winetricks_job().is_some_and(|job| job.finished)
+                                        && self.winetricks.selected_verbs.is_empty()
                                         && self.winetricks.selected.is_none()),
                             )
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -5862,6 +5893,15 @@ impl WhiskyApp {
                             }),
                         ))
                         .child(
+                            Button::new("clipboard-always-keep")
+                                .ghost()
+                                .label(crate::i18n::s().dialogs.legacy_fs_dont_ask)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.clipboard_always_keep_and_launch(cx);
+                                    this.focus_handle.focus(window, cx);
+                                })),
+                        )
+                        .child(
                             Button::new("clipboard-keep")
                                 .label(crate::i18n::s().dialogs.clipboard_keep_launch)
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -5986,8 +6026,7 @@ impl WhiskyApp {
     }
 
     /// Post-run suggestion: the latest log recorded a rejected display-mode
-    /// change, so the dialog offers the program-scoped compatibility switch
-    /// directly. "不再建议" writes the permanent dismissal.
+    /// change, so the dialog offers crisp 1-click actions without a redundant inner toggle.
     pub(crate) fn legacy_fullscreen_dialog(
         &self,
         width: f32,
@@ -5999,8 +6038,7 @@ impl WhiskyApp {
         };
         let detail = crate::i18n::s().dialogs.legacy_fullscreen_body(&prompt.program_name);
         let pw = 480_f32.min(width - 48.);
-        let ph = 300_f32.min(height - 48.);
-        let enable = prompt.enable;
+        let ph = 260_f32.min(height - 48.);
         dialog_frame(
             "legacy-fullscreen-dialog-card",
             "legacy-fullscreen-dismiss",
@@ -6027,16 +6065,8 @@ impl WhiskyApp {
                         .min_h_0()
                         .px(px(theme::SPACE_3XL))
                         .py(px(theme::SPACE_2XL))
-                        .gap(px(theme::SPACE_LG))
-                        .child(muted(detail).line_height(relative(1.5)).line_clamp(4))
-                        .child(self.program_switch(
-                            "legacy-fullscreen-switch".into(),
-                            crate::i18n::s().dialogs.legacy_fs_label,
-                            enable,
-                            false,
-                            |this, on, _cx| this.legacy_fullscreen_set_enable(on),
-                            cx,
-                        )),
+                        .gap(px(theme::SPACE_MD))
+                        .child(muted(detail).line_height(relative(1.5)).line_clamp(5)),
                 )
                 .child(
                     dialog_footer()
@@ -6053,6 +6083,7 @@ impl WhiskyApp {
                             Button::new("legacy-fullscreen-apply")
                                 .label(crate::i18n::s().common.apply)
                                 .on_click(cx.listener(|this, _, window, cx| {
+                                    this.legacy_fullscreen_set_enable(true);
                                     this.legacy_fullscreen_apply(false, cx);
                                     this.focus_handle.focus(window, cx);
                                 })),
@@ -6063,6 +6094,7 @@ impl WhiskyApp {
                                 .label(crate::i18n::s().dialogs.legacy_fs_apply_restart)
                                 .primary()
                                 .on_click(cx.listener(|this, _, window, cx| {
+                                    this.legacy_fullscreen_set_enable(true);
                                     this.legacy_fullscreen_apply(true, cx);
                                     this.focus_handle.focus(window, cx);
                                 })),
@@ -6095,8 +6127,7 @@ impl WhiskyApp {
             .dialogs
             .native_d3dx9_body(&dlls, &prompt.program_name);
         let pw = 500_f32.min(width - 48.);
-        let ph = 320_f32.min(height - 48.);
-        let enable = prompt.enable;
+        let ph = 270_f32.min(height - 48.);
         dialog_frame(
             "native-d3dx9-dialog-card",
             "native-d3dx9-dismiss",
@@ -6123,16 +6154,8 @@ impl WhiskyApp {
                         .min_h_0()
                         .px(px(theme::SPACE_3XL))
                         .py(px(theme::SPACE_2XL))
-                        .gap(px(theme::SPACE_LG))
-                        .child(muted(detail).line_height(relative(1.5)).line_clamp(5))
-                        .child(self.program_switch(
-                            "native-d3dx9-switch".into(),
-                            crate::i18n::s().dialogs.native_d3dx9_label,
-                            enable,
-                            false,
-                            |this, on, _cx| this.native_d3dx9_set_enable(on),
-                            cx,
-                        )),
+                        .gap(px(theme::SPACE_MD))
+                        .child(muted(detail).line_height(relative(1.5)).line_clamp(6)),
                 )
                 .child(
                     dialog_footer()
@@ -6149,6 +6172,7 @@ impl WhiskyApp {
                             Button::new("native-d3dx9-apply")
                                 .label(crate::i18n::s().common.apply)
                                 .on_click(cx.listener(|this, _, window, cx| {
+                                    this.native_d3dx9_set_enable(true);
                                     this.native_d3dx9_apply(false, cx);
                                     this.focus_handle.focus(window, cx);
                                 })),
@@ -6159,6 +6183,7 @@ impl WhiskyApp {
                                 .label(crate::i18n::s().dialogs.legacy_fs_apply_restart)
                                 .primary()
                                 .on_click(cx.listener(|this, _, window, cx| {
+                                    this.native_d3dx9_set_enable(true);
                                     this.native_d3dx9_apply(true, cx);
                                     this.focus_handle.focus(window, cx);
                                 })),
@@ -6185,8 +6210,7 @@ impl WhiskyApp {
             .dialogs
             .direct_draw_gdi_body(&prompt.program_name);
         let pw = 500_f32.min(width - 48.);
-        let ph = 320_f32.min(height - 48.);
-        let enable = prompt.enable;
+        let ph = 270_f32.min(height - 48.);
         dialog_frame(
             "direct-draw-gdi-dialog-card",
             "direct-draw-gdi-dismiss",
@@ -6213,16 +6237,8 @@ impl WhiskyApp {
                         .min_h_0()
                         .px(px(theme::SPACE_3XL))
                         .py(px(theme::SPACE_2XL))
-                        .gap(px(theme::SPACE_LG))
-                        .child(muted(detail).line_height(relative(1.5)).line_clamp(5))
-                        .child(self.program_switch(
-                            "direct-draw-gdi-switch".into(),
-                            crate::i18n::s().dialogs.direct_draw_gdi_label,
-                            enable,
-                            false,
-                            |this, on, _cx| this.direct_draw_gdi_set_enable(on),
-                            cx,
-                        )),
+                        .gap(px(theme::SPACE_MD))
+                        .child(muted(detail).line_height(relative(1.5)).line_clamp(6)),
                 )
                 .child(
                     dialog_footer()
@@ -6239,6 +6255,7 @@ impl WhiskyApp {
                             Button::new("direct-draw-gdi-apply")
                                 .label(crate::i18n::s().common.apply)
                                 .on_click(cx.listener(|this, _, window, cx| {
+                                    this.direct_draw_gdi_set_enable(true);
                                     this.direct_draw_gdi_apply(false, cx);
                                     this.focus_handle.focus(window, cx);
                                 })),
@@ -6249,6 +6266,7 @@ impl WhiskyApp {
                                 .label(crate::i18n::s().dialogs.legacy_fs_apply_restart)
                                 .primary()
                                 .on_click(cx.listener(|this, _, window, cx| {
+                                    this.direct_draw_gdi_set_enable(true);
                                     this.direct_draw_gdi_apply(true, cx);
                                     this.focus_handle.focus(window, cx);
                                 })),
@@ -8502,13 +8520,32 @@ impl WhiskyApp {
                                     this.begin_rename_library_tag(&tag_rename, Some(window), cx);
                                 })),
                         )
-                        .child(
-                            Button::new(("manage-tag-delete", i))
-                                .label(crate::i18n::s().common.delete)
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                        .child({
+                            let confirm_key = format!("delete-library-tag:{tag_delete}");
+                            let req_key = confirm_key.clone();
+                            let ok_key = confirm_key.clone();
+                            crate::controls::InlineConfirm::new(
+                                ("manage-tag-delete", i),
+                                self.is_inline_confirming(&confirm_key),
+                                crate::i18n::s().common.delete,
+                                crate::i18n::s().common.cancel,
+                            )
+                            .idle_label(crate::i18n::s().common.delete)
+                            .danger(true)
+                            .small(true)
+                            .motion(self.motion_enabled(cx))
+                            .on_request(cx.listener(move |this, _, _, cx| {
+                                this.begin_inline_confirm(req_key.clone(), cx);
+                            }))
+                            .on_confirm(cx.listener(move |this, _, _, cx| {
+                                if this.take_inline_confirm(&ok_key, cx) {
                                     this.delete_library_tag(&tag_delete, cx);
-                                })),
-                        )
+                                }
+                            }))
+                            .on_cancel(cx.listener(|this, _, _, cx| {
+                                this.cancel_inline_confirm(cx);
+                            }))
+                        })
                         .into_any_element(),
                 );
             }

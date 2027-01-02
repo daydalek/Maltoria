@@ -2524,6 +2524,16 @@ busy_notice = "別の Winetricks インストールがすでに進行中です�
 background_complete_notice = "「{title}」をボトル「{bottle}」にインストールしました。"
 
 [save_remote]
+keep_local_upload = "ローカルを保持してアップロード"
+uploading_local_progress = "ローカルセーブをアップロード中…"
+cloud_copy_title = "クラウドセーブ"
+local_copy_title = "このコンピューター"
+files_and_size = "{files} 件のファイル · {size}"
+reconnect_action = "再接続"
+download_and_restore = "ダウンロードして復元"
+privacy_details_title = "プライバシーと保存の詳細"
+cloud_cleanup_title = "クラウド容量のクリーンアップ"
+sync_paused_destination_forgot = "保存先を解除しました。自動クラウド同期を一時停止しました。"
 handoff_title = "クラウドセーブ"
 handoff_enable = "クラウドセーブを有効にする"
 handoff_counts = "他のデバイスのゲーム：{total} · インストール済み：{installed} · 照合済み：{automatic} · フォルダの選択が必要：{manual}"
@@ -2602,6 +2612,8 @@ error_webdav = "WebDAV の URL または認証情報が無効です。サーバ�
 error_integrity = "バックアップデータの検証に失敗したか、破損しています。再試行してください。"
 
 [save_restore]
+safety_copy_guaranteed = "書き込み前に安全コピーを作成"
+undo_restore = "復元を取り消す"
 new_folder_hint = "ゲームで使用するセーブファイルまたはフォルダの名前を入力してください。"
 preparations_retained = "過去の復元準備 {count} 件はバックアップ履歴とは別に残されています。そのままでは復元に使えず、Maltoria は削除していません。"
 unverified_stage = "復元の再開を一時停止しました。Maltoria は確認できなかったファイルを保持しました：{path}。ゲームは閉じ、クラウド同期は一時停止したままにしてください。中断の原因を確認するまで、このファイルと安全コピーを移動・削除しないでください。"
@@ -2856,6 +2868,14 @@ authorization_failed = "Google Drive に接続できませんでした。ネッ�
 callback_failed = "端末でログインを開始できませんでした。再試行してください。"
 
 [save_center]
+tab_games = "ゲーム"
+tab_cloud = "クラウドとデバイス"
+tab_tools = "ツールと移行"
+step_connect_cloud = "クラウド接続"
+step_find_saves = "セーブを検出"
+step_auto_sync = "自動同期を有効化"
+cloud_synced_short = "同期済み"
+cloud_syncing_short = "同期中…"
 presets_hint = "保存先の候補 · ゲームのセーブ用サブフォルダを選択"
 container_documents = "コンテナのドキュメント"
 home = "セーブ一覧"

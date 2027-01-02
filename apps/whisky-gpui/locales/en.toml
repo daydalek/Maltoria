@@ -2524,6 +2524,16 @@ busy_notice = "Another Winetricks installation is already in progress."
 background_complete_notice = "{title} has been installed in {bottle}."
 
 [save_remote]
+keep_local_upload = "Keep local & upload"
+uploading_local_progress = "Uploading local saves…"
+cloud_copy_title = "Cloud save"
+local_copy_title = "This computer"
+files_and_size = "{files} files · {size}"
+reconnect_action = "Reconnect"
+download_and_restore = "Download & restore"
+privacy_details_title = "Privacy & storage details"
+cloud_cleanup_title = "Cloud storage cleanup"
+sync_paused_destination_forgot = "Destination forgotten. Automatic cloud sync has been paused."
 handoff_title = "Cloud saves"
 handoff_enable = "Enable cloud saves"
 handoff_counts = "Games on other devices: {total} · Installed: {installed} · Matched: {automatic} · Choose a folder: {manual}"
@@ -2602,6 +2612,8 @@ error_webdav = "Invalid WebDAV URL or credentials. Check the server address and 
 error_integrity = "Backup data verification failed or was corrupted. Retry the operation."
 
 [save_restore]
+safety_copy_guaranteed = "Safety copy created before writing"
+undo_restore = "Undo restore"
 new_folder_hint = "Enter the name the game expects for this save location."
 preparations_retained = "Retained restore preparations: {count}. These are separate from your backup history and are not restore points."
 unverified_stage = "Restore recovery paused. Maltoria kept a file it couldn’t verify: {path}. Keep the game closed and cloud sync paused. Leave that file and the safety copy in place until you’ve reviewed the interruption."
@@ -2856,6 +2868,14 @@ authorization_failed = "Couldn’t connect to Google Drive. Check your connectio
 callback_failed = "Couldn’t open a local sign-in session. Try again."
 
 [save_center]
+tab_games = "Games"
+tab_cloud = "Cloud & Devices"
+tab_tools = "Tools & Migration"
+step_connect_cloud = "Connect cloud"
+step_find_saves = "Find saves"
+step_auto_sync = "Enable auto-sync"
+cloud_synced_short = "Synced"
+cloud_syncing_short = "Syncing…"
 presets_hint = "Save location presets · Choose a game subfolder"
 container_documents = "Container Documents"
 home = "My saves"

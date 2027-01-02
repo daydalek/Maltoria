@@ -5,7 +5,10 @@ use crate::{
         onedrive::{OneDriveArchiveAuthorization, OneDriveArchivePicker},
     },
     cloud_preferences::{CloudPreference, CloudPreferences},
-    controls::{col, divider_line, muted, row, section_card},
+    controls::{
+        AlertBanner, CalloutTone, SyncPillTone, SyncStatusPill, col, divider_line, muted, row,
+        section_card,
+    },
     google_byoc::DesktopClient,
     i18n::s,
     state::{SettingsSection, WhiskyApp},
@@ -14,7 +17,7 @@ use crate::{
 };
 use gpui_kit::{
     component::{
-        Disableable,
+        Disableable, Sizable,
         button::{Button, ButtonVariants},
         spinner::Spinner,
         switch::Switch,
@@ -160,8 +163,47 @@ impl WhiskyApp {
         }
     }
     pub(crate) fn cloud_login_preference(&self, cx: &Context<Self>) -> AnyElement {
-        col().child(self.cloud_preference(true, cx))
-            .when_some(self.cloud_accounts.notice, |d,message| d.child(muted(message))).into_any_element()
+        let t = &s().cloud_accounts;
+        let motion = self.motion_enabled(cx);
+        let confirming_off = self.is_inline_confirming("cloud-remember-login-off");
+        col()
+            .gap(px(theme::SPACE_SM))
+            .child(self.cloud_preference(true, cx))
+            .when(confirming_off, |d| {
+                d.child(
+                    AlertBanner::new("cloud-remember-off-confirm", CalloutTone::Warning, t.remember_hint)
+                        .compact(true)
+                        .motion(motion)
+                        .action(
+                            Button::new("cloud-remember-off-proceed")
+                                .small()
+                                .danger()
+                                .label(t.disconnect)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.take_inline_confirm("cloud-remember-login-off", cx) {
+                                        this.write_cloud_preferences(true, cx);
+                                    }
+                                })),
+                        )
+                        .action(
+                            Button::new("cloud-remember-off-cancel")
+                                .small()
+                                .ghost()
+                                .label(s().common.cancel)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_inline_confirm(cx);
+                                })),
+                        ),
+                )
+            })
+            .when_some(self.cloud_accounts.notice, |d, message| {
+                d.child(
+                    AlertBanner::new("cloud-accounts-notice", CalloutTone::Warning, message)
+                        .compact(true)
+                        .motion(motion),
+                )
+            })
+            .into_any_element()
     }
 
     fn cloud_preference(&self, login: bool, cx: &Context<Self>) -> AnyElement {
@@ -184,6 +226,15 @@ impl WhiskyApp {
                     .resume_downloads_on_startup,
             )
         };
+        let busy_login = self.cloud_accounts.operation.is_some()
+            || self.save_login_active()
+            || self.archive_login_active();
+        let disabled =
+            self.cloud_pref_pending() || self.cloud_accounts.prefs.is_none() || busy_login;
+        let has_connected = self.cloud_accounts.rows.as_ref().is_some_and(|rows| {
+            rows.iter()
+                .any(|row| matches!(row, LocalStatus::Connected(_)))
+        });
         row()
             .items_center()
             .gap(px(theme::SPACE_XL))
@@ -193,22 +244,22 @@ impl WhiskyApp {
                     .min_w_0()
                     .gap(px(theme::SPACE_XS))
                     .child(title)
-                    .child(muted(description).line_height(relative(1.35))),
+                    .child(muted(description).line_height(relative(1.35)))
+                    .when(busy_login, |c| c.child(muted(s().common.processing))),
             )
             .child(
                 Switch::new(id)
                     .accessibility_label(title)
                     .checked(checked)
-                    .disabled(
-                        self.cloud_pref_pending()
-                            || self.cloud_accounts.prefs.is_none()
-                            || self.cloud_accounts.operation.is_some()
-                            || self.save_login_active()
-                            || self.archive_login_active(),
-                    )
-                    .on_change(
-                        cx.listener(move |this, _, _, cx| this.write_cloud_preferences(login, cx)),
-                    ),
+                    .disabled(disabled)
+                    .on_change(cx.listener(move |this, _, _, cx| {
+                        if login && checked && has_connected {
+                            this.begin_inline_confirm("cloud-remember-login-off", cx);
+                        } else {
+                            this.cancel_inline_confirm(cx);
+                            this.write_cloud_preferences(login, cx);
+                        }
+                    })),
             )
             .into_any_element()
     }
@@ -555,7 +606,7 @@ impl WhiskyApp {
                             ),
                     )
                     .child(divider_line())
-                    .child(self.google_setup_button(GoogleUse::Settings { archives: true },
+                    .child(self.google_setup_button(GoogleUse::SettingsConfigure,
                         self.cloud_accounts.operation.is_some() || self.cloud_pref_pending(), cx))
                     .child(
                         Button::new("reload-cloud-accounts")
@@ -610,27 +661,66 @@ impl WhiskyApp {
         let t = &s().cloud_accounts;
         let role = ROLES[index];
         let label = if index % 2 == 0 { t.saves } else { t.archives };
-        let (status, name, connect, disconnect) = match state {
-            LocalStatus::Disconnected => (t.not_connected, None, Some(t.connect), false),
+        let role_hint = match index {
+            0 => Some(s().google_setup.save_hint),
+            1 => Some(s().google_setup.archive_hint),
+            3 => Some(s().cloud_archive.onedrive_scope),
+            _ => None,
+        };
+        let (status, pill_tone, name, connect, disconnect) = match state {
+            LocalStatus::Disconnected => (
+                t.not_connected,
+                SyncPillTone::Unconfigured,
+                None,
+                Some(t.connect),
+                false,
+            ),
             LocalStatus::Connected(info) => (
                 if info.remembered {
                     t.remembered
                 } else {
                     t.session_only
                 },
+                if info.remembered {
+                    SyncPillTone::Synced
+                } else {
+                    SyncPillTone::LocalOnly
+                },
                 Some(info.account.clone()),
                 Some(t.switch_account),
                 true,
             ),
-            LocalStatus::Cleanup => (t.cleanup_pending, None, None, true),
-            LocalStatus::Unavailable => (t.store_unavailable, None, Some(t.connect), true),
+            LocalStatus::Cleanup => (t.cleanup_pending, SyncPillTone::Attention, None, None, true),
+            LocalStatus::Unavailable => (
+                t.store_unavailable,
+                SyncPillTone::Error,
+                None,
+                Some(t.connect),
+                true,
+            ),
         };
         let allow = self.cloud_action_available();
+        let offline = self.offline();
         let pending = self
             .cloud_accounts
             .operation
             .as_ref()
             .is_some_and(|(active, _, _)| *active == role);
+        let motion = self.motion_enabled(cx);
+        let effective_tone = if pending {
+            SyncPillTone::Syncing
+        } else if offline && matches!(state, LocalStatus::Disconnected) {
+            SyncPillTone::Offline
+        } else {
+            pill_tone
+        };
+        let disabled_reason = if offline {
+            Some(s().settings.offline_mode)
+        } else if !allow && !pending {
+            Some(s().common.processing)
+        } else {
+            None
+        };
         row()
             .items_center()
             .flex_wrap()
@@ -640,11 +730,26 @@ impl WhiskyApp {
                     .flex_1()
                     .min_w_0()
                     .gap(px(theme::SPACE_XS))
-                    .child(label)
+                    .child(
+                        row()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(theme::SPACE_SM))
+                            .child(label)
+                            .child(
+                                SyncStatusPill::new(("cloud-account-pill", index), effective_tone, status)
+                                    .motion(motion),
+                            ),
+                    )
                     .when_some(name.clone(), |body, account| {
                         body.child(div().truncate().child(account))
                     })
-                    .child(muted(status)),
+                    .when_some(role_hint, |body, hint| {
+                        body.child(muted(hint).line_height(relative(1.3)))
+                    })
+                    .when_some(disabled_reason, |body, reason| {
+                        body.child(muted(reason))
+                    }),
             )
             .when(pending, |body| {
                 body.child(Spinner::new()).child(
@@ -659,7 +764,7 @@ impl WhiskyApp {
             .when_some(name.filter(|_| index % 2 == 0), |body, account| {
                 body.child(Button::new(("discover-cloud-saves", index))
                     .label(s().save_remote.handoff_title)
-                    .disabled(!allow || self.offline())
+                    .disabled(!allow || offline)
                     .on_click(cx.listener(move |app, _, _, cx| {
                         let provider = if index == 0 { Provider::GoogleDrive } else { Provider::OneDrive };
                         app.check_save_account(provider, account.clone(), cx);
@@ -669,7 +774,7 @@ impl WhiskyApp {
                 body.child(
                     Button::new(("connect-cloud", index))
                         .label(text)
-                        .disabled(!allow || self.offline())
+                        .disabled(!allow || offline)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if index < 2 {
                                 this.connect_google_from(

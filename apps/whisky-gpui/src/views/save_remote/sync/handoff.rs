@@ -223,10 +223,16 @@ impl WhiskyApp {
             let _guard = repo.lock()?;
             let binding = destination.target_id()?;
             destination.save(repo.root())?;
+            if matches!(
+                destination,
+                Remembered::GoogleDrive { .. } | Remembered::OneDrive { .. }
+            ) {
+                let _ = crate::cloud_preferences::CloudPreferences::enable_remember_login_for_cloud_saves();
+            }
             Ok(binding)
         })();
         match result {
-            Err(e) => self.show_notice(saves::describe_error(&e), cx),
+            Err(e) => self.show_error_notice(saves::describe_error(&e), cx),
             Ok(binding) => {
                 self.global_saves.set_remembered(Some(destination));
                 self.edit_sync(
@@ -237,6 +243,8 @@ impl WhiskyApp {
                     },
                     cx,
                 );
+                self.refresh_cloud_accounts(cx);
+                self.show_success_notice(s().save_remote.handoff_title, cx);
             }
         }
         cx.notify();

@@ -781,6 +781,12 @@ pub(crate) enum TranslationTab {
     Settings,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PostSaveAction {
+    TestConnection,
+    DiscoverModels,
+}
+
 #[derive(Clone)]
 pub(crate) struct TranslationPage {
     pub(crate) active: bool,
@@ -813,6 +819,7 @@ pub(crate) struct TranslationPage {
     selection_generation: u64,
     draft_generation: u64,
     settings_edit_generation: u64,
+    pending_post_save: Option<PostSaveAction>,
     pub(crate) error: Option<String>,
     pub(crate) message: Option<String>,
 }
@@ -850,6 +857,7 @@ impl Default for TranslationPage {
             selection_generation: 0,
             draft_generation: 0,
             settings_edit_generation: 0,
+            pending_post_save: None,
             error: None,
             message: None,
         }
@@ -1052,11 +1060,18 @@ impl TranslationPage {
                                     }
                                 } else {
                                     self.message = Some(crate::i18n::s().translation.msg_provider_saved.into());
+                                    if let Some(action) = self.pending_post_save.take() {
+                                        match action {
+                                            PostSaveAction::TestConnection => self.test_connection(bridge),
+                                            PostSaveAction::DiscoverModels => self.discover(bridge),
+                                        }
+                                    }
                                 }
                             }
                         }
                         Err(error) if selection_current && draft_current => {
                             self.pending_credential.clear();
+                            self.pending_post_save = None;
                             self.error = Some(crate::i18n::s().translation.invalid_provider_response(error))
                         }
                         Err(_) => {}
@@ -1103,6 +1118,12 @@ impl TranslationPage {
                             .unwrap_or(&self.credential_storage)
                             .to_owned();
                         self.message = Some(crate::i18n::s().translation.msg_cred_saved.into());
+                        if let Some(action) = self.pending_post_save.take() {
+                            match action {
+                                PostSaveAction::TestConnection => self.test_connection(bridge),
+                                PostSaveAction::DiscoverModels => self.discover(bridge),
+                            }
+                        }
                     }
                 }
                 "translation.credential.delete" => {
@@ -2320,6 +2341,21 @@ impl TranslationPage {
         self.draft.source_language = self.field("provider-source-language", cx);
         self.draft.target_language = self.field("provider-target-language", cx);
         self.submit_provider_draft(bridge);
+    }
+
+    pub(crate) fn save_and_run_provider_action(
+        &mut self,
+        action: PostSaveAction,
+        bridge: &BridgeSupervisor,
+        window: &mut Window,
+        cx: &mut Context<WhiskyApp>,
+    ) {
+        self.pending_post_save = Some(action);
+        self.error = None;
+        self.save_provider(bridge, window, cx);
+        if self.error.is_some() {
+            self.pending_post_save = None;
+        }
     }
 
     pub(crate) fn delete_provider(&mut self, bridge: &BridgeSupervisor) {

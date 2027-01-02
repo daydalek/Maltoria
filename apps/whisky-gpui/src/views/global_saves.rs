@@ -154,7 +154,7 @@ fn inventory(repo: &Repository) -> io::Result<Inventory> {
     Ok(out)
 }
 #[derive(Clone, Copy, Default, PartialEq)]
-enum Tab {
+pub(in crate::views) enum Tab {
     #[default]
     Library,
     Find,
@@ -849,6 +849,67 @@ impl WhiskyApp {
             Tab::Remote => body = body.child(self.save_remote_controls(cx)),
             Tab::Library => {
                 body = body.children(self.save_handoff_card(cx));
+                let has_cloud = self.global_saves.remembered().is_some();
+                let has_configured = !self.global_saves.data.sets.is_empty();
+                let has_autosync = self.save_sync.automatic || self.save_sync.restore_enabled();
+                if !has_cloud || !has_configured || !has_autosync {
+                    let h = &s().save_center;
+                    let step_state = |done: bool, prev_done: bool| {
+                        if done {
+                            crate::controls::StepState::Done
+                        } else if prev_done {
+                            crate::controls::StepState::Active
+                        } else {
+                            crate::controls::StepState::Pending
+                        }
+                    };
+                    let steps = vec![
+                        crate::controls::StepperStep::new(
+                            h.step_connect_cloud,
+                            step_state(has_cloud, true),
+                        ),
+                        crate::controls::StepperStep::new(
+                            h.step_find_saves,
+                            step_state(has_configured, has_cloud),
+                        ),
+                        crate::controls::StepperStep::new(
+                            h.step_auto_sync,
+                            step_state(has_autosync, has_cloud && has_configured),
+                        ),
+                    ];
+                    let stepper = crate::controls::GuidedStepper::new("saves-onboarding-stepper", steps)
+                        .motion(self.motion_enabled(cx));
+                    let cta = if !has_cloud {
+                        Some(
+                            Button::new("saves-onboard-connect")
+                                .small()
+                                .primary()
+                                .icon(icon("cloud", theme::ICON_SM))
+                                .label(h.step_connect_cloud)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.navigate_saves(Tab::Remote, cx);
+                                })),
+                        )
+                    } else {
+                        None
+                    };
+                    body = body.child(
+                        col()
+                            .gap(px(theme::SPACE_SM))
+                            .p(px(theme::SPACE_LG))
+                            .rounded(px(theme::RADIUS_MD))
+                            .bg(rgb(theme::surface_container_low()))
+                            .border_1()
+                            .border_color(rgba(theme::card_border()))
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(px(theme::SPACE_MD))
+                                    .child(div().flex_1().min_w_0().child(stepper))
+                                    .children(cta),
+                            ),
+                    );
+                }
                 if self.global_saves.data.pending || self.save_restore.has_queue() {
                     body = body.child(
                         Button::new("global-recover")
@@ -873,8 +934,8 @@ impl WhiskyApp {
                     cx.subscribe(&input, |this, input, event: &gpui_kit::component::input::InputEvent, cx| {
                         if matches!(event, gpui_kit::component::input::InputEvent::Change) {
                             let current = input.read(cx).value().trim().to_lowercase();
-                            if current.is_empty() && !this.global_saves.filter.is_empty() {
-                                this.global_saves.filter.clear();
+                            if this.global_saves.filter != current {
+                                this.global_saves.filter = current;
                                 this.global_saves.page = 0;
                                 cx.notify();
                             }
@@ -884,6 +945,24 @@ impl WhiskyApp {
                     self.global_saves.filter_input = Some(input.clone());
                     input
                 };
+                if self.save_relink.search_input.is_none() && self.global_saves.checked_sets().len() == 1 {
+                    let relink_input = cx.new(|cx| InputState::new(window, cx).placeholder(c.search));
+                    cx.subscribe(
+                        &relink_input,
+                        |this, input, event: &gpui_kit::component::input::InputEvent, cx| {
+                            if matches!(event, gpui_kit::component::input::InputEvent::Change) {
+                                let current = input.read(cx).value().to_string();
+                                if this.save_relink.search != current {
+                                    this.save_relink.search = current;
+                                    this.save_relink.page = 0;
+                                    cx.notify();
+                                }
+                            }
+                        },
+                    )
+                    .detach();
+                    self.save_relink.search_input = Some(relink_input);
+                }
                 let field_enter = field.clone();
                 let field_click = field.clone();
 
@@ -940,7 +1019,7 @@ impl WhiskyApp {
                                         .cleanable(true),
                                 ),
                             )
-                            .child(Button::new("global-find").label(c.search).on_click(
+                            .child(Button::new("global-find").ghost().label(c.search).on_click(
                                 cx.listener(move |this, _, _, cx| {
                                     this.global_saves.filter =
                                         field_click.read(cx).value().trim().to_lowercase();
@@ -2174,7 +2253,7 @@ mod tests {
         cx.update_window(w.into(), |_, win, cx| win.draw(cx).clear(cx))
             .unwrap();
         w.update(cx, |this, _, cx| {
-            assert!(this.preview.sheet == Some(PreviewSheet::GlobalSaves));
+            assert!(this.global_saves_open());
             assert_eq!(this.global_saves.set_count(), 1);
             this.run_global_batch([g.set_id.clone()].into(), None, cx);
         })

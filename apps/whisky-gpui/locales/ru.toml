@@ -2524,6 +2524,16 @@ busy_notice = "Другая установка Winetricks уже выполня�
 background_complete_notice = "«{title}» установлен в бутылку «{bottle}»."
 
 [save_remote]
+keep_local_upload = "Оставить локальные и загрузить"
+uploading_local_progress = "Загрузка локальных сохранений…"
+cloud_copy_title = "Облачное сохранение"
+local_copy_title = "Этот компьютер"
+files_and_size = "Файлов: {files} · {size}"
+reconnect_action = "Переподключить"
+download_and_restore = "Скачать и восстановить"
+privacy_details_title = "Конфиденциальность и хранение"
+cloud_cleanup_title = "Очистка облачного хранилища"
+sync_paused_destination_forgot = "Назначение удалено. Автоматическая облачная синхронизация приостановлена."
 handoff_title = "Облачные сохранения"
 handoff_enable = "Включить облачные сохранения"
 handoff_counts = "Игры на других устройствах: {total} · Установлено: {installed} · Сопоставлено: {automatic} · Нужно выбрать папку: {manual}"
@@ -2602,6 +2612,8 @@ error_webdav = "Неверный URL или учётные данные WebDAV. 
 error_integrity = "Проверка данных резервной копии не удалась или данные повреждены. Повторите попытку."
 
 [save_restore]
+safety_copy_guaranteed = "Перед записью создаётся резервная копия"
+undo_restore = "Отменить восстановление"
 new_folder_hint = "Введите имя файла или папки, которое ожидает игра."
 preparations_retained = "Сохранённые подготовки к восстановлению: {count}. Они находятся отдельно от истории резервных копий, непригодны для восстановления и не были удалены."
 unverified_stage = "Восстановление приостановлено. Maltoria оставила файл, который не удалось проверить: {path}. Не запускайте игру и не возобновляйте синхронизацию с облаком. Не перемещайте и не удаляйте этот файл и страховочную копию, пока не выясните причину прерывания."
@@ -2856,6 +2868,14 @@ authorization_failed = "Не удалось подключиться к Google �
 callback_failed = "Не удалось начать локальный вход. Попробуйте ещё раз."
 
 [save_center]
+tab_games = "Игры"
+tab_cloud = "Облако и устройства"
+tab_tools = "Инструменты и перенос"
+step_connect_cloud = "Подключить облако"
+step_find_saves = "Найти сохранения"
+step_auto_sync = "Включить автосинхр."
+cloud_synced_short = "Синхронизировано"
+cloud_syncing_short = "Синхронизация…"
 presets_hint = "Варианты расположения · Выберите подпапку сохранений игры"
 container_documents = "Документы контейнера"
 home = "Мои сохранения"

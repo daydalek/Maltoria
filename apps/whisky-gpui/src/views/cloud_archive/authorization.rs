@@ -427,14 +427,19 @@ impl WhiskyApp {
                                     this.fetch_selected_archive(Arc::new(source), cx);
                                 }
                                 Ok((source, objects)) => {
-                                    let v = this.cloud_archive_view.as_mut().unwrap();
                                     match archive::BindingPreview::new(objects) {
                                         Ok(preview) => {
-                                            v.remembered = Some(source.remembered());
+                                            if let Some(v) = this.cloud_archive_view.as_mut() {
+                                                v.remembered = Some(source.remembered());
+                                            }
                                             let fp = source.client_fingerprint();
-                                            v.offer_archive_binding(preview, Arc::new(source), fp);
+                                            this.offer_or_auto_confirm_binding(preview, Arc::new(source), fp);
                                         }
-                                        Err(e) => v.result = Some(if archive::is_incomplete_volumes(&e){Notice::IncompleteVolumes}else{Notice::Failed}),
+                                        Err(e) => {
+                                            if let Some(v) = this.cloud_archive_view.as_mut() {
+                                                v.result = Some(if archive::is_incomplete_volumes(&e){Notice::IncompleteVolumes}else{Notice::Failed});
+                                            }
+                                        }
                                     }
                                 }
                                 Err(e) => this.archive_auth_error(&e, provider, fetch, cx),

@@ -84,7 +84,7 @@ final class ClipboardManagerIntegrationTests: XCTestCase {
         XCTAssertFalse(clipboardManager.isLarge(), "Small content should not be large")
 
         // Set large content
-        let largeText = String(repeating: "X", count: 11_000)
+        let largeText = String(repeating: "X", count: 550_000)
         pasteboard.clearContents()
         pasteboard.setString(largeText, forType: .string)
 

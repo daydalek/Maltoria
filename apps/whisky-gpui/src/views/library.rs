@@ -749,12 +749,15 @@ impl WhiskyApp {
             .tab_index(1),
         );
         if !self.demo {
-        entries = entries.child(
-            sidebar_icon("global-saves", "archive", false)
-                .tooltip(text_tip(crate::i18n::s().global_saves.title))
-                .on_click(cx.listener(|this, _, _, cx| this.open_preview_sheet(PreviewSheet::GlobalSaves, cx)))
-                .key_focus("sidebar-rail-global-saves").tab_index(1),
-        );
+            let saves_active =
+                !self.inline_settings_active() && self.preview.page == PreviewPage::Saves;
+            entries = entries.child(
+                sidebar_icon("global-saves", "cloud", saves_active)
+                    .tooltip(text_tip(crate::i18n::s().global_saves.title))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_global_saves(cx)))
+                    .key_focus("sidebar-rail-global-saves")
+                    .tab_index(1),
+            );
         }
         entries = entries.child(
             sidebar_icon(
@@ -908,12 +911,32 @@ impl WhiskyApp {
             .tab_index(1),
         );
         if !self.demo {
-        entries = entries.child(
-            sidebar_row("global-saves", crate::i18n::s().global_saves.title, "archive",
-                self.global_saves.set_count(), false)
-                .on_click(cx.listener(|this, _, _, cx| this.open_preview_sheet(PreviewSheet::GlobalSaves, cx)))
-                .key_focus("sidebar-expanded-global-saves").tab_index(1),
-        );
+            let saves_active =
+                !self.inline_settings_active() && self.preview.page == PreviewPage::Saves;
+            let syncing = self.save_remote_in_flight.is_some()
+                || self.global_saves.busy
+                || self.pending_launch.is_some();
+            entries = entries.child(
+                sidebar_row(
+                    "global-saves",
+                    crate::i18n::s().global_saves.title,
+                    "cloud",
+                    self.global_saves.set_count(),
+                    saves_active,
+                )
+                .when(syncing, |r| {
+                    r.child(
+                        div()
+                            .size(px(6.))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(rgb(theme::accent_fg())),
+                    )
+                })
+                .on_click(cx.listener(|this, _, _, cx| this.open_global_saves(cx)))
+                .key_focus("sidebar-expanded-global-saves")
+                .tab_index(1),
+            );
         }
         entries = entries.child(
             sidebar_row(

@@ -6,7 +6,7 @@ use super::{
     *,
 };
 use crate::{
-    controls::{FocusableExt, round_button, text_tip},
+    controls::{AnimatedProgressBar, FocusableExt, round_button, text_tip},
     state::SidebarMode,
     translation::format_bytes_human as bytes,
 };
@@ -37,6 +37,7 @@ impl WhiskyApp {
                 parts: Vec::new(),
                 can_pause: true,
                 can_cancel: true,
+                space_shortfall: None,
             };
             let mut jobs = vec![current(
                 1,
@@ -150,11 +151,10 @@ impl WhiskyApp {
                         .gap(px(5.))
                         .child(icon("cloud", theme::ICON_SM).text_color(rgb(theme::accent_fg())))
                         .child(div().min_w_0().flex_1().truncate().text_xs().child(title))
-                        .child(if self.cloud_library.expanded {
-                            "⌄"
-                        } else {
-                            "⌃"
-                        }),
+                        .child(icon(
+                            if self.cloud_library.expanded { "chevron-down" } else { "chevron-up" },
+                            theme::ICON_XS,
+                        ).text_color(rgb(theme::subtext()))),
                 )
                 .when_some(activity, |chip, task| {
                     chip.child(row().gap(px(5.)).items_center()
@@ -285,7 +285,9 @@ fn fraction(done: u64, total: u64) -> f32 {
 fn tone(stage: &Stage) -> u32 {
     match stage {
         Stage::Pausing | Stage::Paused | Stage::Stopping => theme::subtext(),
-        Stage::NeedsLogin | Stage::Failed(_) | Stage::Attention => theme::warning_fg(),
+        Stage::WaitingForSpace | Stage::NeedsLogin | Stage::Failed(_) | Stage::Attention => {
+            theme::warning_fg()
+        }
         _ => theme::accent_fg(),
     }
 }
@@ -337,6 +339,13 @@ pub(super) fn render_snapshot_progress(
             .child(Spinner::new().with_size(px(14.)))
             .when(matches!(task.stage, Stage::Activity(_)), |r| r.child(muted(stage_label(task)))));
     }
+    if task.stage == Stage::WaitingForSpace {
+        let mut msg = s().cloud_archive.volume_busy.to_owned();
+        if let Some(sf) = task.space_shortfall {
+            msg = format!("{msg} ({} / {})", bytes(sf.available), bytes(sf.required));
+        }
+        return progress.child(div().text_xs().text_color(rgb(theme::warning_fg())).child(msg));
+    }
     if let Stage::Failed(phase) = task.stage {
         return progress.child(muted(super::durable::phase_label(phase)));
     }
@@ -345,8 +354,15 @@ pub(super) fn render_snapshot_progress(
     }
     match verified_bytes(task) {
         Some((done, total)) => {
+            let p = fraction(done, total);
+            let bar_id = SharedString::from(format!("transfer-bar-{}-{}", file_id, task.key));
             progress = progress
-                .child(row().w_full().children(meter(task, false)))
+                .child(
+                    AnimatedProgressBar::new(bar_id, Some(p))
+                        .height(4.0)
+                        .color(tone(&task.stage))
+                        .motion(app.motion_enabled(cx)),
+                )
                 .child(muted(format!("{} / {}", bytes(done), bytes(total))));
         }
         None => return progress.child(muted(s().cloud_library.download_unverified)),
@@ -421,7 +437,7 @@ fn download_panel(
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(count_title(count)),
                 )
-                .child("⌄")
+                .child(icon("chevron-down", theme::ICON_SM).text_color(rgb(theme::subtext())))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.dismiss_archive_download_details(window, cx);
                 }))
@@ -445,7 +461,7 @@ fn task_action(task: &DownloadJobUi) -> CardAction {
     match task.stage {
         Stage::Running if task.can_pause => CardAction::Pause,
         Stage::Paused if task.can_pause => CardAction::Resume,
-        Stage::Queued if task.can_cancel => CardAction::Cancel,
+        Stage::Queued | Stage::WaitingForSpace if task.can_cancel => CardAction::Cancel,
         Stage::Activity(_) | Stage::Pausing | Stage::Restoring | Stage::Stopping | Stage::Installing => CardAction::None,
         Stage::Review => CardAction::Import,
         _ => CardAction::Open,
@@ -569,6 +585,7 @@ mod tests {
             parts: Vec::new(),
             can_pause: true,
             can_cancel: true,
+            space_shortfall: None,
         }
     }
 

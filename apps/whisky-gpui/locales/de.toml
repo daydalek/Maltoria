@@ -2524,6 +2524,16 @@ busy_notice = "Eine andere Winetricks-Installation läuft bereits."
 background_complete_notice = "{title} wurde in {bottle} installiert."
 
 [save_remote]
+keep_local_upload = "Lokal behalten & hochladen"
+uploading_local_progress = "Lokale Spielstände werden hochgeladen…"
+cloud_copy_title = "Cloud-Spielstand"
+local_copy_title = "Dieser Computer"
+files_and_size = "{files} Dateien · {size}"
+reconnect_action = "Erneut verbinden"
+download_and_restore = "Herunterladen & wiederherstellen"
+privacy_details_title = "Datenschutz- & Speicherdetails"
+cloud_cleanup_title = "Cloud-Speicher bereinigen"
+sync_paused_destination_forgot = "Ziel entfernt. Die automatische Cloud-Synchronisierung wurde pausiert."
 handoff_title = "Cloud-Spielstände"
 handoff_enable = "Cloud-Spielstände aktivieren"
 handoff_counts = "Spiele auf anderen Geräten: {total} · Installiert: {installed} · Zugeordnet: {automatic} · Ordner wählen: {manual}"
@@ -2602,6 +2612,8 @@ error_webdav = "Ungültige WebDAV-URL oder Zugangsdaten. Prüfe Serveradresse un
 error_integrity = "Die Überprüfung der Sicherungsdaten ist fehlgeschlagen oder die Daten sind beschädigt. Versuche es erneut."
 
 [save_restore]
+safety_copy_guaranteed = "Sicherheitskopie wird vor dem Schreiben erstellt"
+undo_restore = "Wiederherstellung rückgängig machen"
 new_folder_hint = "Gib den vom Spiel erwarteten Datei- oder Ordnernamen ein."
 preparations_retained = "Frühere Wiederherstellungsvorbereitungen: {count}. Sie bleiben getrennt vom Sicherungsverlauf erhalten, sind nicht wiederherstellbar und wurden nicht gelöscht."
 unverified_stage = "Die Wiederherstellung wurde angehalten. Maltoria hat eine nicht verifizierbare Datei behalten: {path}. Lass das Spiel geschlossen und die Cloud-Synchronisierung pausiert. Lass die Datei und die Sicherheitskopie unverändert, bis du die Unterbrechung geprüft hast."
@@ -2856,6 +2868,14 @@ authorization_failed = "Keine Verbindung zu Google Drive. Prüfe die Internetver
 callback_failed = "Die lokale Anmeldung konnte nicht gestartet werden. Versuche es erneut."
 
 [save_center]
+tab_games = "Spiele"
+tab_cloud = "Cloud & Geräte"
+tab_tools = "Werkzeuge & Migration"
+step_connect_cloud = "Cloud verbinden"
+step_find_saves = "Spielstände finden"
+step_auto_sync = "Auto-Sync aktivieren"
+cloud_synced_short = "Synchronisiert"
+cloud_syncing_short = "Synchronisiere…"
 presets_hint = "Speicherorte · Unterordner für die Spielstände auswählen"
 container_documents = "Dokumente im Container"
 home = "Meine Spielstände"

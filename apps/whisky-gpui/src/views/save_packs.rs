@@ -62,11 +62,13 @@ pub(crate) struct SavePacks {
     input: Option<Entity<InputState>>,
     page: usize,
     include_history: bool,
+    auto_export: bool,
 }
 impl SavePacks {
     pub(super) fn reset_export(&mut self) {
         self.review = None;
         self.include_history = false;
+        self.auto_export = false;
         self.status.clear();
     }
 }
@@ -163,7 +165,13 @@ impl WhiskyApp {
                         p.review = None;
                     }
                     Ok(ResultPage::Prepared(r)) => {
-                        p.review = (r.scope == scope).then_some(r);
+                        let ready = r.scope == scope;
+                        p.review = ready.then_some(r);
+                        let should_export = std::mem::take(&mut p.auto_export);
+                        if ready && should_export {
+                            this.save_pack_picker(false, cx);
+                            return;
+                        }
                     }
                     Ok(ResultPage::File(path)) => {
                         p.status = vec![format!("{} · {}", s().common.done, path.display())];
@@ -426,11 +434,35 @@ impl WhiskyApp {
                 .flex_wrap()
                 .items_center()
                 .child(
+                    Button::new("pack-export-direct")
+                        .primary()
+                        .icon(icon("download", theme::ICON_SM))
+                        .label(t.export)
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this
+                                .save_packs
+                                .review
+                                .as_ref()
+                                .is_some_and(|r| r.scope == this.export_scope())
+                            {
+                                this.save_pack_picker(false, cx);
+                            } else {
+                                this.save_packs.auto_export = true;
+                                this.preflight_pack(cx);
+                            }
+                        })),
+                )
+                .child(
                     Button::new("pack-plan")
+                        .ghost()
                         .icon(icon("package", theme::ICON_SM))
                         .label(t.preview_export)
                         .disabled(busy)
-                        .on_click(cx.listener(|this, _, _, cx| this.preflight_pack(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.save_packs.auto_export = false;
+                            this.preflight_pack(cx)
+                        })),
                 )
                 .when(self.global_saves.selected_batch.is_none(), |r| {
                     r.child(

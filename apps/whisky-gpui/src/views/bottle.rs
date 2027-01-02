@@ -1536,13 +1536,28 @@ impl WhiskyApp {
                         .on_click(cx.listener(|this, _, _, cx| this.refresh_processes(cx))),
                 )
                 .child(
-                    Button::new("stop-processes")
-                        .label(crate::i18n::s().bottle.stop_all_processes)
-                        .danger()
-                        .disabled(!has_processes)
-                        .on_click(cx.listener(|this, _, _, cx| {
+                    crate::controls::InlineConfirm::new(
+                        "stop-processes",
+                        self.is_inline_confirming("bottle-stop-all-processes"),
+                        crate::i18n::s().bottle.stop_all_processes,
+                        crate::i18n::s().common.cancel,
+                    )
+                    .idle_label(crate::i18n::s().bottle.stop_all_processes)
+                    .danger(true)
+                    .disabled(!has_processes)
+                    .small(false)
+                    .motion(self.motion_enabled(cx))
+                    .on_request(cx.listener(|this, _, _, cx| {
+                        this.begin_inline_confirm("bottle-stop-all-processes", cx);
+                    }))
+                    .on_confirm(cx.listener(|this, _, _, cx| {
+                        if this.take_inline_confirm("bottle-stop-all-processes", cx) {
                             this.command(Command::StopAllProcesses, cx);
-                        })),
+                        }
+                    }))
+                    .on_cancel(cx.listener(|this, _, _, cx| {
+                        this.cancel_inline_confirm(cx);
+                    })),
                 )
                 .into_any_element(),
         );

@@ -389,6 +389,15 @@ struct GroupReview {
     selected: Vec<usize>,
     primary: Option<usize>,
     unavailable: Vec<String>,
+    unverified_shared_parent: bool,
+}
+
+fn default_archive_cleanup() -> Cleanup {
+    match crate::cloud_preferences::CloudPreferences::load().auto_cleanup_archive_downloads {
+        Some(true) => Cleanup::Auto,
+        Some(false) => Cleanup::Keep,
+        None => Cleanup::Ask,
+    }
 }
 
 impl ArchiveView {
@@ -398,8 +407,21 @@ impl ArchiveView {
             selected: only.into_iter().collect(),
             primary: only,
             unavailable: preview.unavailable,
+            unverified_shared_parent: preview.unverified_shared_parent,
         };
         self.review_binding=Some((preview.binding,source,client));
+    }
+    fn can_auto_confirm_review(&self) -> bool {
+        let Some((binding, _, _)) = &self.review_binding else {
+            return false;
+        };
+        self.binding.is_none()
+            && self.review_groups.unavailable.is_empty()
+            && !self.review_groups.unverified_shared_parent
+            && !binding.unverified_shared_parent()
+            && self.review_groups.primary.is_some()
+            && self.review_groups.selected.len() == 1
+            && binding.groups().is_ok_and(|g| g.len() == 1)
     }
     fn bound_group(&self)->Option<usize>{
         self.binding.as_ref()?.group_entry(self.chosen_archive_group).ok()
@@ -904,7 +926,7 @@ impl WhiskyApp {
             container_node,
             result: None,
             cleanup_choice: false,
-            cleanup_pref: Cleanup::Ask,
+            cleanup_pref: default_archive_cleanup(),
             show_source_options: false,
             one: None,
         };
@@ -1307,13 +1329,14 @@ impl WhiskyApp {
 
     fn can_park_archive(&self, v: &ArchiveView) -> bool {
         // Registration and external extractors still need their own foreground
-        // coordinator. Only a private managed extraction may be parked.
+        // coordinator. A private managed extraction or prepared stage may be parked.
         if v.registration.active.is_some() || v.committed.is_some() || v.unlink_running
             || v.picker_pending || v.authorizing.is_some() || v.cleanup_choice
             || v.published_or_unknown() || !v.recovered.is_empty() {
             return false;
         }
         v.worker.is_some_and(|worker| self.has_foreground_archive_intent(worker))
+            || v.prepared.is_some()
             || (v.managed_preparation && v.batch.is_some())
     }
 
@@ -2265,6 +2288,12 @@ impl WhiskyApp {
             }
         }
         v.cleanup_pref = cleanup;
+        let pref_value = match cleanup {
+            Cleanup::Auto => Some(true),
+            Cleanup::Keep => Some(false),
+            Cleanup::Ask => None,
+        };
+        let _ = crate::cloud_preferences::CloudPreferences::set_auto_cleanup_archive_downloads(pref_value);
         cx.notify();
     }
 
@@ -2432,7 +2461,7 @@ impl WhiskyApp {
             .is_ok()
         {
             v.durable = None;
-            v.cleanup_pref = Cleanup::Ask;
+            v.cleanup_pref = default_archive_cleanup();
             v.tracking = false;
             v.recovered_download = false;
             v.recovery_warning = false;
@@ -2453,6 +2482,43 @@ impl WhiskyApp {
             v.result = None;
         } else {
             v.result = Some(Notice::Failed);
+        }
+    }
+
+    pub(super) fn offer_or_auto_confirm_binding(
+        &mut self,
+        preview: archive::BindingPreview,
+        source: Arc<dyn ArchiveSource>,
+        client: String,
+    ) {
+        let auto = {
+            let Some(v) = self.cloud_archive_view.as_mut() else {
+                return;
+            };
+            v.offer_archive_binding(preview, source, client);
+            if v.can_auto_confirm_review() {
+                v.review_binding
+                    .clone()
+                    .and_then(|(binding, src, fp)| {
+                        let primary = v.review_groups.primary?;
+                        let selected = v.review_groups.selected.clone();
+                        Some((binding, src, fp, selected, primary))
+                    })
+            } else {
+                None
+            }
+        };
+        if let Some((binding, source, client, selected, primary)) = auto
+            && let Ok(binding) = binding.with_selected_groups(selected, primary)
+        {
+            self.archive_save_binding(binding, source);
+            if let Some(v) = self.cloud_archive_view.as_mut()
+                && v.review_binding.is_none()
+                && v.result.is_none()
+            {
+                v.active_client = Some(client);
+                v.chosen_archive_group = Some(primary);
+            }
         }
     }
 
@@ -2521,10 +2587,11 @@ impl WhiskyApp {
             },
             |this, result, _| match result {
                 Ok((preview, source)) => {
-                    let v = this.cloud_archive_view.as_mut().unwrap();
                     let client = source.client_fingerprint();
-                    v.offer_archive_binding(preview,source,client);
-                    v.one = None;
+                    this.offer_or_auto_confirm_binding(preview, source, client);
+                    if let Some(v) = this.cloud_archive_view.as_mut() {
+                        v.one = None;
+                    }
                 }
                 Err(e) => this.cloud_archive_view.as_mut().unwrap().result =
                     Some(if archive::is_incomplete_volumes(&e){Notice::IncompleteVolumes}else{Notice::Failed}),
@@ -3006,6 +3073,9 @@ impl WhiskyApp {
 
     pub(crate) fn cloud_archive_sheet(&mut self, window:&mut Window,cx: &mut Context<Self>) -> AnyElement {
         let field=self.archive_password_field(window,cx);
+        if let Some(ref field) = field {
+            self.preload_archive_passwords(field.clone(), cx);
+        }
         let prefix = field.as_ref()
             .filter(|_| self.cloud_archive_view.as_ref().is_some_and(|v| v.passwords.picker.showing_entries()))
             .and_then(|f| password_input::committed_archive_password(f, window, cx));
@@ -3270,6 +3340,17 @@ impl WhiskyApp {
                 .or_else(|| selected_list.first().copied());
             let reviewed_binding_id = binding.cache_id();
             let mut review = Self::archive_subcard().child(muted(t.review_binding));
+            if v.review_groups.unverified_shared_parent || binding.unverified_shared_parent() {
+                review = review.child(
+                    crate::controls::AlertBanner::new(
+                        "archive-shared-parent-warning",
+                        crate::controls::CalloutTone::Warning,
+                        t.incomplete_volumes,
+                    )
+                    .compact(true)
+                    .motion(self.motion_enabled(cx)),
+                );
+            }
             if binding.objects().iter().any(|f| f.sha256.is_none()) {
                 review = review.child(muted(t.quick_xor_notice));
             }
@@ -3984,7 +4065,7 @@ impl WhiskyApp {
                             ),
                     )
                     .child(
-                        icon("play", theme::ICON_SM).text_color(rgb(if is_top {
+                        icon("package", theme::ICON_SM).text_color(rgb(if is_top {
                             theme::accent_fg()
                         } else {
                             theme::muted_color()
@@ -4070,43 +4151,21 @@ impl WhiskyApp {
             let inline_retry = matches!(notice, Notice::PasswordRetry)
                 && active_step == 2 && field.is_some() && v.passwords.waiting.is_some();
             if !skip_dup && !inline_retry && !matches!(notice,Notice::PasswordRequired) {
-                let mut notice_row = row()
-                    .justify_between()
-                    .items_center()
-                    .gap(px(theme::SPACE_SM))
-                    .px(px(theme::SPACE_XL))
-                    .py(px(theme::SPACE_MD))
-                    .rounded(px(theme::RADIUS_SM))
-                    .bg(rgba(if is_error {
-                        theme::danger_bg()
-                    } else if is_ok {
-                        theme::installed_bg()
-                    } else {
-                        theme::card_bg()
-                    }))
-                    .border_1()
-                    .border_color(rgba(if is_error {
-                        theme::danger_border()
-                    } else {
-                        theme::card_border()
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .typ(theme::TypeRole::BodyMedium)
-                            .text_color(rgb(if is_error {
-                                theme::danger_fg()
-                            } else if is_ok {
-                                theme::installed_fg()
-                            } else {
-                                theme::subtext()
-                            }))
-                            .child(label),
-                    );
+                let tone = if is_error {
+                    crate::controls::CalloutTone::Danger
+                } else if is_ok {
+                    crate::controls::CalloutTone::Success
+                } else {
+                    crate::controls::CalloutTone::Info
+                };
+                let mut banner = crate::controls::AlertBanner::new("archive-notice-banner", tone, label)
+                    .compact(true)
+                    .motion(self.motion_enabled(cx));
                 if v.can_retry_extraction() {
                     let owner = v.id;
-                    notice_row = notice_row.child(
+                    banner = banner.action(
                         Button::new("archive-retry-extraction")
+                            .small()
                             .primary()
                             .label(t.managed_retry)
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -4118,7 +4177,7 @@ impl WhiskyApp {
                     );
                 }
                 if matches!(notice, Notice::CleanupFailed) && !busy && v.batch.is_some() {
-                    notice_row = notice_row.child(
+                    banner = banner.action(
                         Button::new("archive-retry-clean")
                             .small()
                             .label(t.clean)
@@ -4127,7 +4186,36 @@ impl WhiskyApp {
                             })),
                     );
                 }
-                root = root.child(notice_row);
+                if matches!(notice, Notice::SourceChanged | Notice::IncompleteVolumes | Notice::ClientChanged)
+                    && !busy
+                {
+                    banner = banner.action(
+                        Button::new("archive-notice-change-source")
+                            .small()
+                            .outline()
+                            .label(t.change_source)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(v) = this.cloud_archive_view.as_mut() {
+                                    v.show_source_options = true;
+                                }
+                                cx.notify();
+                            })),
+                    );
+                }
+                if matches!(notice, Notice::LowSpace | Notice::ManagedLocation | Notice::VolumeBusy)
+                    && !busy
+                {
+                    banner = banner.action(
+                        Button::new("archive-notice-choose-dest")
+                            .small()
+                            .outline()
+                            .label(t.destination)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.archive_picker(Picker::LibraryFolder, cx);
+                            })),
+                    );
+                }
+                root = root.child(banner);
             }
         }
 

@@ -10,6 +10,11 @@ pub(in crate::views) struct ConflictDetails {
     pub(in crate::views) add_count: usize,
     pub(in crate::views) replace_count: usize,
     pub(in crate::views) cloud_created_ms: i64,
+    pub(in crate::views) cloud_file_count: usize,
+    pub(in crate::views) cloud_bytes: u64,
+    pub(in crate::views) local_file_count: usize,
+    pub(in crate::views) local_bytes: u64,
+    pub(in crate::views) local_modified_ms: Option<i64>,
 }
 impl ConflictDetails {
     pub(in crate::views) fn backend_change(&self) -> Option<(&str, &str)> {
@@ -57,6 +62,22 @@ impl ConflictDetails {
             .collect::<Vec<_>>()
             .join("\n")
     }
+    pub(in crate::views) fn target_paths(&self) -> Vec<String> {
+        self.proposal
+            .locations
+            .iter()
+            .map(|m| m.physical.display().to_string())
+            .collect()
+    }
+    pub(in crate::views) fn keep_local_target(&self) -> maltoria_saves::batch::Target {
+        maltoria_saves::batch::Target {
+            game: self.proposal.game.clone(),
+            sources: Ok(self.sources()),
+        }
+    }
+    pub(in crate::views) fn publish_binding(&self, repo: &maltoria_saves::Repository) -> io::Result<()> {
+        self.proposal.publish(repo.root())
+    }
     fn sources(&self) -> Vec<maltoria_saves::Source> {
         self.proposal
             .locations
@@ -70,8 +91,15 @@ impl ConflictDetails {
     pub(in crate::views) fn apply(
         &self,
         repo: &maltoria_saves::Repository,
-        mut probe: impl FnMut(&std::path::Path) -> io::Result<()>,
+        probe: impl FnMut(&std::path::Path) -> io::Result<()>,
     ) -> io::Result<()> {
+        self.apply_with_safety_id(repo, probe).map(|_| ())
+    }
+    pub(in crate::views) fn apply_with_safety_id(
+        &self,
+        repo: &maltoria_saves::Repository,
+        mut probe: impl FnMut(&std::path::Path) -> io::Result<()>,
+    ) -> io::Result<Option<String>> {
         for c in &self.request.containers {
             probe(c)?;
         }
@@ -88,11 +116,13 @@ impl ConflictDetails {
             sensitive: ids,
             ..Default::default()
         };
-        if self.add_count + self.replace_count > 0 {
-            restore::apply(&self.request, &self.preview, &approval, probe)?;
-        }
+        let safety_id = if self.add_count + self.replace_count > 0 {
+            Some(restore::apply(&self.request, &self.preview, &approval, probe)?.to_string())
+        } else {
+            None
+        };
         let Some(target_id) = &self.target_id else {
-            return Ok(());
+            return Ok(safety_id);
         };
         let sources = self.sources();
         repo.record_delivery(
@@ -105,7 +135,7 @@ impl ConflictDetails {
             },
             target_id,
         )?;
-        Ok(())
+        Ok(safety_id)
     }
 }
 
@@ -120,6 +150,16 @@ pub(in crate::views) fn resume_mapped(
 ) -> io::Result<Option<ConflictDetails>> {
     use maltoria_saves::identity::mapping;
     let details = prepare_review(repo, ctx, snapshot, Some(target_id), known, &mut probe)?;
+    // Purely additive cloud updates (no replaced/removed files, no executables,
+    // unambiguous identity & binding) are non-destructive and safe to auto-restore
+    // seamlessly without blocking launch with a conflict modal.
+    if details
+        .preview
+        .is_safe_additive_continuation(snapshot, &details.proposal)
+    {
+        details.apply(repo, probe)?;
+        return Ok(None);
+    }
     let (add_count, replace_count) = (details.add_count, details.replace_count);
     let game = &details.proposal.game;
     let known_live = if details.preview.has_existing_files() && add_count + replace_count > 0 {
@@ -227,27 +267,81 @@ pub(super) fn prepare_with_paths(
         probe(c)?;
     }
     let preview = restore::preview_for_binding(&request, &proposal)?;
-    let add_count = preview
-        .changes()
+    let counts = preview.counts();
+    let cloud_file_count = snapshot
+        .entries
         .iter()
-        .filter(|c| c.kind == Kind::Add)
+        .filter(|e| e.object.is_some())
         .count();
-    let replace_count = preview
-        .changes()
+    let cloud_bytes: u64 = snapshot
+        .entries
         .iter()
-        .filter(|c| c.kind == Kind::Replace)
-        .count();
+        .filter(|e| e.object.is_some())
+        .map(|e| e.size)
+        .sum();
+    let (local_file_count, local_bytes, local_modified_ms) =
+        summarize_local_targets(&proposal.locations);
     let details = ConflictDetails {
         proposal,
         request,
         preview,
         snapshot: snapshot.clone(),
         target_id: target_id.map(str::to_owned),
-        add_count,
-        replace_count,
+        add_count: counts.add,
+        replace_count: counts.replace,
         cloud_created_ms: snapshot.created_ms,
+        cloud_file_count,
+        cloud_bytes,
+        local_file_count,
+        local_bytes,
+        local_modified_ms,
     };
     Ok(details)
+}
+
+fn summarize_local_targets(
+    locations: &[maltoria_saves::identity::mapping::Mapped],
+) -> (usize, u64, Option<i64>) {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    let mut newest_ms: Option<i64> = None;
+    let mut stack: Vec<(PathBuf, usize)> = locations
+        .iter()
+        .map(|m| (m.physical.clone(), 0))
+        .collect();
+    let mut budget = 2048usize;
+    while let Some((path, depth)) = stack.pop() {
+        if budget == 0 || depth > 16 {
+            break;
+        }
+        budget -= 1;
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() {
+            files += 1;
+            bytes = bytes.saturating_add(meta.len());
+            if let Ok(modified) = meta.modified()
+                && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+            {
+                let ms = dur.as_millis().min(i64::MAX as u128) as i64;
+                newest_ms = Some(newest_ms.map_or(ms, |prev| prev.max(ms)));
+            }
+        } else if meta.is_dir()
+            && let Ok(entries) = std::fs::read_dir(&path)
+        {
+            for entry in entries.flatten() {
+                if budget == 0 {
+                    break;
+                }
+                stack.push((entry.path(), depth + 1));
+            }
+        }
+    }
+    (files, bytes, newest_ms)
 }
 
 #[cfg(test)]

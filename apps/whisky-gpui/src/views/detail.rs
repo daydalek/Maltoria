@@ -1157,6 +1157,29 @@ impl WhiskyApp {
             .child(play_slot)
             .when(!self.demo && cloud_work.is_none(), |d| {
                 let key = crate::saves::GameKey { container: g.container.clone(), id: g.id.clone() };
+                let sync_key = key.clone();
+                let launching_saves = self.is_launching_with_saves(&g.container, &g.id);
+                let save_pill = {
+                    let h = &crate::i18n::s().save_center;
+                    let (tone, label) = if launching_saves {
+                        (crate::controls::SyncPillTone::Syncing, h.cloud_syncing_short)
+                    } else if self.offline() {
+                        (crate::controls::SyncPillTone::Offline, crate::i18n::s().saves.title)
+                    } else if self.global_saves.remembered().is_some()
+                        && (self.save_sync.automatic || self.save_sync.restore_enabled())
+                    {
+                        (crate::controls::SyncPillTone::Synced, h.cloud_synced_short)
+                    } else {
+                        (crate::controls::SyncPillTone::Unconfigured, crate::i18n::s().saves.title)
+                    };
+                    crate::controls::SyncStatusPill::new("detail-saves-status-pill", tone, label)
+                        .tooltip(crate::i18n::s().saves.title)
+                        .rotating_icon(launching_saves)
+                        .motion(self.motion_enabled(cx))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_preview_sheet(PreviewSheet::Saves(sync_key.clone()), cx);
+                        }))
+                };
                 let utility = |id: &'static str, symbol: &'static str, tip: &'static str| {
                     row().id(id).debug_selector(|| id.to_owned()).size(px(layout.sec_cta_h)).flex_shrink_0()
                         .items_center().justify_center().rounded_full()
@@ -1164,7 +1187,19 @@ impl WhiskyApp {
                         .hover(move |d| d.bg(rgba(tokens.control_hover))).cursor_pointer()
                         .tooltip(text_tip(tip)).child(icon(symbol, theme::ICON_SM).text_color(rgb(tokens.text)))
                 };
-                d.child(row().w_full().gap(px(theme::SPACE_XS)).child(
+                d.when(launching_saves, |col| {
+                    col.child(
+                        crate::controls::AlertBanner::new(
+                            "detail-launch-sync-banner",
+                            crate::controls::CalloutTone::Busy,
+                            crate::i18n::s().save_remote.check_notice,
+                        )
+                        .compact(true)
+                        .motion(self.motion_enabled(cx)),
+                    )
+                })
+                .child(row().w_full().items_center().justify_between().child(save_pill))
+                .child(row().w_full().gap(px(theme::SPACE_XS)).child(
                     row()
                         .id("detail-translation").debug_selector(|| "detail-translation".into())
                         .flex_1().min_w_0()

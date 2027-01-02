@@ -92,6 +92,7 @@ pub(crate) struct SaveRemote {
     sign_in: Option<SaveSignIn>,
     notice: Option<Notice>,
     history: Vec<Version>,
+    cloud_games: Vec<maltoria_saves::identity::presets::Preset>,
     page: usize,
     preview: Option<ImportReview>,
     pending: Option<(Vec<String>, Option<String>)>,
@@ -100,6 +101,9 @@ pub(crate) struct SaveRemote {
     gc_remove: Vec<Version>,
     gc_preview: Option<GcPreview>,
     gc_history_deleted: bool,
+    privacy_open: bool,
+    gc_open: bool,
+    auto_restore_after_import: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -182,7 +186,7 @@ pub(super) enum Job {
 }
 enum Answer {
     Published(Version, Option<TransferStats>),
-    History(Vec<Version>),
+    History(Vec<Version>, Vec<maltoria_saves::identity::presets::Preset>),
     Preview(Version, Vec<RemoteGame>),
     Imported(Vec<String>),
     Usage(RemoteUsage, Vec<Version>),
@@ -197,15 +201,26 @@ pub(super) fn delivery_notice(stats: &TransferStats) -> String {
     )
 }
 impl WhiskyApp {
-    // Closing, navigating away, and the explicit Forget action end the UI
-    // credential session. A previously confirmed background transfer may finish,
-    // but its completion cannot repopulate a dismissed form or session.
+    // Closing Saves completely and the explicit Forget action end the UI
+    // credential session. Switching tabs within the open Save Center keeps the
+    // non-credential destination and browsed cloud history intact.
     pub(crate) fn leave_remote_panel(&mut self) {
         self.global_saves.plan = None;
         self.dismiss_google_setup_saves();
         self.save_remote.pending = None;
         let migrating = self.global_saves.migration_versions.take().is_some();
         if self.cancel_cloud_sign_in() {
+            return;
+        }
+        // While the Save Center page itself remains open, keep destination and
+        // browsed history across tab switches unless leaving migration or WebDAV.
+        if self.global_saves_open() && !migrating {
+            if self.save_remote.form.is_some()
+                || matches!(self.save_remote.destination, Some(Destination::Dav { .. }))
+            {
+                // WebDAV password stays strictly in-memory for the active tab.
+                self.save_remote = SaveRemote::default();
+            }
             return;
         }
         if migrating
@@ -325,7 +340,7 @@ impl WhiskyApp {
 
     fn accepts_save_login(&self, id: uuid::Uuid) -> bool {
         self.save_remote.sign_in.as_ref().is_some_and(|op| op.id == id)
-            && self.preview.sheet == Some(PreviewSheet::GlobalSaves)
+            && self.global_saves_open()
             && self.global_saves.remote_tab_active()
     }
 
@@ -351,7 +366,7 @@ impl WhiskyApp {
         paths: Vec<String>,
         cx: &mut Context<Self>,
     ) {
-        if self.save_remote.busy || !matches!(self.preview.sheet, Some(PreviewSheet::GlobalSaves)) {
+        if self.save_remote.busy || !self.global_saves_open() {
             return;
         }
         if let [p] = paths.as_slice() {
@@ -399,14 +414,25 @@ impl WhiskyApp {
         } else {
             Some((user, password))
         };
+        let trimmed_endpoint = endpoint.trim();
+        let safe_endpoint = (!trimmed_endpoint.is_empty()
+            && trimmed_endpoint.len() <= 512
+            && !trimmed_endpoint.contains('@')
+            && !trimmed_endpoint.chars().any(char::is_control))
+        .then(|| trimmed_endpoint.to_owned());
         let dst = Destination::Dav {
-            endpoint: endpoint.trim().to_owned(),
+            endpoint: trimmed_endpoint.to_owned(),
             credentials: creds,
         };
         if dst.open(false).is_err() {
             self.edit_remote_dav(window, cx);
-            if let Some(user) = safe_user && let Some(fields) = &self.save_remote.form {
-                fields[1].update(cx, |s, cx| s.set_value(user, window, cx));
+            if let Some(fields) = &self.save_remote.form {
+                if let Some(url) = safe_endpoint {
+                    fields[0].update(cx, |s, cx| s.set_value(url, window, cx));
+                }
+                if let Some(user) = safe_user {
+                    fields[1].update(cx, |s, cx| s.set_value(user, window, cx));
+                }
             }
             self.save_remote.notice = Some(Notice::Failure(s().save_remote.error_webdav.to_owned()))
         } else {
@@ -568,10 +594,14 @@ impl WhiskyApp {
                 }
                 Job::List => {
                     let versions = remote.versions()?;
-                    if let Ok(root) = root {
-                        let _ = last.save_if_unset(&root);
-                    }
-                    Answer::History(versions)
+                    let repo = root.ok().and_then(|p| {
+                        let _ = last.save_if_unset(&p);
+                        maltoria_saves::Repository::open(p).ok()
+                    });
+                    let games = remote
+                        .continuations_all(repo.as_ref())
+                        .unwrap_or_default();
+                    Answer::History(versions, games)
                 }
                 Job::Preview(v) => {
                     let mut g = remote.inspect(&v)?;
@@ -755,7 +785,7 @@ impl WhiskyApp {
                 r.preview = None;
                 r.page = 0
             }
-            Ok(Answer::History(h)) => {
+            Ok(Answer::History(h, games)) => {
                 if self.global_saves.remembered().is_none() && let Some(dst) = &r.destination {
                     self.global_saves.set_remembered(Some(Remembered::of(dst, r.limited)));
                 }
@@ -763,6 +793,7 @@ impl WhiskyApp {
                     r.notice = Some(Notice::Empty)
                 }
                 r.history = h;
+                r.cloud_games = games;
                 r.preview = None;
                 r.page = 0
             }
@@ -799,8 +830,13 @@ impl WhiskyApp {
                 r.notice = Some(Notice::GcDone);
             }
             Ok(Answer::Imported(ids)) => {
-                self.global_saves.imported_versions(ids);
+                let open_restore = std::mem::take(&mut r.auto_restore_after_import);
+                self.global_saves.imported_versions(ids.clone());
                 r.notice = Some(Notice::Imported);
+                if open_restore && !ids.is_empty() {
+                    self.show_imported_saves_for(ids, None, cx);
+                    return;
+                }
             }
         }
         cx.notify()
@@ -813,22 +849,22 @@ impl WhiskyApp {
         let blocked = self.save_restore.busy() || (self.offline() && !matches!(r.destination, Some(Destination::Folder(_))));
         let destination_busy = self.save_restore.busy() || r.busy || self.google_setup.busy() || transfer_active;
 
-        let privacy_banner = row()
-            .gap(px(theme::SPACE_MD))
-            .px(px(theme::SPACE_LG))
-            .py(px(theme::SPACE_MD))
-            .rounded(px(theme::RADIUS_SM))
-            .bg(rgba(theme::card_bg_subtle()))
-            .border_1()
-            .border_color(rgba(theme::card_border()))
-            .items_center()
-            .child(icon("info", theme::ICON_SM).text_color(rgb(theme::subtext())))
-            .child(
-                muted(t.privacy_hint)
-                    .flex_1()
-                    .min_w_0()
-                    .typ_leading(theme::TypeRole::LabelLarge),
-            );
+        let motion = self.motion_enabled(cx);
+        let privacy_banner = crate::controls::AnimatedDisclosure::new(
+            "remote-privacy-disclosure",
+            t.privacy_details_title,
+            r.privacy_open,
+        )
+        .card_framed(true)
+        .motion(motion)
+        .on_toggle(cx.listener(|this, _, _, cx| {
+            this.save_remote.privacy_open = !this.save_remote.privacy_open;
+            cx.notify();
+        }))
+        .body(
+            muted(t.privacy_hint)
+                .typ_leading(theme::TypeRole::LabelLarge),
+        );
 
         let mut dest_body = col().gap(px(theme::SPACE_MD)).children(self.remembered_row(destination_busy, cx)).child(self.cloud_login_preference(cx)).child(
             row()
@@ -1072,6 +1108,7 @@ impl WhiskyApp {
                     keep_row = keep_row.child(
                         Button::new(("remote-keep", n))
                             .small()
+                            .when(keep == n, |b| b.primary())
                             .label(t.keep_remote(n))
                             .disabled(blocked || r.busy || transfer_active)
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1082,56 +1119,79 @@ impl WhiskyApp {
                             })),
                     );
                 }
-                dest_body = dest_body.child(keep_row).child(
-                    Button::new("remote-gc-preview")
-                        .label(t.gc_preview_button)
-                        .disabled(blocked || r.busy || transfer_active)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.run_remote(Job::GcPreview(keep), cx)
-                        })),
-                );
-            }
-            if let Some(preview) = r.gc_preview.clone() {
-                let remove = r.gc_remove.clone();
-                let empty_gc = if r.gc_history_deleted {
-                    preview.reclaim_objects.is_empty()
-                } else {
-                    remove.is_empty()
-                };
-                dest_body = dest_body.child(
-                    col()
-                        .gap(px(theme::SPACE_SM))
-                        .p(px(theme::SPACE_LG))
-                        .rounded(px(theme::RADIUS_SM))
-                        .bg(rgba(theme::warning_bg()))
-                        .border_1()
-                        .border_color(rgba(theme::warning_border()))
-                        .child(muted(if r.gc_history_deleted {
-                            t.gc_reclaim_preview(
-                                &preview.reclaim_objects.len().to_string(),
-                                &preview.withheld_recent.to_string(),
-                                &format_bytes_human(preview.reclaim_bytes),
-                            )
-                        } else {
-                            t.gc_history_preview(remove.len())
-                        }))
-                        .child(
-                            Button::new("remote-gc-confirm")
-                                .primary()
-                                .label(if r.gc_history_deleted {
-                                    t.gc_reclaim_confirm
-                                } else {
-                                    t.gc_history_confirm
-                                })
-                                .disabled(blocked || r.busy || transfer_active || empty_gc)
+                let mut gc_body = col()
+                    .gap(px(theme::SPACE_SM))
+                    .child(keep_row)
+                    .child(
+                        row().child(
+                            Button::new("remote-gc-preview")
+                                .small()
+                                .label(t.gc_preview_button)
+                                .disabled(blocked || r.busy || transfer_active)
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if this.save_remote.gc_history_deleted {
-                                        this.run_remote(Job::GcReclaim(preview.clone()), cx);
-                                    } else {
-                                        this.run_remote(Job::GcDeleteHistory(remove.clone()), cx);
-                                    }
+                                    this.run_remote(Job::GcPreview(keep), cx)
                                 })),
                         ),
+                    );
+                if let Some(preview) = r.gc_preview.clone() {
+                    let remove = r.gc_remove.clone();
+                    let empty_gc = if r.gc_history_deleted {
+                        preview.reclaim_objects.is_empty()
+                    } else {
+                        remove.is_empty()
+                    };
+                    gc_body = gc_body.child(
+                        col()
+                            .gap(px(theme::SPACE_SM))
+                            .p(px(theme::SPACE_LG))
+                            .rounded(px(theme::RADIUS_SM))
+                            .bg(rgba(theme::warning_bg()))
+                            .border_1()
+                            .border_color(rgba(theme::warning_border()))
+                            .child(muted(if r.gc_history_deleted {
+                                t.gc_reclaim_preview(
+                                    &preview.reclaim_objects.len().to_string(),
+                                    &preview.withheld_recent.to_string(),
+                                    &format_bytes_human(preview.reclaim_bytes),
+                                )
+                            } else {
+                                t.gc_history_preview(remove.len())
+                            }))
+                            .child(
+                                Button::new("remote-gc-confirm")
+                                    .primary()
+                                    .label(if r.gc_history_deleted {
+                                        t.gc_reclaim_confirm
+                                    } else {
+                                        t.gc_history_confirm
+                                    })
+                                    .disabled(blocked || r.busy || transfer_active || empty_gc)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.save_remote.gc_history_deleted {
+                                            this.run_remote(Job::GcReclaim(preview.clone()), cx);
+                                        } else {
+                                            this.run_remote(
+                                                Job::GcDeleteHistory(remove.clone()),
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                            ),
+                    );
+                }
+                dest_body = dest_body.child(
+                    crate::controls::AnimatedDisclosure::new(
+                        "remote-gc-disclosure",
+                        t.cloud_cleanup_title,
+                        r.gc_open || r.gc_preview.is_some(),
+                    )
+                    .card_framed(true)
+                    .motion(motion)
+                    .on_toggle(cx.listener(|this, _, _, cx| {
+                        this.save_remote.gc_open = !this.save_remote.gc_open;
+                        cx.notify();
+                    }))
+                    .body(gc_body),
                 );
             }
             if let Some((ids, batch)) = &r.pending
@@ -1192,6 +1252,54 @@ impl WhiskyApp {
             .children(self.save_handoff_card(cx))
             .child(privacy_banner)
             .child(section_card(t.title, None, dest_body));
+
+        if !self.global_saves.exporting()
+            && r.destination.is_some()
+            && !r.cloud_games.is_empty()
+        {
+            let mut games_body = col().gap(px(theme::SPACE_XS));
+            for (idx, preset) in r.cloud_games.iter().take(12).enumerate() {
+                let ts = chrono::DateTime::from_timestamp_millis(preset.created_ms).map_or_else(
+                    || c.unknown.to_owned(),
+                    |d| {
+                        d.with_timezone(&chrono::Local)
+                            .format("%Y-%m-%d %H:%M")
+                            .to_string()
+                    },
+                );
+                games_body = games_body.child(
+                    row()
+                        .id(("remote-cloud-game", idx))
+                        .gap(px(theme::SPACE_MD))
+                        .px(px(theme::SPACE_MD))
+                        .py(px(theme::SPACE_SM))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(rgba(theme::card_bg_subtle()))
+                        .border_1()
+                        .border_color(rgba(theme::card_border()))
+                        .items_center()
+                        .child(icon("cloud-check", theme::ICON_SM).text_color(rgb(theme::accent_fg())))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .typ(theme::TypeRole::BodyMedium)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme::text()))
+                                .truncate()
+                                .child(preset.game.title.clone()),
+                        )
+                        .child(pill_badge(
+                            preset.game.backend.clone(),
+                            theme::badge_bg(),
+                            theme::badge_text(),
+                            None,
+                        ))
+                        .child(muted(ts).typ(theme::TypeRole::LabelMedium)),
+                );
+            }
+            root = root.child(section_card(t.cloud_copy_title, None, games_body));
+        }
 
         if !self.global_saves.exporting() && r.destination.is_some() && !r.history.is_empty() {
             let mut history_body = col().gap(px(theme::SPACE_SM));
@@ -1304,7 +1412,9 @@ impl WhiskyApp {
             );
             for (index, g) in review.games[shown.clone()].iter().enumerate() {
                 let version = review.version.clone();
+                let version_restore = review.version.clone();
                 let snapshot = g.snapshot_id.clone();
+                let snapshot_restore = g.snapshot_id.clone();
                 let time = chrono::DateTime::from_timestamp_millis(g.created_ms).map_or_else(
                     || c.unknown.to_owned(),
                     |x| {
@@ -1335,6 +1445,8 @@ impl WhiskyApp {
                         .child(muted(time).typ(theme::TypeRole::LabelMedium))
                         .child(
                             Button::new(("remote-import-one", index))
+                                .small()
+                                .ghost()
                                 .label(s().migration.get_saves)
                                 .disabled(blocked || r.busy || transfer_active)
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1342,8 +1454,34 @@ impl WhiskyApp {
                                         p.version == version
                                             && p.games.iter().any(|g| g.snapshot_id == snapshot)
                                     }) {
+                                        this.save_remote.auto_restore_after_import = false;
                                         this.run_remote(
                                             Job::Retrieve(version.clone(), Some(snapshot.clone())),
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new(("remote-restore-one", index))
+                                .small()
+                                .primary()
+                                .icon(icon("download", theme::ICON_SM))
+                                .label(t.download_and_restore)
+                                .disabled(blocked || r.busy || transfer_active)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.save_remote.preview.as_ref().is_some_and(|p| {
+                                        p.version == version_restore
+                                            && p.games
+                                                .iter()
+                                                .any(|g| g.snapshot_id == snapshot_restore)
+                                    }) {
+                                        this.save_remote.auto_restore_after_import = true;
+                                        this.run_remote(
+                                            Job::Retrieve(
+                                                version_restore.clone(),
+                                                Some(snapshot_restore.clone()),
+                                            ),
                                             cx,
                                         );
                                     }
@@ -1742,26 +1880,17 @@ impl WhiskyApp {
         };
 
         let mut detail = col().gap(px(5.));
+        let motion = self.motion_enabled(cx);
         match &task.state {
             BackupJobState::Running { progress, .. } => {
                 if let Ok(p) = progress.lock() {
-                    if let Some(frac) = fraction {
-                        detail = detail.child(
-                            col()
-                                .w_full()
-                                .h(px(3.))
-                                .rounded_full()
-                                .overflow_hidden()
-                                .bg(rgb(theme::surface_container_highest()))
-                                .child(
-                                    div()
-                                        .rounded_full()
-                                        .bg(rgb(tone))
-                                        .h_full()
-                                        .w(relative(frac)),
-                                ),
-                        );
-                    }
+                    detail = detail.child(
+                        crate::controls::AnimatedProgressBar::new(
+                            "save-backup-widget-progress",
+                            fraction,
+                        )
+                        .motion(motion),
+                    );
                     if p.bytes_total > 0 {
                         detail = detail.child(muted(format!(
                             "{} / {}",
@@ -1805,7 +1934,7 @@ impl WhiskyApp {
                 .label(t.backup_open_saves)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.dismiss_save_backup_details(window, cx);
-                    this.open_preview_sheet(PreviewSheet::GlobalSaves, cx);
+                    this.open_global_saves(cx);
                 })),
         );
         if is_failed {
