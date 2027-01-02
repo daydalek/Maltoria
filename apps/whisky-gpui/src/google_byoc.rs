@@ -19,6 +19,100 @@ pub(crate) enum Error {
     StoreUnavailable,
 }
 
+/// Non-secret diagnostic classification for `Error::StoreUnavailable` so the
+/// UI can give actionable guidance (e.g. installing `libsecret-tools` vs
+/// unlocking the OS keyring) without exposing raw subprocess stderr or secrets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyringIssue {
+    /// `/usr/bin/secret-tool` is not installed (Linux: install `libsecret-tools`).
+    MissingSecretTool,
+    /// Keyring / D-Bus Secret Service is locked, unreachable, or timed out.
+    KeyringLocked,
+    /// Generic credential store failure.
+    Unavailable,
+}
+
+mod keyring_diag {
+    use super::KeyringIssue;
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    const NONE: u8 = 0;
+    const MISSING_SECRET_TOOL: u8 = 1;
+    const KEYRING_LOCKED: u8 = 2;
+    const UNAVAILABLE: u8 = 3;
+
+    static LAST: AtomicU8 = AtomicU8::new(NONE);
+
+    pub(super) fn clear() {
+        LAST.store(NONE, Ordering::Release);
+    }
+
+    pub(super) fn record(issue: KeyringIssue) {
+        let code = match issue {
+            KeyringIssue::MissingSecretTool => MISSING_SECRET_TOOL,
+            KeyringIssue::KeyringLocked => KEYRING_LOCKED,
+            KeyringIssue::Unavailable => UNAVAILABLE,
+        };
+        LAST.store(code, Ordering::Release);
+    }
+
+    pub(super) fn last() -> Option<KeyringIssue> {
+        match LAST.load(Ordering::Acquire) {
+            MISSING_SECRET_TOOL => Some(KeyringIssue::MissingSecretTool),
+            KEYRING_LOCKED => Some(KeyringIssue::KeyringLocked),
+            UNAVAILABLE => Some(KeyringIssue::Unavailable),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn classify_linux_store_failure(
+    spawn_err: Option<std::io::ErrorKind>,
+    timed_out: bool,
+    has_dbus_session: bool,
+    has_stderr: bool,
+) -> KeyringIssue {
+    if spawn_err == Some(std::io::ErrorKind::NotFound) {
+        KeyringIssue::MissingSecretTool
+    } else if timed_out {
+        KeyringIssue::KeyringLocked
+    } else if has_dbus_session && has_stderr {
+        KeyringIssue::KeyringLocked
+    } else {
+        KeyringIssue::Unavailable
+    }
+}
+
+/// Returns the most recent recorded OS keyring issue, if any.
+pub(crate) fn last_keyring_issue() -> Option<KeyringIssue> {
+    keyring_diag::last()
+}
+
+/// Best-effort non-secret diagnosis when `Error::StoreUnavailable` occurs.
+pub(crate) fn diagnose_store_unavailable() -> KeyringIssue {
+    if let Some(issue) = keyring_diag::last() {
+        return issue;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if !Path::new("/usr/bin/secret-tool").exists() {
+            return KeyringIssue::MissingSecretTool;
+        }
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
+            return KeyringIssue::KeyringLocked;
+        }
+        KeyringIssue::Unavailable
+    }
+    #[cfg(target_os = "macos")]
+    {
+        KeyringIssue::KeyringLocked
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        KeyringIssue::Unavailable
+    }
+}
+
 // Do not derive Debug for any credential container. Store only the two
 // validated fields, never arbitrary user-supplied JSON, URIs or file paths.
 #[derive(Deserialize, Serialize)]
@@ -85,9 +179,18 @@ pub(crate) fn keychain_item(service: &str, account: &str) -> security_framework:
 impl Vault for System {
     fn read(&self) -> Result<Option<Vec<u8>>, Error> {
         match security_framework::passwords::generic_password(keychain_item(SERVICE, ACCOUNT)) {
-            Ok(v) => Ok(Some(v)),
-            Err(e) if e.code() == -25300 => Ok(None), // errSecItemNotFound
-            Err(_) => Err(Error::StoreUnavailable),
+            Ok(v) => {
+                keyring_diag::clear();
+                Ok(Some(v))
+            }
+            Err(e) if e.code() == -25300 => {
+                keyring_diag::clear();
+                Ok(None) // errSecItemNotFound
+            }
+            Err(_) => {
+                keyring_diag::record(KeyringIssue::KeyringLocked);
+                Err(Error::StoreUnavailable)
+            }
         }
     }
     fn write(&self, bytes: &[u8]) -> Result<(), Error> {
@@ -95,15 +198,28 @@ impl Vault for System {
             bytes,
             keychain_item(SERVICE, ACCOUNT),
         )
-        .map_err(|_| Error::StoreUnavailable)
+        .map(|()| keyring_diag::clear())
+        .map_err(|_| {
+            keyring_diag::record(KeyringIssue::KeyringLocked);
+            Error::StoreUnavailable
+        })
     }
     fn remove(&self) -> Result<(), Error> {
         match security_framework::passwords::delete_generic_password_options(keychain_item(
             SERVICE, ACCOUNT,
         )) {
-            Ok(()) => Ok(()),
-            Err(e) if e.code() == -25300 => Ok(()),
-            Err(_) => Err(Error::StoreUnavailable),
+            Ok(()) => {
+                keyring_diag::clear();
+                Ok(())
+            }
+            Err(e) if e.code() == -25300 => {
+                keyring_diag::clear();
+                Ok(())
+            }
+            Err(_) => {
+                keyring_diag::record(KeyringIssue::KeyringLocked);
+                Err(Error::StoreUnavailable)
+            }
         }
     }
 }
@@ -137,6 +253,7 @@ pub(crate) fn os_secret_tool_named(
 
     // A fixed executable and fixed attributes. The credential is never in
     // argv, env or a temp file. No plaintext/keyfile fallback on headless Linux.
+    let has_dbus_session = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some();
     let mut cmd = Command::new("/usr/bin/secret-tool");
     cmd.env_clear();
     for key in [
@@ -167,10 +284,24 @@ pub(crate) fn os_secret_tool_named(
     })
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|_| Error::StoreUnavailable)?;
+    let mut child = cmd.spawn().map_err(|err| {
+        keyring_diag::record(classify_linux_store_failure(
+            Some(err.kind()),
+            false,
+            has_dbus_session,
+            false,
+        ));
+        Error::StoreUnavailable
+    })?;
     let stdin = child.stdin.take();
-    let stdout = child.stdout.take().ok_or(Error::StoreUnavailable)?;
-    let stderr = child.stderr.take().ok_or(Error::StoreUnavailable)?;
+    let stdout = child.stdout.take().ok_or_else(|| {
+        keyring_diag::record(KeyringIssue::Unavailable);
+        Error::StoreUnavailable
+    })?;
+    let stderr = child.stderr.take().ok_or_else(|| {
+        keyring_diag::record(KeyringIssue::Unavailable);
+        Error::StoreUnavailable
+    })?;
     std::thread::scope(|scope| {
         // Drain while secret-tool runs: a valid refresh grant can exceed a
         // single pipe buffer. Neither provider text nor credentials are logged.
@@ -190,30 +321,68 @@ pub(crate) fn os_secret_tool_named(
             match child.try_wait() {
                 Ok(Some(s)) => break s,
                 Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(25)),
-                _ => {
+                Ok(None) => {
                     let _ = child.kill();
                     let _ = child.wait();
+                    keyring_diag::record(classify_linux_store_failure(
+                        None,
+                        true,
+                        has_dbus_session,
+                        false,
+                    ));
+                    return Err(Error::StoreUnavailable);
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    keyring_diag::record(KeyringIssue::Unavailable);
                     return Err(Error::StoreUnavailable);
                 }
             }
         };
         write
             .join()
-            .map_err(|_| Error::StoreUnavailable)?
-            .map_err(|_| Error::StoreUnavailable)?;
+            .map_err(|_| {
+                keyring_diag::record(KeyringIssue::Unavailable);
+                Error::StoreUnavailable
+            })?
+            .map_err(|_| {
+                keyring_diag::record(KeyringIssue::Unavailable);
+                Error::StoreUnavailable
+            })?;
         let b = read
             .join()
-            .map_err(|_| Error::StoreUnavailable)?
-            .map_err(|_| Error::StoreUnavailable)?;
+            .map_err(|_| {
+                keyring_diag::record(KeyringIssue::Unavailable);
+                Error::StoreUnavailable
+            })?
+            .map_err(|_| {
+                keyring_diag::record(KeyringIssue::Unavailable);
+                Error::StoreUnavailable
+            })?;
         let n = diagnostic
             .join()
-            .map_err(|_| Error::StoreUnavailable)?
-            .map_err(|_| Error::StoreUnavailable)?;
+            .map_err(|_| {
+                keyring_diag::record(KeyringIssue::Unavailable);
+                Error::StoreUnavailable
+            })?
+            .map_err(|_| {
+                keyring_diag::record(KeyringIssue::Unavailable);
+                Error::StoreUnavailable
+            })?;
         if status.success() && b.len() <= MAX_INPUT as usize {
+            keyring_diag::clear();
             Ok(Some(b))
         } else if action != "store" && status.code() == Some(1) && b.is_empty() && n == 0 {
+            keyring_diag::clear();
             Ok(None)
         } else {
+            keyring_diag::record(classify_linux_store_failure(
+                None,
+                false,
+                has_dbus_session,
+                n > 0,
+            ));
             Err(Error::StoreUnavailable)
         }
     })
@@ -247,14 +416,25 @@ fn load_from(vault: &impl Vault) -> Result<Option<DesktopClient>, Error> {
 }
 
 fn read_import(path: &Path) -> Result<DesktopClient, Error> {
+    use std::os::unix::fs::MetadataExt;
+    // Resolve user-selected symlinks safely, then verify the canonical target
+    // is a bounded regular file before and after opening with O_NOFOLLOW|O_NONBLOCK.
+    let canonical = std::fs::canonicalize(path).map_err(|_| Error::InvalidFile)?;
+    let target_meta = std::fs::symlink_metadata(&canonical).map_err(|_| Error::InvalidFile)?;
+    if !target_meta.is_file() || target_meta.len() > MAX_INPUT {
+        return Err(Error::InvalidFile);
+    }
     let mut data = Vec::new();
     let file = File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
+        .open(&canonical)
         .map_err(|_| Error::InvalidFile)?;
     let meta = file.metadata().map_err(|_| Error::InvalidFile)?;
-    if !meta.is_file() || meta.len() > MAX_INPUT {
+    if !meta.is_file()
+        || meta.len() > MAX_INPUT
+        || (meta.dev(), meta.ino()) != (target_meta.dev(), target_meta.ino())
+    {
         return Err(Error::InvalidFile);
     }
     file.take(MAX_INPUT + 1)
@@ -426,13 +606,27 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let selected = dir.join("data");
         let alias = dir.join("alias");
+        let broken = dir.join("broken");
+        let dir_alias = dir.join("dir_alias");
+        let fifo = dir.join("fifo");
         let vault = Memory::default();
         fs::write(&selected, MOCK).unwrap();
         std::os::unix::fs::symlink(&selected, &alias).unwrap();
-        assert_eq!(import_to(&alias, &vault), Err(Error::InvalidFile));
+        std::os::unix::fs::symlink(dir.join("missing.json"), &broken).unwrap();
+        std::os::unix::fs::symlink(&dir, &dir_alias).unwrap();
+        // A symlink to a bounded regular JSON file is accepted safely.
+        assert!(import_to(&alias, &vault).is_ok());
+        vault.remove().unwrap();
+        // Broken symlinks, directories, symlinked directories, FIFOs, and oversized files are rejected.
+        assert_eq!(import_to(&broken, &vault), Err(Error::InvalidFile));
         assert_eq!(import_to(&dir, &vault), Err(Error::InvalidFile));
+        assert_eq!(import_to(&dir_alias, &vault), Err(Error::InvalidFile));
+        let fifo_c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        assert_eq!(import_to(&fifo, &vault), Err(Error::InvalidFile));
         fs::write(&selected, vec![b' '; MAX_INPUT as usize + 1]).unwrap();
         assert_eq!(import_to(&selected, &vault), Err(Error::InvalidFile));
+        assert_eq!(import_to(&alias, &vault), Err(Error::InvalidFile));
         assert!(
             decode_import(
                 MOCK.replace(".apps.googleusercontent.com", ".example.invalid")
@@ -442,6 +636,30 @@ mod tests {
         );
         assert!(load_from(&vault).unwrap().is_none());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn linux_keyring_issue_classification_distinguishes_missing_tool_locked_and_unavailable() {
+        assert_eq!(
+            classify_linux_store_failure(Some(std::io::ErrorKind::NotFound), false, true, false),
+            KeyringIssue::MissingSecretTool
+        );
+        assert_eq!(
+            classify_linux_store_failure(None, true, true, false),
+            KeyringIssue::KeyringLocked
+        );
+        assert_eq!(
+            classify_linux_store_failure(None, false, true, true),
+            KeyringIssue::KeyringLocked
+        );
+        assert_eq!(
+            classify_linux_store_failure(None, false, false, true),
+            KeyringIssue::Unavailable
+        );
+        assert_eq!(
+            classify_linux_store_failure(Some(std::io::ErrorKind::PermissionDenied), false, false, false),
+            KeyringIssue::Unavailable
+        );
     }
 }
 

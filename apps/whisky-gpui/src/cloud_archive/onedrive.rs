@@ -23,10 +23,22 @@ const MAX_RESPONSE: usize = 1 << 20;
 const MAX_CHILDREN: usize = 4096;
 const MAX_PAGES: usize = 64;
 const MAX_PARTS: usize = 128;
+const METADATA_CONCURRENCY: usize = 4;
 const SIGNED_URL_TTL: Duration = Duration::from_secs(240);
+const ETAG_REVISION_PREFIX: &str = "etag.";
 
 fn invalid(label: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, label)
+}
+
+fn etag_revision(etag: &str) -> String {
+    format!("{ETAG_REVISION_PREFIX}{:x}", Sha256::digest(etag.as_bytes()))
+}
+
+fn is_etag_revision(revision: &str) -> bool {
+    revision
+        .strip_prefix(ETAG_REVISION_PREFIX)
+        .is_some_and(super::digest)
 }
 
 fn safe_id(id: &str) -> bool {
@@ -114,7 +126,6 @@ pub(crate) struct OneDriveEntry {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) folder: bool,
-    #[cfg(test)]
     pub(crate) length: u64,
 }
 
@@ -266,6 +277,28 @@ fn accepted_file(item: &Item, drive: &str) -> bool {
             == Some(drive)
 }
 
+fn validated_item_hashes(item: &Item) -> io::Result<(Option<String>, Option<String>)> {
+    let hashes = item
+        .file
+        .as_ref()
+        .and_then(|f| f.hashes.as_ref())
+        .ok_or_else(|| invalid("OneDrive archive has no source checksum"))?;
+    let digest = hashes
+        .sha256_hash
+        .as_deref()
+        .map(str::to_ascii_lowercase);
+    let quick_xor = hashes.quick_xor_hash.clone();
+    if digest.as_deref().is_some_and(|s| !super::digest(s))
+        || quick_xor
+            .as_deref()
+            .is_some_and(|s| !super::valid_quick_xor(s))
+        || (digest.is_none() && quick_xor.is_none())
+    {
+        return Err(invalid("OneDrive archive has no usable source checksum"));
+    }
+    Ok((digest, quick_xor))
+}
+
 impl OneDriveArchive {
     pub(crate) fn remembered(&self) -> bool {
         self.transport.remembered()
@@ -355,7 +388,6 @@ impl OneDriveArchive {
                     id: item.id,
                     name: item.name,
                     folder,
-                    #[cfg(test)]
                     length: item.size.unwrap_or(0),
                 });
             }
@@ -383,8 +415,9 @@ impl OneDriveArchive {
         format!("{:x}", hash.finalize())
     }
 
-    /// Resolve just the selected IDs in their given order. Only item metadata
-    /// can prove a file is still directly inside the folder the picker listed.
+    /// Resolve just the selected IDs in their given order, binding up to
+    /// `METADATA_CONCURRENCY` items in parallel while preserving input order
+    /// and returning the first validation error in order.
     pub(crate) fn bind_files(
         &self,
         selected_folder: Option<&str>,
@@ -399,13 +432,102 @@ impl OneDriveArchive {
         {
             return Err(invalid("invalid OneDrive archive selection"));
         }
-        ids.iter()
-            .map(|id| {
-                super::download_retry::retry_source_op_default(cancel, || {
-                    self.bind_one(id, folder)
-                })
-            })
-            .collect()
+        let check = || {
+            if cancel.load(Ordering::Relaxed) {
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            } else {
+                Ok(())
+            }
+        };
+        let lookup = |id: &String| -> io::Result<RemoteObject> {
+            check()?;
+            super::download_retry::retry_source_op_default(cancel, || self.bind_one(id, folder))
+        };
+        let mut objects = Vec::with_capacity(ids.len());
+        for batch in ids.chunks(METADATA_CONCURRENCY) {
+            if let [id] = batch {
+                objects.push(lookup(id)?);
+                continue;
+            }
+            check()?;
+            std::thread::scope(|scope| -> io::Result<()> {
+                let mut workers = Vec::new();
+                for id in &batch[1..] {
+                    workers.push(
+                        std::thread::Builder::new().spawn_scoped(scope, || lookup(id))?,
+                    );
+                }
+                objects.push(lookup(&batch[0])?);
+                for worker in workers {
+                    objects.push(
+                        worker
+                            .join()
+                            .map_err(|_| io::Error::other("OneDrive metadata worker failed"))??,
+                    );
+                }
+                Ok(())
+            })?;
+        }
+        check()?;
+        Ok(objects)
+    }
+
+    fn resolve_version(
+        &self,
+        base: &str,
+        length: u64,
+        stamp_time: chrono::DateTime<chrono::FixedOffset>,
+    ) -> io::Result<Option<String>> {
+        let collection = format!("{base}/versions");
+        let mut next = Some(collection.clone());
+        let mut seen = BTreeSet::new();
+        let mut exact_matches: Vec<String> = Vec::new();
+        let mut size_matches: Vec<(String, Option<chrono::DateTime<chrono::FixedOffset>>)> =
+            Vec::new();
+        let mut total_versions = 0usize;
+        while let Some(url) = next.take() {
+            if seen.len() >= MAX_PAGES || !seen.insert(url.clone()) {
+                return Err(invalid("invalid OneDrive version pagination"));
+            }
+            let response = self.transport.graph_get(&url, MAX_RESPONSE)?;
+            // OneDrive Personal can return 404/405 for /versions on some items;
+            // allow eTag+checksum fallback rather than hard-failing binding.
+            if matches!(response.status, 404 | 405) {
+                return Ok(None);
+            }
+            let versions: Page<Version> = decode(response)?;
+            for v in versions.value {
+                total_versions += 1;
+                if v.size == Some(length) && safe_version(&v.id) {
+                    let parsed = v
+                        .last_modified_date_time
+                        .as_deref()
+                        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
+                    if parsed == Some(stamp_time) {
+                        exact_matches.push(v.id.clone());
+                    }
+                    size_matches.push((v.id, parsed));
+                }
+            }
+            if let Some(link) = versions.next {
+                next = Some(
+                    checked_next(&collection, &link)
+                        .ok_or_else(|| invalid("unexpected OneDrive version continuation"))?,
+                );
+            }
+        }
+        if exact_matches.len() == 1 {
+            return Ok(exact_matches.pop());
+        }
+        if exact_matches.is_empty() && size_matches.len() == 1 {
+            let (id, parsed) = size_matches.pop().unwrap();
+            let close_timestamp = parsed
+                .is_none_or(|t| t.signed_duration_since(stamp_time).num_seconds().abs() <= 5);
+            if total_versions == 1 || close_timestamp {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
     }
 
     fn bind_one(&self, id: &str, expected_folder: &str) -> io::Result<RemoteObject> {
@@ -430,45 +552,19 @@ impl OneDriveArchive {
             .ok_or_else(|| invalid("OneDrive archive lacks a change token"))?;
         let stamp_time = chrono::DateTime::parse_from_rfc3339(stamp)
             .map_err(|_| invalid("invalid OneDrive modification timestamp"))?;
-        let collection = format!("{base}/versions");
-        let mut next = Some(collection.clone());
-        let mut seen = BTreeSet::new();
-        let mut revision = None;
-        while let Some(url) = next.take() {
-            if seen.len() >= MAX_PAGES || !seen.insert(url.clone()) {
-                return Err(invalid("invalid OneDrive version pagination"));
-            }
-            let versions: Page<Version> = self.get(&url)?;
-            for v in versions.value {
-                if v.size == Some(length)
-                    && v.last_modified_date_time
-                        .as_deref()
-                        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-                        == Some(stamp_time)
-                {
-                    if !safe_version(&v.id) || revision.replace(v.id).is_some() {
-                        return Err(invalid("ambiguous OneDrive archive version"));
-                    }
-                }
-            }
-            if let Some(link) = versions.next {
-                next = Some(
-                    checked_next(&collection, &link)
-                        .ok_or_else(|| invalid("unexpected OneDrive version continuation"))?,
-                );
-            }
-        }
-        let revision = revision.ok_or_else(|| {
-            invalid("OneDrive did not return the selected archive's exact version")
-        })?;
+        let (digest, quick_xor) = validated_item_hashes(&item)?;
+        let version_id = self.resolve_version(&base, length, stamp_time)?;
         // Re-read the mutable head so a concurrent change during binding cannot
         // be hidden by a coincidentally identical size.
         let again: Item = self.get(&item_url)?;
+        let (again_digest, again_quick_xor) = validated_item_hashes(&again)?;
         if !accepted_file(&again, &self.drive)
             || again.id != id
             || again.name != item.name
             || again.size != Some(length)
             || again.etag.as_deref() != Some(etag)
+            || again_digest != digest
+            || again_quick_xor != quick_xor
             || again
                 .last_modified_date_time
                 .as_deref()
@@ -477,6 +573,9 @@ impl OneDriveArchive {
         {
             return Err(invalid("OneDrive archive changed during selection"));
         }
+        // If /versions did not expose an exact match, fall back safely to an
+        // eTag-pinned revision since size, eTag, and source checksum all verified cleanly.
+        let revision = version_id.unwrap_or_else(|| etag_revision(etag));
         // A move can leave the size, content timestamp and version unchanged.
         // Do not rebase on the new parent, even if all selected files moved.
         // Leaving the proof absent lets the preview retire only the affected
@@ -484,20 +583,6 @@ impl OneDriveArchive {
         let parent_key = (self.parent_id(item.parent_reference.as_ref()) == Some(expected_folder)
             && self.parent_id(again.parent_reference.as_ref()) == Some(expected_folder))
             .then(|| self.parent_key(expected_folder));
-        let hashes = item
-            .file
-            .and_then(|f| f.hashes)
-            .ok_or_else(|| invalid("OneDrive archive has no source checksum"))?;
-        let digest = hashes.sha256_hash.map(|h| h.to_ascii_lowercase());
-        let quick_xor = hashes.quick_xor_hash;
-        if digest.as_deref().is_some_and(|s| !super::digest(s))
-            || quick_xor
-                .as_deref()
-                .is_some_and(|s| !super::valid_quick_xor(s))
-            || (digest.is_none() && quick_xor.is_none())
-        {
-            return Err(invalid("OneDrive archive has no usable source checksum"));
-        }
         Ok(RemoteObject {
             provider: Provider::OneDrive,
             parent_key,
@@ -523,11 +608,12 @@ impl OneDriveArchive {
                 "OneDrive archive belongs to another account or revision",
             ));
         }
-        Ok(format!(
-            "{}/versions/{}",
-            self.url(&object.item)?,
-            object.revision
-        ))
+        let base = self.url(&object.item)?;
+        if is_etag_revision(&object.revision) {
+            Ok(base)
+        } else {
+            Ok(format!("{base}/versions/{}", object.revision))
+        }
     }
 
     fn signed_url(
@@ -575,6 +661,34 @@ impl OneDriveArchive {
 impl ArchiveSource for OneDriveArchive {
     fn refresh(&self, object: &RemoteObject) -> io::Result<RemoteObject> {
         let url = self.version_url(object)?;
+        if is_etag_revision(&object.revision) {
+            let current: Item = self.get(&format!("{url}?$select={ITEM_FIELDS}"))?;
+            let (digest, quick_xor) = validated_item_hashes(&current)
+                .map_err(|_| super::download_issue(super::queue::Phase::SourceChanged))?;
+            let matches_etag = current
+                .etag
+                .as_deref()
+                .map(etag_revision)
+                .as_deref()
+                == Some(object.revision.as_str());
+            if !accepted_file(&current, &self.drive)
+                || current.id != object.item
+                || current.size != Some(object.length)
+                || !matches_etag
+                || digest != object.sha256
+                || quick_xor != object.quick_xor
+            {
+                return Err(super::download_issue(super::queue::Phase::SourceChanged));
+            }
+            if let Some(expected) = &object.parent_key
+                && self
+                    .parent_id(current.parent_reference.as_ref())
+                    .is_none_or(|parent| self.parent_key(parent) != *expected)
+            {
+                return Err(super::incomplete_volumes());
+            }
+            return Ok(object.clone());
+        }
         let version: Version = self.get(&url)?;
         if version.id != object.revision || version.size != Some(object.length) {
             return Err(super::download_issue(super::queue::Phase::SourceChanged));
@@ -919,5 +1033,114 @@ mod tests {
         assert!(!safe_version(".."));
         assert!(!safe_version("2.0/extra"));
         assert!(!safe_id("a%2fb"));
+        assert!(safe_version(&etag_revision("etag-1")));
+    }
+
+    #[test]
+    fn bind_files_overlaps_graph_metadata_and_falls_back_to_etag_when_versions_unmatched() {
+        use std::sync::Condvar;
+        struct ParallelFallback {
+            arrived: Mutex<usize>,
+            both: Condvar,
+            changed_etag: AtomicBool,
+            versions_404: bool,
+        }
+        impl Transport for ParallelFallback {
+            fn account(&self) -> &str { "drive" }
+            fn graph_get(&self, url: &str, _cap: usize) -> io::Result<ArchiveHttpResponse> {
+                let target = url.strip_prefix(&format!("{GRAPH}/drives/drive/")).unwrap();
+                let (path, _) = target.split_once('?').unwrap_or((target, ""));
+                match path {
+                    "root" => Ok(reply(json!({"id":"root1","name":"root","folder":{}}))),
+                    "items/p1" | "items/p2" => {
+                        let id = path.strip_prefix("items/").unwrap();
+                        if !self.changed_etag.load(Ordering::Acquire) {
+                            let mut n = self.arrived.lock().unwrap();
+                            *n += 1;
+                            if *n >= 2 {
+                                self.both.notify_all();
+                            } else {
+                                let (guard, _) = self.both.wait_timeout_while(
+                                    n,
+                                    Duration::from_secs(5),
+                                    |count| *count < 2,
+                                ).unwrap();
+                                assert!(*guard >= 2, "bind_files did not overlap Graph lookups");
+                            }
+                        }
+                        let etag = if self.changed_etag.load(Ordering::Acquire) { "e2" } else { "e1" };
+                        let name = if id == "p1" { "a.7z.001" } else { "a.7z.002" };
+                        Ok(reply(json!({
+                            "id": id, "name": name, "size": 6,
+                            "file": {"hashes": {"quickXorHash": "MIiBDGZAgxoAAAAABgAAAAAAAAA="}},
+                            "parentReference": {"driveId": "drive", "id": "folder"},
+                            "lastModifiedDateTime": "2026-05-01T08:00:00Z", "eTag": etag,
+                        })))
+                    }
+                    "items/p1/versions" | "items/p2/versions" => {
+                        if self.versions_404 {
+                            Ok(ArchiveHttpResponse {
+                                retry_after: None, status: 404, body: vec![],
+                                location: None, content_range: None,
+                            })
+                        } else {
+                            // Unmatched timestamp and size so /versions cannot match directly.
+                            Ok(reply(json!({"value": [{"id": "1.0", "size": 999, "lastModifiedDateTime": "2025-01-01T00:00:00Z"}]})))
+                        }
+                    }
+                    "items/p1/content" | "items/p2/content" => Ok(ArchiveHttpResponse {
+                        retry_after: None, status: 302, body: vec![],
+                        location: Some("https://storage.live.com/signed".into()), content_range: None,
+                    }),
+                    _ => Err(invalid("unexpected path")),
+                }
+            }
+            fn content_get(&self, _: &str, start: u64, end: u64) -> io::Result<ArchiveHttpResponse> {
+                let data = b"012345";
+                Ok(ArchiveHttpResponse {
+                    retry_after: None, status: 206,
+                    body: data[start as usize..end as usize].to_vec(),
+                    location: None,
+                    content_range: Some(format!("bytes {start}-{}/{}", end - 1, data.len())),
+                })
+            }
+        }
+        for versions_404 in [false, true] {
+            let transport = Arc::new(ParallelFallback {
+                arrived: Mutex::new(0),
+                both: Condvar::new(),
+                changed_etag: AtomicBool::new(false),
+                versions_404,
+            });
+            struct Wrapper(Arc<ParallelFallback>);
+            impl Transport for Wrapper {
+                fn account(&self) -> &str { self.0.account() }
+                fn graph_get(&self, url: &str, cap: usize) -> io::Result<ArchiveHttpResponse> {
+                    self.0.graph_get(url, cap)
+                }
+                fn content_get(&self, url: &str, s: u64, e: u64) -> io::Result<ArchiveHttpResponse> {
+                    self.0.content_get(url, s, e)
+                }
+            }
+            let reader = OneDriveArchive::with_transport(
+                Box::new(Wrapper(transport.clone())),
+                &AtomicBool::new(false),
+            ).unwrap();
+            let bound = reader
+                .bind_files(Some("folder"), &["p2".into(), "p1".into()], &AtomicBool::new(false))
+                .unwrap();
+            // Order preserved despite parallel execution.
+            assert_eq!((bound[0].item.as_str(), bound[1].item.as_str()), ("p2", "p1"));
+            assert!(is_etag_revision(&bound[0].revision));
+            assert_eq!(reader.refresh(&bound[0]).unwrap(), bound[0]);
+            assert_eq!(reader.read_range(&bound[0], 0..3).unwrap(), b"012");
+            // Head eTag mutation is caught on refresh as SourceChanged.
+            transport.changed_etag.store(true, Ordering::Release);
+            let err = reader.refresh(&bound[0]).unwrap_err();
+            assert_eq!(
+                super::super::download_issue_phase(&err),
+                Some(super::super::queue::Phase::SourceChanged)
+            );
+        }
     }
 }

@@ -247,6 +247,11 @@ pub struct WarningReview {
     bytes: u64,
     nodes: usize,
 }
+/// Maximum incidental byte growth allowed between warning review and confirmation.
+pub const WARNING_MAX_EXTRA_BYTES: u64 = 16 << 20;
+/// Maximum incidental file-count growth allowed between warning review and confirmation.
+pub const WARNING_MAX_EXTRA_NODES: usize = 32;
+
 impl WarningReview {
     pub fn set_id(&self) -> &str {
         &self.owner.1
@@ -261,12 +266,18 @@ impl WarningReview {
         self.bindings.iter().map(|b| b.0.as_path())
     }
     fn covers(&self, live: &Self) -> bool {
+        let max_bytes = self
+            .bytes
+            .saturating_add((self.bytes / 10).clamp(1 << 20, WARNING_MAX_EXTRA_BYTES));
+        let max_nodes = self
+            .nodes
+            .saturating_add((self.nodes / 10).clamp(8, WARNING_MAX_EXTRA_NODES));
         self.owner == live.owner
             && self.baseline == live.baseline
             && self.reason == live.reason
             && self.bindings == live.bindings
-            && self.bytes >= live.bytes
-            && self.nodes >= live.nodes
+            && live.bytes <= max_bytes
+            && live.nodes <= max_nodes
     }
 }
 /// Advisory limits are deliberately lower than the original hard ceilings.

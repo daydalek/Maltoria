@@ -176,9 +176,16 @@ pub(super) fn profile_roots(ctx: &CatalogEntry) -> Vec<(&'static str, PathBuf, S
                 continue;
             };
             if n.starts_with('.')
-                || ["public", "default", "default user", "all users"]
-                    .iter()
-                    .any(|v| n.eq_ignore_ascii_case(v))
+                || [
+                    "public",
+                    "default",
+                    "default user",
+                    "all users",
+                    "localservice",
+                    "networkservice",
+                ]
+                .iter()
+                .any(|v| n.eq_ignore_ascii_case(v))
                 || !e.path().is_dir()
             {
                 continue;
@@ -242,13 +249,43 @@ fn roots(ctx: &CatalogEntry, kind: &str) -> io::Result<Vec<(PathBuf, Vec<PathBuf
         }));
     }
     if ctx.backend.starts_with("native:") {
-        if kind == "documents"
-            && let Some(home) = home
-        {
-            let d = home.join("Documents");
-            return Ok(vec![(d.clone(), vec![d])]);
-        }
-        return Err(missing());
+        let Some(home) = home.filter(|h| h.is_absolute()) else {
+            return Err(missing());
+        };
+        let dir = match kind {
+            "documents" => home.join("Documents"),
+            "saved_games" => home.join("Saved Games"),
+            "roaming" => {
+                #[cfg(target_os = "macos")]
+                {
+                    home.join("Library/Application Support")
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    std::env::var_os("XDG_CONFIG_HOME")
+                        .map(PathBuf::from)
+                        .filter(|p| p.is_absolute() && p.starts_with(&home))
+                        .unwrap_or_else(|| home.join(".config"))
+                }
+            }
+            "local" | "local_low" => {
+                #[cfg(target_os = "macos")]
+                {
+                    home.join("Library/Application Support")
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    std::env::var_os("XDG_DATA_HOME")
+                        .map(PathBuf::from)
+                        .filter(|p| p.is_absolute() && p.starts_with(&home))
+                        .unwrap_or_else(|| home.join(".local/share"))
+                }
+            }
+            _ => return Err(missing()),
+        };
+        // Confine strictly under HOME; finish() and check_host_target() still
+        // enforce sub-root confinement and deny protected paths (.ssh, systemd, etc.).
+        return Ok(vec![(dir, vec![home])]);
     }
     Ok(profile_roots(ctx)
         .into_iter()
@@ -359,7 +396,7 @@ pub fn map_location(ctx: &CatalogEntry, loc: &crate::Location) -> io::Result<Map
             return Err(invalid("protected prefix location"));
         }
     }
-    let mut options = Vec::new();
+    let mut options: Vec<(PathBuf, Mapped)> = Vec::new();
     for (raw, trusted) in roots(ctx, kind)? {
         let Ok((base, anchor)) = confined_root(&raw, &trusted) else {
             continue;
@@ -374,23 +411,124 @@ pub fn map_location(ctx: &CatalogEntry, loc: &crate::Location) -> io::Result<Map
             return Err(invalid("save path escapes its local logical root"));
         }
         let item = finish(path.clone(), path, physical, anchor, loc)?;
-        if !options.iter().any(|m: &Mapped| m.physical == item.physical) {
-            options.push(item)
+        if !options.iter().any(|(_, m)| m.physical == item.physical) {
+            options.push((raw, item));
         }
     }
     if options.len() > 1 {
-        // Only an already existing exact target can disambiguate multiple accounts.
-        let existing: Vec<_> = options.iter().filter(|m| m.physical.exists()).collect();
+        // Tier 1: an already existing exact target uniquely disambiguates multiple accounts.
+        let existing: Vec<_> = options
+            .iter()
+            .filter(|(_, m)| m.physical.exists())
+            .collect();
         if existing.len() == 1 {
-            return Ok(existing[0].clone());
+            return Ok(existing[0].1.clone());
+        }
+        // Tier 2: prefer profiles where the requested root folder (e.g. Documents or AppData/Roaming)
+        // actually exists on disk, filtering out bare/uninitialized skeleton user folders.
+        let with_root: Vec<_> = options
+            .iter()
+            .filter(|(raw, _)| raw.is_dir())
+            .cloned()
+            .collect();
+        if with_root.len() == 1 {
+            return Ok(with_root[0].1.clone());
+        }
+        let pool = if with_root.is_empty() {
+            &options
+        } else {
+            &with_root
+        };
+        // Tier 3: if exactly one profile has active user data while the others
+        // are empty Wine skeletons, pick that unique active profile. Two empty
+        // profiles or two populated profiles remain ambiguous and fail closed.
+        let active: Vec<_> = pool
+            .iter()
+            .filter(|(raw, _)| profile_has_user_data(raw, kind))
+            .collect();
+        if active.len() == 1 {
+            return Ok(active[0].1.clone());
         }
     }
     if options.len() == 1 {
-        return Ok(options.remove(0));
+        return Ok(options.remove(0).1);
     }
     Err(invalid(
         "save location is missing or has multiple local profiles",
     ))
+}
+
+fn is_skeleton_entry(name: &str) -> bool {
+    name.eq_ignore_ascii_case(".ds_store")
+        || name.eq_ignore_ascii_case("thumbs.db")
+        || name.eq_ignore_ascii_case("desktop.ini")
+        || name.eq_ignore_ascii_case("temp")
+        || name.eq_ignore_ascii_case("tmp")
+}
+
+fn dir_has_user_content(dir: &Path, depth: usize, budget: &mut usize) -> bool {
+    if depth == 0 || *budget == 0 {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if is_skeleton_entry(name_str) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_file() {
+            return true;
+        }
+        if ft.is_dir() {
+            let generic_vendor = name_str.eq_ignore_ascii_case("microsoft")
+                || name_str.eq_ignore_ascii_case("wine")
+                || name_str.eq_ignore_ascii_case("mozilla");
+            if dir_has_user_content(&entry.path(), depth - 1, budget) {
+                return true;
+            }
+            // A non-skeleton game/vendor subdirectory directly inside a profile
+            // root isn't counted if it is completely empty; real files inside it
+            // are detected above.
+            let _ = generic_vendor;
+        }
+    }
+    false
+}
+
+fn profile_has_user_data(root: &Path, kind: &str) -> bool {
+    let mut budget = 128usize;
+    if dir_has_user_content(root, 3, &mut budget) {
+        return true;
+    }
+    let Some((suffix, _)) = PROFILES.into_iter().find(|(_, k)| *k == kind) else {
+        return false;
+    };
+    let mut user_dir = root;
+    for _ in 0..suffix.split('/').count() {
+        let Some(parent) = user_dir.parent() else {
+            return false;
+        };
+        user_dir = parent;
+    }
+    PROFILES.into_iter().any(|(sub, _)| {
+        let candidate = user_dir.join(sub);
+        candidate != root && dir_has_user_content(&candidate, 3, &mut budget)
+    })
 }
 pub(super) fn explicit(loc: &crate::Location, selected: &Path) -> io::Result<Mapped> {
     let (real, _) = prospective(selected)?;

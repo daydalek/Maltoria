@@ -190,6 +190,10 @@ pub(crate) struct WinetricksState {
     pub(crate) installed_error: BTreeMap<String, String>,
     pub(crate) category: Option<String>,
     pub(crate) selected: Option<String>,
+    /// Multi-select verb queue preserved across category switches.
+    pub(crate) selected_verbs: BTreeSet<String>,
+    /// True while an active install job is minimized to the background.
+    pub(crate) minimized: bool,
     pub(crate) job: Option<InstallJob>,
 }
 
@@ -219,6 +223,30 @@ impl WinetricksState {
             .insert(container.to_owned(), verbs.into_iter().collect());
         self.installed_error.remove(container);
         self.installed_pending.remove(container);
+    }
+
+    /// Toggle a verb in the multi-select queue, keeping `selected` synced for legacy callers.
+    pub(crate) fn toggle_verb(&mut self, verb: &str) {
+        if !self.selected_verbs.remove(verb) {
+            self.selected_verbs.insert(verb.to_owned());
+        }
+        self.selected = self.selected_verbs.iter().next().cloned();
+    }
+
+    /// Clear all queued verb selections.
+    pub(crate) fn clear_selected_verbs(&mut self) {
+        self.selected_verbs.clear();
+        self.selected = None;
+    }
+
+    /// Verbs queued for installation: multi-select set if non-empty, otherwise
+    /// falls back to the legacy single `selected` verb.
+    pub(crate) fn queued_verbs(&self) -> Vec<String> {
+        if !self.selected_verbs.is_empty() {
+            self.selected_verbs.iter().cloned().collect()
+        } else {
+            self.selected.iter().cloned().collect()
+        }
     }
 }
 
@@ -483,5 +511,27 @@ mod tests {
         assert_eq!(state.category, None);
         assert_eq!(category_label("dlls"), "DLL");
         assert_eq!(category_label("prefix"), "prefix");
+    }
+
+    #[test]
+    fn multi_verb_queue_syncs_legacy_selection_and_falls_back_cleanly() {
+        let mut state = WinetricksState::default();
+        // Legacy single-select fallback when selected_verbs is empty.
+        state.selected = Some("cjkfonts".into());
+        assert_eq!(state.queued_verbs(), vec!["cjkfonts"]);
+
+        // Multi-select toggles add/remove verbs and keep legacy `selected` synced.
+        state.toggle_verb("vcrun2022");
+        state.toggle_verb("d3dx9");
+        assert_eq!(state.queued_verbs(), vec!["d3dx9", "vcrun2022"]);
+        assert_eq!(state.selected.as_deref(), Some("d3dx9"));
+
+        state.toggle_verb("d3dx9");
+        assert_eq!(state.queued_verbs(), vec!["vcrun2022"]);
+        assert_eq!(state.selected.as_deref(), Some("vcrun2022"));
+
+        state.clear_selected_verbs();
+        assert!(state.queued_verbs().is_empty());
+        assert_eq!(state.selected, None);
     }
 }

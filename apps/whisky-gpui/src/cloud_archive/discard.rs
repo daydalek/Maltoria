@@ -101,3 +101,111 @@ pub(crate) fn discard_downloads(
     }
     Ok(())
 }
+
+fn is_managed_transfer_temp(name: &str) -> bool {
+    let suffix = name
+        .strip_prefix("partial-")
+        .or_else(|| name.strip_prefix("quarantine-"));
+    suffix.is_some_and(|rest| {
+        Uuid::parse_str(rest).is_ok_and(|id| id.get_version_num() == 4)
+    })
+}
+
+fn remove_managed_regular_file(parent_meta: &Metadata, path: &Path) -> io::Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        other => other?,
+    };
+    if !meta.is_file() {
+        return Ok(());
+    }
+    let Some(parent) = path.parent() else {
+        return Err(invalid("missing download cache parent"));
+    };
+    if !same_node(parent_meta, &dir_safe(parent)?) {
+        return Err(invalid("download cache directory changed during force discard"));
+    }
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+/// User-confirmed force unlink cleanup strictly confined inside Maltoria's
+/// managed download cache directory for `binding`. Unlike `discard_downloads`,
+/// this will not deadlock on externally modified cache files or missing
+/// `.verified.json` manifests, while still refusing active leases, never
+/// following symlinks, and preserving unrelated foreign files.
+pub(crate) fn force_discard_downloads(
+    data: &Path,
+    binding: &Binding,
+    history: Option<&str>,
+) -> io::Result<()> {
+    binding.verify()?;
+    let downloads = data.join("downloads");
+    let root = downloads.join(binding.cache_id().to_string());
+    let present = existing_dir(&downloads)? && existing_dir(&root)?;
+    let _lease = present.then(|| cache_lease(&root)).transpose()?;
+    if let Some(key) = history {
+        if let Ok(marks) = extraction_history(data, key)
+            && !marks.is_empty()
+        {
+            let local = binding.objects().iter().map(RemoteObject::cache_name).collect::<Vec<_>>();
+            let names = local.iter().map(|name| name.as_ref()).collect();
+            for mark in marks {
+                let _ = mark.discard(data, &names);
+            }
+            let _ = forget_extractions(data, key);
+        }
+    }
+    if !present {
+        return Ok(());
+    }
+    let archives = root.join("archives");
+    let work = root.join("transfers");
+    let archives_meta = existing_dir(&archives)?.then(|| dir_safe(&archives)).transpose()?;
+    let work_meta = existing_dir(&work)?.then(|| dir_safe(&work)).transpose()?;
+    for (i, object) in binding.objects().iter().enumerate() {
+        if let Some(ref am) = archives_meta {
+            let dest = archives.join(object.cache_name().as_ref());
+            remove_managed_regular_file(am, &dest)?;
+        }
+        if let Some(ref wm) = work_meta {
+            let verified = work.join(format!("{i}.verified.json"));
+            let checkpoint = work.join(format!("{i}.json"));
+            if let Ok(Some(cp)) = read_json::<PartialState>(&checkpoint, 1024)
+                && cp.file.get_version_num() == 4
+            {
+                let partial = work.join(format!("partial-{}", cp.file));
+                remove_managed_regular_file(wm, &partial)?;
+            }
+            remove_managed_regular_file(wm, &verified)?;
+            remove_managed_regular_file(wm, &checkpoint)?;
+        }
+    }
+    // Remove orphaned Maltoria-generated partial-<uuid> / quarantine-<uuid>
+    // regular files inside transfers/, leaving any unrelated user files untouched.
+    if let Some(ref wm) = work_meta {
+        for entry in fs::read_dir(&work)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.to_str().is_some_and(is_managed_transfer_temp) {
+                remove_managed_regular_file(wm, &entry.path())?;
+            }
+        }
+    }
+    for dir in [archives, work] {
+        match fs::remove_dir(dir) {
+            Err(e)
+                if !matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                return Err(e);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}

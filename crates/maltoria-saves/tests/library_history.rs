@@ -133,7 +133,10 @@ fn suspicious_growth_requires_specific_confirmation_and_never_lifts_hard_limit()
     }
     let (batch, first) = run(Default::default());
     assert_eq!(batch.items[0].reason, Some(Reason::Growth));
-    fs::write(s.physical.join("additional-slot"), b"added").unwrap();
+    // Excessive post-review growth beyond the drift margin still requires fresh approval.
+    for i in 0..(batch::WARNING_MAX_EXTRA_NODES + 8) {
+        fs::write(s.physical.join(format!("excess-slot-{i}")), b"added").unwrap();
+    }
     let (batch, second) = run(first);
     assert_eq!(batch.items[0].reason, Some(Reason::Growth));
     let new_root = t.path().join("replacement");
@@ -150,6 +153,8 @@ fn suspicious_growth_requires_specific_confirmation_and_never_lifts_hard_limit()
     }
     let (batch, third) = run(second);
     assert_eq!(batch.items[0].reason, Some(Reason::Growth));
+    // Modest incidental growth (e.g. a small game log or extra slot) stays covered by approval.
+    fs::write(s.physical.join("incidental.log"), b"small log update").unwrap();
     assert!(run(third.clone()).0.complete());
     fs::File::create(s.physical.join("large"))
         .unwrap()

@@ -246,11 +246,38 @@ pub(crate) struct ProcessesPage {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoticeTone {
+    Info,
+    Success,
+    Warning,
+    Danger,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoticeAction {
+    OpenSaves,
+    OpenCloudAccounts,
+    OpenSettings,
+    RetryLastSync,
+    UndoLastRestore,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AppNotice {
+    pub(crate) id: u64,
+    pub(crate) tone: NoticeTone,
+    pub(crate) text: SharedString,
+    pub(crate) action: Option<NoticeAction>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PreviewPage {
     Library,
     Statistics,
     /// Storefront clients (Steam etc.), kept apart from the game library.
     Launchers,
+    /// Full-width Cloud Saves / Save Center page.
+    Saves,
     Bottle,
     ConfigureBottle,
     Programs,
@@ -1053,6 +1080,8 @@ pub(crate) struct WhiskyApp {
     pub(crate) scan: Option<ScanState>,
     /// The one create-bottle job this session follows.
     pub(crate) create_bottle: Option<CreateBottleState>,
+    /// Immediate double-submit guard while `bottle.create` is in flight before `Started`.
+    pub(crate) create_bottle_creating: bool,
     pub(crate) import_bottles: Option<crate::container_import::ImportState>,
     pub(crate) import_generation: u64,
     pub(crate) host_terminals: Option<crate::host::TerminalsDto>,
@@ -1314,9 +1343,23 @@ pub(crate) struct WhiskyApp {
     pub(crate) appearance: crate::theme::AppearanceMode,
     pub(crate) language: crate::i18n::LanguageMode,
     pub(crate) rendered_locale: crate::i18n::Locale,
-    /// The message on the existing toast; `None` hides it. Runtime and entry
-    /// failures reuse the toast instead of introducing another surface.
+    /// The message on the existing toast; `None` hides it. Kept synced with
+    /// `active_notice` for backwards compatibility with secondary windows and tests.
     pub(crate) notice: Option<SharedString>,
+    /// Active structured toast notification (`None` hides the toast).
+    pub(crate) active_notice: Option<AppNotice>,
+    /// Cached most-recent notice so `Presence` exit fade keeps rendering text/icon smoothly.
+    pub(crate) last_notice: Option<AppNotice>,
+    /// Monotonic counter guarding auto-dismiss timers against racing notices.
+    pub(crate) notice_seq: u64,
+    /// Optional safety-copy version ID recorded after a restore for `NoticeAction::UndoLastRestore`.
+    pub(crate) last_restore_safety_version: Option<String>,
+    /// Optional `(container, entry_id)` to focus when opening `PreviewPage::Saves`.
+    pub(crate) global_saves_focus_entry: Option<(String, String)>,
+    /// Key of the single active inline 2-step confirmation control.
+    pub(crate) inline_confirm_key: Option<String>,
+    /// Set when the user tries to dismiss a dirty sheet (`GameInfo`/`RunSettings`).
+    pub(crate) pending_dirty_discard_confirm: bool,
     pub(crate) save_page: Option<crate::views::SavePage>,
     pub(crate) save_relink: crate::views::save_relink::RelinkState,
     pub(crate) global_saves: crate::views::global_saves::GlobalSaves,
@@ -1539,6 +1582,7 @@ impl WhiskyApp {
             process_generation: 0,
             scan: None,
             create_bottle: None,
+            create_bottle_creating: false,
             import_bottles: None,
             import_generation: 0,
             host_terminals: None,
@@ -1721,6 +1765,13 @@ impl WhiskyApp {
             language,
             rendered_locale,
             notice: None,
+            active_notice: None,
+            last_notice: None,
+            notice_seq: 0,
+            last_restore_safety_version: None,
+            global_saves_focus_entry: None,
+            inline_confirm_key: None,
+            pending_dirty_discard_confirm: false,
             save_page: None,
             global_saves: Default::default(),
             save_relink: Default::default(),
@@ -1777,6 +1828,9 @@ impl WhiskyApp {
         self.active_executables.clear();
         self.bottle_dialog = None;
         self.bottle_operation = None;
+        self.create_bottle_creating = false;
+        self.inline_confirm_key = None;
+        self.pending_dirty_discard_confirm = false;
         self.pending_path_action = None;
         self.select_after_refresh = None;
         self.reset_bottle_surfaces();
@@ -1791,6 +1845,8 @@ impl WhiskyApp {
         self.config_text_pending.clear();
         self.hitode_share_dialog = None;
         self.hitode_share_busy = false;
+        self.inline_confirm_key = None;
+        self.pending_dirty_discard_confirm = false;
         self.config_text_generation = self.config_text_generation.wrapping_add(1);
         self.preview.config_inputs.clear();
         self.preview.folder_inputs.clear();
@@ -3401,7 +3457,11 @@ impl WhiskyApp {
                                 name,
                                 containers,
                             } => {
-                                self.show_notice(crate::i18n::s().state.notice_bottle_created(&name), cx);
+                                self.create_bottle_creating = false;
+                                self.show_success_notice(
+                                    crate::i18n::s().state.notice_bottle_created(&name),
+                                    cx,
+                                );
 
                                 // Update the bottle catalogue
                                 let previous = self
@@ -3437,12 +3497,15 @@ impl WhiskyApp {
                                 }
                             }
                             BottleCreateUpdate::Failed { status, reason } => {
+                                self.create_bottle_creating = false;
                                 if status != JobStatus::Cancelled {
-                                    self.show_notice(reason, cx);
+                                    self.show_error_notice(reason, cx);
                                 }
                             }
-                            BottleCreateUpdate::Started { .. }
-                            | BottleCreateUpdate::Progress { .. } => {}
+                            BottleCreateUpdate::Started { .. } => {
+                                self.create_bottle_creating = true;
+                            }
+                            BottleCreateUpdate::Progress { .. } => {}
                         }
                     }
                 }
@@ -3500,6 +3563,12 @@ impl WhiskyApp {
                             failed,
                         } => {
                             self.winetricks.set_installed(&container, installed);
+                            for verb in &succeeded {
+                                self.winetricks.selected_verbs.remove(verb);
+                            }
+                            self.winetricks.selected =
+                                self.winetricks.selected_verbs.iter().next().cloned();
+                            let was_minimized = std::mem::take(&mut self.winetricks.minimized);
                             if let Some(job) = self
                                 .winetricks
                                 .job
@@ -3514,19 +3583,25 @@ impl WhiskyApp {
                             }
                             if failed.is_empty() {
                                 self.on_guided_install_succeeded(&container, cx);
-                            }
-                            if !failed.is_empty() {
+                                if was_minimized {
+                                    self.show_success_notice(
+                                        crate::i18n::s().winetricks.install_complete,
+                                        cx,
+                                    );
+                                }
+                            } else {
                                 let reason = failed
                                     .first()
                                     .map(crate::winetricks::FailureDto::label)
                                     .unwrap_or_default();
-                                self.show_notice(
+                                self.show_error_notice(
                                     crate::i18n::s().state.notice_winetricks_failed(failed.len(), &reason),
                                     cx,
                                 );
                             }
                         }
                         crate::winetricks::InstallUpdate::Failed { status, reason } => {
+                            self.winetricks.minimized = false;
                             if let Some(job) = self
                                 .winetricks
                                 .job
@@ -3538,7 +3613,7 @@ impl WhiskyApp {
                                 job.error = Some(reason.clone());
                             }
                             if status != JobStatus::Cancelled {
-                                self.show_notice(reason, cx);
+                                self.show_error_notice(reason, cx);
                             }
                         }
                     }
@@ -4749,7 +4824,10 @@ impl WhiskyApp {
         self.detail_open_generation = self.detail_open_generation.wrapping_add(1);
         self.prepare_cloud_detail(cloud_work, cx);
         self.hovered = None;
+        self.notice_seq = self.notice_seq.wrapping_add(1).max(1);
         self.notice = None;
+        self.active_notice = None;
+        self.inline_confirm_key = None;
         self.sync_detail_palette(index, false, cx);
         self.maybe_auto_sync_bangumi(index);
         cx.notify();
@@ -4964,17 +5042,134 @@ impl WhiskyApp {
         self.search.update(cx, |state, cx| state.clean(window, cx));
         true
     }
-    pub(crate) fn show_notice(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.notice = Some(message.into());
+    fn push_notice(
+        &mut self,
+        tone: NoticeTone,
+        message: impl Into<SharedString>,
+        action: Option<NoticeAction>,
+        ttl: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        self.notice_seq = self.notice_seq.wrapping_add(1).max(1);
+        let id = self.notice_seq;
+        let text: SharedString = message.into();
+        let entry = AppNotice {
+            id,
+            tone,
+            text: text.clone(),
+            action,
+        };
+        self.notice = Some(text);
+        self.active_notice = Some(entry.clone());
+        self.last_notice = Some(entry);
         cx.notify();
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(3)).await;
+            cx.background_executor().timer(ttl).await;
             let _ = this.update(cx, |this, cx| {
-                this.notice = None;
-                cx.notify();
+                if this.notice_seq == id {
+                    this.active_notice = None;
+                    this.notice = None;
+                    cx.notify();
+                }
             });
         })
         .detach();
+    }
+
+    pub(crate) fn show_notice(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.push_notice(
+            NoticeTone::Info,
+            message,
+            None,
+            Duration::from_millis(4500),
+            cx,
+        );
+    }
+
+    pub(crate) fn show_success_notice(
+        &mut self,
+        message: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_notice(
+            NoticeTone::Success,
+            message,
+            None,
+            Duration::from_millis(4500),
+            cx,
+        );
+    }
+
+    pub(crate) fn show_warning_notice(
+        &mut self,
+        message: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_notice(
+            NoticeTone::Warning,
+            message,
+            None,
+            Duration::from_millis(5500),
+            cx,
+        );
+    }
+
+    pub(crate) fn show_error_notice(
+        &mut self,
+        message: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_notice(
+            NoticeTone::Danger,
+            message,
+            None,
+            Duration::from_secs(6),
+            cx,
+        );
+    }
+
+    pub(crate) fn show_action_notice(
+        &mut self,
+        tone: NoticeTone,
+        message: impl Into<SharedString>,
+        action: NoticeAction,
+        cx: &mut Context<Self>,
+    ) {
+        let ttl = match tone {
+            NoticeTone::Danger | NoticeTone::Warning => Duration::from_secs(7),
+            NoticeTone::Info | NoticeTone::Success => Duration::from_secs(6),
+        };
+        self.push_notice(tone, message, Some(action), ttl, cx);
+    }
+
+    pub(crate) fn dismiss_notice(&mut self, cx: &mut Context<Self>) {
+        self.notice_seq = self.notice_seq.wrapping_add(1).max(1);
+        self.active_notice = None;
+        self.notice = None;
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_notice_action(&mut self, action: NoticeAction, cx: &mut Context<Self>) {
+        self.dismiss_notice(cx);
+        match action {
+            NoticeAction::OpenSaves => self.open_global_saves(cx),
+            NoticeAction::OpenCloudAccounts => {
+                self.settings_section = SettingsSection::Cloud;
+                self.open_settings(cx);
+            }
+            NoticeAction::OpenSettings => self.open_settings(cx),
+            NoticeAction::RetryLastSync => {
+                self.open_global_saves(cx);
+                self.check_remote_usage(cx);
+            }
+            NoticeAction::UndoLastRestore => {
+                if let Some(version_id) = self.last_restore_safety_version.take() {
+                    self.save_version_action(version_id, true, cx);
+                } else {
+                    self.open_global_saves(cx);
+                }
+            }
+        }
     }
 
     fn view_key(&self, cx: &App) -> ViewKey {
@@ -5589,6 +5784,7 @@ impl WhiskyApp {
             PreviewPage::Library => strings.library.title.into(),
             PreviewPage::Statistics => strings.library.statistics.into(),
             PreviewPage::Launchers => strings.library.launchers.into(),
+            PreviewPage::Saves => strings.global_saves.title.into(),
             PreviewPage::Bottle => self.bottle_name().to_owned(),
             PreviewPage::ConfigureBottle => strings.bottle.configure_bottle.into(),
             PreviewPage::Programs => strings.bottle.installed_programs.into(),
@@ -9246,9 +9442,28 @@ impl WhiskyApp {
         cx.notify();
     }
 
-    /// Install the selected verb. The helper refuses concurrent jobs; an
-    /// optimistic queued row also stops the button from sending twice.
+    /// Toggle a verb in the multi-select Winetricks queue (preserved across category tabs).
+    pub(crate) fn toggle_winetricks_verb(&mut self, verb: &str, cx: &mut Context<Self>) {
+        self.winetricks.toggle_verb(verb);
+        cx.notify();
+    }
+
+    /// Clear all queued Winetricks verb selections.
+    pub(crate) fn clear_winetricks_selection(&mut self, cx: &mut Context<Self>) {
+        self.winetricks.clear_selected_verbs();
+        cx.notify();
+    }
+
+    /// Install the selected verb (or multi-verb queue). Backwards-compatible wrapper
+    /// over `start_winetricks_multi_install`.
     pub(crate) fn start_winetricks_install(&mut self, cx: &mut Context<Self>) {
+        self.start_winetricks_multi_install(cx);
+    }
+
+    /// Install all queued verbs in `winetricks.selected_verbs` (falling back to
+    /// legacy `winetricks.selected`). The helper refuses concurrent jobs; an
+    /// optimistic queued row stops the button from sending twice.
+    pub(crate) fn start_winetricks_multi_install(&mut self, cx: &mut Context<Self>) {
         if self.demo {
             self.show_notice(demo_notice(), cx);
             return;
@@ -9257,22 +9472,43 @@ impl WhiskyApp {
             return;
         }
         if self.offline() {
-            self.show_notice(crate::i18n::s().state.offline_winetricks_blocked, cx);
+            self.show_warning_notice(crate::i18n::s().state.offline_winetricks_blocked, cx);
             return;
         }
         let Some(container) = self.selected_container() else {
             self.show_notice(crate::i18n::s().state.select_bottle_first, cx);
             return;
         };
-        let Some(verb) = self.winetricks.selected.clone() else {
+        let verbs = self.winetricks.queued_verbs();
+        if verbs.is_empty() {
             self.show_notice(crate::i18n::s().state.select_component_first, cx);
             return;
-        };
+        }
+        self.winetricks.minimized = false;
         let mut job = InstallJob::new(&container);
         job.status = Some(JobStatus::Queued);
         self.winetricks.job = Some(job);
-        self.bridge.install_winetricks(&container, &[verb]);
+        self.bridge.install_winetricks(&container, &verbs);
         cx.notify();
+    }
+
+    /// Minimize the Winetricks sheet so a running install continues in the background.
+    pub(crate) fn minimize_winetricks_install(&mut self, cx: &mut Context<Self>) {
+        if !self.winetricks.job.as_ref().is_some_and(InstallJob::running) {
+            return;
+        }
+        self.winetricks.minimized = true;
+        if self.preview.sheet == Some(PreviewSheet::Winetricks) {
+            self.preview.sheet = None;
+            self.preview.sheet_history.clear();
+        }
+        cx.notify();
+    }
+
+    /// Re-open the Winetricks sheet from a background minimized install.
+    pub(crate) fn reopen_winetricks_install(&mut self, cx: &mut Context<Self>) {
+        self.winetricks.minimized = false;
+        self.open_preview_sheet(PreviewSheet::Winetricks, cx);
     }
 
     pub(crate) fn cancel_winetricks_install(&mut self, cx: &mut Context<Self>) {
@@ -11630,6 +11866,38 @@ impl WhiskyApp {
         cx.notify();
     }
 
+    /// Persist `clipboardPolicy = "never"` (always keep clipboard contents without
+    /// prompting) on this bottle and proceed with the launch using `Keep`.
+    pub(crate) fn clipboard_always_keep_and_launch(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = self.clipboard_prompt.take() else {
+            return;
+        };
+        let container = prompt.container.clone();
+        if let Some(page) = self
+            .config
+            .as_mut()
+            .filter(|page| page.container == container)
+        {
+            page.values.insert(
+                "clipboardPolicy".to_owned(),
+                serde_json::Value::String("never".to_owned()),
+            );
+        }
+        self.bridge.set_configuration(
+            &container,
+            "clipboardPolicy",
+            serde_json::Value::String("never".to_owned()),
+        );
+        if let Some(executable) = prompt.executable.as_deref() {
+            self.active_executables
+                .insert(prompt.entry_id.clone(), executable.to_owned());
+        }
+        self.runtime
+            .set_state(&prompt.entry_id, RuntimeState::Preparing);
+        self.bridge.resolve_clipboard(prompt, ClipboardDecision::Keep);
+        cx.notify();
+    }
+
     pub(crate) fn dismiss_clipboard(&mut self, cx: &mut Context<Self>) {
         self.clipboard_prompt = None;
         cx.notify();
@@ -11689,7 +11957,8 @@ impl WhiskyApp {
     }
 
     /// Apply the native D3DX9 builtin override for this program and optionally
-    /// relaunch the entry that triggered the prompt.
+    /// relaunch the entry that triggered the prompt. Turning the switch off
+    /// permanently dismisses the suggestion (matching `direct_draw_gdi_apply`).
     pub(crate) fn native_d3dx9_apply(&mut self, relaunch: bool, cx: &mut Context<Self>) {
         let Some(prompt) = self.native_d3dx9_prompt.take() else {
             return;
@@ -11703,6 +11972,12 @@ impl WhiskyApp {
                 &prompt.container,
                 &prompt.executable,
                 json!({ "overrides": { "dllOverrides": merged } }),
+            );
+        } else {
+            self.bridge.save_program_settings(
+                &prompt.container,
+                &prompt.executable,
+                json!({ "nativeD3dx9Dismissed": true }),
             );
         }
         if relaunch {
@@ -11838,7 +12113,7 @@ impl WhiskyApp {
             prompt.enable = enable;
         }
     }
-    fn dismiss_for_navigation(&mut self) -> bool {
+    fn dismiss_for_navigation_preserving_saves(&mut self, preserve_saves: bool) -> bool {
         if self.cloud_remove_running()
             || (self.preview.sheet == Some(PreviewSheet::CloudArchive) && !self.dismiss_archive_view())
             || !self.cancel_cloud_remove()
@@ -11846,9 +12121,11 @@ impl WhiskyApp {
             return false;
         }
         self.cloud_archive_shelf = None;
-        if self.preview.sheet.is_some() {
-            self.leave_remote_panel();
-            self.global_saves.home();
+        self.inline_confirm_key = None;
+        self.pending_dirty_discard_confirm = false;
+        if self.preview.sheet.is_some() && !preserve_saves {
+            // Preserve save_remote destination/form/history across navigation;
+            // only drop transient relink/idle-restore state.
             self.save_relink.cancel();
             self.save_restore.cancel_idle();
         }
@@ -11857,8 +12134,153 @@ impl WhiskyApp {
         true
     }
 
+    fn dismiss_for_navigation(&mut self) -> bool {
+        self.dismiss_for_navigation_preserving_saves(false)
+    }
+
+    /// True while the Save Center / Cloud Saves surface is visible either as
+    /// the full-width `PreviewPage::Saves` page or the legacy `PreviewSheet::GlobalSaves` sheet.
+    pub(crate) fn global_saves_open(&self) -> bool {
+        self.preview.page == PreviewPage::Saves
+            || self.preview.sheet == Some(PreviewSheet::GlobalSaves)
+    }
+
+    /// Navigate to the full-width Cloud Saves / Save Center page.
+    pub(crate) fn open_global_saves(&mut self, cx: &mut Context<Self>) {
+        self.navigate(PreviewPage::Saves, cx);
+    }
+
+    /// Navigate to the full-width Cloud Saves page focused on a specific game entry.
+    pub(crate) fn open_global_saves_for_game(
+        &mut self,
+        container: &str,
+        entry_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.global_saves_focus_entry = Some((container.to_owned(), entry_id.to_owned()));
+        self.navigate(PreviewPage::Saves, cx);
+    }
+
+    /// Start an inline 2-step confirmation for `key` (replaces any prior active confirm).
+    pub(crate) fn begin_inline_confirm(&mut self, key: impl Into<String>, cx: &mut Context<Self>) {
+        self.inline_confirm_key = Some(key.into());
+        cx.notify();
+    }
+
+    /// Cancel any active inline 2-step confirmation.
+    pub(crate) fn cancel_inline_confirm(&mut self, cx: &mut Context<Self>) {
+        if self.inline_confirm_key.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Whether `key` is currently armed for inline 2-step confirmation.
+    pub(crate) fn is_inline_confirming(&self, key: &str) -> bool {
+        self.inline_confirm_key.as_deref() == Some(key)
+    }
+
+    /// Consume the armed inline confirmation if it matches `key`.
+    pub(crate) fn take_inline_confirm(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        if self.inline_confirm_key.as_deref() == Some(key) {
+            self.inline_confirm_key = None;
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// True while a bottle creation request is in flight (including before the
+    /// bridge delivers `BottleCreateUpdate::Started`).
+    pub(crate) fn is_create_bottle_busy(&self) -> bool {
+        self.create_bottle_creating
+            || self
+                .create_bottle
+                .as_ref()
+                .is_some_and(crate::create_bottle::CreateBottleState::running)
+    }
+
+    /// Submit a create-bottle request with an immediate double-submit guard so
+    /// rapid clicks cannot dispatch duplicate `bottle.create` RPCs before `Started`.
+    pub(crate) fn begin_create_bottle_submit(
+        &mut self,
+        name: &str,
+        parent: &str,
+        windows_version: &str,
+        engine_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.is_create_bottle_busy() {
+            return false;
+        }
+        self.create_bottle_creating = true;
+        self.create_bottle = Some(CreateBottleState {
+            status: Some(JobStatus::Queued),
+            ..CreateBottleState::default()
+        });
+        self.bridge
+            .create_bottle_with_engine(name, parent, windows_version, engine_id);
+        cx.notify();
+        true
+    }
+
+    /// Return a failed Create Bottle sheet to its pre-filled form so the user
+    /// can edit inputs and retry without closing and re-entering everything.
+    pub(crate) fn create_bottle_edit_retry(&mut self, cx: &mut Context<Self>) {
+        if self.is_create_bottle_busy() {
+            return;
+        }
+        self.create_bottle = None;
+        self.create_bottle_creating = false;
+        if self.preview.sheet != Some(PreviewSheet::CreateBottle) {
+            self.preview.sheet = Some(PreviewSheet::CreateBottle);
+        }
+        cx.notify();
+    }
+
+    /// Whether the currently open sheet contains unsaved draft edits that would
+    /// be discarded on dismissal.
+    pub(crate) fn active_sheet_has_unsaved_edits(&self, cx: &Context<Self>) -> bool {
+        match self.preview.sheet {
+            Some(PreviewSheet::GameInfo(_)) => self.metadata_editor_dirty(cx),
+            Some(PreviewSheet::RunSettings(_)) => !self.demo && self.program_settings_is_dirty(cx),
+            _ => false,
+        }
+    }
+
+    /// Request dismissing the active preview sheet. If the sheet has unsaved
+    /// draft edits and `pending_dirty_discard_confirm` is not yet armed, arms
+    /// the confirmation and returns `false` so Wave 2 sheets can render an inline
+    /// Save / Discard prompt; a second request or explicit `force_preview_dismiss`
+    /// completes the dismissal and returns `true`.
+    pub(crate) fn request_preview_dismiss(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.active_sheet_has_unsaved_edits(cx) && !self.pending_dirty_discard_confirm {
+            self.pending_dirty_discard_confirm = true;
+            cx.notify();
+            return false;
+        }
+        self.pending_dirty_discard_confirm = false;
+        self.preview_dismiss(cx);
+        true
+    }
+
+    pub(crate) fn cancel_dirty_discard_confirm(&mut self, cx: &mut Context<Self>) {
+        if self.pending_dirty_discard_confirm {
+            self.pending_dirty_discard_confirm = false;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn force_preview_dismiss(&mut self, cx: &mut Context<Self>) {
+        self.pending_dirty_discard_confirm = false;
+        self.preview_dismiss(cx);
+    }
+
     pub(crate) fn navigate(&mut self, page: PreviewPage, cx: &mut Context<Self>) {
-        if !self.request_archive_leave(ArchiveExit::Page(page), cx) || !self.dismiss_for_navigation() {
+        let to_saves = page == PreviewPage::Saves;
+        if !self.request_archive_leave(ArchiveExit::Page(page), cx)
+            || !self.dismiss_for_navigation_preserving_saves(to_saves)
+        {
             return;
         }
         if matches!(
@@ -11875,9 +12297,12 @@ impl WhiskyApp {
             self.preview.history.clear();
         }
         self.preview.page = page;
-        if matches!(page, PreviewPage::Statistics | PreviewPage::Launchers) {
+        if matches!(
+            page,
+            PreviewPage::Statistics | PreviewPage::Launchers | PreviewPage::Saves
+        ) {
             self.selected_bottle = None;
-            if !self.demo {
+            if !self.demo && page != PreviewPage::Saves {
                 self.refresh_library(cx);
             }
         }
@@ -11905,6 +12330,10 @@ impl WhiskyApp {
         match self.preview.page {
             PreviewPage::ConfigureBottle => self.ensure_configuration(cx),
             PreviewPage::Programs => self.ensure_programs(cx),
+            PreviewPage::Saves => {
+                self.ensure_cloud_preferences(cx);
+                self.refresh_global_saves(cx);
+            }
             PreviewPage::Launchers => {
                 // Entries and the auto-start set arrive on different replies;
                 // cover containers whose entries landed before the page opened.
@@ -11921,6 +12350,10 @@ impl WhiskyApp {
         }
     }
     pub(crate) fn open_preview_sheet(&mut self, sheet: PreviewSheet, cx: &mut Context<Self>) {
+        if sheet == PreviewSheet::GlobalSaves {
+            self.open_global_saves(cx);
+            return;
+        }
         if !self.request_archive_leave(ArchiveExit::Sheet(sheet.clone()), cx) {
             return;
         }
@@ -11931,6 +12364,8 @@ impl WhiskyApp {
             self.show_notice(crate::i18n::s().common.unavailable, cx);
             return;
         }
+        self.pending_dirty_discard_confirm = false;
+        self.inline_confirm_key = None;
         let was_sheet_open = self.preview.sheet.is_some();
         let closing_detail = self.detail_open && !keeps_detail_open(&sheet);
         if let Some(previous) = self.preview.sheet.take() {
@@ -11956,7 +12391,6 @@ impl WhiskyApp {
         } else {
             self.preview_sheet_return_focus = None;
         }
-        if sheet == PreviewSheet::GlobalSaves { self.refresh_global_saves(cx); }
         if let PreviewSheet::Saves(ref key) = sheet {
             self.load_save_page_by_key(key, cx);
         }
@@ -11995,12 +12429,9 @@ impl WhiskyApp {
             self.tag_manager_fill = Some(String::new());
         }
         if sheet == PreviewSheet::CreateBottle {
-            if self
-                .create_bottle
-                .as_ref()
-                .is_some_and(|job| !job.running())
-            {
+            if !self.is_create_bottle_busy() {
                 self.create_bottle = None;
+                self.create_bottle_creating = false;
             }
             if !self.wine_engines.is_empty() {
                 let resolved = self.resolved_create_engine_id();
@@ -12017,6 +12448,7 @@ impl WhiskyApp {
             }
         }
         if sheet == PreviewSheet::Winetricks {
+            self.winetricks.minimized = false;
             // A finished job is a result surface, not a permanent lock: opening
             // the sheet again starts from the catalog.
             if self.winetricks.job.as_ref().is_some_and(|job| job.finished) {
@@ -12055,6 +12487,7 @@ impl WhiskyApp {
             }
             PreviewPage::Statistics => strings.library.statistics.into(),
             PreviewPage::Launchers => strings.library.launchers.into(),
+            PreviewPage::Saves => strings.global_saves.title.into(),
             PreviewPage::Bottle => self.bottle_name().to_owned().into(),
             PreviewPage::ConfigureBottle => strings.bottle.configure_bottle.into(),
             PreviewPage::Programs => strings.bottle.installed_programs.into(),
@@ -12128,9 +12561,9 @@ impl WhiskyApp {
                 return;
             }
         }
+        self.pending_dirty_discard_confirm = false;
+        self.inline_confirm_key = None;
         if self.preview.sheet == Some(PreviewSheet::GlobalSaves) {
-            self.leave_remote_panel();
-            self.global_saves.home();
             self.save_relink.cancel();
             self.save_restore.cancel_idle();
         }
@@ -12156,11 +12589,7 @@ impl WhiskyApp {
         // While a bottle is being created the sheet is the only in-progress
         // cue; keep it on screen until the job settles (the button becomes
         // "关闭"), as the setup dialog does while installing.
-        if self
-            .create_bottle
-            .as_ref()
-            .is_some_and(crate::create_bottle::CreateBottleState::running)
-        {
+        if self.is_create_bottle_busy() {
             return;
         }
         if self.preview.sheet == Some(PreviewSheet::CloudArchive) {
@@ -12177,10 +12606,13 @@ impl WhiskyApp {
         }
         self.cloud_archive_shelf = None;
         self.create_bottle = None;
-        self.leave_remote_panel();
-        self.global_saves.home();
+        self.create_bottle_creating = false;
+        // Preserve save_remote destination/form/history across dismissals;
+        // only drop transient relink/idle-restore state.
         self.save_relink.cancel();
         self.save_restore.cancel_idle();
+        self.pending_dirty_discard_confirm = false;
+        self.inline_confirm_key = None;
         self.preview.sheet = None;
         self.preview.sheet_history.clear();
         self.preview_sheet_return_captured_gen = 0;
@@ -14208,5 +14640,138 @@ mod perf_ablation {
                 emit_op("statistics", uncached, hit, thrash, misses.get());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod wave1_state_tests {
+    use super::{
+        BottleCreateUpdate, BridgeEvent, ClipboardPrompt, JobStatus, NoticeAction, NoticeTone,
+        PreviewPage, PreviewSheet, WhiskyApp,
+    };
+
+    fn test_window(cx: &mut gpui_kit::TestAppContext) -> gpui_kit::WindowHandle<WhiskyApp> {
+        cx.update(|app| {
+            gpui_kit::init(app);
+            crate::bind_shortcuts(app);
+        });
+        let (_tx, rx) = smol::channel::unbounded();
+        let bridge = crate::bridge::BridgeSupervisor::disconnected_for_tests();
+        cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false))
+    }
+
+    #[gpui_kit::test]
+    fn notice_system_tracks_generation_tone_action_and_cached_exit_state(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let w = test_window(cx);
+        w.update(cx, |app, _, cx| {
+            app.show_notice("first notice", cx);
+            let seq1 = app.notice_seq;
+            assert_eq!(app.notice.as_deref(), Some("first notice"));
+            assert_eq!(app.active_notice.as_ref().map(|n| n.tone), Some(NoticeTone::Info));
+
+            app.show_action_notice(
+                NoticeTone::Danger,
+                "sync failed",
+                NoticeAction::OpenCloudAccounts,
+                cx,
+            );
+            assert!(app.notice_seq > seq1);
+            assert_eq!(app.notice.as_deref(), Some("sync failed"));
+            assert_eq!(
+                app.active_notice.as_ref().and_then(|n| n.action),
+                Some(NoticeAction::OpenCloudAccounts)
+            );
+
+            app.dismiss_notice(cx);
+            assert!(app.notice.is_none());
+            assert!(app.active_notice.is_none());
+            // Cached last_notice stays populated so Presence exit fade never renders blank text.
+            assert_eq!(
+                app.last_notice.as_ref().map(|n| n.text.as_ref()),
+                Some("sync failed")
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn global_saves_routes_to_full_page_and_tracks_focus_entry(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let w = test_window(cx);
+        w.update(cx, |app, _, cx| {
+            app.open_preview_sheet(PreviewSheet::GlobalSaves, cx);
+            assert_eq!(app.preview.page, PreviewPage::Saves);
+            assert!(app.preview.sheet.is_none());
+            assert!(app.global_saves_open());
+
+            app.open_global_saves_for_game("/bottles/main", "entry-1", cx);
+            assert_eq!(app.preview.page, PreviewPage::Saves);
+            assert_eq!(
+                app.global_saves_focus_entry,
+                Some(("/bottles/main".to_owned(), "entry-1".to_owned()))
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn inline_confirm_and_create_bottle_submit_guards_work(cx: &mut gpui_kit::TestAppContext) {
+        let w = test_window(cx);
+        w.update(cx, |app, _, cx| {
+            assert!(!app.is_inline_confirming("delete-tag:rpg"));
+            app.begin_inline_confirm("delete-tag:rpg", cx);
+            assert!(app.is_inline_confirming("delete-tag:rpg"));
+            assert!(!app.take_inline_confirm("delete-tag:other", cx));
+            assert!(app.take_inline_confirm("delete-tag:rpg", cx));
+            assert!(!app.is_inline_confirming("delete-tag:rpg"));
+
+            assert!(!app.is_create_bottle_busy());
+            assert!(app.begin_create_bottle_submit("Main", "/tmp", "win11", "managed", cx));
+            assert!(app.is_create_bottle_busy());
+            // Second submit before Started is rejected.
+            assert!(!app.begin_create_bottle_submit("Main", "/tmp", "win11", "managed", cx));
+
+            // Simulate failure and return to form via create_bottle_edit_retry.
+            app.apply_bridge_event(
+                BridgeEvent::BottleCreate {
+                    update: BottleCreateUpdate::Failed {
+                        status: JobStatus::Failed,
+                        reason: "boom".into(),
+                    },
+                },
+                cx,
+            );
+            assert!(!app.is_create_bottle_busy());
+            app.create_bottle_edit_retry(cx);
+            assert!(app.create_bottle.is_none());
+            assert_eq!(app.preview.sheet, Some(PreviewSheet::CreateBottle));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn clipboard_always_keep_persists_never_and_clears_prompt(cx: &mut gpui_kit::TestAppContext) {
+        let w = test_window(cx);
+        w.update(cx, |app, _, cx| {
+            app.clipboard_prompt = Some(ClipboardPrompt {
+                container: "/bottles/vn".into(),
+                entry_id: "pinned:vn".into(),
+                executable: Some("/bottles/vn/drive_c/game.exe".into()),
+                token: "tok-1".into(),
+                content_type: "text".into(),
+                size_bytes: 2048,
+                preview: None,
+            });
+            app.clipboard_always_keep_and_launch(cx);
+            assert!(app.clipboard_prompt.is_none());
+            assert_eq!(
+                app.active_executables.get("pinned:vn").map(String::as_str),
+                Some("/bottles/vn/drive_c/game.exe")
+            );
+        })
+        .unwrap();
     }
 }

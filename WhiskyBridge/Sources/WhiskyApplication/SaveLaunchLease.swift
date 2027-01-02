@@ -41,18 +41,34 @@ public final class SaveLaunchLease: Sendable {
     }
 
     /// Wine cannot observe Hitode. Only the supported managed distribution
-    /// promises the game and its runtime are in the same host process. An
-    /// arbitrary override or external data root has no verifiable stop contract.
-    @MainActor static func checkNativeBackends(entries: [LibraryEntry], container: URL) async throws {
+    /// promises the game and its runtime are in the same host process. Scope
+    /// native/Hitode checks to the targeted entry or container prefix so
+    /// unrelated folder entries, external custom roots, or Hitode instances in
+    /// other bottles do not block Wine save operations here.
+    @MainActor static func checkNativeBackends(
+        entries: [LibraryEntry],
+        container: URL,
+        targetEntryID: String? = nil
+    ) async throws {
         let options = try LibraryLaunchOptions.load(bottleURL: container)
+        let canonicalPrefix = container.resolvingSymlinksInPath().standardizedFileURL.path
+        let rawPrefix = container.standardizedFileURL.path
+        let scopedEntries: [LibraryEntry] = if let targetEntryID {
+            entries.filter { $0.id == targetEntryID }
+        } else {
+            entries
+        }
+        var hitodeRoots: Set<String> = []
         var needsHitode = false
-        for entry in entries {
+        for entry in scopedEntries {
             var executables = options.resolvedExecutables(for: entry)
             if let selected = CompositeRuntimeDriver.targetExecutableURL(for: entry, override: nil) {
                 executables.append(selected)
             }
-            guard entry.source != .folder || !executables.isEmpty else {
-                throw BridgeFailure("capability_unavailable", "Cannot determine the backend for a game folder")
+            // A folder entry without a resolved executable cannot be running a
+            // native or Hitode backend yet; do not block other games in this bottle.
+            if executables.isEmpty {
+                continue
             }
             for exe in executables {
                 let settings = try ProgramSettingsService.saveContextSettings(
@@ -61,41 +77,130 @@ public final class SaveLaunchLease: Sendable {
                 switch settings.executionBackend {
                 case .wine: break
                 case .advRun:
-                    let prefix = container.resolvingSymlinksInPath().standardizedFileURL.path
-                    let data = AdvRunCommandBuilder.defaultDataDirectory(containerURL: container, entryID: entry.id)
-                        .resolvingSymlinksInPath().standardizedFileURL.path
-                    guard settings.advRunSettings.dataDirectory == nil, data.hasPrefix(prefix + "/") else {
+                    let defaultData = AdvRunCommandBuilder.defaultDataDirectory(
+                        containerURL: container, entryID: entry.id
+                    ).resolvingSymlinksInPath().standardizedFileURL.path
+                    if let custom = settings.advRunSettings.dataDirectory, !custom.isEmpty {
+                        let resolvedCustom = URL(fileURLWithPath: (custom as NSString).expandingTildeInPath)
+                            .resolvingSymlinksInPath().standardizedFileURL.path
+                        let insideContainer = resolvedCustom == canonicalPrefix
+                            || resolvedCustom.hasPrefix(canonicalPrefix + "/")
+                        if targetEntryID != nil {
+                            guard insideContainer else {
+                                throw BridgeFailure(
+                                    "capability_unavailable",
+                                    "Cannot verify that an independent Hitode save directory is stopped"
+                                )
+                            }
+                            needsHitode = true
+                            hitodeRoots.insert(resolvedCustom)
+                        } else if insideContainer {
+                            needsHitode = true
+                            hitodeRoots.insert(resolvedCustom)
+                        }
+                        // An unrelated Hitode entry whose custom dataDirectory lives outside
+                        // this bottle does not touch this bottle's Wine prefix.
+                    } else if defaultData.hasPrefix(canonicalPrefix + "/") {
+                        needsHitode = true
+                        hitodeRoots.insert(defaultData)
+                    } else if targetEntryID != nil {
                         throw BridgeFailure(
                             "capability_unavailable",
                             "Cannot verify that an independent Hitode save directory is stopped"
                         )
                     }
-                    needsHitode = true
                 case .native:
                     // User engines can be shell wrappers with detached children.
-                    throw BridgeFailure("capability_unavailable", "Cannot verify an arbitrary native engine is stopped")
+                    // Fail closed only when explicitly targeting that native entry
+                    // so unrelated native titles do not poison Wine saves in the bottle.
+                    if targetEntryID != nil {
+                        throw BridgeFailure("capability_unavailable", "Cannot verify an arbitrary native engine is stopped")
+                    }
                 }
             }
         }
-        #if os(macOS)
-        if needsHitode {
-            try requireManagedHitode(AdvRunRuntimeLocator.locate(), environment: ProcessInfo.processInfo.environment)
+        guard needsHitode else {
+            return
         }
-        // Match known in-process runners as a conservative machine-wide busy
-        // signal. It is not proof that an external runtime is stopped.
+        #if os(macOS)
+        try requireManagedHitode(AdvRunRuntimeLocator.locate(), environment: ProcessInfo.processInfo.environment)
+        try await ensureHitodeStopped(
+            containerPaths: Set([canonicalPrefix, rawPrefix]),
+            dataRoots: hitodeRoots
+        )
+        #else
+        throw BridgeFailure("capability_unavailable", "Hitode process status is unavailable")
+        #endif
+    }
+
+    #if os(macOS)
+    /// Check only Hitode processes whose `--data-dir` targets this container or
+    /// one of its Hitode data roots. Fails closed if a Hitode process cannot be
+    /// inspected or lacks an identifiable `--data-dir`.
+    private static func ensureHitodeStopped(
+        containerPaths: Set<String>,
+        dataRoots: Set<String>
+    ) async throws {
         let probe = try await HostCommand.run(
             executable: URL(fileURLWithPath: "/usr/bin/pgrep"),
             arguments: ["-x", "adv-run|adv-run64|hitode64"], environment: [:], timeout: 5
         )
-        guard !probe.signalled, probe.status == 1 else {
+        if !probe.signalled, probe.status == 1 {
+            return
+        }
+        guard !probe.signalled, probe.status == 0,
+              let rawPids = String(data: probe.output, encoding: .utf8)
+        else {
             throw BridgeFailure("container_busy", "Hitode is running or could not be checked")
         }
-        #else
-        guard !needsHitode else {
-            throw BridgeFailure("capability_unavailable", "Hitode process status is unavailable")
+        let pids = rawPids
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty && $0.allSatisfy(\.isNumber) }
+        guard !pids.isEmpty else {
+            throw BridgeFailure("container_busy", "Hitode is running or could not be checked")
         }
-        #endif
+        let ps = try await HostCommand.run(
+            executable: URL(fileURLWithPath: "/bin/ps"),
+            arguments: ["-ww", "-o", "args=", "-p", pids.joined(separator: ",")],
+            environment: [:], timeout: 5
+        )
+        guard !ps.signalled, ps.status == 0,
+              let output = String(data: ps.output, encoding: .utf8)
+        else {
+            throw BridgeFailure("container_busy", "Hitode is running or could not be checked")
+        }
+        let scopes = containerPaths.union(dataRoots)
+        for rawLine in output.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+            guard let dataDir = extractDataDirArgument(from: line) else {
+                // Unidentifiable Hitode invocation: fail closed.
+                throw BridgeFailure("container_busy", "Hitode is running or could not be checked")
+            }
+            let resolved = URL(fileURLWithPath: dataDir).resolvingSymlinksInPath().standardizedFileURL.path
+            let standardized = URL(fileURLWithPath: dataDir).standardizedFileURL.path
+            let conflicts = scopes.contains { scope in
+                resolved == scope || resolved.hasPrefix(scope + "/") || scope.hasPrefix(resolved + "/")
+                    || standardized == scope || standardized.hasPrefix(scope + "/") || scope.hasPrefix(standardized + "/")
+            }
+            if conflicts {
+                throw BridgeFailure("container_busy", "Hitode is running in this bottle")
+            }
+        }
     }
+
+    private static func extractDataDirArgument(from commandLine: String) -> String? {
+        guard let marker = commandLine.range(of: "--data-dir ") else { return nil }
+        let rest = commandLine[marker.upperBound...]
+        let value: Substring = if let nextFlag = rest.range(of: " --") {
+            rest[..<nextFlag.lowerBound]
+        } else {
+            rest
+        }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+    #endif
 
     static func requireManagedHitode(_ installation: AdvRunInstallation?, environment: [String: String]) throws {
         guard let installation, ["bundle", "application-support"].contains(installation.source),

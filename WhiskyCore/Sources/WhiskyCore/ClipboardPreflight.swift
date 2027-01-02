@@ -43,7 +43,7 @@ public protocol ClipboardAccess: AnyObject {
 }
 
 public enum ClipboardPreflight {
-    public static let largeContentThreshold = 10 * 1_024
+    public static let largeContentThreshold = 512 * 1_024
 
     @MainActor
     public static func checkBeforeLaunch(

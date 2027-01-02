@@ -62,13 +62,62 @@ struct StagePromise {
     writing: Option<u64>,
 }
 
+/// Structured byte shortfall attached to `io::ErrorKind::StorageFull` (and
+/// optionally to `CapacityWait` / `SpacePromised`) so UI surfaces can display
+/// exact needed vs available disk space without guessing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SpaceShortfall {
+    pub required: u64,
+    pub available: u64,
+}
+
+impl SpaceShortfall {
+    pub(crate) fn missing(self) -> u64 {
+        self.required.saturating_sub(self.available)
+    }
+}
+
+impl std::fmt::Display for SpaceShortfall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "insufficient archive space (required {} bytes, available {} bytes)",
+            self.required, self.available
+        )
+    }
+}
+impl std::error::Error for SpaceShortfall {}
+
 fn full() -> io::Error {
     io::Error::new(io::ErrorKind::StorageFull, "insufficient archive space")
 }
 
+pub(crate) fn shortfall_error(required: u64, available: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::StorageFull,
+        SpaceShortfall {
+            required,
+            available,
+        },
+    )
+}
+
+pub(crate) fn space_shortfall(err: &io::Error) -> Option<SpaceShortfall> {
+    if let Some(shortfall) = err.get_ref()?.downcast_ref::<SpaceShortfall>() {
+        return Some(*shortfall);
+    }
+    if let Some(wait) = err.get_ref()?.downcast_ref::<CapacityWait>() {
+        return wait.shortfall;
+    }
+    if let Some(promised) = err.get_ref()?.downcast_ref::<SpacePromised>() {
+        return promised.0;
+    }
+    None
+}
+
 /// Enough raw space for this stage alone, but some of it is already promised.
 #[derive(Debug)]
-struct SpacePromised;
+struct SpacePromised(Option<SpaceShortfall>);
 
 impl std::fmt::Display for SpacePromised {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -87,6 +136,13 @@ pub(crate) fn stage_waiting_for_space(err: &io::Error) -> bool {
 pub(crate) struct CapacityWait {
     device: u64,
     revision: u64,
+    shortfall: Option<SpaceShortfall>,
+}
+
+impl CapacityWait {
+    pub(crate) fn shortfall(self) -> Option<SpaceShortfall> {
+        self.shortfall
+    }
 }
 
 impl std::fmt::Display for CapacityWait {
@@ -153,8 +209,11 @@ fn check(
 }
 
 fn check_required(committed: u64, available: u64) -> io::Result<()> {
-    if committed != 0 && committed.checked_add(MARGIN).ok_or_else(full)? > available {
-        return Err(full());
+    if committed != 0 {
+        let required = committed.checked_add(MARGIN).ok_or_else(full)?;
+        if required > available {
+            return Err(shortfall_error(required, available));
+        }
     }
     Ok(())
 }
@@ -190,6 +249,39 @@ impl DiskBudget {
             budget: self.clone(),
             stage: Uuid::new_v4(),
         }
+    }
+
+    /// Fast pre-hash admission check against an optimistic lower bound on
+    /// remaining bytes (`min_remaining`). Returns `StorageFull` (with
+    /// `SpaceShortfall`) or `WouldBlock` (`CapacityWait`) immediately so a
+    /// resumed multi-GB transfer does not waste minutes hashing cached files
+    /// only to park or fail right afterward.
+    pub(crate) fn preflight_check(
+        &self,
+        device: u64,
+        min_remaining: u64,
+        available: impl FnOnce() -> io::Result<u64>,
+    ) -> io::Result<()> {
+        let state = self.ledger.lock().map_err(|_| unavailable())?;
+        let available = available()?;
+        #[cfg(test)]
+        let available = available.min(self.available_limit.unwrap_or(u64::MAX));
+        check_required(min_remaining, available)?;
+        if let Err(err) = check(&state, device, min_remaining, available, SpaceCheck::Admit) {
+            return Err(if err.kind() == io::ErrorKind::StorageFull {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    CapacityWait {
+                        device,
+                        revision: state.revisions.get(&device).copied().unwrap_or(0),
+                        shortfall: space_shortfall(&err),
+                    },
+                )
+            } else {
+                err
+            });
+        }
+        Ok(())
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -231,6 +323,7 @@ impl DiskBudget {
                 io::Error::new(io::ErrorKind::WouldBlock, CapacityWait {
                     device,
                     revision: state.revisions.get(&device).copied().unwrap_or(0),
+                    shortfall: space_shortfall(&err),
                 })
             } else {
                 err
@@ -339,12 +432,13 @@ impl StagingBudget for InstallBudget {
         }
         let additional = payload.checked_add(overhead).ok_or_else(full)?;
         let available = available()?;
-        if additional.checked_add(MARGIN).ok_or_else(full)? > available {
-            return Err(full());
+        let required = additional.checked_add(MARGIN).ok_or_else(full)?;
+        if required > available {
+            return Err(shortfall_error(required, available));
         }
         if let Err(err) = check(&ledger, device, additional, available, SpaceCheck::Admit) {
             return Err(if err.kind() == io::ErrorKind::StorageFull {
-                io::Error::new(io::ErrorKind::WouldBlock, SpacePromised)
+                io::Error::new(io::ErrorKind::WouldBlock, SpacePromised(space_shortfall(&err)))
             } else {
                 err
             });
@@ -478,6 +572,7 @@ impl Permit {
                     CapacityWait {
                         device: self.device,
                         revision: ledger.revisions.get(&self.device).copied().unwrap_or(0),
+                        shortfall: space_shortfall(&err),
                     },
                 )
             } else {
@@ -809,5 +904,43 @@ mod tests {
         p0.commit().unwrap();
         assert!(permit.recheck(MARGIN + 60).is_ok());
         assert!(permit.recheck(MARGIN + 59).is_err());
+    }
+
+    #[test]
+    fn space_shortfall_and_preflight_diagnostics_report_exact_required_and_available_bytes() {
+        let budget = Arc::new(DiskBudget::default());
+        let err = budget.try_reserve(1, Uuid::from_u128(1), 500, MARGIN + 200).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        let shortfall = super::space_shortfall(&err).unwrap();
+        assert_eq!(shortfall.required, MARGIN + 500);
+        assert_eq!(shortfall.available, MARGIN + 200);
+        assert_eq!(shortfall.missing(), 300);
+
+        let held = budget.try_reserve(1, Uuid::from_u128(2), 400, MARGIN + 500).unwrap();
+        // Preflight detects physical shortfall before hashing.
+        let pre_full = budget.preflight_check(1, 600, || Ok(MARGIN + 500)).unwrap_err();
+        assert_eq!(pre_full.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(
+            super::space_shortfall(&pre_full),
+            Some(super::SpaceShortfall { required: MARGIN + 600, available: MARGIN + 500 })
+        );
+        // Preflight detects capacity wait with shortfall breakdown without reserving.
+        let pre_wait = budget.preflight_check(1, 200, || Ok(MARGIN + 500)).unwrap_err();
+        let wait = super::download_waiting_for_space(&pre_wait).unwrap();
+        assert_eq!(
+            wait.shortfall(),
+            Some(super::SpaceShortfall { required: MARGIN + 600, available: MARGIN + 500 })
+        );
+        assert_eq!(super::space_shortfall(&pre_wait), wait.shortfall());
+        // Stage shortfall also surfaces exact bytes.
+        let mut stage = budget.staging();
+        let stage_wait = stage.reserve(1, 150, 50, &mut || Ok(MARGIN + 500)).unwrap_err();
+        assert!(super::stage_waiting_for_space(&stage_wait));
+        assert_eq!(
+            super::space_shortfall(&stage_wait),
+            Some(super::SpaceShortfall { required: MARGIN + 600, available: MARGIN + 500 })
+        );
+        drop(held);
+        assert!(budget.preflight_check(1, 200, || Ok(MARGIN + 500)).is_ok());
     }
 }

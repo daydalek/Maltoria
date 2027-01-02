@@ -86,6 +86,35 @@ pub struct Preview {
     directories: Vec<DirectoryIds>,
     binding: Option<crate::identity::Installation>,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChangeCounts {
+    pub add: usize,
+    pub replace: usize,
+    pub keep: usize,
+    pub remove: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewReason {
+    EmptyTarget,
+    ReplacesExistingFiles,
+    RemovesFiles,
+    ExecutablePayload,
+    CandidateMatch,
+    BindingChanged,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContinuationSafety {
+    /// Purely additive (or no-op) restore into safely confined targets with
+    /// zero file replacements, zero removals, no executable payloads, and
+    /// unambiguous automatic identity match — safe to auto-apply without
+    /// blocking launch.
+    SafeAdditive,
+    /// Requires explicit user review before applying.
+    NeedsReview(ReviewReason),
+}
+
 impl Preview {
     /// Ownership edits may change Keep to Remove. Carry approvals only if the
     /// inspected trees, source, target identities and the binding still match.
@@ -105,6 +134,59 @@ impl Preview {
     }
     pub fn changes(&self) -> &[Change] {
         &self.changes
+    }
+    pub fn counts(&self) -> ChangeCounts {
+        let mut out = ChangeCounts::default();
+        for change in &self.changes {
+            match change.kind {
+                Kind::Add => out.add += 1,
+                Kind::Replace => out.replace += 1,
+                Kind::Keep => out.keep += 1,
+                Kind::Remove => out.remove += 1,
+            }
+        }
+        out
+    }
+    /// True when the preview writes only new files/directories (or makes no
+    /// changes), preserving every existing local file untouched.
+    pub fn is_purely_additive(&self) -> bool {
+        let counts = self.counts();
+        !self.request.locations.is_empty() && counts.replace == 0 && counts.remove == 0
+    }
+    /// Classify whether a cloud continuation restore is safe to auto-apply
+    /// without blocking launch or requires interactive user review.
+    pub fn classify_continuation(
+        &self,
+        snapshot: &crate::Snapshot,
+        proposal: &crate::identity::presets::Prepared,
+    ) -> ContinuationSafety {
+        if self.request.locations.is_empty() {
+            return ContinuationSafety::NeedsReview(ReviewReason::EmptyTarget);
+        }
+        if crate::identity::mapping::executable_payload(snapshot) {
+            return ContinuationSafety::NeedsReview(ReviewReason::ExecutablePayload);
+        }
+        if proposal.candidate {
+            return ContinuationSafety::NeedsReview(ReviewReason::CandidateMatch);
+        }
+        if proposal.review_binding {
+            return ContinuationSafety::NeedsReview(ReviewReason::BindingChanged);
+        }
+        let counts = self.counts();
+        if counts.remove > 0 {
+            return ContinuationSafety::NeedsReview(ReviewReason::RemovesFiles);
+        }
+        if counts.replace > 0 {
+            return ContinuationSafety::NeedsReview(ReviewReason::ReplacesExistingFiles);
+        }
+        ContinuationSafety::SafeAdditive
+    }
+    pub fn is_safe_additive_continuation(
+        &self,
+        snapshot: &crate::Snapshot,
+        proposal: &crate::identity::presets::Prepared,
+    ) -> bool {
+        self.classify_continuation(snapshot, proposal) == ContinuationSafety::SafeAdditive
     }
     /// True only for an existing regular file not present in this snapshot.
     pub fn live_extra_file(&self, change: &Change) -> bool {

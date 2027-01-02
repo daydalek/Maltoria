@@ -8,8 +8,9 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
-use gpui_kit::base::motion::Easing;
+use gpui_kit::base::motion::{Easing, Spring, Transition};
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{App, RenderImage, Window, WindowAppearance};
 use serde::{Deserialize, Serialize};
@@ -252,6 +253,55 @@ fn bezier(x1: f32, y1: f32, x2: f32, y2: f32) -> Easing {
     // fail; fall back to the CSS default rather than panicking if that ever
     // changes.
     Easing::cubic_bezier(x1, y1, x2, y2).unwrap_or(Easing::Ease)
+}
+
+/// M3 standard transition for small, utility-scale UI updates (chevrons,
+/// progress fills, border/surface tints). Snaps instantaneously when `motion`
+/// is disabled.
+#[allow(dead_code)]
+pub(crate) fn transition_standard(ms: u64, motion: bool) -> Transition {
+    Transition::new(Duration::from_millis(if motion { ms } else { 0 })).easing(easing_standard())
+}
+
+/// M3 emphasized-decelerate transition for entering panels, sheets, banners,
+/// and inline confirmations.
+#[allow(dead_code)]
+pub(crate) fn transition_enter(ms: u64, motion: bool) -> Transition {
+    Transition::new(Duration::from_millis(if motion { ms } else { 0 }))
+        .easing(easing_emphasized_decelerate())
+}
+
+/// M3 emphasized-accelerate transition for dismissing panels, sheets, and
+/// toasts.
+#[allow(dead_code)]
+pub(crate) fn transition_exit(ms: u64, motion: bool) -> Transition {
+    Transition::new(Duration::from_millis(if motion { ms } else { 0 }))
+        .easing(easing_emphasized_accelerate())
+}
+
+/// M3 emphasized transition for prominent on-screen state changes.
+#[allow(dead_code)]
+pub(crate) fn transition_emphasized(ms: u64, motion: bool) -> Transition {
+    Transition::new(Duration::from_millis(if motion { ms } else { 0 })).easing(easing_emphasized())
+}
+
+/// Critically damped M3 spring for bounded disclosures and vertical reveals
+/// (no overshoot, so height masks never bounce past content bounds).
+#[allow(dead_code)]
+pub(crate) fn spring_disclosure(motion: bool) -> Spring {
+    Spring::new(Duration::from_millis(DURATION_MEDIUM_1))
+        .with_damping(1.0)
+        .with_epsilon(0.002)
+        .with_travel(motion)
+}
+
+/// Responsive M3 spring for compact UI controls and micro-interactions.
+#[allow(dead_code)]
+pub(crate) fn spring_control(motion: bool) -> Spring {
+    Spring::new(Duration::from_millis(DURATION_SHORT_4))
+        .with_damping(0.9)
+        .with_epsilon(0.002)
+        .with_travel(motion)
 }
 
 static DARK_MODE: AtomicBool = AtomicBool::new(true);
@@ -983,6 +1033,30 @@ pub(crate) fn installed_bg() -> u32 {
     if is_dark() { 0x3ecf8e1f } else { 0x1d9d631a }
 }
 
+/// Border for an [`installed_bg`] success container.
+#[allow(dead_code)]
+pub(crate) fn installed_border() -> u32 {
+    if is_dark() { 0x3ecf8e55 } else { 0x16885245 }
+}
+
+/// Semantic informational foreground token (distinct from accent/warning).
+#[allow(dead_code)]
+pub(crate) fn info_fg() -> u32 {
+    if is_dark() { 0x7dd3fc } else { 0x0369a1 }
+}
+
+/// Translucent informational container fill.
+#[allow(dead_code)]
+pub(crate) fn info_bg() -> u32 {
+    if is_dark() { 0x38bdf81a } else { 0x0284c714 }
+}
+
+/// Border for an [`info_bg`] container.
+#[allow(dead_code)]
+pub(crate) fn info_border() -> u32 {
+    if is_dark() { 0x38bdf84d } else { 0x0284c740 }
+}
+
 pub(crate) fn warning_fg() -> u32 {
     if is_dark() { 0xf5a623 } else { 0xb86e00 }
 }
@@ -1243,5 +1317,30 @@ mod tests {
         }
 
         set_dark(true);
+    }
+
+    #[test]
+    fn semantic_callout_tokens_differ_across_themes() {
+        let _guard = lock_palette();
+        set_dark(true);
+        let dark = [installed_border(), info_fg(), info_bg(), info_border()];
+        set_dark(false);
+        let light = [installed_border(), info_fg(), info_bg(), info_border()];
+        for (d, l) in dark.into_iter().zip(light) {
+            assert_ne!(d, l);
+        }
+        set_dark(true);
+    }
+
+    #[test]
+    fn motion_helpers_construct_valid_policies() {
+        for motion in [false, true] {
+            let _ = transition_standard(DURATION_SHORT_4, motion);
+            let _ = transition_enter(DURATION_SHORT_4, motion);
+            let _ = transition_exit(DURATION_SHORT_3, motion);
+            let _ = transition_emphasized(DURATION_MEDIUM_1, motion);
+            assert!(spring_disclosure(motion).epsilon() > 0.0);
+            assert!(spring_control(motion).epsilon() > 0.0);
+        }
     }
 }

@@ -1,8 +1,11 @@
 //! Small shared widgets used by more than one surface.
 
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use gpui_kit::base::{MotionReveal, Presence, spring, transition};
+use gpui_kit::component::Disableable;
 use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -373,15 +376,19 @@ pub(crate) fn energy_ribbon(height: f32, intelligence_spectrum: bool) -> Div {
 /// How long one breath of an active energy surface takes.
 const ENERGY_PULSE_PERIOD: Duration = Duration::from_millis(2400);
 
-/// Breathing phase for an active AI energy surface, in `0..=1`.
+/// Breathing phase for an active surface, in `0..=1`.
 ///
-/// The Google AI-era cadence is "motion illuminates the surface": a listening
-/// or reasoning surface should read as alive without animating for decoration.
-/// The phase comes from the wall clock rather than stored state, and
-/// `request_animation_frame` keeps the surface repainting while it breathes.
-/// Returns a steady `1.0` when the OS asks for reduced motion.
-pub(crate) fn energy_pulse(id: impl Into<ElementId>, window: &mut Window, cx: &mut App) -> f32 {
-    if cx.reduce_motion() {
+/// The Google AI-era cadence is "motion illuminates the surface": a listening,
+/// reasoning, or syncing surface reads as alive without animating for decoration.
+/// Returns a steady `1.0` when `motion` is `false` or the OS asks for reduced
+/// motion.
+pub(crate) fn energy_pulse_if(
+    id: impl Into<ElementId>,
+    motion: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> f32 {
+    if !motion || cx.reduce_motion() {
         return 1.0;
     }
     let started = *window
@@ -396,6 +403,14 @@ pub(crate) fn energy_pulse(id: impl Into<ElementId>, window: &mut Window, cx: &m
         .saturating_duration_since(started);
     let phase = elapsed.as_secs_f32() / ENERGY_PULSE_PERIOD.as_secs_f32();
     0.5 + 0.5 * (phase * std::f32::consts::TAU).sin()
+}
+
+/// Breathing phase for an active AI energy surface, in `0..=1`.
+///
+/// Delegates to [`energy_pulse_if`] with `motion = true`; returns a steady
+/// `1.0` when the OS asks for reduced motion.
+pub(crate) fn energy_pulse(id: impl Into<ElementId>, window: &mut Window, cx: &mut App) -> f32 {
+    energy_pulse_if(id, true, window, cx)
 }
 
 /// Material 3 capsule conveying the current AI Energy cadence state.
@@ -1178,9 +1193,1493 @@ pub(crate) fn brand_wordmark() -> Div {
         )
 }
 
+// MARK: - Animated M3 feedback, guidance & disclosure primitives
+
+type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+type StepClickHandler = Rc<dyn Fn(usize, &ClickEvent, &mut Window, &mut App) + 'static>;
+
+/// Semantic tone for [`AlertBanner`] callouts.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CalloutTone {
+    Info,
+    Accent,
+    Success,
+    Warning,
+    Danger,
+    Busy,
+}
+
+impl CalloutTone {
+    #[allow(dead_code)]
+    fn palette(self) -> (u32, u32, u32, Option<&'static str>) {
+        match self {
+            Self::Info => (theme::info_bg(), theme::info_border(), theme::info_fg(), Some("info")),
+            Self::Accent => (
+                theme::accent_subtle_bg(),
+                theme::accent_subtle_border(),
+                theme::accent_fg(),
+                Some("info"),
+            ),
+            Self::Success => (
+                theme::installed_bg(),
+                theme::installed_border(),
+                theme::installed_fg(),
+                Some("circle-check"),
+            ),
+            Self::Warning => (
+                theme::warning_bg(),
+                theme::warning_border(),
+                theme::warning_fg(),
+                Some("triangle-alert"),
+            ),
+            Self::Danger => (
+                theme::danger_bg(),
+                theme::danger_border(),
+                theme::danger_fg(),
+                Some("circle-alert"),
+            ),
+            Self::Busy => (
+                theme::accent_subtle_bg(),
+                theme::accent_subtle_border(),
+                theme::accent_fg(),
+                None,
+            ),
+        }
+    }
+}
+
+/// Tonal inline callout banner with semantic styling, optional bold title,
+/// inline recovery actions, and optional dismiss control.
+#[allow(dead_code)]
+#[derive(gpui_kit::IntoElement)]
+pub(crate) struct AlertBanner {
+    id: ElementId,
+    tone: CalloutTone,
+    icon_override: Option<&'static str>,
+    title: Option<SharedString>,
+    message: SharedString,
+    actions: Vec<AnyElement>,
+    dismiss: Option<(SharedString, ClickHandler)>,
+    compact: bool,
+    motion: bool,
+}
+
+#[allow(dead_code)]
+impl AlertBanner {
+    pub(crate) fn new(
+        id: impl Into<ElementId>,
+        tone: CalloutTone,
+        message: impl Into<SharedString>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            tone,
+            icon_override: None,
+            title: None,
+            message: message.into(),
+            actions: Vec::new(),
+            dismiss: None,
+            compact: false,
+            motion: true,
+        }
+    }
+
+    pub(crate) fn title(mut self, title: impl Into<SharedString>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    pub(crate) fn icon(mut self, name: &'static str) -> Self {
+        self.icon_override = Some(name);
+        self
+    }
+
+    pub(crate) fn action(mut self, action: impl IntoElement) -> Self {
+        self.actions.push(action.into_any_element());
+        self
+    }
+
+    pub(crate) fn actions(mut self, actions: impl IntoIterator<Item = AnyElement>) -> Self {
+        self.actions.extend(actions);
+        self
+    }
+
+    pub(crate) fn on_dismiss(
+        mut self,
+        tooltip: impl Into<SharedString>,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.dismiss = Some((tooltip.into(), Rc::new(handler)));
+        self
+    }
+
+    pub(crate) fn compact(mut self, compact: bool) -> Self {
+        self.compact = compact;
+        self
+    }
+
+    pub(crate) fn motion(mut self, motion: bool) -> Self {
+        self.motion = motion;
+        self
+    }
+}
+
+impl RenderOnce for AlertBanner {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (bg, border, fg, default_icon) = self.tone.palette();
+        let enter = Presence::new((self.id.clone(), "banner-enter"), true)
+            .transition(theme::transition_enter(theme::DURATION_SHORT_4, self.motion))
+            .sample(window, cx);
+        let icon_size = if self.compact {
+            theme::ICON_SM
+        } else {
+            theme::ICON_MD
+        };
+        let leading: AnyElement = match (self.tone, self.icon_override.or(default_icon)) {
+            (CalloutTone::Busy, None) => div()
+                .id((self.id.clone(), "banner-spinner"))
+                .flex_shrink_0()
+                .child(Spinner::new().with_size(px(icon_size)))
+                .into_any_element(),
+            (_, Some(name)) => icon(name, icon_size)
+                .text_color(rgb(fg))
+                .into_any_element(),
+            (_, None) => div().into_any_element(),
+        };
+        let text_role = if self.compact {
+            theme::TypeRole::LabelLarge
+        } else {
+            theme::TypeRole::BodyMedium
+        };
+        let has_title = self.title.is_some();
+        let body = col()
+            .flex_1()
+            .min_w_0()
+            .gap(px(theme::SPACE_XXS))
+            .when_some(self.title, |c, title| {
+                c.child(
+                    div()
+                        .typ(theme::TypeRole::TitleSmall)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(fg))
+                        .child(title),
+                )
+            })
+            .child(
+                div()
+                    .typ_leading(text_role)
+                    .font_weight(if has_title {
+                        FontWeight::NORMAL
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(rgb(if has_title { theme::subtext() } else { fg }))
+                    .child(self.message),
+            );
+        let mut container = row()
+            .id(self.id.clone())
+            .w_full()
+            .gap(px(theme::SPACE_MD))
+            .px(px(if self.compact {
+                theme::SPACE_LG
+            } else {
+                theme::SPACE_XL
+            }))
+            .py(px(if self.compact {
+                theme::SPACE_SM
+            } else {
+                theme::SPACE_LG
+            }))
+            .rounded(px(if self.compact {
+                theme::RADIUS_SM
+            } else {
+                theme::RADIUS_MD
+            }))
+            .bg(rgba(bg))
+            .border_1()
+            .border_color(rgba(border))
+            .opacity(enter.progress.clamp(0.0, 1.0))
+            .when(has_title, |r| r.items_start())
+            .when(!has_title, |r| r.items_center())
+            .child(div().when(has_title, |d| d.pt(px(2.))).child(leading))
+            .child(body);
+        if !self.actions.is_empty() {
+            container = container.child(
+                row()
+                    .flex_shrink_0()
+                    .flex_wrap()
+                    .gap(px(theme::SPACE_SM))
+                    .items_center()
+                    .children(self.actions),
+            );
+        }
+        if let Some((tip, on_dismiss)) = self.dismiss {
+            container = container.child(
+                Button::new((self.id, "banner-dismiss"))
+                    .ghost()
+                    .xsmall()
+                    .icon(icon("x", theme::ICON_SM))
+                    .tooltip(tip)
+                    .on_click(move |ev, window, cx| on_dismiss(ev, window, cx)),
+            );
+        }
+        container
+    }
+}
+
+/// Semantic state for [`SyncStatusPill`].
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SyncPillTone {
+    Synced,
+    LocalOnly,
+    Pending,
+    Syncing,
+    Attention,
+    Error,
+    Offline,
+    Unconfigured,
+}
+
+impl SyncPillTone {
+    #[allow(dead_code)]
+    fn colors(self) -> (u32, u32, u32) {
+        match self {
+            Self::Synced => (
+                theme::installed_bg(),
+                theme::installed_border(),
+                theme::installed_fg(),
+            ),
+            Self::LocalOnly => (theme::badge_bg(), theme::card_border(), theme::subtext()),
+            Self::Pending | Self::Attention => (
+                theme::warning_bg(),
+                theme::warning_border(),
+                theme::warning_fg(),
+            ),
+            Self::Syncing => (
+                theme::accent_subtle_bg(),
+                theme::accent_subtle_border(),
+                theme::accent_fg(),
+            ),
+            Self::Error => (theme::danger_bg(), theme::danger_border(), theme::danger_fg()),
+            Self::Offline => (theme::card_bg(), theme::card_border(), theme::muted_color()),
+            Self::Unconfigured => (theme::card_bg(), theme::card_border(), theme::subtext()),
+        }
+    }
+}
+
+/// Compact animated status pill for Cloud Saves, Cloud Accounts, and Archive
+/// states. Pulses softly while pending/syncing and optionally rotates its sync
+/// glyph, honoring both the in-app `motion` setting and OS reduced motion.
+#[allow(dead_code)]
+#[derive(gpui_kit::IntoElement)]
+pub(crate) struct SyncStatusPill {
+    id: ElementId,
+    tone: SyncPillTone,
+    label: SharedString,
+    tooltip: Option<SharedString>,
+    rotating_icon: bool,
+    motion: bool,
+    on_click: Option<ClickHandler>,
+}
+
+#[allow(dead_code)]
+impl SyncStatusPill {
+    pub(crate) fn new(
+        id: impl Into<ElementId>,
+        tone: SyncPillTone,
+        label: impl Into<SharedString>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            tone,
+            label: label.into(),
+            tooltip: None,
+            rotating_icon: true,
+            motion: true,
+            on_click: None,
+        }
+    }
+
+    pub(crate) fn tooltip(mut self, tip: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(tip.into());
+        self
+    }
+
+    pub(crate) fn rotating_icon(mut self, enabled: bool) -> Self {
+        self.rotating_icon = enabled;
+        self
+    }
+
+    pub(crate) fn motion(mut self, motion: bool) -> Self {
+        self.motion = motion;
+        self
+    }
+
+    pub(crate) fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Rc::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for SyncStatusPill {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (bg, border, fg) = self.tone.colors();
+        let animate = self.motion && !cx.reduce_motion();
+        let breath = if matches!(self.tone, SyncPillTone::Pending | SyncPillTone::Syncing) {
+            0.55 + 0.45 * energy_pulse_if((self.id.clone(), "sync-pulse"), self.motion, window, cx)
+        } else {
+            1.0
+        };
+        let indicator: AnyElement = match self.tone {
+            SyncPillTone::Synced => icon("circle-check", theme::ICON_XS)
+                .text_color(rgb(fg))
+                .into_any_element(),
+            SyncPillTone::LocalOnly => div()
+                .size(px(6.))
+                .rounded_full()
+                .flex_shrink_0()
+                .bg(rgb(fg))
+                .into_any_element(),
+            SyncPillTone::Pending => div()
+                .size(px(6.))
+                .rounded_full()
+                .flex_shrink_0()
+                .bg(rgb(fg))
+                .opacity(breath)
+                .into_any_element(),
+            SyncPillTone::Syncing => {
+                let mut group = row().gap(px(theme::SPACE_XS)).items_center().child(
+                    div()
+                        .size(px(6.))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(rgb(fg))
+                        .opacity(breath),
+                );
+                if self.rotating_icon {
+                    let glyph = icon("refresh-cw", theme::ICON_XS).text_color(rgb(fg));
+                    group = group.child(if animate {
+                        glyph
+                            .with_animation(
+                                (self.id.clone(), "sync-spin"),
+                                Animation::new(Duration::from_millis(1400))
+                                    .repeat()
+                                    .with_max_fps(30.),
+                                |this, delta| this.rotate(percentage(delta)),
+                            )
+                            .into_any_element()
+                    } else {
+                        glyph.into_any_element()
+                    });
+                }
+                group.into_any_element()
+            }
+            SyncPillTone::Attention => icon("triangle-alert", theme::ICON_XS)
+                .text_color(rgb(fg))
+                .into_any_element(),
+            SyncPillTone::Error => icon("circle-alert", theme::ICON_XS)
+                .text_color(rgb(fg))
+                .into_any_element(),
+            SyncPillTone::Offline => icon("cloud-off", theme::ICON_XS)
+                .text_color(rgb(fg))
+                .into_any_element(),
+            SyncPillTone::Unconfigured => icon("cloud", theme::ICON_XS)
+                .text_color(rgb(fg))
+                .into_any_element(),
+        };
+        let pill = row()
+            .id(self.id.clone())
+            .flex_shrink_0()
+            .gap(px(theme::SPACE_SM))
+            .px(px(theme::SPACE_LG))
+            .py(px(theme::SPACE_XS))
+            .rounded_full()
+            .bg(rgba(bg))
+            .border_1()
+            .border_color(rgba(border))
+            .child(indicator)
+            .child(
+                div()
+                    .typ(theme::TypeRole::LabelLarge)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(fg))
+                    .child(self.label),
+            )
+            .when_some(self.tooltip, |d, tip| d.tooltip(text_tip(tip)));
+
+        if let Some(on_click) = self.on_click {
+            pill.cursor_pointer()
+                .interactive()
+                .on_click(move |ev, window, cx| on_click(ev, window, cx))
+                .key_focus(self.id)
+                .into_any_element()
+        } else {
+            pill.into_any_element()
+        }
+    }
+}
+
+/// Completion state for one step inside [`GuidedStepper`].
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StepState {
+    Done,
+    Active,
+    Pending,
+}
+
+/// One step item rendered by [`GuidedStepper`].
+#[allow(dead_code)]
+#[derive(Clone)]
+pub(crate) struct StepperStep {
+    pub(crate) label: SharedString,
+    pub(crate) subtitle: Option<SharedString>,
+    pub(crate) state: StepState,
+}
+
+#[allow(dead_code)]
+impl StepperStep {
+    pub(crate) fn new(label: impl Into<SharedString>, state: StepState) -> Self {
+        Self {
+            label: label.into(),
+            subtitle: None,
+            state,
+        }
+    }
+
+    pub(crate) fn subtitle(mut self, subtitle: impl Into<SharedString>) -> Self {
+        self.subtitle = Some(subtitle.into());
+        self
+    }
+}
+
+/// Horizontal guided step bar with emerald checkmarks on completed steps,
+/// malt-amber emphasis on the active step, smooth connector fill transitions,
+/// and optional click navigation on completed steps.
+#[allow(dead_code)]
+#[derive(gpui_kit::IntoElement)]
+pub(crate) struct GuidedStepper {
+    id: ElementId,
+    steps: Vec<StepperStep>,
+    motion: bool,
+    on_step_click: Option<StepClickHandler>,
+}
+
+#[allow(dead_code)]
+impl GuidedStepper {
+    pub(crate) fn new(id: impl Into<ElementId>, steps: Vec<StepperStep>) -> Self {
+        Self {
+            id: id.into(),
+            steps,
+            motion: true,
+            on_step_click: None,
+        }
+    }
+
+    pub(crate) fn motion(mut self, motion: bool) -> Self {
+        self.motion = motion;
+        self
+    }
+
+    /// Fires when the user clicks a completed (`StepState::Done`) step.
+    pub(crate) fn on_step_click(
+        mut self,
+        handler: impl Fn(usize, &ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_step_click = Some(Rc::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for GuidedStepper {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let total = self.steps.len();
+        let mut bar = row().id(self.id.clone()).w_full().items_center().gap(px(theme::SPACE_SM));
+        for (index, step) in self.steps.into_iter().enumerate() {
+            let circle = match step.state {
+                StepState::Done => row()
+                    .justify_center()
+                    .size(px(22.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(rgb(theme::installed_fg()))
+                    .child(icon("check", theme::ICON_SM).text_color(rgb(0xffffff))),
+                StepState::Active => row()
+                    .justify_center()
+                    .size(px(22.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(rgb(theme::accent_fg()))
+                    .shadow(vec![gpui_kit::base::box_shadow(
+                        px(0.),
+                        px(0.),
+                        px(0.),
+                        px(3.),
+                        rgba(theme::focus_halo()).into(),
+                    )])
+                    .child(
+                        div()
+                            .typ(theme::TypeRole::LabelMedium)
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xffffff))
+                            .child((index + 1).to_string()),
+                    ),
+                StepState::Pending => row()
+                    .justify_center()
+                    .size(px(22.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(rgb(theme::surface_container_high()))
+                    .border_1()
+                    .border_color(rgba(theme::card_border()))
+                    .child(
+                        div()
+                            .typ(theme::TypeRole::LabelMedium)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme::muted_color()))
+                            .child((index + 1).to_string()),
+                    ),
+            };
+            let label_col = col()
+                .min_w_0()
+                .gap(px(1.))
+                .child(
+                    div()
+                        .typ(theme::TypeRole::LabelLarge)
+                        .font_weight(match step.state {
+                            StepState::Active => FontWeight::SEMIBOLD,
+                            StepState::Done => FontWeight::MEDIUM,
+                            StepState::Pending => FontWeight::NORMAL,
+                        })
+                        .text_color(rgb(match step.state {
+                            StepState::Active | StepState::Done => theme::text(),
+                            StepState::Pending => theme::muted_color(),
+                        }))
+                        .truncate()
+                        .child(step.label),
+                )
+                .when_some(step.subtitle, |c, sub| {
+                    c.child(
+                        div()
+                            .typ(theme::TypeRole::LabelSmall)
+                            .text_color(rgb(theme::muted_color()))
+                            .truncate()
+                            .child(sub),
+                    )
+                });
+            let step_id = ElementId::from((self.id.clone(), format!("step-{index}")));
+            let clickable = step.state == StepState::Done && self.on_step_click.is_some();
+            let node = row()
+                .id(step_id.clone())
+                .flex_shrink_0()
+                .gap(px(theme::SPACE_SM))
+                .px(px(theme::SPACE_XS))
+                .py(px(theme::SPACE_XXS))
+                .rounded(px(theme::RADIUS_SM))
+                .child(circle)
+                .child(label_col);
+            let node_el: AnyElement = if clickable {
+                let handler = self.on_step_click.clone().unwrap();
+                node.cursor_pointer()
+                    .interactive()
+                    .on_click(move |ev, window, cx| handler(index, ev, window, cx))
+                    .key_focus(step_id)
+                    .into_any_element()
+            } else {
+                node.into_any_element()
+            };
+            bar = bar.child(node_el);
+            if index + 1 < total {
+                let fill_target = if step.state == StepState::Done {
+                    1.0_f32
+                } else {
+                    0.0_f32
+                };
+                let fill_frac = transition(
+                    (self.id.clone(), format!("conn-{index}")),
+                    fill_target,
+                    theme::transition_standard(theme::DURATION_SHORT_4, self.motion),
+                    window,
+                    cx,
+                )
+                .clamp(0.0, 1.0);
+                bar = bar.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(16.))
+                        .h(px(2.))
+                        .rounded_full()
+                        .overflow_hidden()
+                        .bg(rgb(theme::surface_container_highest()))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(fill_frac))
+                                .rounded_full()
+                                .bg(rgb(theme::installed_fg())),
+                        ),
+                );
+            }
+        }
+        bar
+    }
+}
+
+/// Progressive disclosure container with a smoothly rotated chevron glyph and a
+/// critically damped [`MotionReveal`] vertical height transition.
+///
+/// When settled closed (`!open && progress <= 0.002`), the body is unmounted so
+/// hidden sections never trap keyboard focus or receive stray hit tests.
+#[allow(dead_code)]
+#[derive(gpui_kit::IntoElement)]
+pub(crate) struct AnimatedDisclosure {
+    id: ElementId,
+    title: SharedString,
+    subtitle: Option<SharedString>,
+    badge: Option<AnyElement>,
+    body: Option<AnyElement>,
+    open: bool,
+    card_framed: bool,
+    motion: bool,
+    on_toggle: Option<ClickHandler>,
+}
+
+#[allow(dead_code)]
+impl AnimatedDisclosure {
+    pub(crate) fn new(
+        id: impl Into<ElementId>,
+        title: impl Into<SharedString>,
+        open: bool,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            subtitle: None,
+            badge: None,
+            body: None,
+            open,
+            card_framed: false,
+            motion: true,
+            on_toggle: None,
+        }
+    }
+
+    pub(crate) fn subtitle(mut self, subtitle: impl Into<SharedString>) -> Self {
+        self.subtitle = Some(subtitle.into());
+        self
+    }
+
+    pub(crate) fn badge(mut self, badge: impl IntoElement) -> Self {
+        self.badge = Some(badge.into_any_element());
+        self
+    }
+
+    pub(crate) fn body(mut self, body: impl IntoElement) -> Self {
+        self.body = Some(body.into_any_element());
+        self
+    }
+
+    /// Wraps the revealed body in the standard M3 low tonal section card.
+    pub(crate) fn card_framed(mut self, framed: bool) -> Self {
+        self.card_framed = framed;
+        self
+    }
+
+    pub(crate) fn motion(mut self, motion: bool) -> Self {
+        self.motion = motion;
+        self
+    }
+
+    pub(crate) fn on_toggle(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_toggle = Some(Rc::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for AnimatedDisclosure {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let chevron_t = transition(
+            (self.id.clone(), "disclosure-chevron"),
+            if self.open { 1.0_f32 } else { 0.0_f32 },
+            theme::transition_standard(theme::DURATION_SHORT_4, self.motion),
+            window,
+            cx,
+        )
+        .clamp(0.0, 1.0);
+        let reveal_progress = spring(
+            (self.id.clone(), "disclosure-reveal"),
+            if self.open { 1.0_f32 } else { 0.0_f32 },
+            theme::spring_disclosure(self.motion),
+            window,
+            cx,
+        )
+        .clamp(0.0, 1.0);
+        let chevron = icon("chevron-right", theme::ICON_SM)
+            .text_color(rgb(theme::muted_color()))
+            .rotate(radians(chevron_t * std::f32::consts::FRAC_PI_2));
+
+        let mut header = row()
+            .id(self.id.clone())
+            .gap(px(theme::SPACE_MD))
+            .px(px(theme::SPACE_XS))
+            .py(px(theme::SPACE_SM))
+            .rounded(px(theme::RADIUS_SM))
+            .cursor_pointer()
+            .interactive()
+            .child(chevron)
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(theme::SPACE_XXS))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::text()))
+                            .child(self.title),
+                    )
+                    .when_some(self.subtitle, |c, sub| {
+                        c.child(muted(sub).typ(theme::TypeRole::LabelLarge))
+                    }),
+            )
+            .when_some(self.badge, |r, badge| r.child(badge));
+        if let Some(on_toggle) = self.on_toggle {
+            header = header.on_click(move |ev, window, cx| on_toggle(ev, window, cx));
+        }
+
+        let mut container = col()
+            .flex_shrink_0()
+            .w_full()
+            .gap(px(theme::SPACE_MD))
+            .child(header.key_focus((self.id.clone(), "disclosure-focus")));
+
+        let animate = self.motion && !cx.reduce_motion();
+        if (self.open || (animate && reveal_progress > 0.002))
+            && let Some(body) = self.body
+        {
+            let content = if self.card_framed {
+                col()
+                    .w_full()
+                    .px(px(theme::SPACE_3XL))
+                    .py(px(theme::SPACE_SM))
+                    .rounded(px(theme::RADIUS_MD))
+                    .bg(rgb(theme::surface_container_low()))
+                    .border_1()
+                    .border_color(rgba(theme::section_border()))
+                    .opacity(if animate { reveal_progress } else { 1.0 })
+                    .child(body)
+            } else {
+                div()
+                    .w_full()
+                    .opacity(if animate { reveal_progress } else { 1.0 })
+                    .child(body)
+            };
+            if animate {
+                container = container.child(MotionReveal::new(
+                    (self.id, "disclosure-mask"),
+                    reveal_progress,
+                    content.into_any_element(),
+                ));
+            } else {
+                container = container.child(content);
+            }
+        }
+        container
+    }
+}
+
+/// Smooth pill progress bar supporting both determinate (`Some(0.0..=1.0)`) and
+/// indeterminate (`None`) states, with automatic emerald completion tint.
+#[allow(dead_code)]
+#[derive(gpui_kit::IntoElement)]
+pub(crate) struct AnimatedProgressBar {
+    id: ElementId,
+    fraction: Option<f32>,
+    height: f32,
+    color_override: Option<u32>,
+    complete_tone: bool,
+    motion: bool,
+}
+
+#[allow(dead_code)]
+impl AnimatedProgressBar {
+    pub(crate) fn new(id: impl Into<ElementId>, fraction: Option<f32>) -> Self {
+        Self {
+            id: id.into(),
+            fraction,
+            height: 5.0,
+            color_override: None,
+            complete_tone: true,
+            motion: true,
+        }
+    }
+
+    pub(crate) fn height(mut self, height: f32) -> Self {
+        self.height = height.clamp(3.0, 12.0);
+        self
+    }
+
+    pub(crate) fn color(mut self, rgb_color: u32) -> Self {
+        self.color_override = Some(rgb_color);
+        self
+    }
+
+    pub(crate) fn complete_tone(mut self, enabled: bool) -> Self {
+        self.complete_tone = enabled;
+        self
+    }
+
+    pub(crate) fn motion(mut self, motion: bool) -> Self {
+        self.motion = motion;
+        self
+    }
+}
+
+impl RenderOnce for AnimatedProgressBar {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let base_color = self.color_override.unwrap_or_else(theme::accent_fg);
+        let track = div()
+            .id(self.id.clone())
+            .relative()
+            .w_full()
+            .h(px(self.height))
+            .rounded_full()
+            .overflow_hidden()
+            .bg(rgb(theme::surface_container_highest()));
+
+        match self.fraction {
+            Some(raw) => {
+                let target = if raw.is_finite() {
+                    raw.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let fill = transition(
+                    (self.id.clone(), "progress-fill"),
+                    target,
+                    theme::transition_standard(theme::DURATION_SHORT_4, self.motion),
+                    window,
+                    cx,
+                )
+                .clamp(0.0, 1.0);
+                let complete_t = if self.complete_tone {
+                    transition(
+                        (self.id, "progress-complete"),
+                        if target >= 0.999 { 1.0_f32 } else { 0.0_f32 },
+                        theme::transition_standard(theme::DURATION_SHORT_4, self.motion),
+                        window,
+                        cx,
+                    )
+                    .clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let fill_color = crate::views::mix_rgb(base_color, theme::installed_fg(), complete_t);
+                track.child(
+                    div()
+                        .h_full()
+                        .w(relative(fill))
+                        .rounded_full()
+                        .bg(rgb(fill_color)),
+                )
+            }
+            None => {
+                if self.motion && !cx.reduce_motion() {
+                    track.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .rounded_full()
+                            .bg(rgb(base_color))
+                            .with_animation(
+                                (self.id, "progress-indeterminate"),
+                                Animation::new(Duration::from_millis(1200)).repeat(),
+                                |this, delta| {
+                                    let start =
+                                        ease_in_out(((delta - 0.45) / 0.55).clamp(0.0, 1.0));
+                                    let end = ease_in_out((1.0 - delta).clamp(0.0, 1.0));
+                                    this.left(relative(start)).right(relative(end))
+                                },
+                            ),
+                    )
+                } else {
+                    track.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(relative(0.32))
+                            .w(relative(0.36))
+                            .rounded_full()
+                            .bg(rgb(base_color))
+                            .opacity(0.75),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Compact summary strip presenting semantic file-change delta pills (`+add`,
+/// `replace`, `remove`) alongside an optional safety-copy shield indicator.
+#[allow(dead_code)]
+#[derive(gpui_kit::IntoElement)]
+pub(crate) struct RiskDiffSummary {
+    added: Option<SharedString>,
+    replaced: Option<SharedString>,
+    removed: Option<SharedString>,
+    safety_label: Option<SharedString>,
+    compact: bool,
+}
+
+#[allow(dead_code)]
+impl RiskDiffSummary {
+    pub(crate) fn new() -> Self {
+        Self {
+            added: None,
+            replaced: None,
+            removed: None,
+            safety_label: None,
+            compact: false,
+        }
+    }
+
+    pub(crate) fn added(mut self, label: impl Into<SharedString>) -> Self {
+        self.added = Some(label.into());
+        self
+    }
+
+    pub(crate) fn replaced(mut self, label: impl Into<SharedString>) -> Self {
+        self.replaced = Some(label.into());
+        self
+    }
+
+    pub(crate) fn removed(mut self, label: impl Into<SharedString>) -> Self {
+        self.removed = Some(label.into());
+        self
+    }
+
+    pub(crate) fn safety_badge(mut self, label: impl Into<SharedString>) -> Self {
+        self.safety_label = Some(label.into());
+        self
+    }
+
+    pub(crate) fn compact(mut self, compact: bool) -> Self {
+        self.compact = compact;
+        self
+    }
+}
+
+impl Default for RiskDiffSummary {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RenderOnce for RiskDiffSummary {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let icon_px = if self.compact {
+            theme::ICON_XS
+        } else {
+            theme::ICON_SM
+        };
+        let px_pad = if self.compact {
+            theme::SPACE_MD
+        } else {
+            theme::SPACE_LG
+        };
+        let py_pad = if self.compact {
+            theme::SPACE_XXS
+        } else {
+            theme::SPACE_XS
+        };
+        let role = if self.compact {
+            theme::TypeRole::LabelMedium
+        } else {
+            theme::TypeRole::LabelLarge
+        };
+        let chip = |glyph: &'static str, text: SharedString, bg: u32, border: u32, fg: u32| {
+            row()
+                .flex_shrink_0()
+                .gap(px(theme::SPACE_XS))
+                .px(px(px_pad))
+                .py(px(py_pad))
+                .rounded_full()
+                .bg(rgba(bg))
+                .border_1()
+                .border_color(rgba(border))
+                .child(icon(glyph, icon_px).text_color(rgb(fg)))
+                .child(
+                    div()
+                        .typ(role)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(fg))
+                        .child(text),
+                )
+        };
+        row()
+            .flex_wrap()
+            .gap(px(theme::SPACE_SM))
+            .items_center()
+            .when_some(self.added, |r, text| {
+                r.child(chip(
+                    "plus",
+                    text,
+                    theme::installed_bg(),
+                    theme::installed_border(),
+                    theme::installed_fg(),
+                ))
+            })
+            .when_some(self.replaced, |r, text| {
+                r.child(chip(
+                    "refresh-cw",
+                    text,
+                    theme::warning_bg(),
+                    theme::warning_border(),
+                    theme::warning_fg(),
+                ))
+            })
+            .when_some(self.removed, |r, text| {
+                r.child(chip(
+                    "minus",
+                    text,
+                    theme::danger_bg(),
+                    theme::danger_border(),
+                    theme::danger_fg(),
+                ))
+            })
+            .when_some(self.safety_label, |r, text| {
+                r.child(chip(
+                    "shield-check",
+                    text,
+                    theme::installed_bg(),
+                    theme::installed_border(),
+                    theme::installed_fg(),
+                ))
+            })
+    }
+}
+
+/// Compact inline two-step confirmation control (`Action` -> `Confirm / Cancel`)
+/// that replaces blocking modals for routine destructive or high-impact actions.
+#[allow(dead_code)]
+#[derive(gpui_kit::IntoElement)]
+pub(crate) struct InlineConfirm {
+    id: ElementId,
+    confirming: bool,
+    idle_label: Option<SharedString>,
+    idle_icon: Option<&'static str>,
+    confirm_label: SharedString,
+    cancel_label: SharedString,
+    tooltip: Option<SharedString>,
+    danger: bool,
+    disabled: bool,
+    small: bool,
+    motion: bool,
+    on_request: Option<ClickHandler>,
+    on_confirm: Option<ClickHandler>,
+    on_cancel: Option<ClickHandler>,
+}
+
+#[allow(dead_code)]
+impl InlineConfirm {
+    pub(crate) fn new(
+        id: impl Into<ElementId>,
+        confirming: bool,
+        confirm_label: impl Into<SharedString>,
+        cancel_label: impl Into<SharedString>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            confirming,
+            idle_label: None,
+            idle_icon: None,
+            confirm_label: confirm_label.into(),
+            cancel_label: cancel_label.into(),
+            tooltip: None,
+            danger: true,
+            disabled: false,
+            small: true,
+            motion: true,
+            on_request: None,
+            on_confirm: None,
+            on_cancel: None,
+        }
+    }
+
+    pub(crate) fn idle_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.idle_label = Some(label.into());
+        self
+    }
+
+    pub(crate) fn idle_icon(mut self, name: &'static str) -> Self {
+        self.idle_icon = Some(name);
+        self
+    }
+
+    pub(crate) fn tooltip(mut self, tip: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(tip.into());
+        self
+    }
+
+    pub(crate) fn danger(mut self, danger: bool) -> Self {
+        self.danger = danger;
+        self
+    }
+
+    pub(crate) fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub(crate) fn small(mut self, small: bool) -> Self {
+        self.small = small;
+        self
+    }
+
+    pub(crate) fn motion(mut self, motion: bool) -> Self {
+        self.motion = motion;
+        self
+    }
+
+    pub(crate) fn on_request(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_request = Some(Rc::new(handler));
+        self
+    }
+
+    pub(crate) fn on_confirm(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_confirm = Some(Rc::new(handler));
+        self
+    }
+
+    pub(crate) fn on_cancel(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_cancel = Some(Rc::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for InlineConfirm {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        if !self.confirming {
+            let mut trigger = Button::new((self.id, "trigger"))
+                .ghost()
+                .disabled(self.disabled);
+            if self.small {
+                trigger = trigger.small();
+            }
+            if let Some(name) = self.idle_icon {
+                trigger = trigger.icon(icon(name, theme::ICON_SM));
+            }
+            if let Some(label) = self.idle_label {
+                trigger = trigger.label(label);
+            }
+            if let Some(tip) = self.tooltip {
+                trigger = trigger.tooltip(tip);
+            }
+            if let Some(on_request) = self.on_request {
+                trigger = trigger.on_click(move |ev, window, cx| on_request(ev, window, cx));
+            }
+            return trigger.into_any_element();
+        }
+
+        let enter = Presence::new((self.id.clone(), "confirm-enter"), true)
+            .transition(theme::transition_enter(theme::DURATION_SHORT_3, self.motion))
+            .sample(window, cx);
+        let (bg, border) = if self.danger {
+            (theme::danger_bg(), theme::danger_border())
+        } else {
+            (theme::accent_subtle_bg(), theme::accent_subtle_border())
+        };
+        let mut confirm_btn = Button::new((self.id.clone(), "confirm"))
+            .label(self.confirm_label)
+            .disabled(self.disabled);
+        confirm_btn = if self.danger {
+            confirm_btn.danger()
+        } else {
+            confirm_btn.primary()
+        };
+        if self.small {
+            confirm_btn = confirm_btn.small();
+        }
+        if let Some(on_confirm) = self.on_confirm {
+            confirm_btn = confirm_btn.on_click(move |ev, window, cx| on_confirm(ev, window, cx));
+        }
+
+        let mut cancel_btn = Button::new((self.id.clone(), "cancel"))
+            .ghost()
+            .label(self.cancel_label)
+            .disabled(self.disabled);
+        if self.small {
+            cancel_btn = cancel_btn.small();
+        }
+        if let Some(on_cancel) = self.on_cancel {
+            cancel_btn = cancel_btn.on_click(move |ev, window, cx| on_cancel(ev, window, cx));
+        }
+
+        row()
+            .id(self.id)
+            .flex_shrink_0()
+            .gap(px(theme::SPACE_XS))
+            .px(px(theme::SPACE_XS))
+            .py(px(theme::SPACE_XXS))
+            .rounded(px(theme::RADIUS_SM))
+            .bg(rgba(bg))
+            .border_1()
+            .border_color(rgba(border))
+            .opacity(enter.progress.clamp(0.0, 1.0))
+            .child(confirm_btn)
+            .child(cancel_btn)
+            .into_any_element()
+    }
+}
+
+/// Structured comparison card for side-by-side decision surfaces (e.g. Cloud vs
+/// Local save conflict resolution).
+#[allow(dead_code)]
+#[derive(gpui_kit::IntoElement)]
+pub(crate) struct ComparisonCard {
+    id: ElementId,
+    title: SharedString,
+    icon_name: Option<&'static str>,
+    badge: Option<(SharedString, u32, u32, Option<u32>)>,
+    timestamp: Option<SharedString>,
+    metrics: Vec<SharedString>,
+    details: Vec<SharedString>,
+    highlighted: bool,
+    action: Option<AnyElement>,
+    motion: bool,
+}
+
+#[allow(dead_code)]
+impl ComparisonCard {
+    pub(crate) fn new(id: impl Into<ElementId>, title: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            icon_name: None,
+            badge: None,
+            timestamp: None,
+            metrics: Vec::new(),
+            details: Vec::new(),
+            highlighted: false,
+            action: None,
+            motion: true,
+        }
+    }
+
+    pub(crate) fn icon(mut self, name: &'static str) -> Self {
+        self.icon_name = Some(name);
+        self
+    }
+
+    pub(crate) fn badge(
+        mut self,
+        label: impl Into<SharedString>,
+        bg_rgba: u32,
+        fg_rgb: u32,
+        border_rgba: Option<u32>,
+    ) -> Self {
+        self.badge = Some((label.into(), bg_rgba, fg_rgb, border_rgba));
+        self
+    }
+
+    pub(crate) fn timestamp(mut self, ts: impl Into<SharedString>) -> Self {
+        self.timestamp = Some(ts.into());
+        self
+    }
+
+    pub(crate) fn metric(mut self, label: impl Into<SharedString>) -> Self {
+        self.metrics.push(label.into());
+        self
+    }
+
+    pub(crate) fn metrics(mut self, labels: impl IntoIterator<Item = SharedString>) -> Self {
+        self.metrics.extend(labels);
+        self
+    }
+
+    pub(crate) fn detail(mut self, line: impl Into<SharedString>) -> Self {
+        self.details.push(line.into());
+        self
+    }
+
+    pub(crate) fn details(mut self, lines: impl IntoIterator<Item = SharedString>) -> Self {
+        self.details.extend(lines);
+        self
+    }
+
+    pub(crate) fn highlighted(mut self, highlighted: bool) -> Self {
+        self.highlighted = highlighted;
+        self
+    }
+
+    pub(crate) fn action(mut self, action: impl IntoElement) -> Self {
+        self.action = Some(action.into_any_element());
+        self
+    }
+
+    pub(crate) fn motion(mut self, motion: bool) -> Self {
+        self.motion = motion;
+        self
+    }
+}
+
+impl RenderOnce for ComparisonCard {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let highlight_t = transition(
+            (self.id.clone(), "card-highlight"),
+            if self.highlighted { 1.0_f32 } else { 0.0_f32 },
+            theme::transition_standard(theme::DURATION_SHORT_4, self.motion),
+            window,
+            cx,
+        )
+        .clamp(0.0, 1.0);
+        let bg = crate::views::mix_rgb(
+            theme::surface_container_low(),
+            theme::surface_container(),
+            highlight_t,
+        );
+        let border = crate::views::mix_rgba(
+            theme::card_border(),
+            theme::accent_subtle_border(),
+            highlight_t,
+        );
+        let icon_fg = if self.highlighted {
+            theme::accent_fg()
+        } else {
+            theme::subtext()
+        };
+        let icon_bg = if self.highlighted {
+            theme::accent_subtle_bg()
+        } else {
+            theme::card_bg()
+        };
+
+        let header = row()
+            .w_full()
+            .gap(px(theme::SPACE_MD))
+            .items_center()
+            .when_some(self.icon_name, |r, name| {
+                r.child(
+                    row()
+                        .justify_center()
+                        .size(px(26.))
+                        .flex_shrink_0()
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(rgba(icon_bg))
+                        .border_1()
+                        .border_color(rgba(border))
+                        .child(icon(name, theme::ICON_MD).text_color(rgb(icon_fg))),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .typ(theme::TypeRole::TitleSmall)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::text()))
+                    .truncate()
+                    .child(self.title),
+            )
+            .when_some(self.badge, |r, (label, badge_bg, badge_fg, badge_border)| {
+                r.child(pill_badge(label, badge_bg, badge_fg, badge_border))
+            });
+
+        let mut card = col()
+            .id(self.id)
+            .flex_1()
+            .min_w_0()
+            .p(px(theme::SPACE_2XL))
+            .gap(px(theme::SPACE_MD))
+            .rounded(px(theme::RADIUS_MD))
+            .bg(rgb(bg))
+            .border_1()
+            .border_color(rgba(border))
+            .child(header);
+
+        if let Some(ts) = self.timestamp {
+            card = card.child(
+                row()
+                    .gap(px(theme::SPACE_SM))
+                    .items_center()
+                    .child(icon("clock-3", theme::ICON_XS).text_color(rgb(theme::muted_color())))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .typ(theme::TypeRole::BodyMedium)
+                            .text_color(rgb(theme::subtext()))
+                            .truncate()
+                            .child(ts),
+                    ),
+            );
+        }
+
+        if !self.metrics.is_empty() {
+            card = card.child(
+                row()
+                    .flex_wrap()
+                    .gap(px(theme::SPACE_SM))
+                    .children(self.metrics.into_iter().map(|metric| {
+                        div()
+                            .px(px(theme::SPACE_MD))
+                            .py(px(theme::SPACE_XXS))
+                            .rounded(px(theme::RADIUS_XS))
+                            .bg(rgba(theme::badge_bg()))
+                            .typ(theme::TypeRole::LabelMedium)
+                            .text_color(rgb(theme::badge_text()))
+                            .child(metric)
+                    })),
+            );
+        }
+
+        if !self.details.is_empty() {
+            card = card.child(
+                col()
+                    .gap(px(theme::SPACE_XS))
+                    .children(self.details.into_iter().map(|line| {
+                        div()
+                            .typ_leading(theme::TypeRole::BodySmall)
+                            .text_color(rgb(theme::muted_color()))
+                            .truncate()
+                            .child(line)
+                    })),
+            );
+        }
+
+        if let Some(action) = self.action {
+            card = card.child(div().pt(px(theme::SPACE_XS)).child(action));
+        }
+
+        card
+    }
+}
+
 #[cfg(test)]
 mod brand_tests {
-    use super::brand_mark_image;
+    use super::{
+        AnimatedProgressBar, CalloutTone, ComparisonCard, GuidedStepper, StepState, StepperStep,
+        SyncPillTone, brand_mark_image,
+    };
 
     #[test]
     fn brand_mark_decodes_bundled_icon() {
@@ -1188,5 +2687,68 @@ mod brand_tests {
         let size = image.size(0);
         assert!(size.width.0 >= 128);
         assert!(size.height.0 >= 128);
+    }
+
+    #[test]
+    fn callout_and_sync_tones_resolve_distinct_palettes() {
+        for tone in [
+            CalloutTone::Info,
+            CalloutTone::Accent,
+            CalloutTone::Success,
+            CalloutTone::Warning,
+            CalloutTone::Danger,
+            CalloutTone::Busy,
+        ] {
+            let (bg, border, fg, glyph) = tone.palette();
+            assert_ne!(bg, 0);
+            assert_ne!(border, 0);
+            assert_ne!(fg, 0);
+            assert_eq!(glyph.is_none(), tone == CalloutTone::Busy);
+        }
+        for tone in [
+            SyncPillTone::Synced,
+            SyncPillTone::LocalOnly,
+            SyncPillTone::Pending,
+            SyncPillTone::Syncing,
+            SyncPillTone::Attention,
+            SyncPillTone::Error,
+            SyncPillTone::Offline,
+            SyncPillTone::Unconfigured,
+        ] {
+            let (bg, border, fg) = tone.colors();
+            assert_ne!(bg, 0);
+            assert_ne!(border, 0);
+            assert_ne!(fg, 0);
+        }
+    }
+
+    #[test]
+    fn animated_progress_bar_clamps_height() {
+        assert_eq!(AnimatedProgressBar::new("p1", Some(0.5)).height(1.0).height, 3.0);
+        assert_eq!(AnimatedProgressBar::new("p2", None).height(99.0).height, 12.0);
+        assert_eq!(AnimatedProgressBar::new("p3", Some(1.0)).height(6.0).height, 6.0);
+    }
+
+    #[test]
+    fn guided_stepper_and_comparison_card_builders_preserve_fields() {
+        let steps = vec![
+            StepperStep::new("1", StepState::Done),
+            StepperStep::new("2", StepState::Active).subtitle("active"),
+            StepperStep::new("3", StepState::Pending),
+        ];
+        let stepper = GuidedStepper::new("gs", steps).motion(false);
+        assert_eq!(stepper.steps.len(), 3);
+        assert!(!stepper.motion);
+
+        let card = ComparisonCard::new("cmp", "Local")
+            .icon("hard-drive")
+            .timestamp("2027-01-02")
+            .metric("12 files")
+            .detail("path")
+            .highlighted(true)
+            .motion(false);
+        assert_eq!(card.metrics.len(), 1);
+        assert_eq!(card.details.len(), 1);
+        assert!(card.highlighted);
     }
 }

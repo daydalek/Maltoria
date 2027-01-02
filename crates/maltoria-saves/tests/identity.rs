@@ -654,3 +654,69 @@ fn two_custom_locations_require_only_initial_explicit_local_destinations() {
     let restored=presets::for_review(&repo,&ctx,&preset).unwrap();
     for m in restored.locations {assert_eq!(m.physical,custom[&m.source.id]);}
 }
+
+#[test]
+fn wine_multi_profile_filters_empty_skeletons_and_stays_fail_closed_when_both_active() {
+    let (_tmp, _repo, ctx) = fixture();
+    let users = Path::new(&ctx.key.container).join("drive_c/users");
+    let alice_docs = dir(users.join("alice/Documents"));
+    let alice_roaming = dir(users.join("alice/AppData/Roaming"));
+    let steam_dir = dir(users.join("steamuser"));
+    let loc = |root: &str, relative: &str| maltoria_saves::Location {
+        root: root.into(),
+        relative: relative.into(),
+        id: maltoria_saves::new_id(),
+        label: "save".into(),
+        ..Default::default()
+    };
+
+    // Tier 2: steamuser lacks AppData/Roaming, while alice has it -> resolves alice.
+    let mapped = mapping::map_location(&ctx, &loc("roaming", "Vendor/Game")).unwrap();
+    assert_eq!(mapped.physical, alice_roaming.join("Vendor/Game"));
+
+    // Tier 3: both have Documents/, but steamuser only has skeleton Temp/.DS_Store while alice has real data.
+    let steam_docs = dir(steam_dir.join("Documents"));
+    dir(steam_dir.join("AppData/Local/Temp"));
+    fs::write(steam_docs.join(".DS_Store"), b"meta").unwrap();
+    let alice_other = dir(alice_docs.join("ExistingGame"));
+    fs::write(alice_other.join("slot.sav"), b"progress").unwrap();
+    let mapped = mapping::map_location(&ctx, &loc("documents", "NewGame")).unwrap();
+    assert_eq!(mapped.physical, alice_docs.join("NewGame"));
+
+    // Fail-closed: once steamuser ALSO has real user data, mapping refuses to guess.
+    let steam_other = dir(steam_docs.join("OtherGame"));
+    fs::write(steam_other.join("slot.sav"), b"other-user").unwrap();
+    assert!(mapping::map_location(&ctx, &loc("documents", "NewGame")).is_err());
+}
+
+#[test]
+fn native_backend_maps_home_confined_saved_games_and_appdata_safely() {
+    let (_tmp, _repo, mut ctx) = fixture();
+    ctx.backend = "native:ons".into();
+    let home = PathBuf::from(std::env::var_os("HOME").expect("HOME set in test env"))
+        .canonicalize()
+        .unwrap();
+    let unique = format!("maltoria-native-test-{}", maltoria_saves::new_id());
+    let loc = |root: &str, relative: &str| maltoria_saves::Location {
+        root: root.into(),
+        relative: relative.into(),
+        id: maltoria_saves::new_id(),
+        label: "save".into(),
+        ..Default::default()
+    };
+
+    for root in ["documents", "saved_games", "roaming", "local", "local_low"] {
+        let mapped = mapping::map_location(&ctx, &loc(root, &unique)).unwrap();
+        assert!(
+            mapped.physical.starts_with(&home) && mapped.physical.ends_with(&unique),
+            "expected {root} target under HOME, got {:?}",
+            mapped.physical
+        );
+    }
+
+    // Protected paths under HOME remain blocked even for native:* backends.
+    #[cfg(target_os = "linux")]
+    assert!(mapping::map_location(&ctx, &loc("roaming", "systemd/user/evil")).is_err());
+    assert!(mapping::map_location(&ctx, &loc("documents", "../.ssh/keys")).is_err());
+}
+

@@ -87,7 +87,11 @@ extension ApplicationService {
         settings: ProgramSettingsService.NativeLaunchSettings?,
         sharing: Bool
     ) throws -> (String, String?) {
-        guard let settings else { return (entry.source == .folder ? "unknown" : "wine", nil) }
+        guard let settings else {
+            let hasGameDir = entry.gameDirectoryURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+            let hasContext = hasGameDir || FileManager.default.fileExists(atPath: entry.bottleURL.path)
+            return (entry.source == .folder && !hasContext ? "unknown" : "wine", nil)
+        }
         switch settings.executionBackend {
         case .wine: return ("wine", nil)
         case .native:

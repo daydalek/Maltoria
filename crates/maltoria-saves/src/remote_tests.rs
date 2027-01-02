@@ -1392,3 +1392,95 @@ fn parse_rfc3339_ms_supports_timezone_offsets() {
     assert_eq!(parse_rfc3339_ms("2026-01-01T00:00:00.250+00:00"), Some(utc + 250));
     assert!(parse_rfc3339_ms("2026-01-01T00:00:00+25:00").is_none());
 }
+
+#[test]
+fn same_device_reinstall_and_empty_folder_restore_cloud_backup() {
+    let t = scratch();
+    let repo = Repository::open(t.path().join("repo")).unwrap();
+    let dest = t.path().join("remote");
+    let bottle = t.path().join("bottle");
+    let save_dir = bottle.join("drive_c/users/alice/Documents/Forest");
+    fs::create_dir_all(&dest).unwrap();
+    fs::create_dir_all(&save_dir).unwrap();
+    fs::write(save_dir.join("slot1.sav"), b"chapter-5").unwrap();
+
+    let ctx = crate::identity::CatalogEntry {
+        key: crate::identity::EntryKey {
+            container: bottle.display().to_string(),
+            entry: "forest".into(),
+        },
+        work: crate::identity::Work {
+            title: "Forest".into(),
+            original_title: Some("Forest".into()),
+            bindings: [("vndb".into(), "v123".into())].into(),
+            ..Default::default()
+        },
+        container_name: "Default".into(),
+        executable: None,
+        game_directory: Some(bottle.join("game")),
+        profile_user: Some("alice".into()),
+        active_prefix: Some(bottle.clone()),
+        backend: "wine".into(),
+        scope_path: None,
+        account: None,
+    };
+    let (bound_game, sources) =
+        crate::identity::resolve_current(repo.root(), &ctx, std::slice::from_ref(&save_dir))
+            .unwrap();
+    let snap = repo
+        .lock()
+        .unwrap()
+        .capture(&bound_game, &sources, Trigger::Manual, false, |_| Ok(()))
+        .unwrap()
+        .snapshot;
+    let remote = Remote::folder(&dest).unwrap();
+    let dev = device_id(&repo).unwrap();
+    let version = remote
+        .publish(&repo, &dev, std::slice::from_ref(&snap.id))
+        .unwrap();
+
+    // Legacy other-device-only API stays unchanged.
+    assert!(remote.continuations(&dev).unwrap().is_empty());
+    assert!(remote.latest_for_game(&dev, &bound_game, 0).unwrap().is_none());
+
+    // While live local saves exist on disk, continuations_cached and for_launch (with since > 0) skip same-device.
+    assert!(remote.continuations_cached(&repo, &dev).unwrap().is_empty());
+    assert!(
+        remote
+            .for_launch(&repo, &dev, &bound_game, snap.created_ms)
+            .unwrap()
+            .is_none()
+    );
+
+    // continuations_all and for_launch_all_devices always include this device's cloud history.
+    let all = remote.continuations_all(Some(&repo)).unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].game.title, "Forest");
+    let direct = remote
+        .for_launch_all_devices(&repo, &bound_game, 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(direct.0, version);
+    assert_eq!(direct.1.id, snap.id);
+
+    // Case 1: Fresh install / recreated bottle on the SAME device (since == 0, fresh lookup identity).
+    let fresh_lookup = crate::identity::presets::lookup_identity(&ctx);
+    let reinstall = remote
+        .for_launch(&repo, &dev, &fresh_lookup, 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(reinstall.1.id, snap.id);
+
+    // Case 2: Local save folder wiped/emptied on the SAME device even when `since > 0`.
+    fs::remove_file(save_dir.join("slot1.sav")).unwrap();
+    let wiped = remote
+        .for_launch(&repo, &dev, &bound_game, snap.created_ms)
+        .unwrap()
+        .unwrap();
+    assert_eq!(wiped.1.id, snap.id);
+    // continuations_cached also surfaces the game now that no live local saves exist.
+    let cached = remote.continuations_cached(&repo, &dev).unwrap();
+    assert_eq!(cached.len(), 1);
+    assert_eq!(cached[0].game.title, "Forest");
+}
+

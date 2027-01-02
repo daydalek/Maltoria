@@ -712,6 +712,7 @@ impl WhiskyApp {
             prefs: Some(CloudPreferences {
                 remember_login: connected,
                 resume_downloads_on_startup: connected,
+                ..Default::default()
             }),
             rows: Some(std::array::from_fn(|index| match (connected, index) {
                 (true, 0 | 3) => LocalStatus::Connected(ConnectionInfo {

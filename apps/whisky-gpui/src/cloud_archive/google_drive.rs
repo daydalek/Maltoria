@@ -29,7 +29,8 @@ const DRIVE: &str = "https://www.googleapis.com";
 const METADATA_LIMIT: usize = 64 * 1024;
 const RANGE_LIMIT: u64 = 4 * 1024 * 1024;
 const CALLBACK_LIMIT: usize = 32 * 1024;
-const MAX_PICKED: usize = 64;
+const MAX_PICKED: usize = super::MAX_PARTS;
+const PICKER_TIMEOUT: Duration = Duration::from_secs(600);
 const METADATA_CONCURRENCY: usize = 4;
 
 fn bad(text: &'static str) -> io::Error {
@@ -176,26 +177,42 @@ impl GoogleArchivePicker {
         .map_err(|_| bad("could not create Google Picker callback"))?;
         let state = ephemeral();
         let verifier = ephemeral();
+        let client_fp = self.client_fingerprint();
+        // Only force Google's full consent screen on explicit sign-in / first
+        // grant, or when a persistent refresh token is requested and not yet held.
+        let needs_consent = match &intent {
+            Intent::SignIn(_) => true,
+            Intent::Select => !persist::status(Role::GoogleArchives)
+                .ok()
+                .flatten()
+                .is_some_and(|info| info.client == client_fp && (!remember || info.remembered)),
+        };
         let mut url = Url::parse(AUTHORIZE).unwrap();
-        url.query_pairs_mut()
-            .append_pair("client_id", &self.id)
-            .append_pair("redirect_uri", callback.as_str())
-            .append_pair("response_type", "code")
-            .append_pair("scope", SCOPE)
-            .append_pair("prompt", "consent")
-            .append_pair("include_granted_scopes", "false")
-            .append_pair("access_type", if remember { "offline" } else { "online" })
-            .append_pair("state", &state)
-            .append_pair(
-                "code_challenge",
-                &base64_url(&Sha256::digest(verifier.as_bytes())),
-            )
-            .append_pair("code_challenge_method", "S256");
-        if matches!(&intent, Intent::Select) {
-            url.query_pairs_mut()
-                .append_pair("trigger_onepick", "true")
-                .append_pair("allow_multiple", "true");
+        {
+            let mut query = url.query_pairs_mut();
+            query
+                .append_pair("client_id", &self.id)
+                .append_pair("redirect_uri", callback.as_str())
+                .append_pair("response_type", "code")
+                .append_pair("scope", SCOPE)
+                .append_pair("include_granted_scopes", "false")
+                .append_pair("access_type", if remember { "offline" } else { "online" })
+                .append_pair("state", &state)
+                .append_pair(
+                    "code_challenge",
+                    &base64_url(&Sha256::digest(verifier.as_bytes())),
+                )
+                .append_pair("code_challenge_method", "S256");
+            if needs_consent {
+                query.append_pair("prompt", "consent");
+            }
+            if matches!(&intent, Intent::Select) {
+                query
+                    .append_pair("trigger_onepick", "true")
+                    .append_pair("allow_multiple", "true");
+            }
         }
+        let strings = crate::i18n::s();
         Ok(GoogleArchiveConsent {
             intent,
             ticket,
@@ -206,6 +223,8 @@ impl GoogleArchivePicker {
             verifier,
             url,
             registration: self,
+            accepted_message: strings.cloud_archive.auth_received,
+            rejected_message: strings.google_setup.authorization_failed,
         })
     }
 }
@@ -261,6 +280,8 @@ pub(crate) struct GoogleArchiveConsent {
     verifier: String,
     url: Url,
     registration: GoogleArchivePicker,
+    accepted_message: &'static str,
+    rejected_message: &'static str,
 }
 
 struct Pick {
@@ -272,6 +293,16 @@ struct Pick {
 impl GoogleArchiveConsent {
     pub(crate) fn url(&self) -> &Url {
         &self.url
+    }
+
+    pub(crate) fn with_callback_messages(
+        mut self,
+        accepted: &'static str,
+        rejected: &'static str,
+    ) -> Self {
+        self.accepted_message = accepted;
+        self.rejected_message = rejected;
+        self
     }
 
     pub(crate) fn finish(
@@ -296,7 +327,7 @@ impl GoogleArchiveConsent {
         http: Arc<dyn Http>,
         on_selected: impl FnOnce(usize),
     ) -> io::Result<(GoogleArchiveSource, Vec<RemoteObject>)> {
-        let until = Instant::now() + Duration::from_secs(180);
+        let until = Instant::now() + PICKER_TIMEOUT;
         let stopped = || cancel.load(Ordering::Relaxed);
         while !stopped() && Instant::now() < until {
             let mut stream = match self.listener.accept() {
@@ -324,15 +355,15 @@ impl GoogleArchiveConsent {
             ) {
                 Ok(Some(selection)) if !stopped() => selection,
                 Ok(_) => {
-                    reply(&mut stream, false);
+                    reply(&mut stream, false, self.rejected_message);
                     continue;
                 }
                 Err(e) => {
-                    reply(&mut stream, false);
+                    reply(&mut stream, false, self.rejected_message);
                     return Err(e);
                 }
             };
-            reply(&mut stream, true);
+            reply(&mut stream, true, self.accepted_message);
             drop(stream);
             if stopped() {
                 break;
@@ -448,15 +479,63 @@ fn selected_metadata<I: Sync, T: Send>(
     Ok(objects)
 }
 
-fn reply(stream: &mut TcpStream, accepted: bool) {
+fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn callback_html(accepted: bool, message: &str) -> String {
+    let (badge, accent) = if accepted {
+        ("&#10003;", "#2e7d32")
+    } else {
+        ("&#10005;", "#c62828")
+    };
+    let body_text = html_escape(message);
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <title>Maltoria</title>\
+         <style>\
+         :root{{color-scheme:light dark;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;}}\
+         body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#f5f6f8;color:#1b1e23;padding:24px;box-sizing:border-box;}}\
+         @media(prefers-color-scheme:dark){{body{{background:#14161a;color:#eceff4;}}.card{{background:#1d2026;border-color:#2e3440;}}}}\
+         .card{{max-width:420px;width:100%;background:#fff;border:1px solid #e2e6ec;border-radius:14px;padding:28px 24px;text-align:center;box-shadow:0 8px 24px rgba(0,0,0,.08);}}\
+         .mark{{width:44px;height:44px;border-radius:50%;margin:0 auto 14px;display:grid;place-items:center;font-size:22px;color:#fff;background:{accent};}}\
+         h1{{margin:0 0 10px;font-size:18px;font-weight:600;}}\
+         p{{margin:0;font-size:14px;line-height:1.5;opacity:.85;}}\
+         </style></head><body><main class=\"card\"><div class=\"mark\">{badge}</div>\
+         <h1>Maltoria</h1><p>{body_text}</p></main></body></html>"
+    )
+}
+
+fn reply(stream: &mut TcpStream, accepted: bool, message: &str) {
     let line = if accepted {
-        "204 No Content"
+        "200 OK"
     } else {
         "400 Bad Request"
     };
+    let html = callback_html(accepted, message);
     let _ = write!(
         stream,
-        "HTTP/1.1 {line}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n"
+        "HTTP/1.1 {line}\r\n\
+         Content-Type: text/html; charset=utf-8\r\n\
+         Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Cache-Control: no-store\r\n\
+         Referrer-Policy: no-referrer\r\n\
+         Connection: close\r\n\
+         Content-Length: {}\r\n\r\n{html}",
+        html.len()
     );
 }
 
@@ -1190,7 +1269,6 @@ mod tests {
         let pending = registration().start().unwrap();
         let pairs: std::collections::BTreeMap<_, _> = pending.url().query_pairs().collect();
         assert_eq!(pairs["scope"], SCOPE);
-        assert_eq!(pairs["prompt"], "consent");
         assert_eq!(pairs["trigger_onepick"], "true");
         assert_eq!(pairs["allow_multiple"], "true");
         assert_eq!(pairs["include_granted_scopes"], "false");
@@ -1211,7 +1289,9 @@ mod tests {
             write!(s, "GET /?{query} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").unwrap();
             let mut answer = String::new();
             s.read_to_string(&mut answer).unwrap();
-            assert!(answer.starts_with("HTTP/1.1 204 "));
+            assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(answer.contains("Content-Type: text/html; charset=utf-8\r\n"));
+            assert!(answer.contains("Maltoria"));
         });
         let mut selected = None;
         let result = pending.finish_with(&AtomicBool::new(false), http.clone(), |count| {
@@ -1340,7 +1420,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_google_split_volumes_need_one_attested_folder() {
+    fn selected_google_split_volumes_handle_same_different_and_shared_unparented_folders() {
         let _guard = TEST_CONNECTION.lock().unwrap();
         for mode in [Mode::SplitSameFolder,Mode::SplitDifferentFolders,Mode::SplitNoParent] {
             let fake=Arc::new(Fixture::new());
@@ -1349,17 +1429,35 @@ mod tests {
             // Fixtures reject any request outside the two explicit file IDs.
             assert_eq!(fake.metadata_reads.load(Ordering::Relaxed),2);
             let preview=super::super::BindingPreview::new(objects.clone());
-            if mode==Mode::SplitSameFolder {
-                let binding=preview.unwrap().binding;
-                let group = PinnedGroup::new(&binding, binding.group_entry(None).unwrap()).unwrap();
-                assert!(objects[0].parent_key.is_some() && objects[0].parent_key==objects[1].parent_key);
-                source.check_group(&group).unwrap();
-                assert_eq!(fake.metadata_reads.load(Ordering::Relaxed), 4);
-                *fake.mode.lock().unwrap()=Mode::SplitDifferentFolders;
-                assert!(binding_changed(&source.check_group(&group).unwrap_err()));
-                assert_eq!(fake.metadata_reads.load(Ordering::Relaxed), 6);
-            }else{
-                assert!(super::super::is_incomplete_volumes(&preview.err().unwrap()));
+            match mode {
+                Mode::SplitSameFolder => {
+                    let preview = preview.unwrap();
+                    assert!(!preview.unverified_shared_parent);
+                    let binding = preview.binding;
+                    assert!(!binding.unverified_shared_parent());
+                    let group = PinnedGroup::new(&binding, binding.group_entry(None).unwrap()).unwrap();
+                    assert!(objects[0].parent_key.is_some() && objects[0].parent_key==objects[1].parent_key);
+                    source.check_group(&group).unwrap();
+                    assert_eq!(fake.metadata_reads.load(Ordering::Relaxed), 4);
+                    *fake.mode.lock().unwrap()=Mode::SplitDifferentFolders;
+                    assert!(binding_changed(&source.check_group(&group).unwrap_err()));
+                    assert_eq!(fake.metadata_reads.load(Ordering::Relaxed), 6);
+                }
+                Mode::SplitDifferentFolders => {
+                    assert!(super::super::is_incomplete_volumes(&preview.err().unwrap()));
+                }
+                Mode::SplitNoParent => {
+                    // Shared-with-me multi-part archives lacking `parents` are flagged
+                    // for explicit user confirmation rather than hard-rejected.
+                    let preview = preview.unwrap();
+                    assert!(preview.unverified_shared_parent);
+                    assert!(preview.binding.unverified_shared_parent());
+                    assert!(preview.binding.groups().unwrap()[0].unverified_shared_parent);
+                    let entry = preview.binding.group_entry(None).unwrap();
+                    let group = PinnedGroup::new(&preview.binding, entry).unwrap();
+                    source.check_group(&group).unwrap();
+                }
+                _ => unreachable!(),
             }
         }
         let fake=Arc::new(Fixture::new());
@@ -1437,6 +1535,24 @@ mod tests {
             )
             .is_err()
         );
+        // Up to MAX_PARTS (128) distinct file IDs are accepted; 129 are rejected.
+        let ok_128 = (0..super::super::MAX_PARTS)
+            .map(|i| format!("file-{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(
+            parse_callback(&query("test-state", SCOPE, &ok_128), &callback, "test-state")
+                .unwrap()
+                .unwrap()
+                .ids
+                .len(),
+            super::super::MAX_PARTS
+        );
+        let too_many = (0..=super::super::MAX_PARTS)
+            .map(|i| format!("file-{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(parse_callback(&query("test-state", SCOPE, &too_many), &callback, "test-state").is_err());
     }
 
     #[test]
@@ -1564,6 +1680,7 @@ mod tests {
         let params: std::collections::BTreeMap<_, _> = consent.url().query_pairs().collect();
         assert!(!params.contains_key("trigger_onepick"));
         assert_eq!(params["scope"], SCOPE);
+        assert_eq!(params["prompt"], "consent");
         let mut callback = consent.callback.clone();
         callback.query_pairs_mut()
             .append_pair("state", &params["state"])
@@ -1576,7 +1693,8 @@ mod tests {
             write!(stream, "GET /?{query} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").unwrap();
             let mut answer = String::new();
             stream.read_to_string(&mut answer).unwrap();
-            assert!(answer.starts_with("HTTP/1.1 204 "));
+            assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(answer.contains("Content-Type: text/html; charset=utf-8\r\n"));
         });
         let (fresh, files) = consent.finish_with(&AtomicBool::new(false), provider.clone(), |_| {
             panic!("sign-in must not announce a picker selection")
@@ -1630,6 +1748,7 @@ mod tests {
 
     #[test]
     fn picker_and_plain_connection_obey_remember_and_exact_scope() {
+        let _guard = TEST_CONNECTION.lock().unwrap();
         for (remember, expected) in [(false, "online"), (true, "offline")] {
             let pick = registration().start_selection(remember).unwrap();
             let connect = registration().start_sign_in(None, remember).unwrap();
@@ -1641,5 +1760,37 @@ mod tests {
                 assert_eq!(params.contains_key("allow_multiple"), picks_files);
             }
         }
+    }
+
+    #[test]
+    fn picker_omits_prompt_consent_when_matching_session_exists_and_escapes_html_callback() {
+        let _guard = TEST_CONNECTION.lock().unwrap();
+        // When another client (no existing session) starts selection, prompt=consent IS requested.
+        let fresh_client = GoogleArchivePicker {
+            id: "brand-new-client".into(),
+            desktop_secret: "secret".into(),
+        };
+        let fresh = fresh_client.start_selection(false).unwrap();
+        let fresh_params: std::collections::BTreeMap<_, _> = fresh.url().query_pairs().collect();
+        assert_eq!(fresh_params.get("prompt").map(|v| v.as_ref()), Some("consent"));
+
+        // Bind a session for `registration()` and verify subsequent Picker re-binds omit prompt=consent
+        // for online selection, while upgrading to remember=true still requests consent if not remembered.
+        let _lease = Ticket::new(Role::GoogleArchives, "synthetic-client", false)
+            .unwrap()
+            .bind("test-account", None)
+            .unwrap();
+        let reuse = registration().start_selection(false).unwrap();
+        let reuse_params: std::collections::BTreeMap<_, _> = reuse.url().query_pairs().collect();
+        assert!(!reuse_params.contains_key("prompt"));
+        let upgrade = registration().start_selection(true).unwrap();
+        let upgrade_params: std::collections::BTreeMap<_, _> = upgrade.url().query_pairs().collect();
+        assert_eq!(upgrade_params.get("prompt").map(|v| v.as_ref()), Some("consent"));
+
+        let escaped = callback_html(true, "<script>alert('x')&\"y\"</script>");
+        assert!(!escaped.contains("<script>"));
+        assert!(escaped.contains("&lt;script&gt;alert(&#39;x&#39;)&amp;&quot;y&quot;&lt;/script&gt;"));
+        assert_eq!(PICKER_TIMEOUT, Duration::from_secs(600));
+        assert_eq!(MAX_PICKED, super::super::MAX_PARTS);
     }
 }

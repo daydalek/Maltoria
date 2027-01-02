@@ -30,6 +30,16 @@ impl Entry {
     pub(crate) fn matches_prefix(&self, prefix: &str) -> bool {
         self.password.starts_with(prefix)
     }
+    /// Match either an exact prefix on the stored password or a case-insensitive
+    /// substring on the human-readable label. Never trims, normalizes, or alters
+    /// the stored secret.
+    pub(crate) fn matches_query(&self, query: &str) -> bool {
+        if query.is_empty() || self.matches_prefix(query) {
+            return true;
+        }
+        let needle = query.trim();
+        !needle.is_empty() && self.label.to_lowercase().contains(&needle.to_lowercase())
+    }
     pub(crate) fn password(&self) -> &str {
         &self.password
     }
@@ -189,11 +199,7 @@ fn edit(change: impl FnOnce(&mut Vec<Entry>) -> io::Result<bool>) -> io::Result<
     }
 }
 
-/// Called only after successful use with an explicit local-save choice.
-pub(crate) fn remember(label: &str, password: &str) -> io::Result<()> {
-    if !valid_password(password) {
-        return Err(invalid());
-    }
+fn clean_label(label: &str) -> Option<String> {
     // A long title is still a valid label: truncate at a UTF-8 boundary.
     let label: String = label
         .chars()
@@ -203,9 +209,15 @@ pub(crate) fn remember(label: &str, password: &str) -> io::Result<()> {
             (*n <= MAX_LABEL).then_some(c)
         })
         .collect();
-    if !valid_label(&label) {
+    valid_label(&label).then_some(label)
+}
+
+/// Called only after successful use with an explicit local-save choice.
+pub(crate) fn remember(label: &str, password: &str) -> io::Result<()> {
+    if !valid_password(password) {
         return Err(invalid());
     }
+    let label = clean_label(label).ok_or_else(invalid)?;
     edit(|entries| {
         if entries.iter().any(|e| e.password == password) {
             return Ok(false);
@@ -226,6 +238,20 @@ pub(crate) fn forget(id: Uuid) -> io::Result<()> {
     })
 }
 
+pub(crate) fn rename(id: Uuid, label: &str) -> io::Result<()> {
+    let label = clean_label(label).ok_or_else(invalid)?;
+    edit(|entries| {
+        let Some(entry) = entries.iter_mut().find(|e| e.id == id) else {
+            return Ok(false);
+        };
+        if entry.label == label {
+            return Ok(false);
+        }
+        entry.label = label;
+        Ok(true)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,8 +269,33 @@ mod tests {
         assert!(!matched[0].matches_prefix("示例"));
         assert!(!matched[0].matches_prefix(" 示例：全角A"));
         assert_eq!(matched[0].label, "测试作品");
+        assert!(rename(matched[0].id, " \n\t").is_err());
+        rename(matched[0].id, "测试\n圈子").unwrap();
+        let renamed = load().unwrap();
+        let updated = renamed.iter().find(|e| e.id == matched[0].id).unwrap();
+        assert_eq!(updated.label, "测试圈子");
+        assert_eq!(updated.password(), pw);
         forget(matched[0].id).unwrap();
         assert!(!load().unwrap().iter().any(|e| e.password() == pw));
+    }
+
+    #[test]
+    fn matches_query_matches_label_substring_or_exact_secret_prefix() {
+        let entry = Entry::fixture("My Circle 作品集", "  夏日Ｂ  ");
+        assert!(entry.matches_query(""));
+        assert!(entry.matches_query("circle"));
+        assert!(entry.matches_query("MY CIRCLE"));
+        assert!(entry.matches_query("作品"));
+        assert!(entry.matches_query("  circle  "));
+        assert!(entry.matches_query("  夏日"));
+        assert!(entry.matches_query("  "));
+        // Preserves exact Unicode/whitespace fidelity on secret prefix.
+        assert!(!entry.matches_query("夏日"));
+        assert!(!entry.matches_query("  夏日B"));
+        assert!(!entry.matches_query("unrelated"));
+        // Whitespace-only query must not falsely match labels when secret lacks it.
+        let no_leading_space = Entry::fixture("My Circle", "secret");
+        assert!(!no_leading_space.matches_query("   "));
     }
 
     #[test]

@@ -81,7 +81,10 @@ impl WhiskyApp {
             // Library/Statistics/Launchers are rendered by a different surface;
             // if state desyncs and we land here, degrade to the bottle home
             // rather than panic — a transient wrong page is recoverable.
-            PreviewPage::Library | PreviewPage::Statistics | PreviewPage::Launchers => {
+            PreviewPage::Library
+            | PreviewPage::Statistics
+            | PreviewPage::Launchers
+            | PreviewPage::Saves => {
                 self.bottle_home(window, cx)
             }
         };

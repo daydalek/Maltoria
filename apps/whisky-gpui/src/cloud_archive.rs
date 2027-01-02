@@ -257,6 +257,10 @@ pub(crate) struct Binding {
     preferred_group: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     selected_groups: Vec<usize>,
+    /// True when the user explicitly selected Google Drive multi-part files
+    /// from a shared view where Drive omitted `parents` metadata for all parts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unverified_shared_parent: bool,
 }
 impl Binding {
     pub(crate) fn new(objects: Vec<RemoteObject>) -> io::Result<Self> {
@@ -265,6 +269,7 @@ impl Binding {
             objects,
             preferred_group: None,
             selected_groups: Vec::new(),
+            unverified_shared_parent: false,
         };
         b.verify()?;
         Ok(b)
@@ -277,8 +282,37 @@ impl Binding {
     pub(crate) fn provider(&self) -> Provider {
         self.objects[0].provider
     }
+    pub(crate) fn unverified_shared_parent(&self) -> bool {
+        self.unverified_shared_parent
+    }
+    pub(crate) fn group_allows_download(&self, group: &ArchiveGroup) -> bool {
+        has_proven_parent(&self.objects, group)
+            || (self.unverified_shared_parent
+                && is_unverified_google_shared_group(&self.objects, group))
+    }
+    pub(crate) fn confirm_unverified_shared_parent(mut self) -> io::Result<Self> {
+        let groups = archive_entries(self.objects.iter().map(|o| o.name.as_str()))?.groups;
+        let has_shared = groups
+            .iter()
+            .any(|g| is_unverified_google_shared_group(&self.objects, g));
+        let has_conflicting = groups.iter().any(|g| {
+            !has_proven_parent(&self.objects, g)
+                && !is_unverified_google_shared_group(&self.objects, g)
+        });
+        if !has_shared || has_conflicting {
+            return Err(incomplete_volumes());
+        }
+        self.unverified_shared_parent = true;
+        self.verify()?;
+        Ok(self)
+    }
     pub(crate) fn groups(&self)->io::Result<Vec<ArchiveGroup>>{
-        Ok(archive_entries(self.objects.iter().map(|o|o.name.as_str()))?.groups)
+        let mut groups = archive_entries(self.objects.iter().map(|o|o.name.as_str()))?.groups;
+        for group in &mut groups {
+            group.unverified_shared_parent =
+                is_unverified_google_shared_group(&self.objects, group);
+        }
+        Ok(groups)
     }
     pub(crate) fn group_entry(&self,chosen:Option<usize>)->io::Result<usize>{
         let groups=self.groups()?;
@@ -287,7 +321,7 @@ impl Binding {
             (_,Some(entry))=>groups.iter().find(|g|g.entry==entry),
             _=>None,
         }.ok_or_else(||io::Error::new(io::ErrorKind::InvalidInput,"choose one archive group"))?;
-        if !has_proven_parent(&self.objects,group){return Err(incomplete_volumes());}
+        if !self.group_allows_download(group){return Err(incomplete_volumes());}
         Ok(group.entry)
     }
     pub(crate) fn preferred_group(&self) -> Option<usize> {
@@ -346,7 +380,7 @@ impl Binding {
         // Legacy split archives may predate provider parent identities. Keep
         // the objects visible for rebinding, without granting download access.
         if self.preferred_group.into_iter().chain(self.selected_groups.iter().copied())
-            .any(|i| groups.iter().any(|g| g.entry == resolve(i) && !has_proven_parent(&self.objects, g)))
+            .any(|i| groups.iter().any(|g| g.entry == resolve(i) && !self.group_allows_download(g)))
         {
             self.preferred_group = None;
             self.selected_groups.clear();
@@ -426,7 +460,7 @@ impl Binding {
                 .filter(|&v| v <= MAX_ARCHIVE_BYTES)
                 .ok_or_else(|| invalid("cloud archive exceeds download limit"))?;
         }
-        let original = self.groups()?;
+        let original = archive_entries(self.objects.iter().map(|o| o.name.as_str()))?.groups;
         // Reject aliases that collide or silently combine independent sets.
         if self.objects.iter().any(|item| item.name.contains(['<', '>'])) {
             let local = self.objects.iter().map(RemoteObject::cache_name).collect::<Vec<_>>();
@@ -840,6 +874,10 @@ pub(crate) struct ArchiveGroup {
     pub(crate) members: Vec<usize>,
     pub(crate) format: ArchiveFormat,
     split: bool,
+    /// True when this multi-part Google Drive group lacked `parents` metadata
+    /// (common in "Shared with me" / Shared Drives) and requires explicit user
+    /// confirmation in `review_binding`.
+    pub(crate) unverified_shared_parent: bool,
 }
 impl ArchiveGroup {
     pub(crate) fn external_required(&self)->bool {
@@ -975,9 +1013,15 @@ fn plan_archive_groups<'a>(
                 let (entry,format)=main.unwrap();members.insert(0,entry);(entry,format)
             }
         };
-        groups.push(ArchiveGroup {entry, members, format, split: true});
+        groups.push(ArchiveGroup {entry, members, format, split: true, unverified_shared_parent: false});
     }
-    groups.extend(singles.into_values().map(|(index,format)|ArchiveGroup {entry:index,members:vec![index],format,split:false}));
+    groups.extend(singles.into_values().map(|(index,format)|ArchiveGroup {
+        entry: index,
+        members: vec![index],
+        format,
+        split: false,
+        unverified_shared_parent: false,
+    }));
     groups.sort_by_key(|g|g.members.iter().min().copied().unwrap());
     unavailable.sort_unstable();
     Ok(ArchivePlan{groups,unavailable})
@@ -1011,11 +1055,21 @@ fn has_proven_parent(objects:&[RemoteObject],group:&ArchiveGroup)->bool{
             group.members.iter().all(|&i|objects[i].parent_key.as_ref()==Some(expected)))
 }
 
+fn is_unverified_google_shared_group(objects: &[RemoteObject], group: &ArchiveGroup) -> bool {
+    group.members.len() > 1
+        && group.members.iter().all(|&i| {
+            objects[i].provider == Provider::GoogleDrive && objects[i].parent_key.is_none()
+        })
+}
+
 /// Presentation of the provider's exact pinned selection. Broken groups are
 /// visible but excluded; confirming any valid choice is a separate user action.
 pub(crate) struct BindingPreview {
     pub(crate) binding: Binding,
     pub(crate) unavailable: Vec<String>,
+    /// True when at least one kept Google Drive multi-part group came from a
+    /// shared view where Drive omitted `parents` metadata for all parts.
+    pub(crate) unverified_shared_parent: bool,
 }
 impl BindingPreview {
     pub(crate) fn new(objects:Vec<RemoteObject>)->io::Result<Self>{
@@ -1028,10 +1082,15 @@ impl BindingPreview {
 
     fn from_selection(objects: Vec<RemoteObject>, require_browsed_parent: bool) -> io::Result<Self> {
         let mut plan = plan_archive_groups(objects.iter().map(|o| o.name.as_str()), remote_leaf)?;
-        plan.groups.retain(|group| {
+        let mut unverified_shared_parent = false;
+        plan.groups.retain_mut(|group| {
             let inside_selection = !require_browsed_parent
                 || group.members.iter().all(|&i| objects[i].parent_key.is_some());
             if inside_selection && has_proven_parent(&objects, group) {
+                true
+            } else if !require_browsed_parent && is_unverified_google_shared_group(&objects, group) {
+                group.unverified_shared_parent = true;
+                unverified_shared_parent = true;
                 true
             } else {
                 plan.unavailable.push(group.entry);
@@ -1049,7 +1108,15 @@ impl BindingPreview {
             if !proofs.contains(&index){obj.parent_key=None;}
             kept.contains(&index).then_some(obj)
         }).collect();
-        Ok(Self{binding:Binding::new(objects)?,unavailable})
+        let mut binding = Binding::new(objects)?;
+        if unverified_shared_parent {
+            binding = binding.confirm_unverified_shared_parent()?;
+        }
+        Ok(Self {
+            binding,
+            unavailable,
+            unverified_shared_parent,
+        })
     }
 }
 
@@ -1147,16 +1214,25 @@ impl ArchiveHash {
                 .as_ref()
                 .is_none_or(|s| *s == hash_text(&self.sha))
     }
-    fn read(mut reader: impl Read, item: &RemoteObject) -> io::Result<Self> {
+    fn read_cancellable(
+        mut reader: impl Read,
+        item: &RemoteObject,
+        cancel: &AtomicBool,
+    ) -> io::Result<Self> {
         let mut state = Self::new(item);
         let mut buf = vec![0; 128 * 1024];
         loop {
+            interrupted(cancel)?;
             let n = reader.read(&mut buf)?;
             if n == 0 {
                 return Ok(state);
             }
             state.update(&buf[..n]);
         }
+    }
+    #[cfg(test)]
+    fn read(reader: impl Read, item: &RemoteObject) -> io::Result<Self> {
+        Self::read_cancellable(reader, item, &AtomicBool::new(false))
     }
 }
 
@@ -1577,11 +1653,12 @@ fn available_space(dir: &File) -> io::Result<u64> {
 }
 
 fn require_space(work: &Path, need: u64) -> io::Result<()> {
-    if need > 0 && available_space(&File::open(work)?)? < need.saturating_add(16 << 20) {
-        return Err(io::Error::new(
-            io::ErrorKind::StorageFull,
-            "insufficient archive download space",
-        ));
+    if need > 0 {
+        let required = need.saturating_add(16 << 20);
+        let available = available_space(&File::open(work)?)?;
+        if available < required {
+            return Err(space_budget::shortfall_error(required, available));
+        }
     }
     Ok(())
 }
@@ -1595,6 +1672,7 @@ fn cached_matches(
     expected: &Checkpoint,
     item: &RemoteObject,
     completed: Option<&(Checkpoint, Metadata)>,
+    cancel: &AtomicBool,
 ) -> io::Result<bool> {
     // The reservation and worker use the same pinned item for this slot.
     // Reuse its verification only after reopening and rereading the manifest.
@@ -1604,7 +1682,7 @@ fn cached_matches(
     {
         return Ok(true);
     }
-    let hash = ArchiveHash::read(file, item)?;
+    let hash = ArchiveHash::read_cancellable(file, item, cancel)?;
     Ok(hash.matches(item) && hash_text(&hash.sha) == expected.sha256)
 }
 
@@ -1615,6 +1693,7 @@ fn cached(
     item: &RemoteObject,
     repair: bool,
     completed: Option<&(Checkpoint, Metadata)>,
+    cancel: &AtomicBool,
 ) -> io::Result<Option<(Checkpoint, Metadata)>> {
     let file = match regular(dest) {
         Ok(f) => f,
@@ -1625,7 +1704,7 @@ fn cached(
     let expected: Checkpoint = read_json(verified, 1024)?
         .ok_or_else(|| invalid("cached archive has no verification record"))?;
     if before.len() == item.length && expected.length == item.length
-        && cached_matches(&file, &before, &expected, item, completed)?
+        && cached_matches(&file, &before, &expected, item, completed, cancel)?
         && unchanged(&before, &fs::symlink_metadata(dest)?)
     {
         return Ok(Some((expected, before)));
@@ -1672,6 +1751,7 @@ fn resume_hash(
     item: &RemoteObject,
     source: &dyn ArchiveSource,
     prefix: Option<&VerifiedPrefix>,
+    cancel: &AtomicBool,
 ) -> io::Result<Option<ArchiveHash>> {
     let m = file.metadata()?;
     if m.nlink() != 1
@@ -1686,7 +1766,7 @@ fn resume_hash(
         Some(p) if p.file == old.file && p.hash.length == old.length && unchanged(&p.metadata, &m) => {
             p.hash.clone()
         }
-        _ => ArchiveHash::read(file.take(old.length), item)?,
+        _ => ArchiveHash::read_cancellable(file.take(old.length), item, cancel)?,
     };
     if hash.length != old.length || hash_text(&hash.sha) != old.sha256 {
         return Ok(None);
@@ -1694,6 +1774,7 @@ fn resume_hash(
     // Crash after data sync but before checkpoint publication. Verify the extra
     // bytes against the pinned source, including a short write. Never truncate.
     if old.length < m.len() {
+        interrupted(cancel)?;
         let mut tail = vec![0; (m.len() - old.length) as usize];
         (&*file).read_exact(&mut tail)?;
         if source.read_range(item, old.length..m.len())? != tail {
@@ -1709,11 +1790,26 @@ fn resume_hash(
 
 /// Count only bytes verifiable from the app-owned, pinned manifest checkpoint.
 /// A crash tail remains uncredited until the normal resume validates it remotely.
-fn budget_credit(object_dir: &Path, work: &Path, slot: usize, item: &RemoteObject) -> BudgetCredit {
+fn budget_credit(
+    object_dir: &Path,
+    work: &Path,
+    slot: usize,
+    item: &RemoteObject,
+    cancel: &AtomicBool,
+) -> io::Result<BudgetCredit> {
+    interrupted(cancel)?;
     let dest = object_dir.join(item.cache_name().as_ref());
     let verified = work.join(format!("{slot}.verified.json"));
-    if let Ok(Some(record)) = cached(&dest, &verified, work, item, false, None) {
-        return BudgetCredit { bytes: item.length, prefix: None, completed: Some(Box::new(record)) };
+    match cached(&dest, &verified, work, item, false, None, cancel) {
+        Ok(Some(record)) => {
+            return Ok(BudgetCredit {
+                bytes: item.length,
+                prefix: None,
+                completed: Some(Box::new(record)),
+            });
+        }
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
+        Ok(None) | Err(_) => {}
     }
     let partial = (|| -> io::Result<Option<BudgetCredit>> {
         let Some(old) = read_json::<PartialState>(&work.join(format!("{slot}.json")), 1024)? else { return Ok(None); };
@@ -1724,7 +1820,7 @@ fn budget_credit(object_dir: &Path, work: &Path, slot: usize, item: &RemoteObjec
             || before.len() != old.length {
             return Ok(None);
         }
-        let hash = ArchiveHash::read((&file).take(old.length), item)?;
+        let hash = ArchiveHash::read_cancellable((&file).take(old.length), item, cancel)?;
         Ok((hash.length == old.length && hash_text(&hash.sha) == old.sha256
             && unchanged(&before, &file.metadata()?)).then(|| BudgetCredit {
                 bytes: old.length,
@@ -1732,7 +1828,11 @@ fn budget_credit(object_dir: &Path, work: &Path, slot: usize, item: &RemoteObjec
                 completed: None,
             }))
     })();
-    partial.ok().flatten().unwrap_or_default()
+    match partial {
+        Ok(credit) => Ok(credit.unwrap_or_default()),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => Err(e),
+        Err(_) => Ok(BudgetCredit::default()),
+    }
 }
 
 fn next_download_range(offset:u64,length:u64)->Range<u64>{
@@ -1859,7 +1959,7 @@ struct SlotOutput {
 }
 
 mod discard;
-pub(crate) use discard::discard_downloads;
+pub(crate) use discard::{discard_downloads, force_discard_downloads};
 
 fn cache_lease(root: &Path) -> io::Result<File> {
     let lease_path = root.join(".lock");
@@ -1901,7 +2001,7 @@ fn acquire_batch_inner(
         None => {
             // Legacy unscoped local recovery must not reopen volume sets
             // that an explicitly chosen group would now reject.
-            if binding.groups()?.iter().any(|group| !has_proven_parent(binding.objects(), group)) {
+            if binding.groups()?.iter().any(|group| !binding.group_allows_download(group)) {
                 return Err(incomplete_volumes());
             }
             (0..binding.objects.len()).collect()
@@ -1941,14 +2041,72 @@ fn acquire_batch_inner(
     }
     if source.is_some() && reservation.is_none() { require_space(&work, required)?; }
     let budget = if let Some((budget, attempt)) = reservation {
-        let mut credits = Vec::with_capacity(slots.len());
-        for &i in &slots {
-            interrupted(cancel)?;
-            credits.push(budget_credit(&object_dir, &work, i, &binding.objects[i]));
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(&work)?;
+        if !same_node(&transfers, &directory.metadata()?) {
+            return Err(invalid("archive transfer directory changed"));
         }
+        // Fail or park immediately on lower-bound shortfall before spending I/O
+        // hashing already-downloaded multi-GB archive volumes.
+        budget.preflight_check(transfers.dev(), required, || available_space(&directory))?;
+        let credits = if slots.len() > 1 {
+            let worker_count = PART_CONCURRENCY.min(slots.len());
+            let next_pos = AtomicUsize::new(0);
+            let collected: Mutex<Vec<Option<BudgetCredit>>> =
+                Mutex::new((0..slots.len()).map(|_| None).collect());
+            let first_err: Mutex<Option<io::Error>> = Mutex::new(None);
+            std::thread::scope(|scope| {
+                for _ in 0..worker_count {
+                    scope.spawn(|| loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let pos = next_pos.fetch_add(1, Ordering::Relaxed);
+                        let Some(&slot) = slots.get(pos) else {
+                            break;
+                        };
+                        match budget_credit(&object_dir, &work, slot, &binding.objects[slot], cancel) {
+                            Ok(credit) => {
+                                if let Ok(mut guard) = collected.lock() {
+                                    guard[pos] = Some(credit);
+                                }
+                            }
+                            Err(err) => {
+                                if let Ok(mut guard) = first_err.lock()
+                                    && guard.is_none()
+                                {
+                                    *guard = Some(err);
+                                }
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(err) = first_err.into_inner().ok().flatten() {
+                return Err(err);
+            }
+            interrupted(cancel)?;
+            collected
+                .into_inner()
+                .map_err(|_| invalid("archive credit worker poisoned"))?
+                .into_iter()
+                .map(|c| c.unwrap_or_default())
+                .collect::<Vec<_>>()
+        } else {
+            let mut credits = Vec::with_capacity(slots.len());
+            for &i in &slots {
+                interrupted(cancel)?;
+                credits.push(budget_credit(&object_dir, &work, i, &binding.objects[i], cancel)?);
+            }
+            credits
+        };
         let remaining = total - credits.iter().map(|credit| credit.bytes).sum::<u64>();
-        let directory = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY).open(&work)?;
-        if !same_node(&transfers, &directory.metadata()?) { return Err(invalid("archive transfer directory changed")); }
+        if !same_node(&transfers, &directory.metadata()?) {
+            return Err(invalid("archive transfer directory changed"));
+        }
         let permit = budget.try_reserve_with(transfers.dev(), attempt, remaining, || available_space(&directory))?;
         Some((credits, directory, permit))
     } else { None };
@@ -2017,7 +2175,7 @@ fn acquire_batch_inner(
         }
         let credit = budget.as_ref().map(|(credits, _, _)| &credits[position]);
         let completed = credit.and_then(|c| c.completed.as_deref());
-        let (actual, metadata) = if let Some(record) = cached(&dest, &verified, &work, item, source.is_some(), completed)? {
+        let (actual, metadata) = if let Some(record) = cached(&dest, &verified, &work, item, source.is_some(), completed, cancel)? {
             if let Some((credits, _, permit)) = &budget {
                 permit.consume_written(item.length - credits[position].bytes)?;
             }
@@ -2032,7 +2190,7 @@ fn acquire_batch_inner(
                 let path = work.join(format!("partial-{}", old.file));
                 if let Ok(f) = regular(&path) {
                     let prefix = credit.and_then(|c| c.prefix.as_deref());
-                    if let Some(hash) = resume_hash(&f, &old, item, source, prefix)? {
+                    if let Some(hash) = resume_hash(&f, &old, item, source, prefix, cancel)? {
                         let append = OpenOptions::new()
                             .append(true)
                             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -2282,7 +2440,13 @@ fn acquire_batch_inner(
         let groups=binding.groups()?;
         let sets=binding.selected_groups.iter().map(|&n|{
             let g=groups.iter().find(|g|g.entry==n).ok_or_else(||invalid("archive group no longer bound"))?;
-            Ok(ArchiveGroup{entry:remap(g.entry)?,members:g.members.iter().copied().map(remap).collect::<io::Result<Vec<_>>>()?,format:g.format,split:g.split})
+            Ok(ArchiveGroup{
+                entry: remap(g.entry)?,
+                members: g.members.iter().copied().map(remap).collect::<io::Result<Vec<_>>>()?,
+                format: g.format,
+                split: g.split,
+                unverified_shared_parent: g.unverified_shared_parent,
+            })
         }).collect::<io::Result<Vec<_>>>()?;
         selected_sets=Some(sets);
         let primary_format = binding
@@ -2300,6 +2464,7 @@ fn acquire_batch_inner(
                 members: (0..slots.len()).collect(),
                 format: primary_format,
                 split: true,
+                unverified_shared_parent: binding.unverified_shared_parent(),
             }],
         }
     } else {
@@ -3052,24 +3217,25 @@ mod tests {
                 published_node: Some((before.dev(), before.ino())),
             };
             atomic_json(&verified, &record).unwrap();
-            let credit = budget_credit(root, root, 0, item);
+            let cancel = AtomicBool::new(false);
+            let credit = budget_credit(root, root, 0, item, &cancel).unwrap();
             assert_eq!(credit.bytes, item.length);
             let completed = credit.completed.as_deref();
-            assert!(cached_matches(&file, &before, &record, item, completed).unwrap());
+            assert!(cached_matches(&file, &before, &record, item, completed, &cancel).unwrap());
             assert_eq!(file.stream_position().unwrap(), 0, "completed part was read twice");
 
             let digest = std::mem::take(&mut record.sha256);
             atomic_json(&verified, &record).unwrap();
-            assert!(cached(&dest, &verified, root, item, false, completed).is_err());
+            assert!(cached(&dest, &verified, root, item, false, completed, &cancel).is_err());
             record.sha256 = digest;
             atomic_json(&verified, &record).unwrap();
 
             fs::write(&dest, vec![0u8; src.data.len()]).unwrap();
             file.set_modified(std::time::UNIX_EPOCH).unwrap();
-            assert!(cached(&dest, &verified, root, item, false, completed).is_err());
+            assert!(cached(&dest, &verified, root, item, false, completed, &cancel).is_err());
             fs::rename(&dest, root.join("original")).unwrap();
             fs::write(&dest, vec![1u8; src.data.len()]).unwrap();
-            assert!(cached(&dest, &verified, root, item, false, completed).is_err());
+            assert!(cached(&dest, &verified, root, item, false, completed, &cancel).is_err());
         });
     }
 
@@ -3086,30 +3252,31 @@ mod tests {
             let initial = ArchiveHash::read(&src.data[..37], item).unwrap();
             let mut old = checkpoint_state(&regular(&path).unwrap(), id, &initial).unwrap();
             atomic_json(&root.join("0.json"), &old).unwrap();
-            let credit = budget_credit(root, root, 0, item);
+            let cancel = AtomicBool::new(false);
+            let credit = budget_credit(root, root, 0, item, &cancel).unwrap();
             assert_eq!(credit.bytes, 37);
             let prefix = credit.prefix.as_deref();
             let mut file = regular(&path).unwrap();
-            let mut hash = resume_hash(&file, &old, item, &src, prefix).unwrap().unwrap();
+            let mut hash = resume_hash(&file, &old, item, &src, prefix, &cancel).unwrap().unwrap();
             assert_eq!(file.stream_position().unwrap(), 0, "prefix was read twice");
             hash.update(&src.data[37..]);
             assert!(hash.matches(item));
 
             let digest = std::mem::take(&mut old.sha256);
-            assert!(resume_hash(&file, &old, item, &src, prefix).unwrap().is_none());
+            assert!(resume_hash(&file, &old, item, &src, prefix, &cancel).unwrap().is_none());
             old.sha256 = digest;
 
             // Same inode and size, but different bytes. Force a distinct
             // timestamp even on filesystems with coarse clock resolution.
             fs::write(&path, [0u8; 37]).unwrap();
             file.set_modified(std::time::UNIX_EPOCH).unwrap();
-            assert!(resume_hash(&file, &old, item, &src, prefix).unwrap().is_none());
+            assert!(resume_hash(&file, &old, item, &src, prefix, &cancel).unwrap().is_none());
             assert_eq!(file.stream_position().unwrap(), 37);
 
             fs::write(&path, &src.data[..42]).unwrap();
-            assert_eq!(budget_credit(root, root, 0, item).bytes, 0);
+            assert_eq!(budget_credit(root, root, 0, item, &cancel).unwrap().bytes, 0);
             let file = regular(&path).unwrap();
-            let hash = resume_hash(&file, &old, item, &src, prefix).unwrap().unwrap();
+            let hash = resume_hash(&file, &old, item, &src, prefix, &cancel).unwrap().unwrap();
             assert_eq!(hash.length, 42);
         });
     }
@@ -3718,6 +3885,123 @@ mod tests {
             let items: Vec<_> = selected.iter().map(|o| o.item.as_str()).collect();
             assert_eq!(items, ["v1", "v2"]);
             assert!(reopened.clone().with_selected_groups(vec![0, 1], 2).is_err());
+        });
+    }
+
+    #[test]
+    fn force_discard_removes_modified_cache_while_refusing_active_and_preserving_foreign_files() {
+        with_root(|root| {
+            let src = fixture();
+            let b = Binding::new(vec![src.object.clone()]).unwrap();
+            let batch = download(&root.join("downloads"), &b, &src, &AtomicBool::new(false), |_, _| {}).unwrap();
+            let path = batch.files()[0].clone();
+            // Active lease still blocks force discard.
+            assert_eq!(force_discard_downloads(root, &b, None).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            drop(batch);
+            // Externally modified cached archive and orphaned managed temp files are cleared,
+            // while an unrelated foreign file in transfers/ survives untouched.
+            fs::write(&path, vec![1; src.data.len()]).unwrap();
+            let work = root.join("downloads").join(b.cache_id().to_string()).join("transfers");
+            let orphan = work.join(format!("quarantine-{}", Uuid::new_v4()));
+            let foreign = work.join("keep-me.txt");
+            fs::write(&orphan, b"stale").unwrap();
+            fs::write(&foreign, b"user-data").unwrap();
+            assert!(discard_downloads(root, &b, None).is_err());
+            force_discard_downloads(root, &b, None).unwrap();
+            assert!(!path.exists());
+            assert!(!orphan.exists());
+            assert_eq!(fs::read(&foreign).unwrap(), b"user-data");
+        });
+    }
+
+    #[test]
+    fn resume_hashing_stops_immediately_on_cancel_and_preflight_shortfalls_before_hashing() {
+        with_root(|root| {
+            let mut src = fixture();
+            src.data = vec![5; 512 * 1024];
+            src.object.length = src.data.len() as u64;
+            src.object.sha256 = Some(format!("{:x}", Sha256::digest(&src.data)));
+            let item = &src.object;
+            let dest = root.join(&item.name);
+            let verified = root.join("0.verified.json");
+            fs::write(&dest, &src.data).unwrap();
+            let file = regular(&dest).unwrap();
+            let before = file.metadata().unwrap();
+            let record = Checkpoint {
+                length: item.length,
+                sha256: item.sha256.clone().unwrap(),
+                published_node: Some((before.dev(), before.ino())),
+            };
+            atomic_json(&verified, &record).unwrap();
+
+            // Pre-cancelled flag aborts budget_credit immediately without hashing.
+            let cancelled = AtomicBool::new(true);
+            assert_eq!(
+                budget_credit(root, root, 0, item, &cancelled).err().unwrap().kind(),
+                io::ErrorKind::Interrupted
+            );
+
+            // Download with tight DiskBudget fails immediately at preflight with SpaceShortfall.
+            let b = Binding::new(vec![src.object.clone()]).unwrap();
+            let tiny_budget = std::sync::Arc::new(space_budget::DiskBudget::with_available_limit(1024));
+            let err = download_group_reserved(
+                &root.join("downloads"),
+                &b,
+                0,
+                &src,
+                &AtomicBool::new(false),
+                &tiny_budget,
+                Uuid::new_v4(),
+                |_| {},
+            )
+            .err()
+            .unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+            let shortfall = space_budget::space_shortfall(&err).unwrap();
+            assert!(shortfall.required > shortfall.available);
+            assert_eq!(shortfall.available, 1024);
+        });
+    }
+
+    #[test]
+    fn shared_google_multipart_binding_persists_unverified_flag_and_rejects_mixed_parents() {
+        with_root(|root| {
+            let make = |name: &str, item: &str, parent_key: Option<String>| RemoteObject {
+                provider: Provider::GoogleDrive,
+                account: "acc".into(),
+                drive: "personal".into(),
+                item: item.into(),
+                revision: "r1".into(),
+                name: name.into(),
+                length: 1024,
+                sha256: Some("a".repeat(64)),
+                quick_xor: None,
+                parent_key,
+            };
+            // Mixed Some + None parent_key is still rejected as incomplete_volumes.
+            let mixed = BindingPreview::new(vec![
+                make("game.7z.001", "id1", Some("b".repeat(64))),
+                make("game.7z.002", "id2", None),
+            ]);
+            assert!(is_incomplete_volumes(&mixed.err().unwrap()));
+
+            // All-None Google Drive shared split archive succeeds with unverified_shared_parent = true
+            // and survives persistence round-trip.
+            let preview = BindingPreview::new(vec![
+                make("game.7z.001", "id1", None),
+                make("game.7z.002", "id2", None),
+            ])
+            .unwrap();
+            assert!(preview.unverified_shared_parent);
+            assert!(preview.binding.unverified_shared_parent());
+            let key = "d".repeat(64);
+            let store = BindingStore::new(root.join("bindings"));
+            let saved_binding = preview.binding.with_preferred_group(0).unwrap();
+            store.save(&key, &saved_binding).unwrap();
+            let loaded = store.load(&key).unwrap().unwrap();
+            assert!(loaded.unverified_shared_parent());
+            assert_eq!(loaded.preferred_group(), Some(0));
+            assert_eq!(loaded.group_entry(None).unwrap(), 0);
         });
     }
 }

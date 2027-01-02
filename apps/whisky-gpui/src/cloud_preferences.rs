@@ -13,7 +13,11 @@ use std::{
 pub(crate) struct CloudPreferences {
     pub(crate) remember_login: bool,
     pub(crate) resume_downloads_on_startup: bool,
+    #[serde(default)]
+    pub(crate) auto_cleanup_archive_downloads: Option<bool>,
 }
+
+const AUTO_CLEANUP_ARCHIVE_LEAF: &str = "CloudAutoCleanupArchive-v2";
 
 fn root() -> io::Result<PathBuf> {
     #[cfg(not(test))]
@@ -44,6 +48,31 @@ pub(crate) struct PreferenceEdit {
     _lock: File,
 }
 
+fn lock_leaf(root: &Path, leaf: &str) -> io::Result<File> {
+    use std::os::unix::fs::MetadataExt;
+    fs::create_dir_all(root)?;
+    let path = root.join(format!("{leaf}.lock"));
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)?;
+    let held = lock.metadata()?;
+    let current = fs::symlink_metadata(path)?;
+    if !held.is_file()
+        || held.nlink() != 1
+        || held.dev() != current.dev()
+        || held.ino() != current.ino()
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    lock.try_lock().map_err(io::Error::from)?;
+    Ok(lock)
+}
+
 impl CloudPreference {
     fn leaf(self) -> &'static str {
         match self {
@@ -69,27 +98,7 @@ impl CloudPreference {
     }
 
     fn edit_at(self, root: PathBuf) -> io::Result<PreferenceEdit> {
-        use std::os::unix::fs::MetadataExt;
-        fs::create_dir_all(&root)?;
-        let path = root.join(format!("{}.lock", self.leaf()));
-        let lock = File::options()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)?;
-        let held = lock.metadata()?;
-        let current = fs::symlink_metadata(path)?;
-        if !held.is_file()
-            || held.nlink() != 1
-            || held.dev() != current.dev()
-            || held.ino() != current.ino()
-        {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        lock.try_lock().map_err(io::Error::from)?;
+        let lock = lock_leaf(&root, self.leaf())?;
         Ok(PreferenceEdit {
             key: self,
             root,
@@ -107,6 +116,15 @@ impl PreferenceEdit {
     }
 }
 
+fn read_auto_cleanup_archive_downloads(dir: &Path, legacy: CloudPreferences) -> Option<bool> {
+    match read_json::<Option<bool>>(&dir.join(AUTO_CLEANUP_ARCHIVE_LEAF), 4096) {
+        Ok(Some(value)) => value,
+        Ok(None) => legacy.auto_cleanup_archive_downloads,
+        // A corrupt leaf degrades safely to asking the user rather than auto-deleting.
+        Err(_) => None,
+    }
+}
+
 impl CloudPreferences {
     pub(crate) fn load() -> Self {
         root().map(|dir| Self::load_at(&dir)).unwrap_or_default()
@@ -117,7 +135,36 @@ impl CloudPreferences {
         Self {
             remember_login: CloudPreference::RememberLogin.read(dir, legacy),
             resume_downloads_on_startup: CloudPreference::ResumeDownloads.read(dir, legacy),
+            auto_cleanup_archive_downloads: read_auto_cleanup_archive_downloads(dir, legacy),
         }
+    }
+
+    /// Persist the user's post-install Cloud Archive temporary download cleanup
+    /// preference (`Some(true)` = auto-clean, `Some(false)` = keep, `None` = ask).
+    pub(crate) fn set_auto_cleanup_archive_downloads(value: Option<bool>) -> io::Result<()> {
+        Self::set_auto_cleanup_archive_downloads_at(&root()?, value)
+    }
+
+    fn set_auto_cleanup_archive_downloads_at(dir: &Path, value: Option<bool>) -> io::Result<()> {
+        let _lock = lock_leaf(dir, AUTO_CLEANUP_ARCHIVE_LEAF)?;
+        write_json(&dir.join(AUTO_CLEANUP_ARCHIVE_LEAF), &value)
+    }
+
+    /// Explicitly enable `remember_login` when the user opts into automatic
+    /// Cloud Saves sync so reconnect survives app restarts. Returns `Ok(true)`
+    /// if the preference was flipped from `false` to `true`, or `Ok(false)` if
+    /// it was already enabled.
+    pub(crate) fn enable_remember_login_for_cloud_saves() -> io::Result<bool> {
+        Self::enable_remember_login_for_cloud_saves_at(root()?)
+    }
+
+    fn enable_remember_login_for_cloud_saves_at(dir: PathBuf) -> io::Result<bool> {
+        let edit = CloudPreference::RememberLogin.edit_at(dir)?;
+        if edit.value() {
+            return Ok(false);
+        }
+        edit.write(true)?;
+        Ok(true)
     }
 }
 
@@ -145,6 +192,7 @@ mod tests {
         let old = CloudPreferences {
             remember_login: true,
             resume_downloads_on_startup: false,
+            auto_cleanup_archive_downloads: None,
         };
         write_json(&dir.join("CloudDevicePreferences-v1.json"), &old).unwrap();
         assert_eq!(CloudPreferences::load_at(&dir), old);
@@ -163,11 +211,60 @@ mod tests {
             CloudPreferences::load_at(&dir),
             CloudPreferences {
                 remember_login: false,
-                resume_downloads_on_startup: true
+                resume_downloads_on_startup: true,
+                auto_cleanup_archive_downloads: None,
             }
         );
         fs::write(dir.join(CloudPreference::RememberLogin.leaf()), b"corrupt").unwrap();
         assert!(!CloudPreferences::load_at(&dir).remember_login);
         assert!(CloudPreferences::load_at(&dir).resume_downloads_on_startup);
+    }
+
+    #[test]
+    fn auto_cleanup_archive_downloads_persists_independently_and_degrades_safely() {
+        let dir = root().unwrap().join(uuid::Uuid::new_v4().to_string());
+        // Legacy JSON without the new field still deserializes cleanly to None.
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("CloudDevicePreferences-v1.json"),
+            br#"{"remember_login":true,"resume_downloads_on_startup":false}"#,
+        )
+        .unwrap();
+        let loaded = CloudPreferences::load_at(&dir);
+        assert!(loaded.remember_login);
+        assert_eq!(loaded.auto_cleanup_archive_downloads, None);
+
+        CloudPreferences::set_auto_cleanup_archive_downloads_at(&dir, Some(true)).unwrap();
+        assert_eq!(
+            CloudPreferences::load_at(&dir).auto_cleanup_archive_downloads,
+            Some(true)
+        );
+        CloudPreferences::set_auto_cleanup_archive_downloads_at(&dir, Some(false)).unwrap();
+        assert_eq!(
+            CloudPreferences::load_at(&dir).auto_cleanup_archive_downloads,
+            Some(false)
+        );
+        CloudPreferences::set_auto_cleanup_archive_downloads_at(&dir, None).unwrap();
+        assert_eq!(
+            CloudPreferences::load_at(&dir).auto_cleanup_archive_downloads,
+            None
+        );
+
+        fs::write(dir.join(AUTO_CLEANUP_ARCHIVE_LEAF), b"corrupt").unwrap();
+        assert_eq!(
+            CloudPreferences::load_at(&dir).auto_cleanup_archive_downloads,
+            None
+        );
+        assert!(CloudPreferences::load_at(&dir).remember_login);
+    }
+
+    #[test]
+    fn enable_remember_login_for_cloud_saves_is_explicit_and_idempotent() {
+        let dir = root().unwrap().join(uuid::Uuid::new_v4().to_string());
+        assert!(!CloudPreferences::load_at(&dir).remember_login);
+        assert!(CloudPreferences::enable_remember_login_for_cloud_saves_at(dir.clone()).unwrap());
+        assert!(CloudPreferences::load_at(&dir).remember_login);
+        assert!(!CloudPreferences::enable_remember_login_for_cloud_saves_at(dir.clone()).unwrap());
+        assert!(CloudPreferences::load_at(&dir).remember_login);
     }
 }

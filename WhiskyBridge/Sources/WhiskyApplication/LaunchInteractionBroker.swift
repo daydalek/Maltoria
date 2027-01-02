@@ -57,22 +57,33 @@ public final class LaunchInteractionBroker {
             "invalid_params",
             "Unknown clipboard decision"
         ) }
-        guard let prompt = pending[token], prompt.entryID == entryID,
-              prompt.snapshot.version == clipboard.snapshot().version
-        else {
+        guard let prompt = pending[token], prompt.entryID == entryID else {
             throw BridgeFailure(
                 "stale_interaction",
-                "Clipboard changed; request a fresh launch decision",
+                "Launch decision expired; request a fresh launch decision",
                 retryable: true
             )
         }
-        pending[token] = nil
-        if decision == "clear", !clipboard.clear(ifMatches: prompt.snapshot) {
-            throw BridgeFailure(
-                "stale_interaction",
-                "Clipboard changed before the decision was applied",
-                retryable: true
-            )
+        if decision == "clear" {
+            guard prompt.snapshot.version == clipboard.snapshot().version else {
+                throw BridgeFailure(
+                    "stale_interaction",
+                    "Clipboard changed; request a fresh launch decision",
+                    retryable: true
+                )
+            }
+            pending[token] = nil
+            if !clipboard.clear(ifMatches: prompt.snapshot) {
+                throw BridgeFailure(
+                    "stale_interaction",
+                    "Clipboard changed before the decision was applied",
+                    retryable: true
+                )
+            }
+        } else {
+            // Keeping the clipboard never modifies it, so clipboard version drift
+            // while the dialog was open must not abort the launch.
+            pending[token] = nil
         }
     }
 }

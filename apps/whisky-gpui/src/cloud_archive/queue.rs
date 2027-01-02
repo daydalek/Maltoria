@@ -308,7 +308,7 @@ impl Job {
             return;
         };
         if groups.iter().any(|g| g.members.contains(&entry)
-            && !super::has_proven_parent(self.binding.objects(), g)) {
+            && !self.binding.group_allows_download(g)) {
             self.group_entry = None;
             if !self.phase.is_terminal() && self.phase != Phase::Installing {
                 self.phase = Phase::IncompleteVolumes;
@@ -367,28 +367,47 @@ pub(crate) fn pending(data: &Path) -> io::Result<Vec<Job>> {
     Ok(jobs)
 }
 
-// Unlike the bounded, best-effort sidebar scan, a destructive sweep must
-// account for every recoverable job, including those not yet loaded at startup.
-pub(crate) fn with_idle_jobs<T>(
+/// Exclusive sweep over all idle jobs, skipping malformed individual `.json`
+/// records gracefully while reporting how many corrupt job files were skipped.
+pub(crate) fn with_idle_jobs_report<T>(
     data: &Path,
-    sweep: impl FnOnce(Vec<Job>) -> io::Result<T>,
+    sweep: impl FnOnce(Vec<Job>, usize) -> io::Result<T>,
 ) -> io::Result<T> {
     let dir = directory(data)?;
     let guard = File::open(&dir)?;
     guard.try_lock().map_err(io::Error::from)?;
     let mut jobs = Vec::new();
+    let mut skipped_malformed = 0usize;
     for entry in fs::read_dir(&dir)? {
         let path = entry?.path();
         if path.extension().is_some_and(|e| e == "json")
             && let Some(key) = path.file_stem().and_then(|s| s.to_str()).filter(|s| digest(s))
         {
-            let job = load(data, key)?.ok_or(io::ErrorKind::NotFound)?;
-            if !job.phase.is_terminal() || job.needs_cleanup() {
-                jobs.push(job);
+            match load(data, key) {
+                Ok(Some(job)) => {
+                    if !job.phase.is_terminal() || job.needs_cleanup() {
+                        jobs.push(job);
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    skipped_malformed += 1;
+                    eprintln!("[cloud-archive] skipping malformed download job record {key}.json during sweep");
+                }
             }
         }
     }
-    sweep(jobs)
+    sweep(jobs, skipped_malformed)
+}
+
+// Unlike the bounded, best-effort sidebar scan, a destructive sweep holds the
+// directory lock across all recoverable jobs. Malformed individual job records
+// are skipped gracefully instead of aborting the entire sweep all-or-nothing.
+pub(crate) fn with_idle_jobs<T>(
+    data: &Path,
+    sweep: impl FnOnce(Vec<Job>) -> io::Result<T>,
+) -> io::Result<T> {
+    with_idle_jobs_report(data, |jobs, _| sweep(jobs))
 }
 
 pub(crate) struct Lease {
@@ -626,7 +645,7 @@ mod tests {
         p
     }
     #[test]
-    fn extraction_sweep_excludes_live_leases_and_requires_a_complete_scan() {
+    fn extraction_sweep_excludes_live_leases_and_skips_malformed_job_files() {
         let data = root();
         let task = job(&data, fixture().1);
         let lease = Lease::acquire(&data, &key()).unwrap();
@@ -644,7 +663,17 @@ mod tests {
         }).unwrap();
         Lease::acquire(&data, &other).unwrap();
         fs::write(directory(&data).unwrap().join(format!("{other}.json")), b"{").unwrap();
-        assert!(with_idle_jobs::<()>(&data, |_| panic!("incomplete scan")).is_err());
+        with_idle_jobs_report(&data, |jobs, skipped| {
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].id, task.id);
+            assert_eq!(skipped, 1);
+            Ok(())
+        }).unwrap();
+        with_idle_jobs(&data, |jobs| {
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].id, task.id);
+            Ok(())
+        }).unwrap();
         fs::remove_dir_all(data).unwrap();
     }
 

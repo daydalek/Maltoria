@@ -42,6 +42,15 @@ fn member_stamp(
 }
 
 impl Candidate {
+    /// True when `other` refers to the same discovered filesystem node
+    /// (`path`, `single_file`, and `(dev, ino)`), tolerating ordinary file
+    /// timestamp or content updates between discovery and confirmation.
+    pub fn same_node(&self, other: &Self) -> bool {
+        self.single_file == other.single_file
+            && self.path == other.path
+            && self.node == other.node
+    }
+
     /// Revalidate the exact node reviewed during discovery without following
     /// symlinks in any component of its path.
     pub fn verify_node(&self) -> std::io::Result<()> {
@@ -1265,4 +1274,55 @@ mod tests {
             vec![&expected]
         );
     }
+
+    #[test]
+    fn candidate_same_node_tolerates_content_update_but_rejects_replaced_inode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let save = root.join("game/save");
+        fs::create_dir_all(&save).unwrap();
+        fs::write(save.join("slot1.sav"), b"v1").unwrap();
+        let ctx = CatalogEntry {
+            key: EntryKey {
+                container: root.display().to_string(),
+                entry: "fixture".into(),
+            },
+            work: Work {
+                title: "Forest".into(),
+                ..Default::default()
+            },
+            container_name: String::new(),
+            backend: "wine".into(),
+            account: None,
+            executable: None,
+            profile_user: None,
+            active_prefix: None,
+            game_directory: Some(root.join("game")),
+            scope_path: None,
+        };
+        let first = suggest(&ctx, &root.join("repo"))
+            .into_iter()
+            .find(|c| c.path == save)
+            .unwrap();
+        fs::write(save.join("slot1.sav"), b"v2-longer").unwrap();
+        let second = suggest(&ctx, &root.join("repo"))
+            .into_iter()
+            .find(|c| c.path == save)
+            .unwrap();
+        assert_ne!(first, second);
+        assert!(first.same_node(&second));
+        assert!(first.verify_node().is_ok());
+
+        // Replacing the directory inode changes `node` -> both `same_node` and `verify_node` reject.
+        fs::remove_dir_all(&save).unwrap();
+        fs::create_dir_all(&save).unwrap();
+        fs::write(save.join("slot1.sav"), b"v3").unwrap();
+        let third = suggest(&ctx, &root.join("repo"))
+            .into_iter()
+            .find(|c| c.path == save)
+            .unwrap();
+        assert!(!first.same_node(&third));
+        assert!(first.verify_node().is_err());
+    }
 }
+

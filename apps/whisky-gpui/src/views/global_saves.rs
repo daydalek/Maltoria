@@ -687,7 +687,7 @@ impl WhiskyApp {
             Ok(ResultPage::Data(inventory(&r)?))
         })
     }
-    pub(super) fn global_save_sheet(
+    pub(crate) fn global_save_sheet(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,

@@ -1217,44 +1217,86 @@ impl Remote {
         Ok(serde_json::from_slice(&data)?)
     }
 
-    /// Browse portable metadata only. Do not import snapshots, create pins,
-    /// or request any save payload until the user launches a game.
+    /// Browse portable metadata from other devices only (strict legacy contract).
+    /// Do not import snapshots, create pins, or request save payloads until launch.
     pub fn continuations(&self, device: &str) -> io::Result<Vec<crate::identity::presets::Preset>> {
-        self.browse_continuations(device, None)
+        self.browse_continuations(device, None, false)
     }
+    /// Browse portable metadata for cloud continuation. Includes other devices
+    /// always, and also includes this device's own cloud backups for games that
+    /// no longer have live local saves on disk (e.g. after reinstall or bottle reset).
     pub fn continuations_cached(
         &self,
         repo: &Repository,
         device: &str,
     ) -> io::Result<Vec<crate::identity::presets::Preset>> {
-        self.browse_continuations(device, Some(repo))
+        self.browse_continuations(device, Some(repo), false)
+    }
+    /// Browse the newest cloud save metadata across ALL devices (including this
+    /// device) for game-centric cloud browsing and manual restore.
+    pub fn continuations_all(
+        &self,
+        repo: Option<&Repository>,
+    ) -> io::Result<Vec<crate::identity::presets::Preset>> {
+        self.browse_continuations("", repo, true)
     }
     fn browse_continuations(
         &self,
         device: &str,
         repo: Option<&Repository>,
+        include_all_devices: bool,
     ) -> io::Result<Vec<crate::identity::presets::Preset>> {
         use crate::identity::presets::Preset;
+        let registry = repo.and_then(|r| crate::identity::Registry::read(r.root()).ok());
         let mut latest = Vec::<Preset>::new();
         let mut seen = BTreeSet::new();
         let now = crate::now_ms();
         for version in self.versions()? {
-            if version.device == device { continue; }
+            let same_device = !include_all_devices && version.device == device;
+            if same_device && registry.is_none() {
+                continue;
+            }
             for summary in self.load_history(&version, repo)?.games {
                 if crate::ordering_ms(summary.created_ms, now).is_none()
                     || !seen.insert(summary.digest.clone())
-                    || summary.identity.as_ref().is_some_and(|hint| latest.iter().any(|p|
-                        p.created_ms >= summary.created_ms && crate::identity::work_match::same_history(&p.game,hint)))
+                    || summary.identity.as_ref().is_some_and(|hint| {
+                        (same_device
+                            && registry
+                                .as_ref()
+                                .is_some_and(|reg| registry_has_live_local_saves(reg, hint)))
+                            || latest.iter().any(|p| {
+                                p.created_ms >= summary.created_ms
+                                    && crate::identity::work_match::same_history(&p.game, hint)
+                            })
+                    })
                 {
                     continue;
                 }
-                if seen.len() > MAX_ITEMS { return Err(bad("remote catalog exceeds limits")); }
+                if seen.len() > MAX_ITEMS {
+                    return Err(bad("remote catalog exceeds limits"));
+                }
                 let snap = self.load_manifest(&version, &summary, repo)?;
-                if snap.trigger == crate::Trigger::Safety { continue; }
-                if let Some(old) = latest.iter_mut().find(|p| crate::identity::work_match::same_history(&p.game,&snap.game)) {
-                    if old.created_ms < snap.created_ms { *old = snap.into(); }
+                if snap.trigger == crate::Trigger::Safety {
+                    continue;
+                }
+                if same_device
+                    && registry
+                        .as_ref()
+                        .is_some_and(|reg| registry_has_live_local_saves(reg, &snap.game))
+                {
+                    continue;
+                }
+                if let Some(old) = latest
+                    .iter_mut()
+                    .find(|p| crate::identity::work_match::same_history(&p.game, &snap.game))
+                {
+                    if old.created_ms < snap.created_ms {
+                        *old = snap.into();
+                    }
                 } else {
-                    if latest.len() == MAX_GAMES { return Err(bad("too many remote games")); }
+                    if latest.len() == MAX_GAMES {
+                        return Err(bad("too many remote games"));
+                    }
                     latest.push(snap.into());
                 }
             }
@@ -1270,7 +1312,7 @@ impl Remote {
         game: &crate::GameIdentity,
         since: i64,
     ) -> io::Result<Option<(Version, Snapshot)>> {
-        self.find_latest(device, game, since, None, false, false)
+        self.find_latest(device, game, since, None, false, false, false)
     }
     pub fn latest_for_game_cached(
         &self,
@@ -1279,14 +1321,43 @@ impl Remote {
         game: &crate::GameIdentity,
         since: i64,
     ) -> io::Result<Option<(Version, Snapshot)>> {
-        self.find_latest(device, game, since, Some(repo), true, false)
+        self.find_latest(device, game, since, Some(repo), true, false, false)
     }
-    /// The launch UI can also display one plausible backup for review. Other
-    /// consumers retain the exact-match-only contract.
-    pub fn for_launch(&self, repo:&Repository, device:&str, game:&crate::GameIdentity,since:i64)
-        ->io::Result<Option<(Version,Snapshot)>> {
-        self.find_latest(device,game,since,Some(repo),true,true)
+    /// The launch UI can also display one plausible backup for review.
+    /// When `since == 0` (fresh install / recreated bottle) or the game's bound
+    /// local save locations are missing/empty on disk, same-device backups are
+    /// eligible so reinstalling on the same machine restores cloud progress.
+    pub fn for_launch(
+        &self,
+        repo: &Repository,
+        device: &str,
+        game: &crate::GameIdentity,
+        since: i64,
+    ) -> io::Result<Option<(Version, Snapshot)>> {
+        let missing_or_empty = since == 0
+            || (!game.set_id.is_empty() && local_bound_locations_missing_or_empty(repo, game));
+        let effective_since = if missing_or_empty { 0 } else { since };
+        self.find_latest(
+            device,
+            game,
+            effective_since,
+            Some(repo),
+            true,
+            true,
+            missing_or_empty,
+        )
     }
+    /// Find the latest matching cloud backup across all devices (including this
+    /// device) strictly newer than `since`.
+    pub fn for_launch_all_devices(
+        &self,
+        repo: &Repository,
+        game: &crate::GameIdentity,
+        since: i64,
+    ) -> io::Result<Option<(Version, Snapshot)>> {
+        self.find_latest("", game, since, Some(repo), true, true, true)
+    }
+    #[allow(clippy::too_many_arguments)]
     fn find_latest(
         &self,
         device: &str,
@@ -1295,40 +1366,79 @@ impl Remote {
         repo: Option<&Repository>,
         include_unscoped: bool,
         candidates: bool,
+        allow_same_device: bool,
     ) -> io::Result<Option<(Version, Snapshot)>> {
-        use crate::identity::work_match::{classify,compatible_histories};
-        let mut latest:Option<(Version,Snapshot)>=None;
-        let mut have_exact=false;
-        let mut histories=std::collections::BTreeMap::new();
-        let now=crate::now_ms();
+        use crate::identity::work_match::{classify, compatible_histories};
+        let mut latest: Option<(Version, Snapshot)> = None;
+        let mut have_exact = false;
+        let mut histories = std::collections::BTreeMap::new();
+        let now = crate::now_ms();
         // An already-restored older package cannot outrank genuinely newer
         // progress just because both old machines used the same provider.
         for version in self.versions()? {
-            if version.device==device || version.created_ms<=since {continue;}
-            for g in self.load_history(&version,repo)?.games {
-                let eligible=|other:&crate::GameIdentity| {
-                    let mut local=game.clone();
-                    if include_unscoped && other.account.is_none(){local.account=None;}
-                    classify(&local,other)
+            if (!allow_same_device && version.device == device) || version.created_ms <= since {
+                continue;
+            }
+            for g in self.load_history(&version, repo)?.games {
+                let eligible = |other: &crate::GameIdentity| {
+                    let mut local = game.clone();
+                    if include_unscoped && other.account.is_none() {
+                        local.account = None;
+                    }
+                    classify(&local, other)
                 };
-                if g.created_ms<=since || crate::ordering_ms(g.created_ms,now).is_none() ||
-                    g.identity.as_ref().is_some_and(|hint|{let q=eligible(hint);!q.automatic() && !(candidates && q==crate::identity::work_match::WorkMatch::Candidate)}){continue;}
-                let snap=self.load_manifest(&version,&g,repo)?;
-                let quality=eligible(&snap.game);
-                if snap.trigger==crate::Trigger::Safety || (!quality.automatic() &&
-                    (have_exact || !candidates || quality!=crate::identity::work_match::WorkMatch::Candidate)) {continue;}
-                if quality.automatic() && !have_exact {histories.clear(); latest=None; have_exact=true;}
-                histories.insert(snap.game.set_id.clone(),snap.game.clone());
-                if histories.len()>MAX_GAMES {return Err(bad("too many matching save histories"));}
-                if latest.as_ref().is_none_or(|(_,old)|(snap.created_ms,&snap.id)>(old.created_ms,&old.id)){
-                    latest=Some((version.clone(),snap));
+                if g.created_ms <= since
+                    || crate::ordering_ms(g.created_ms, now).is_none()
+                    || g.identity.as_ref().is_some_and(|hint| {
+                        let q = eligible(hint);
+                        !q.automatic()
+                            && !(candidates && q == crate::identity::work_match::WorkMatch::Candidate)
+                    })
+                {
+                    continue;
+                }
+                let snap = self.load_manifest(&version, &g, repo)?;
+                let quality = eligible(&snap.game);
+                if snap.trigger == crate::Trigger::Safety
+                    || (!quality.automatic()
+                        && (have_exact
+                            || !candidates
+                            || quality != crate::identity::work_match::WorkMatch::Candidate))
+                {
+                    continue;
+                }
+                if quality.automatic() && !have_exact {
+                    histories.clear();
+                    latest = None;
+                    have_exact = true;
+                }
+                histories.insert(snap.game.set_id.clone(), snap.game.clone());
+                if histories.len() > MAX_GAMES {
+                    return Err(bad("too many matching save histories"));
+                }
+                if latest
+                    .as_ref()
+                    .is_none_or(|(_, old)| (snap.created_ms, &snap.id) > (old.created_ms, &old.id))
+                {
+                    latest = Some((version.clone(), snap));
                 }
             }
         }
-        if !have_exact && let Some((_,s))=&latest && histories.values().any(|g|!classify(g,&s.game).automatic()){
-            return Err(bad("multiple suggested works; choose the backup in cloud history"));
+        if !have_exact
+            && let Some((_, s)) = &latest
+            && histories
+                .values()
+                .any(|g| !classify(g, &s.game).automatic())
+        {
+            return Err(bad(
+                "multiple suggested works; choose the backup in cloud history",
+            ));
         }
-        if !compatible_histories(histories.values()){return Err(bad("conflicting provider IDs in cloud history; review the source game"));}
+        if !compatible_histories(histories.values()) {
+            return Err(bad(
+                "conflicting provider IDs in cloud history; review the source game",
+            ));
+        }
         Ok(latest)
     }
     /// Imports complete verified snapshots to the repository only. No account, directory
@@ -1901,6 +2011,75 @@ fn identity_privacy(g: &crate::GameIdentity) -> io::Result<()> {
 fn privacy_check(s: &Snapshot) -> io::Result<()> {
     s.validate()?;
     identity_privacy(&s.game)
+}
+
+fn path_has_live_save_content(path: &Path, single_file: bool) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.is_symlink() {
+        return false;
+    }
+    if single_file {
+        return meta.is_file();
+    }
+    if !meta.is_dir() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(path) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let ignored = name.to_str().is_some_and(|s| {
+            s.eq_ignore_ascii_case(".ds_store")
+                || s.eq_ignore_ascii_case("thumbs.db")
+                || s.eq_ignore_ascii_case("desktop.ini")
+        });
+        if !ignored {
+            return true;
+        }
+    }
+    false
+}
+
+fn registry_has_live_local_saves(
+    registry: &crate::identity::Registry,
+    target: &crate::GameIdentity,
+) -> bool {
+    registry.installations.iter().any(|install| {
+        install.key.is_some()
+            && install.sets.iter().any(|set| {
+                !set.imported_only
+                    && !set.locations.is_empty()
+                    && crate::identity::work_match::classify(&install.game(set), target).automatic()
+                    && set.locations.iter().any(|loc| {
+                        loc.physical
+                            .as_deref()
+                            .is_some_and(|p| path_has_live_save_content(p, loc.single_file))
+                    })
+            })
+    })
+}
+
+fn local_bound_locations_missing_or_empty(repo: &Repository, game: &crate::GameIdentity) -> bool {
+    let Ok(registry) = crate::identity::Registry::read(repo.root()) else {
+        return false;
+    };
+    let Some(set) = registry.installations.iter().find_map(|install| {
+        install.key.as_ref()?;
+        install
+            .sets
+            .iter()
+            .find(|s| !s.imported_only && s.id == game.set_id && !s.locations.is_empty())
+    }) else {
+        return false;
+    };
+    !set.locations.iter().any(|loc| {
+        loc.physical
+            .as_deref()
+            .is_some_and(|p| path_has_live_save_content(p, loc.single_file))
+    })
 }
 
 /// Private local random identifier, never derived from a host, account, or network address.

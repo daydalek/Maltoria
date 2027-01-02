@@ -1,5 +1,5 @@
 //! Application entry, root view composition, and visual-test capture hook.
-#![recursion_limit = "256"]
+#![recursion_limit = "512"]
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -64,10 +64,10 @@ mod headless_state_machine_tests;
 #[cfg(test)]
 mod perf_harness;
 
-use crate::controls::{col, icon, row};
+use crate::controls::{col, icon, row, text_tip};
 #[cfg(feature = "visual-test")]
 use crate::model::demo_data;
-use crate::state::{PreviewPage, WhiskyApp};
+use crate::state::{NoticeAction, NoticeTone, PreviewPage, WhiskyApp};
 #[cfg(feature = "visual-test")]
 use crate::state::PreviewSheet;
 use crate::theme::{AppearanceMode, DETAIL_MS, NOTICE_MS, SIDEBAR_MS};
@@ -109,16 +109,9 @@ gpui_kit::actions!(
 
 impl Render for WhiskyApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Some sheet transitions replace the overlay rather than calling
-        // preview_dismiss (e.g. container changes). Do not retain hidden DAV UI.
-        if self.preview.sheet != Some(crate::state::PreviewSheet::GlobalSaves)
-            || !self.global_saves.remote_tab_active()
-        {
-            self.leave_remote_panel();
-        }
         if self.preview.sheet == Some(crate::state::PreviewSheet::CloudArchive)
-            || (self.preview.sheet == Some(crate::state::PreviewSheet::GlobalSaves)
-                && self.global_saves.remote_tab_active()) {
+            || self.global_saves_open()
+        {
             self.ensure_cloud_preferences(cx);
         }
         if self.preview.sheet == Some(crate::state::PreviewSheet::CloudArchive) {
@@ -158,6 +151,12 @@ impl Render for WhiskyApp {
             self.statistics_page(width, cx)
         } else if self.preview.page == PreviewPage::Launchers {
             self.launchers_page(cx)
+        } else if self.preview.page == PreviewPage::Saves {
+            div()
+                .size_full()
+                .min_h_0()
+                .child(self.global_save_sheet(window, cx))
+                .into_any_element()
         } else if self.preview.page != PreviewPage::Library {
             self.preview_page(window, cx)
         } else {
@@ -171,8 +170,46 @@ impl Render for WhiskyApp {
         let presence = Presence::new("detail-presence", self.detail_open)
             .transition(detail_timing)
             .sample(window, cx);
-        let notification = Presence::new("notice-presence", self.notice.is_some())
+        let notification = Presence::new("notice-presence", self.active_notice.is_some())
             .transition(self.timing(NOTICE_MS, cx))
+            .sample(window, cx);
+        let has_modal_overlay = self.preview.sheet.is_some()
+            || self.launch_chooser.is_some()
+            || self.clipboard_prompt.is_some()
+            || self.legacy_fullscreen_prompt.is_some()
+            || self.restore_failed()
+            || self.native_d3dx9_prompt.is_some()
+            || self.direct_draw_gdi_prompt.is_some()
+            || self.bottle_dialog.is_some()
+            || self.engine_dialog.is_some()
+            || self.hitode_share_dialog.is_some()
+            || self.import_bottles.is_some()
+            || (self.setup_dialog && !self.settings_window.is_active())
+            || self.about
+            || (self.onboarding.is_some() && !self.settings_window.is_active())
+            || (self.inline_settings_active()
+                && self.translation_page.active
+                && self.translation_page.wizard.is_some())
+            || self.bridge_dialog
+            || {
+                #[cfg(target_os = "linux")]
+                {
+                    self.legacy_import_prompt
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    false
+                }
+            };
+        let overlay_timing = self
+            .timing(crate::theme::DURATION_SHORT_4, cx)
+            .easing(if has_modal_overlay {
+                crate::theme::easing_emphasized_decelerate()
+            } else {
+                crate::theme::easing_emphasized_accelerate()
+            });
+        let overlay_presence = Presence::new("modal-overlay-presence", has_modal_overlay)
+            .transition(overlay_timing)
             .sample(window, cx);
         let mut root = col()
             .track_focus(&self.focus_handle)
@@ -371,6 +408,9 @@ impl Render for WhiskyApp {
                     this.dismiss_setup(cx);
                 } else if this.about {
                     this.dismiss_about();
+                } else if this.inline_confirm_key.is_some() {
+                    this.cancel_inline_confirm(cx);
+                    return;
                 } else if this.preview.sheet == Some(crate::state::PreviewSheet::Executable)
                     && this.executable_picker.is_some()
                 {
@@ -500,61 +540,94 @@ impl Render for WhiskyApp {
                 handle.focus(window, cx);
             }
         }
+        let mut modal_overlays: Vec<AnyElement> = Vec::new();
         if let Some(sheet) = self.preview.sheet.clone() {
-            root = root.child(self.preview_sheet(sheet, ww, wh, window, cx));
+            modal_overlays.push(self.preview_sheet(sheet, ww, wh, window, cx).into_any_element());
         }
         if self.launch_chooser.is_some() {
-            root = root.child(self.launch_chooser_dialog(ww, wh, window, cx));
+            modal_overlays.push(
+                self.launch_chooser_dialog(ww, wh, window, cx)
+                    .into_any_element(),
+            );
         }
         if self.clipboard_prompt.is_some() {
-            root = root.child(self.clipboard_dialog(ww, wh, cx));
+            modal_overlays.push(self.clipboard_dialog(ww, wh, cx).into_any_element());
         }
+        // Coalesce post-run compatibility prompts so at most one renders at a time.
         if self.legacy_fullscreen_prompt.is_some() {
-            root = root.child(self.legacy_fullscreen_dialog(ww, wh, cx));
+            modal_overlays.push(
+                self.legacy_fullscreen_dialog(ww, wh, cx)
+                    .into_any_element(),
+            );
+        } else if self.native_d3dx9_prompt.is_some() {
+            modal_overlays.push(self.native_d3dx9_dialog(ww, wh, cx).into_any_element());
+        } else if self.direct_draw_gdi_prompt.is_some() {
+            modal_overlays.push(
+                self.direct_draw_gdi_dialog(ww, wh, cx)
+                    .into_any_element(),
+            );
         }
         if self.restore_failed() {
-            root = root.child(self.restore_failure_dialog(ww, wh, cx));
-        }
-        if self.native_d3dx9_prompt.is_some() {
-            root = root.child(self.native_d3dx9_dialog(ww, wh, cx));
-        }
-        if self.direct_draw_gdi_prompt.is_some() {
-            root = root.child(self.direct_draw_gdi_dialog(ww, wh, cx));
+            modal_overlays.push(self.restore_failure_dialog(ww, wh, cx).into_any_element());
         }
         if self.bottle_dialog.is_some() {
-            root = root.child(self.bottle_dialog_view(ww, wh, window, cx));
+            modal_overlays.push(
+                self.bottle_dialog_view(ww, wh, window, cx)
+                    .into_any_element(),
+            );
         }
         if self.engine_dialog.is_some() {
-            root = root.child(self.engine_dialog_view(ww, wh, window, cx));
+            modal_overlays.push(
+                self.engine_dialog_view(ww, wh, window, cx)
+                    .into_any_element(),
+            );
         }
         if self.hitode_share_dialog.is_some() {
-            root = root.child(self.hitode_share_dialog_view(ww, wh, window, cx));
+            modal_overlays.push(
+                self.hitode_share_dialog_view(ww, wh, window, cx)
+                    .into_any_element(),
+            );
         }
         if self.import_bottles.is_some() {
-            root = root.child(self.import_bottles_view(ww, wh, cx));
+            modal_overlays.push(self.import_bottles_view(ww, wh, cx).into_any_element());
         }
         if self.setup_dialog && !self.settings_window.is_active() {
-            root = root.child(self.setup_dialog_view(ww, wh, cx));
+            modal_overlays.push(self.setup_dialog_view(ww, wh, cx).into_any_element());
         }
         if self.about {
-            root = root.child(self.about_dialog(ww, wh, cx));
+            modal_overlays.push(self.about_dialog(ww, wh, cx).into_any_element());
         }
         if self.onboarding.is_some() && !self.settings_window.is_active() {
-            root = root.child(self.onboarding_view(ww, wh, cx));
+            modal_overlays.push(self.onboarding_view(ww, wh, cx).into_any_element());
         }
         if self.inline_settings_active()
             && self.translation_page.active
             && self.translation_page.wizard.is_some()
         {
-            root = root.child(self.translation_wizard_modal(ww, wh, window, cx));
+            modal_overlays.push(
+                self.translation_wizard_modal(ww, wh, window, cx)
+                    .into_any_element(),
+            );
         }
         // Recovery and quit errors must stay actionable even during setup saves.
         if self.bridge_dialog {
-            root = root.child(self.bridge_status_dialog(ww, wh, cx));
+            modal_overlays.push(self.bridge_status_dialog(ww, wh, cx).into_any_element());
         }
         #[cfg(target_os = "linux")]
         if self.legacy_import_prompt {
-            root = root.child(self.legacy_import_prompt_dialog(ww, wh, cx));
+            modal_overlays.push(
+                self.legacy_import_prompt_dialog(ww, wh, cx)
+                    .into_any_element(),
+            );
+        }
+        if !modal_overlays.is_empty() {
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .opacity(overlay_presence.progress)
+                    .children(modal_overlays),
+            );
         }
         #[cfg(target_os = "linux")]
         if let Some(bar) = self.legacy_import_status_bar(
@@ -571,24 +644,116 @@ impl Render for WhiskyApp {
                 root = root.child(self.guided_install_card(&session, sw + 20., bottom_offset, cx));
             }
         }
-        if notification.should_render() {
-            let message = self.notice.clone().unwrap_or_default();
+        if notification.should_render()
+            && let Some(notice) = self.active_notice.clone().or_else(|| self.last_notice.clone())
+        {
+            let (symbol, accent_rgb, border_rgba) = match notice.tone {
+                NoticeTone::Info => (
+                    "info",
+                    crate::theme::accent_fg(),
+                    crate::theme::toast_border(),
+                ),
+                NoticeTone::Success => (
+                    "circle-check",
+                    crate::theme::installed_fg(),
+                    crate::theme::card_border(),
+                ),
+                NoticeTone::Warning => (
+                    "triangle-alert",
+                    crate::theme::warning_fg(),
+                    crate::theme::warning_border(),
+                ),
+                NoticeTone::Danger => (
+                    "circle-alert",
+                    crate::theme::danger_fg(),
+                    crate::theme::danger_border(),
+                ),
+            };
+            let action_pill = notice.action.map(|action| {
+                let strings = crate::i18n::s();
+                let label = match action {
+                    NoticeAction::OpenSaves => strings.save_remote.backup_open_saves,
+                    NoticeAction::OpenCloudAccounts => strings.cloud_accounts.title,
+                    NoticeAction::OpenSettings => strings.menus.settings,
+                    NoticeAction::RetryLastSync => strings.common.retry,
+                    NoticeAction::UndoLastRestore => strings.menus.undo,
+                };
+                row()
+                    .id(("notice-action", notice.id))
+                    .flex_shrink_0()
+                    .px(px(theme::SPACE_LG))
+                    .py(px(theme::SPACE_XS))
+                    .rounded_full()
+                    .bg(rgba(crate::theme::accent_subtle_bg()))
+                    .border_1()
+                    .border_color(rgba(crate::theme::accent_subtle_border()))
+                    .typ(theme::TypeRole::LabelLarge)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(crate::theme::accent_fg()))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(crate::theme::accent_subtle_hover())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.trigger_notice_action(action, cx);
+                    }))
+                    .child(label)
+            });
+            let slide_y = (1. - notification.progress) * 8.;
             root = root.child(
                 row()
+                    .id(("notice-toast", notice.id))
                     .absolute()
-                    .bottom(px(24.))
+                    .bottom(px(24. - slide_y))
                     .left(px(sw + 24.))
+                    .max_w(px((ww - sw - 48.).clamp(280., 560.)))
+                    .items_center()
                     .gap(px(theme::SPACE_MD))
-                    .px(px(theme::SPACE_3XL))
-                    .py(px(theme::SPACE_XL))
+                    .pl(px(theme::SPACE_LG))
+                    .pr(px(theme::SPACE_MD))
+                    .py(px(theme::SPACE_LG))
                     .rounded(px(crate::theme::RADIUS_MD))
                     .bg(rgb(crate::theme::toast_bg()))
                     .border_1()
-                    .border_color(rgba(crate::theme::toast_border()))
+                    .border_color(rgba(border_rgba))
                     .shadow_lg()
                     .opacity(notification.progress)
-                    .child(icon("sparkles", theme::ICON_MD).text_color(rgb(crate::theme::energy_violet())))
-                    .child(message),
+                    .child(
+                        div()
+                            .w(px(3.))
+                            .h(px(18.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(rgb(accent_rgb)),
+                    )
+                    .child(icon(symbol, theme::ICON_MD).text_color(rgb(accent_rgb)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .typ(theme::TypeRole::BodyMedium)
+                            .text_color(rgb(crate::theme::text()))
+                            .child(notice.text),
+                    )
+                    .when_some(action_pill, |r, pill| r.child(pill))
+                    .child(
+                        div()
+                            .id(("notice-dismiss", notice.id))
+                            .size(px(22.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgba(crate::theme::hover())))
+                            .tooltip(text_tip(crate::i18n::s().common.close))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dismiss_notice(cx);
+                            }))
+                            .child(
+                                icon("x", theme::ICON_XS)
+                                    .text_color(rgb(crate::theme::muted_color())),
+                            ),
+                    ),
             );
         }
         if let Some(widget) = self.archive_download_widget(sw + 12., ww - sw - 24., wh, cx) {

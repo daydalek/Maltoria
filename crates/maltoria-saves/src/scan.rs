@@ -189,6 +189,21 @@ pub(crate) fn mount_id(fd: &File) -> io::Result<u64> {
     Ok(fd.metadata()?.dev())
 }
 
+#[cfg(target_os = "linux")]
+fn is_overlayfs(fd: &File) -> bool {
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `fd` is an open file descriptor and `st` is valid writable storage.
+    let rc = unsafe { libc::fstatfs(fd.as_raw_fd(), st.as_mut_ptr()) };
+    if rc != 0 {
+        return false;
+    }
+    let st = unsafe { st.assume_init() };
+    // Linux OVERLAYFS_SUPER_MAGIC (0x794c7630): overlayfs assigns a synthetic
+    // st_dev to merged directories and the underlying st_dev to regular files
+    // within the exact same mount_id.
+    st.f_type as u64 == 0x794c_7630
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Scope {
     device: u64,
@@ -196,10 +211,12 @@ struct Scope {
 }
 impl Scope {
     fn of(node: &File, m: &Metadata) -> io::Result<Self> {
-        Ok(Self {
-            device: m.dev(),
-            mount: mount_id(node)?,
-        })
+        let mount = mount_id(node)?;
+        #[cfg(target_os = "linux")]
+        let device = if is_overlayfs(node) { mount } else { m.dev() };
+        #[cfg(not(target_os = "linux"))]
+        let device = m.dev();
+        Ok(Self { device, mount })
     }
     fn contains(self, child: Self) -> io::Result<()> {
         if self != child {

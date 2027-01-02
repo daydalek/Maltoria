@@ -819,37 +819,17 @@ impl WhiskyApp {
         children: Vec<AnyElement>,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let collapsed = self.preview.collapsed.contains(key);
-        col()
-            .flex_shrink_0()
-            .gap(px(theme::SPACE_MD))
-            .child(
-                row()
-                    .id(SharedString::from(format!("section-{key}")))
-                    .gap(px(theme::SPACE_MD))
-                    .py(px(theme::SPACE_SM))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.preview.collapsed.remove(key) {
-                            this.preview.collapsed.insert(key);
-                        }
-                        cx.notify();
-                    }))
-                    .child(muted(if collapsed { "›" } else { "⌄" }))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(title)),
-            )
-            .when(!collapsed, |d| {
-                d.child(
-                    col()
-                        .px(px(theme::SPACE_3XL))
-                        .py(px(theme::SPACE_SM))
-                        .rounded(px(crate::theme::RADIUS_MD))
-                        .bg(rgb(crate::theme::surface_container_low()))
-                        .border_1()
-                        .border_color(rgba(crate::theme::section_border()))
-                        .children(children),
-                )
-            })
+        let open = !self.preview.collapsed.contains(key);
+        AnimatedDisclosure::new(SharedString::from(format!("section-{key}")), title, open)
+            .card_framed(true)
+            .motion(self.motion_enabled(cx))
+            .on_toggle(cx.listener(move |this, _, _, cx| {
+                if !this.preview.collapsed.remove(key) {
+                    this.preview.collapsed.insert(key);
+                }
+                cx.notify();
+            }))
+            .body(col().w_full().children(children))
             .into_any_element()
     }
     pub(crate) fn form(
