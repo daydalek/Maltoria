@@ -315,11 +315,8 @@ impl WhiskyApp {
                 };
                 let Ok(space) = result else {
                     v.result = Some(
-                        match result.err().as_ref() {
-                            Some(e) if archive::space_budget::stage_waiting_for_space(e) => Notice::VolumeBusy,
-                            Some(e) if e.kind() == io::ErrorKind::StorageFull => Notice::LowSpace,
-                            _ => Notice::Failed,
-                        },
+                        result.err().as_ref().and_then(|e| StorageNotice::from_error(e, SpaceTarget::Cache))
+                            .map(Notice::Space).unwrap_or(Notice::Failed)
                     );
                     return;
                 };

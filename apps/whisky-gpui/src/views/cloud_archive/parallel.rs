@@ -434,6 +434,7 @@ impl WhiskyApp {
         let mut notice = None;
         let mut journal_failed = false;
         if durable.job.phase == Phase::Downloading && !slot.task.cancel.load(Ordering::Acquire) {
+            let shortfall = result.as_ref().err().and_then(archive::space_budget::space_shortfall);
             let transition = match result {
                 Ok((batch, opening)) => {
                     handoff = Some((batch, opening));
@@ -441,7 +442,11 @@ impl WhiskyApp {
                 }
                 Err(e) => Some(queue::download_failure(&e)),
             };
-            if transition.is_some_and(|phase| durable.update(|job| job.transition(phase)).is_err())
+            if transition.is_some_and(|phase| durable.update(|job| {
+                job.transition(phase)?;
+                if phase == Phase::LowSpace { job.space_shortfall = shortfall; }
+                Ok(())
+            }).is_err())
             {
                 handoff = None;
                 journal_failed = true;
@@ -450,6 +455,7 @@ impl WhiskyApp {
                 notice = Some(Notice::Failed);
                 if let Some(phase) = transition.filter(|p| *p != Phase::AwaitingReview) {
                     durable.job.transition(phase).ok();
+                    if phase == Phase::LowSpace { durable.job.space_shortfall = shortfall; }
                 } else {
                     durable.job.transition(Phase::DownloadFailed(queue::DownloadFailure::Local)).ok();
                 }
@@ -697,6 +703,18 @@ impl WhiskyApp {
         cx.notify();
     }
 
+    /// Only the currently parked action may retry; a second click cannot
+    /// start a duplicate worker. The fresh attempt remeasures the volume.
+    pub(super) fn recheck_archive_space(&mut self, key: &str, action: Uuid, cx: &mut Context<Self>) {
+        let Some(id) = self.download_registry.worker(key) else { return };
+        let Some(slot) = self.download_registry.0.get_mut(id) else { return };
+        if slot.task.action != action || slot.running || slot.task.stage(false) != DownloadStage::WaitingForSpace { return; }
+        slot.task.waiting_for_space = None;
+        slot.task.action = Uuid::new_v4();
+        self.pump_parallel_downloads(cx);
+        cx.notify();
+    }
+
     pub(super) fn open_archive_task(&mut self, key: &str, id: Uuid, cx: &mut Context<Self>) {
         if let Some(v) = self.cloud_archive_view.iter()
             .chain(self.cloud_library.parked_imports.values())
@@ -852,7 +870,7 @@ impl WhiskyApp {
                         parts: Vec::new(),
                         can_pause: false,
                         can_cancel: j.phase.cancellable_download() && stage != DownloadStage::Restoring,
-                        space_shortfall: None,
+                        space_shortfall: j.space_shortfall,
                     })
                 }),
         );

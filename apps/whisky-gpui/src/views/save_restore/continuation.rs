@@ -22,6 +22,9 @@ impl ConflictDetails {
         let new = &self.proposal.game.backend;
         maltoria_saves::identity::work_match::backend_review(old, new).then_some((old, new))
     }
+    pub(in crate::views) fn physical_targets(&self) -> Vec<PathBuf> {
+        self.request.locations.iter().map(|l| l.target.clone()).collect()
+    }
     pub(in crate::views) fn context(&self) -> &maltoria_saves::identity::CatalogEntry {
         self.proposal.context()
     }
@@ -91,17 +94,18 @@ impl ConflictDetails {
     pub(in crate::views) fn apply(
         &self,
         repo: &maltoria_saves::Repository,
-        probe: impl FnMut(&std::path::Path) -> io::Result<()>,
+        probe: impl FnMut(&std::path::Path, &[PathBuf]) -> io::Result<()>,
     ) -> io::Result<()> {
         self.apply_with_safety_id(repo, probe).map(|_| ())
     }
     pub(in crate::views) fn apply_with_safety_id(
         &self,
         repo: &maltoria_saves::Repository,
-        mut probe: impl FnMut(&std::path::Path) -> io::Result<()>,
+        mut probe: impl FnMut(&std::path::Path, &[PathBuf]) -> io::Result<()>,
     ) -> io::Result<Option<String>> {
+        let paths = self.physical_targets();
         for c in &self.request.containers {
-            probe(c)?;
+            probe(c, &paths)?;
         }
         let fresh = restore::preview_for_binding(&self.request, &self.proposal)?;
         if fresh != self.preview {
@@ -117,7 +121,7 @@ impl ConflictDetails {
             ..Default::default()
         };
         let safety_id = if self.add_count + self.replace_count > 0 {
-            Some(restore::apply(&self.request, &self.preview, &approval, probe)?.to_string())
+            Some(restore::apply(&self.request, &self.preview, &approval, |c| probe(c, &paths))?.to_string())
         } else {
             None
         };
@@ -146,7 +150,7 @@ pub(in crate::views) fn resume_mapped(
     snapshot: &Snapshot,
     target_id: &str,
     known: &[PathBuf],
-    mut probe: impl FnMut(&std::path::Path) -> io::Result<()>,
+    mut probe: impl FnMut(&std::path::Path, &[PathBuf]) -> io::Result<()>,
 ) -> io::Result<Option<ConflictDetails>> {
     use maltoria_saves::identity::mapping;
     let details = prepare_review(repo, ctx, snapshot, Some(target_id), known, &mut probe)?;
@@ -199,7 +203,7 @@ pub(super) fn prepare_review(
     snapshot: &Snapshot,
     target_id: Option<&str>,
     known: &[PathBuf],
-    mut probe: impl FnMut(&std::path::Path) -> io::Result<()>,
+    mut probe: impl FnMut(&std::path::Path, &[PathBuf]) -> io::Result<()>,
 ) -> io::Result<ConflictDetails> {
     prepare_with_paths(
         repo,
@@ -217,7 +221,7 @@ pub(super) fn prepare_with_paths(
     snapshot: &Snapshot,
     target_id: Option<&str>,
     known: &[PathBuf],
-    mut probe: impl FnMut(&std::path::Path) -> io::Result<()>,
+    mut probe: impl FnMut(&std::path::Path, &[PathBuf]) -> io::Result<()>,
     custom: &BTreeMap<String, PathBuf>,
 ) -> io::Result<ConflictDetails> {
     use maltoria_saves::identity::presets;
@@ -264,7 +268,7 @@ pub(super) fn prepare_with_paths(
             .collect::<io::Result<_>>()?,
     };
     for c in &request.containers {
-        probe(c)?;
+        probe(c, &paths)?;
     }
     let preview = restore::preview_for_binding(&request, &proposal)?;
     let counts = preview.counts();
@@ -414,13 +418,17 @@ mod tests {
             &snap,
             None,
             std::slice::from_ref(&bottle),
-            |_| Ok(()),
+            |container, physical| {
+                assert_eq!(container, bottle);
+                assert_eq!(physical, std::slice::from_ref(&dest));
+                Ok(())
+            },
         )
         .unwrap();
         assert_eq!(plan.request.locations[0].target, dest);
         assert!(!ctx.active_prefix.as_ref().unwrap().exists());
         assert!(identity::current(repo.root(), &ctx).unwrap().is_none());
-        plan.apply(&repo, |_| Ok(())).unwrap();
+        plan.apply(&repo, |_, _| Ok(())).unwrap();
         assert_eq!(fs::read(dest.join("slot")).unwrap(), b"archived");
         assert_eq!(
             fs::read(old.join("slot")).unwrap(),
@@ -459,11 +467,11 @@ mod tests {
             &snap,
             None,
             std::slice::from_ref(&bottle),
-            |_| Ok(()),
+            |_, _| Ok(()),
         )
         .unwrap();
         assert_eq!(req.preview.changes().len(), 1);
-        req.apply(&repo, |_| Ok(())).unwrap();
+        req.apply(&repo, |_, _| Ok(())).unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"history");
         let undo = repo
             .list_snapshots()
@@ -479,10 +487,10 @@ mod tests {
             &undo,
             None,
             std::slice::from_ref(&bottle),
-            |_| Ok(()),
+            |_, _| Ok(()),
         )
         .unwrap()
-        .apply(&repo, |_| Ok(()))
+        .apply(&repo, |_, _| Ok(()))
         .unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"local-before-confirm");
         fs::remove_dir_all(base).unwrap();

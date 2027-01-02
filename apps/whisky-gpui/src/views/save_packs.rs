@@ -179,15 +179,17 @@ impl WhiskyApp {
                         p.include_history = false;
                     }
                     Ok(ResultPage::Imported(ok, failed, versions)) => {
+                        let complete = failed.is_empty();
                         p.status = ok
                             .iter()
                             .map(|g| format!("{} · {g}", s().save_packs.imported))
                             .chain(failed)
                             .collect();
                         if !ok.is_empty() {
-                            this.global_saves.imported_versions(versions);
+                            this.global_saves.imported_versions(versions.clone());
                             this.refresh_visible_save(cx);
                             this.refresh_global_saves(cx);
+                            if complete && !versions.is_empty() { this.show_imported_saves(versions, cx); }
                         }
                     }
                     Err(e) => {

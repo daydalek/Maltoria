@@ -6,13 +6,14 @@ use crate::{
 };
 use maltoria_saves::{
     Repository,
-    batch::Target,
     identity::{self, CatalogEntry, EntryKey, Registry},
     remote::StagedBackup,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
 mod handoff;
+pub(in crate::views::save_remote) mod setup;
+use setup::{Enable, Issue};
 pub(crate) use handoff::Handoff;
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -22,14 +23,29 @@ pub(crate) struct SaveSync {
     #[serde(default)]
     preset_target: Option<String>,
     overrides: BTreeMap<String, bool>,
+    #[serde(skip)]
+    setup: Option<setup::Pending>,
+    #[serde(skip)]
+    generation: u64,
+    #[serde(skip)]
+    verified: bool,
+    #[serde(skip)]
+    problem: Option<String>,
 }
 
 impl SaveSync {
     pub(crate) fn load() -> Self {
-        saves::store_root()
-            .ok()
-            .and_then(|root| read_json(&root.join("sync.json"), 1 << 20).ok().flatten())
-            .unwrap_or_default()
+        match saves::store_root().and_then(|r|Self::load_from(&r)) {
+            Ok(p)=>p,
+            Err(e)=>Self{problem:Some(saves::describe_error(&e)),..Default::default()},
+        }
+    }
+    pub(crate) fn load_from(root:&Path)->io::Result<Self>{
+        Ok(read_json(&root.join("sync.json"),1<<20)?.unwrap_or_default())
+    }
+    pub(super) fn bound_target(&self)->Option<&str>{self.preset_target.as_deref()}
+    pub(crate) fn check_target(&self,last:&Remembered)->io::Result<()> {
+        if self.preset_target.as_deref()==Some(last.target_id()?.as_str()) { Ok(()) } else {Err(setup::issue(Issue::Target))}
     }
 
     fn enabled(&self, key: &EntryKey) -> bool {
@@ -46,6 +62,7 @@ impl SaveSync {
 
 enum ResumeOutcome {
     Skipped,
+    NoMatch,
     Restored,
     RestoredAcrossBackend(String,String),
     Conflict(crate::views::save_restore::ConflictDetails),
@@ -57,6 +74,7 @@ pub(crate) struct PendingLaunch {
     title: String,
     executable: Option<String>,
     failed: bool,
+    compare_collapsed: bool,
     overwriting: bool,
     uploading_local: bool,
     error_message: Option<String>,
@@ -65,65 +83,15 @@ pub(crate) struct PendingLaunch {
     custom_snapshot: Option<String>,
 }
 
-fn target(repo: &Repository, ctx: &CatalogEntry) -> io::Result<Option<Target>> {
-    let Some((mut game, folders)) = identity::current(repo.root(), ctx)? else {
-        return Ok(None);
-    };
-    if folders.is_empty() || identity::account_ambiguous(repo.root(), ctx)? {
-        return Ok(None);
+pub(super) fn open(last: &Remembered, offline: bool) -> io::Result<Remote> {
+    if last.provider().is_some() && !crate::cloud_preferences::CloudPreferences::load().remember_login {
+        return Err(setup::issue(Issue::Consent));
     }
-    let registry = Registry::read(repo.root())?;
-    let set = registry
-        .installations
-        .iter()
-        .find(|i| i.id == game.install_id && i.key.as_ref() == Some(&ctx.key))
-        .and_then(|i| i.sets.iter().find(|s| s.id == game.set_id))
-        .ok_or(io::ErrorKind::NotFound)?;
-    game.bindings.clone_from(&ctx.work.bindings);
-    game.steam_app_id.clone_from(&ctx.work.launch_steam_app_id);
-    let sources = set.sources_for_app(game.steam_app_id.as_deref())?;
-    Ok(Some(Target {
-        game,
-        sources: Ok(sources),
-    }))
-}
-
-fn open(last: &Remembered, offline: bool) -> io::Result<Remote> {
-    last.reconnect(offline)?
-        .open(matches!(last, Remembered::Webdav { limited: true, .. }))
-}
-
-pub(crate) fn deliver_exit(
-    ctx: &CatalogEntry,
-    offline: bool,
-    mut probe: impl FnMut(&Path) -> io::Result<()>,
-) -> Report {
-    let mut delivery = None;
-    let result = (|| -> io::Result<Status> {
-        let repo = saves::store()?;
-        let Some(target) = target(&repo, ctx)? else {
-            return Ok(Status::Unconfigured);
-        };
-        let last = Remembered::load(repo.root()).ok_or(io::ErrorKind::NotConnected)?;
-        let cancel = AtomicBool::new(false);
-        let path = Path::new(&ctx.key.container);
-        probe(path)?;
-        let plan = StagedBackup::prepare(&repo, &[target], &cancel, |_| Ok(()), |_, _, _| {})?;
-        let target_id = last.target_id()?;
-        if plan.current_at(&target_id) {
-            return Ok(Status::Current);
-        }
-        let remote = open(&last, offline)?;
-        probe(path).map_err(|_| io::Error::other("runtime changed"))?;
-        let (_, stats) = plan.deliver(&repo, &remote, &target_id, &cancel, &mut |_| {})?;
-        delivery = Some(stats);
-        Ok(Status::Created)
-    })();
-    Report {
-        delivery,
-        state: result.unwrap_or_else(|e| Status::Failed(e.into())),
-        ..Default::default()
+    let dst=last.reconnect(offline)?;
+    if matches!(&dst,Destination::Cloud(session) if !session.remembered()) {
+        return Err(maltoria_saves::remote::cloud::persist::reauthorize());
     }
+    dst.open(matches!(last, Remembered::Webdav { limited: true, .. }))
 }
 
 fn resume(
@@ -132,19 +100,18 @@ fn resume(
     offline: bool,
     known: &[PathBuf],
     preset_target: Option<&str>,
-    mut probe: impl FnMut(&Path) -> io::Result<()>,
+    mut probe: impl FnMut(&Path, &[PathBuf]) -> io::Result<()>,
 ) -> io::Result<ResumeOutcome> {
-    let Some(last) = Remembered::load(repo.root()) else {
-        return Ok(ResumeOutcome::Skipped);
-    };
+    let last = Remembered::try_load(repo.root())?.ok_or_else(||setup::issue(Issue::Target))?;
     let binding = last.target_id()?;
+    if preset_target!=Some(&binding) {return Err(setup::issue(Issue::Target));}
     let configured=identity::configured_identity(repo.root(),ctx)?;
     let mut lookup=identity::presets::lookup_identity(ctx);
     if let Some((g,true))=&configured {
-        if g.account.is_some() && g.account!=identity::mapping::known_account(ctx){return Ok(ResumeOutcome::Skipped)}
+        if g.account.is_some() && g.account!=identity::mapping::known_account(ctx){return Err(setup::issue(Issue::Account))}
         lookup.account=g.account.clone();
         lookup.install_id=g.install_id.clone();lookup.set_id=g.set_id.clone();
-    } else if preset_target!=Some(&binding) {return Ok(ResumeOutcome::Skipped)}
+    }
     let mut search_identity=lookup.clone();
     search_identity.account=identity::mapping::known_account(ctx);
     let remote = open(&last, offline)?;
@@ -154,10 +121,9 @@ fn resume(
     } else {
         0
     };
-    let Some((version, snapshot)) =
-        remote.for_launch(repo, &device_id(repo)?, &search_identity, since)?
-    else {
-        return Ok(ResumeOutcome::Skipped);
+    let (found,unmatched)=remote.check_for_launch(repo,&device_id(repo)?,&search_identity,since)?;
+    let Some((version,snapshot))=found else {
+        return Ok(if unmatched && since==0 {ResumeOutcome::NoMatch} else {ResumeOutcome::Skipped});
     };
     // Import writes verified history only. Prepare the binding after import;
     // cancelling a conflict never configures the game or creates save paths.
@@ -174,12 +140,13 @@ fn resume(
 
 impl WhiskyApp {
     pub(super) fn disable_handoff(&mut self, cx: &mut Context<Self>) {
-        if self.save_sync.preset_target.is_some() {
+        if self.save_sync.preset_target.is_some() || self.save_sync.any_enabled() || self.save_sync.setup.is_some() {
             self.edit_sync(
                 |s| {
                     s.preset_target = None;
                     s.restore = false;
                     s.automatic = false;
+                    s.overrides.clear();s.problem=None;s.verified=false;
                 },
                 cx,
             );
@@ -187,6 +154,8 @@ impl WhiskyApp {
     }
 
     fn edit_sync(&mut self, change: impl FnOnce(&mut SaveSync), cx: &mut Context<Self>) {
+        self.save_sync.generation=self.save_sync.generation.wrapping_add(1);
+        self.save_sync.setup=None;
         let mut next = self.save_sync.clone();
         change(&mut next);
         match saves::store().and_then(|r| atomic_json(&r.root().join("sync.json"), &next)) {
@@ -209,47 +178,22 @@ impl WhiskyApp {
                 .child(toggle)
                 .child(muted(label))
         };
-        if key.is_none()
-            && self.save_sync.preset_target.as_ref().is_some_and(|target| {
-                self.global_saves
-                    .remembered()
-                    .and_then(|d| d.target_id().ok())
-                    .as_ref()
-                    == Some(target)
-            })
-        {
-            return controls.child(line(
-                t.handoff_title,
-                Switch::new("save-handoff")
-                    .checked(self.save_sync.restore && self.save_sync.automatic)
-                    .on_change(cx.listener(|this, on, _, cx| {
-                        this.edit_sync(
-                            |p| {
-                                p.automatic = *on;
-                                p.restore = *on;
-                            },
-                            cx,
-                        )
-                    })),
-            ));
-        }
+        controls=controls.children(self.sync_setup_controls(false,cx));
         if let Some(key) = &key {
             let id = key.legacy_key();
+            let override_key=key.clone();
             controls = controls.child(line(
                 t.inherit_label,
                 Switch::new("save-inherit")
                     .checked(!self.save_sync.overrides.contains_key(&id))
                     .on_change(cx.listener(move |this, on, _, cx| {
-                        this.edit_sync(
-                            |prefs| {
-                                if *on {
-                                    prefs.overrides.remove(&id);
-                                } else {
-                                    prefs.overrides.insert(id.clone(), enabled);
-                                }
-                            },
-                            cx,
-                        )
+                        if *on && this.save_sync.restore {
+                            this.request_save_automation(Enable::Inherit(id.clone()),None,false,cx);
+                        } else if !*on && enabled {
+                            this.request_save_automation(Enable::Restore(Some(override_key.clone())),None,false,cx);
+                        } else {
+                            this.edit_sync(|prefs|{if *on {prefs.overrides.remove(&id);} else {prefs.overrides.insert(id.clone(),false);}},cx)
+                        }
                     })),
             ));
         } else {
@@ -257,10 +201,10 @@ impl WhiskyApp {
                 t.auto_label,
                 Switch::new("save-auto-delivery")
                     .checked(self.save_sync.automatic)
-                    .disabled(!self.save_sync.automatic && self.global_saves.remembered().is_none())
-                    .on_change(
-                        cx.listener(|this, on, _, cx| this.edit_sync(|p| p.automatic = *on, cx)),
-                    ),
+                    .on_change(cx.listener(|this,on,_,cx| {
+                        if *on {this.request_save_automation(Enable::Backup,None,false,cx);}
+                        else {this.edit_sync(|p|p.automatic=false,cx);}
+                    })),
             ));
         }
         controls.child(line(
@@ -272,26 +216,11 @@ impl WhiskyApp {
                         .is_some_and(|k| !self.save_sync.overrides.contains_key(&k.legacy_key())),
                 )
                 .on_change(cx.listener(move |this, on, _, cx| {
-                    let target = if key.is_none() && *on {
-                        this.global_saves
-                            .remembered()
-                            .and_then(|d| d.target_id().ok())
+                    if *on {
+                        this.request_save_automation(Enable::Restore(key.clone()),None,false,cx);
                     } else {
-                        None
-                    };
-                    this.edit_sync(
-                        |prefs| {
-                            if let Some(k) = &key {
-                                prefs.overrides.insert(k.legacy_key(), *on);
-                            } else {
-                                prefs.restore = *on;
-                                if let Some(binding) = target {
-                                    prefs.preset_target = Some(binding);
-                                }
-                            }
-                        },
-                        cx,
-                    )
+                        this.edit_sync(|p|if let Some(k)=&key {p.overrides.insert(k.legacy_key(),false);} else {p.restore=false},cx);
+                    }
                 })),
         ))
     }
@@ -316,7 +245,6 @@ impl WhiskyApp {
         };
         if !self.save_sync.enabled(&key)
             || self.demo
-            || !self.service_available("library.saveContext")
         {
             self.dispatch_game_launch(container, entry, title, executable, cx);
             return;
@@ -330,6 +258,7 @@ impl WhiskyApp {
             title: title.into(),
             executable: executable.map(str::to_owned),
             failed: false,
+            compare_collapsed: false,
             overwriting: false,
             uploading_local: false,
             error_message: None,
@@ -339,7 +268,7 @@ impl WhiskyApp {
         });
         self.show_notice(s().save_remote.check_notice, cx);
         let context = self.bridge.save_context(container, entry);
-        let probe = self.bridge.restore_probe();
+        let probe = self.bridge.game_restore_probe(Some(key.clone()));
         let known = self
             .bottles
             .iter()
@@ -348,18 +277,6 @@ impl WhiskyApp {
         let offline = self.offline();
         let preset_target = self.save_sync.preset_target.clone();
         let job = cx.background_executor().spawn(async move {
-            let root = saves::store_root()?;
-            if Remembered::load(&root).is_none()
-                || (preset_target.is_none()
-                    && !Registry::read(&root)?.installations.iter().any(|i| {
-                        i.key.as_ref() == Some(&key)
-                            && i.sets
-                                .iter()
-                                .any(|s| !s.imported_only && !s.locations.is_empty())
-                    }))
-            {
-                return Ok(ResumeOutcome::Skipped);
-            }
             let ctx = smol::future::race(async { context.recv().await.ok().flatten() }, async {
                 smol::Timer::after(Duration::from_secs(15)).await;
                 None
@@ -367,7 +284,7 @@ impl WhiskyApp {
             .await;
             let ctx = ctx
                 .filter(|c| c.key == key)
-                .ok_or(io::ErrorKind::NotConnected)?;
+                .ok_or_else(||setup::issue(Issue::Context))?;
             resume(
                 &saves::store()?,
                 &ctx,
@@ -379,9 +296,16 @@ impl WhiskyApp {
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
-            let _ = this.update(cx, |this, cx| match result {
+            let _ = this.update(cx, |this, cx| {
+                if result.is_ok(){this.save_sync.problem=None;this.save_sync.verified=true;}
+                match result {
+                Ok(ResumeOutcome::NoMatch) => {
+                    this.finish_save_launch(true,cx);
+                    this.show_notice(s().save_remote.no_matching_backup,cx);
+                }
                 Ok(ResumeOutcome::Skipped) => {
                     this.finish_save_launch(true, cx);
+                    this.show_notice(s().save_remote.no_newer_backup,cx);
                 }
                 Ok(ResumeOutcome::RestoredAcrossBackend(old, new)) => {
                     this.finish_save_launch(true, cx);
@@ -410,11 +334,12 @@ impl WhiskyApp {
                 }
                 Err(error) => {
                     log_remote_error(&error);
-                    let needs_reconnect = error.kind() == io::ErrorKind::NotConnected
+                    let needs_reconnect = setup::configuration_error(&error)
                         || maltoria_saves::remote::cloud::persist::needs_reauthorization(&error)
                         || maltoria_saves::remote::cloud::GoogleAuthIssue::from_io(&error)
                             .is_some();
                     let message = remote_error_message(&error);
+                    if needs_reconnect {this.save_sync.problem=Some(message.clone());}
                     if let Some(pending) = &mut this.pending_launch {
                         pending.failed = true;
                         pending.conflict = None;
@@ -423,7 +348,7 @@ impl WhiskyApp {
                     }
                     cx.notify();
                 }
-            });
+            }});
         })
         .detach();
         cx.notify();
@@ -488,7 +413,7 @@ impl WhiskyApp {
         let ctx = conflict.context().clone();
         let rx = self.bridge.save_context(&ctx.key.container, &ctx.key.entry);
         pending.overwriting = true;
-        let probe = self.bridge.restore_probe();
+        let probe = self.bridge.game_restore_probe(Some(ctx.key.clone()));
         cx.notify();
         let job = cx.background_executor().spawn(async move {
             let repo = saves::store()?;
@@ -534,20 +459,21 @@ impl WhiskyApp {
         };
         let ctx = conflict.context().clone();
         pending.uploading_local = true;
-        let mut probe = self.bridge.restore_probe();
+        let mut probe = self.bridge.game_restore_probe(Some(ctx.key.clone()));
         cx.notify();
         let job = cx.background_executor().spawn(async move {
             let repo = saves::store()?;
-            let last = Remembered::load(repo.root()).ok_or(io::ErrorKind::NotConnected)?;
+            let last=Remembered::try_load(repo.root())?.ok_or_else(||setup::issue(Issue::Target))?;
+            SaveSync::load_from(repo.root())?.check_target(&last)?;
             let container = Path::new(&ctx.key.container);
-            probe(container)?;
+            probe(container, &conflict.physical_targets())?;
             conflict.publish_binding(&repo)?;
             let target = conflict.keep_local_target();
             let cancel = AtomicBool::new(false);
             let plan = StagedBackup::prepare(&repo, &[target], &cancel, |_| Ok(()), |_, _, _| {})?;
             let target_id = last.target_id()?;
             let remote = open(&last, offline)?;
-            probe(container).map_err(|_| io::Error::other("runtime changed"))?;
+            probe(container, &conflict.physical_targets())?;
             let (_, stats) = plan.deliver(&repo, &remote, &target_id, &cancel, &mut |_| {})?;
             Ok::<_, io::Error>(stats)
         });
@@ -657,14 +583,13 @@ impl WhiskyApp {
                     diff = diff.replaced(format!("↻ {} {}", c.replace_count, sr.replace));
                 }
 
-                body = body
-                    .child(
-                        row()
-                            .gap(px(theme::SPACE_MD))
-                            .items_stretch()
-                            .child(cloud_card)
-                            .child(local_card),
-                    )
+                let cards = row().gap(px(theme::SPACE_MD)).items_stretch().child(cloud_card).child(local_card);
+                body = body.child(crate::controls::AnimatedDisclosure::new("restore-compare", s().common.details,
+                    !pending.is_some_and(|p|p.compare_collapsed)).body(cards).motion(motion)
+                    .on_toggle(cx.listener(|this, _, _, cx| {
+                        if let Some(p) = &mut this.pending_launch { p.compare_collapsed = !p.compare_collapsed; }
+                        cx.notify();
+                    })))
                     .child(diff);
                 if let Some(pair) = c.candidate_label() {
                     body = body.child(
@@ -726,11 +651,7 @@ impl WhiskyApp {
                             .label(t.reconnect_action)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.finish_save_launch(false, cx);
-                                this.open_global_saves(cx);
-                                this.navigate_saves(
-                                    crate::views::global_saves::Tab::Remote,
-                                    cx,
-                                );
+                                this.reconnect_save_automation(cx);
                             })),
                     );
                 }

@@ -360,23 +360,62 @@ extension ApplicationService {
     private func runtimeCall(_ method: String, params: [String: JSONValue]) async throws -> JSONValue {
         if method == "runtime.restoreStatus" {
             let container = try workspace.resolve(params)
-            guard let runtime, let processes, !jobs.hasSaveOperation(in: container),
-                  !runtime.containerIsBusy(container, excludingCachedProbeFailure: true)
-            else {
-                throw BridgeFailure("container_busy", "A stopped container cannot be verified")
+            guard let runtime, let processes else {
+                throw BridgeFailure("save_probe_unavailable", "runtime.restoreStatus")
             }
             let entries = try await workspace.entries(in: container)
-            try await SaveLaunchLease.checkNativeBackends(entries: entries, container: container)
-            try await processes.confirmStoppedForRestore(in: container)
-            // Runtime observation may have been refused by the restore's own
-            // exclusive lease. A fresh non-starting probe above still must
-            // succeed; don't mistake a cached failure for new evidence.
-            guard !jobs.hasSaveOperation(in: container),
-                  !runtime.containerIsBusy(container, excludingCachedProbeFailure: true)
-            else {
-                throw BridgeFailure("container_busy", "An application is running or its state is unknown")
+            let target: LibraryEntry?
+            if let raw = params["entryID"] {
+                guard let id = raw.string, !id.isEmpty, let game = entries.first(where: { $0.id == id }) else {
+                    throw BridgeFailure("unknown_entry", "Save target no longer exists in the requested container")
+                }
+                target = game
+            } else {
+                target = nil
             }
-            return .object(["stopped": .bool(true), "container": .string(container.resolvingSymlinksInPath().path)])
+            let paths: [URL]
+            if let raw = params["savePaths"] {
+                guard case let .array(values) = raw, values.count <= 64 else {
+                    throw BridgeFailure("invalid_params", "Invalid save locations")
+                }
+                paths = try values.map { value in
+                    guard let path = value.string, path.hasPrefix("/"), !path.contains("\0") else {
+                        throw BridgeFailure("invalid_params", "Invalid save location")
+                    }
+                    return URL(fileURLWithPath: path)
+                }
+            } else { paths = [] }
+            let independent = target.map { game in
+                SaveLaunchLease.independentTargets(paths, game: game, entries: entries, container: container)
+            } ?? false
+            func checkTracked() throws {
+                if jobs.hasSaveOperation(in: container) {
+                    if target == nil { throw BridgeFailure("container_busy", container.lastPathComponent) }
+                    throw BridgeFailure("save_scope_busy", container.lastPathComponent)
+                }
+                if let name = runtime.blockingRestoreEntry(in: container, target: independent ? target : nil) {
+                    if target == nil { throw BridgeFailure("container_busy", name) }
+                    throw BridgeFailure("save_scope_busy", name)
+                }
+            }
+            try checkTracked()
+            try await SaveLaunchLease.checkNativeBackends(
+                entries: entries, container: container, targetEntryID: target?.id, independent: independent, targets: paths
+            )
+            // Wine's server and prefix-level jobs/launch leases remain shared resources.
+            // Never start Wine merely to enumerate guest processes during a restore.
+            do {
+                try await processes.confirmStoppedForRestore(in: container)
+            } catch let failure as BridgeFailure where failure.code == "container_busy" {
+                if target == nil { throw failure }
+                throw BridgeFailure("save_scope_busy", "Wine · " + container.lastPathComponent)
+            }
+            try checkTracked()
+            var status: [String: JSONValue] = [
+                "stopped": .bool(true), "container": .string(container.resolvingSymlinksInPath().path)
+            ]
+            if let target { status["entryID"] = .string(target.id) }
+            return .object(status)
         }
         if let runtime {
             let result = try await runtime.call(method, params: params, workspace: workspace)

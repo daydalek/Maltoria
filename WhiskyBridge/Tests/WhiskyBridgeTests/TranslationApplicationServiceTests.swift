@@ -17,6 +17,9 @@
 //
 
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 import Testing
 @testable import WhiskyApplication
 import WhiskyBridgeProtocol
@@ -271,4 +274,50 @@ private actor SpyKeychainCredentialStore: CredentialStore {
 
     let remaining = try await service.call("translation.cache/list", params: [:])
     #expect(remaining.object?["entries"]?.array?.map { $0.object?["id"]?.string } == [second.id])
+}
+
+private actor DraftProbeHTTP: HTTPTransport {
+    var authorization: String?
+    var path: String?
+    func execute(_ request: URLRequest) async throws -> HTTPResponse {
+        authorization = request.value(forHTTPHeaderField: "Authorization")
+        path = request.url?.path
+        let success = path?.hasSuffix("/models") == true
+        let data = Data((success ? #"{"data":[{"id":"probe-only"}]}"# : #"{"error":{"message":"draft failed"}}"#).utf8)
+        return HTTPResponse(statusCode: success ? 200 : 401, body: AsyncThrowingStream {
+            $0.yield(data); $0.finish()
+        })
+    }
+}
+
+@Test @MainActor func translationDraftProbesNeverReplaceConfigurationOrCredential() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let spy = SpyKeychainCredentialStore(), http = DraftProbeHTTP()
+    let service = ApplicationTranslationService(directory: root, transport: http, credentials: spy)
+    var profile = ProviderConfiguration(kind: .openAIChat, baseURL: URL(string:"http://127.0.0.1:8888/v1")!, modelID: "original")
+    _ = try await service.call("translation.providers/save", params: ["provider": .encoded(profile)])
+    _ = try await service.call("translation.credential.set", params:["providerID": .string(profile.id.uuidString), "key": .string("saved")])
+    let file = root.appendingPathComponent("bridge-profiles.json")
+    let before = try Data(contentsOf:file)
+    await spy.resetCounts()
+    profile.baseURL = URL(string:"http://127.0.0.1:8888/other")!
+    profile.modelID = "draft"
+    let draft: [String: JSONValue] = ["draft": try .encoded(profile), "key": .string("unsaved")]
+    let models = try await service.call("translation.draft.models", params: draft)
+    #expect(models.array?.first?.object?["id"] == .string("probe-only"))
+    #expect(await http.path == "/other/v1/models")
+    #expect(await http.authorization == "Bearer unsaved")
+    await #expect(throws: BridgeFailure.self) { try await service.call("translation.draft.testConnection", params: draft) }
+    #expect(try Data(contentsOf:file) == before)
+    #expect(await spy.storeCount == 0)
+    #expect(await spy.secretCount == 0)
+    #expect(await spy.removeCount == 0)
+    _ = try await service.call("translation.draft.models", params: ["draft": .encoded(profile)])
+    #expect(await http.authorization == nil, "never reuse a saved key for a changed endpoint")
+    #expect(await spy.secretCount == 0)
+    profile.baseURL = URL(string: "http://127.0.0.1:8888/v1")!
+    _ = try await service.call("translation.draft.models", params: ["draft": .encoded(profile)])
+    #expect(await http.authorization == "Bearer saved")
+    #expect(try Data(contentsOf: file) == before)
 }

@@ -13,7 +13,7 @@ pub(crate) struct Handoff {
 
 enum Phase {
     Checking,
-    Failed,
+    Failed(String),
     Ready(Summary),
 }
 
@@ -190,7 +190,7 @@ impl WhiskyApp {
                         .await;
                     Phase::Ready(summary)
                 }
-                Err(_) => Phase::Failed,
+                Err(e) => {log_remote_error(&e);Phase::Failed(remote_error_message(&e))},
             };
             let _ = this.update(cx, |app, cx| {
                 if !current(app) {
@@ -217,36 +217,8 @@ impl WhiskyApp {
         if self.offline() || self.save_remote_in_flight.is_some() {
             return;
         }
-        let destination = h.destination.clone();
-        let result = (|| -> io::Result<_> {
-            let repo = saves::store()?;
-            let _guard = repo.lock()?;
-            let binding = destination.target_id()?;
-            destination.save(repo.root())?;
-            if matches!(
-                destination,
-                Remembered::GoogleDrive { .. } | Remembered::OneDrive { .. }
-            ) {
-                let _ = crate::cloud_preferences::CloudPreferences::enable_remember_login_for_cloud_saves();
-            }
-            Ok(binding)
-        })();
-        match result {
-            Err(e) => self.show_error_notice(saves::describe_error(&e), cx),
-            Ok(binding) => {
-                self.global_saves.set_remembered(Some(destination));
-                self.edit_sync(
-                    |s| {
-                        s.preset_target = Some(binding);
-                        s.restore = true;
-                        s.automatic = true;
-                    },
-                    cx,
-                );
-                self.refresh_cloud_accounts(cx);
-                self.show_success_notice(s().save_remote.handoff_title, cx);
-            }
-        }
+        let destination=h.destination.clone();
+        self.request_save_automation(Enable::Both,Some(destination),true,cx);
         cx.notify();
     }
 
@@ -265,7 +237,7 @@ impl WhiskyApp {
                         .child(muted(t.check_notice)),
                 )
             }
-            Phase::Failed => body = body.child(muted(t.failed_hint)),
+            Phase::Failed(reason) => body = body.child(muted(reason.clone())),
             Phase::Ready(summary) => {
                 if summary.total == 0 {
                     body = body.child(muted(t.empty_hint));
@@ -303,10 +275,10 @@ impl WhiskyApp {
                             ),
                     );
                 }
-                body = body.child(muted(t.handoff_detail));
-                let enabled =
+                body = body.child(muted(t.handoff_detail)).child(muted(t.persist_consent));
+                let enabled = self.save_sync.problem.is_none() &&
                     self.save_sync.restore
-                        && self.save_sync.automatic
+                        && self.save_sync.automatic && self.save_sync.verified
                         && self.save_sync.preset_target.as_ref().is_some_and(|p| {
                             handoff.destination.target_id().as_ref().ok() == Some(p)
                         });
@@ -348,8 +320,9 @@ impl WhiskyApp {
 
 #[cfg(test)]
 mod tests {
+    use maltoria_saves::batch::Target;
     use super::{
-        AtomicBool, CatalogEntry, EntryKey, Remembered, Remote, Repository, StagedBackup, Target,
+        AtomicBool, CatalogEntry, EntryKey, Remembered, Remote, Repository, StagedBackup,
         Uuid, device_id, identity, resume, summarize,
     };
     use std::fs;
@@ -381,15 +354,15 @@ mod tests {
         ctx.active_prefix=Some(to.join("scope/wine64-prefix"));ctx.game_directory=Some(new.clone());
         ctx.work.title="Another display name".into();ctx.work.original_title=Some("forest".into());
         ctx.work.bindings=[("bangumi".into(),"456".into())].into();
-        let run=||resume(&receiver,&ctx,false,std::slice::from_ref(&to),Some(&binding),|_|Ok(())).unwrap();
+        let run=||resume(&receiver,&ctx,false,std::slice::from_ref(&to),Some(&binding),|_,_|Ok(())).unwrap();
         let super::super::ResumeOutcome::Conflict(review)=run() else{panic!("expected a preview")};
         assert_eq!(review.replace_count,1);
         assert!(!new.join("Vendor").exists());
         assert!(identity::current(receiver.root(),&ctx).unwrap().is_none());
         fs::write(new.join("bgi.gdb"),b"changed after preview").unwrap();
-        assert!(review.apply(&receiver,|_|Ok(())).is_err(),"approval stays bound to the old bytes");
+        assert!(review.apply(&receiver,|_,_|Ok(())).is_err(),"approval stays bound to the old bytes");
         let super::super::ResumeOutcome::Conflict(review)=run() else{panic!("expected another preview")};
-        review.apply(&receiver,|_|Ok(())).unwrap();
+        review.apply(&receiver,|_,_|Ok(())).unwrap();
         assert_eq!(fs::read(new.join("bgi.gdb")).unwrap(),b"cloud");
         assert_eq!(fs::read(new.join("Vendor/Progress/slot")).unwrap(),b"nested");
         assert_eq!(fs::read(new.join("asset.arc")).unwrap(),b"keep");
@@ -473,11 +446,11 @@ mod tests {
                 false,
                 std::slice::from_ref(&bottle),
                 Some(target),
-                |_| Ok(()),
+                |_, _| Ok(()),
             )
             .unwrap()
         };
-        assert!(matches!(launch("different-account"), super::super::ResumeOutcome::Skipped));
+        assert!(resume(&receiver,&ctx,false,std::slice::from_ref(&bottle),Some("different-account"),|_,_|Ok(())).is_err());
         assert!(receiver.list_snapshots().unwrap().is_empty());
         assert!(identity::current(receiver.root(), &ctx).unwrap().is_none());
         assert!(!local.exists());

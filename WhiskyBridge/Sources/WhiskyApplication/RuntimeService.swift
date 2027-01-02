@@ -50,6 +50,22 @@ public final class RuntimeService {
     /// backend it fell back from.
     private let backendResolver:
         (@MainActor (LibraryEntry, URL?) -> (backend: String, fallbackFrom: String?)?)?
+    /// Only narrow to one live catalogue entry for verified game-private files.
+    /// Unknown/storefront activity still fences a full-prefix operation.
+    func blockingRestoreEntry(in container: URL, target: LibraryEntry?) -> String? {
+        let launch = runtime.state.launch
+        let scope = container.resolvingSymlinksInPath().standardizedFileURL
+        if let entry = configured.values.first(where: {
+            $0.bottleURL.resolvingSymlinksInPath().standardizedFileURL == scope &&
+                (target == nil || $0.id == target?.id) && launch.state(for: $0) != .idle
+        }) { return entry.name }
+        if let target, launch.state(for: target) != .idle { return target.name }
+        if target == nil && containerIsBusy(container, excludingCachedProbeFailure: true) {
+            return container.lastPathComponent
+        }
+        return nil
+    }
+
     /// Returns the display name of the user-configured native engine when an
     /// entry bypasses Wine, or `nil` for standard Wine launches.
     private let nativeBackendResolver: (@MainActor (LibraryEntry, URL?) -> String?)?

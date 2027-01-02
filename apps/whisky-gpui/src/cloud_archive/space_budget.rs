@@ -65,7 +65,7 @@ struct StagePromise {
 /// Structured byte shortfall attached to `io::ErrorKind::StorageFull` (and
 /// optionally to `CapacityWait` / `SpacePromised`) so UI surfaces can display
 /// exact needed vs available disk space without guessing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SpaceShortfall {
     pub required: u64,
     pub available: u64,

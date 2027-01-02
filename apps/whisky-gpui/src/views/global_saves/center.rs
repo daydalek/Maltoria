@@ -93,6 +93,7 @@ impl WhiskyApp {
         if tab != Tab::Remote {
             self.leave_remote_panel();
         }
+        if tab != Tab::Remote { self.global_saves_focus_entry = None; }
         if tab != Tab::Library {
             self.save_relink.cancel();
         }
@@ -153,7 +154,7 @@ impl WhiskyApp {
         }
         self.global_saves.clear_selection();
         self.global_saves.selected_version = Some(id);
-        if self.preview.sheet != Some(PreviewSheet::GlobalSaves) {
+        if !self.global_saves_open() {
             self.open_preview_sheet(PreviewSheet::GlobalSaves, cx);
         }
         self.navigate_saves(if restore { Tab::Restore } else { Tab::Copy }, cx);
@@ -526,12 +527,16 @@ impl WhiskyApp {
         self.load_relink(set, cx);
     }
 
-    pub(crate) fn show_imported_saves(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+    pub(in crate::views) fn focused_restore_target(&self) -> Option<maltoria_saves::identity::EntryKey> {
         let preferred=match &self.preview.sheet{
             Some(PreviewSheet::Saves(k))=>Some(maltoria_saves::identity::EntryKey{container:k.container.clone(),entry:k.id.clone()}),
             _=>None,
         };
-        self.show_imported_saves_for(ids,preferred,cx)
+        preferred.or_else(|| self.global_saves_focus_entry.as_ref().map(|(container, entry)|
+            maltoria_saves::identity::EntryKey {container: container.clone(), entry: entry.clone()}))
+    }
+    pub(crate) fn show_imported_saves(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        self.show_imported_saves_for(ids,self.focused_restore_target(),cx)
     }
     pub(crate) fn show_imported_saves_for(&mut self,ids:Vec<String>,preferred:Option<maltoria_saves::identity::EntryKey>,cx:&mut Context<Self>){
         if self.demo || self.save_restore.busy() || ids.is_empty() {
@@ -540,7 +545,7 @@ impl WhiskyApp {
         self.leave_remote_panel();
         self.global_saves.home();
         self.global_saves.tab = Tab::Restore;
-        if self.preview.sheet != Some(PreviewSheet::GlobalSaves) {
+        if !self.global_saves_open() {
             self.open_preview_sheet(PreviewSheet::GlobalSaves, cx);
         }
         self.restore_ids_for(ids,preferred,cx);

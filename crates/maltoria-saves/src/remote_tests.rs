@@ -107,6 +107,19 @@ fn newer_cross_provider_progress_is_not_hidden_by_an_older_id_match() {
     assert_eq!(next.1.id,b.id);
 }
 #[test]
+fn launch_check_distinguishes_empty_history_from_another_work() {
+    let t=scratch();
+    let repo=Repository::open(t.path().join("repo")).unwrap();
+    let path=t.path().join("remote");
+    fs::create_dir(&path).unwrap();let remote=Remote::folder(&path).unwrap();
+    let g=game();let blank=remote.check_for_launch(&repo,&id(),&g,0).unwrap();
+    assert!(blank.0.is_none() && !blank.1);
+    let mut other=game();other.title="Different visual novel".into();other.original_title=Some("A different title".into());
+    let history=snapshot(&repo,&other,b"other");remote.publish(&repo,&id(),&[history.id]).unwrap();
+    let mismatched=remote.check_for_launch(&repo,&id(),&g,0).unwrap();
+    assert!(mismatched.0.is_none() && mismatched.1);
+}
+#[test]
 fn guided_backups_reuse_receipts_and_chunks_without_local_payloads() {
     let t = scratch();
     let repo = Repository::open(t.path().join("repo")).unwrap();

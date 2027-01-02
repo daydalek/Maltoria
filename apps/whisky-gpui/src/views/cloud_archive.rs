@@ -110,13 +110,33 @@ pub(super) fn test_app_window(cx: &mut gpui_kit::TestAppContext) -> gpui_kit::Wi
 #[cfg(test)]
 mod tests {
     use super::{
-        ArchiveExit, ArchivePreparation, Notice, OpenOutcome, Registration, Uuid, data_root,
+        ArchiveExit, ArchivePreparation, Notice, OpenOutcome, Registration, SpaceTarget, StorageNotice, Uuid, data_root,
         test_app_window,
     };
     use crate::state::PreviewSheet;
     use gpui_kit::TestAppContext;
     use sha2::Digest;
     use std::{fs, sync::{Arc, atomic::{AtomicBool, Ordering}}};
+
+    #[test]
+    fn physical_space_and_reservations_explain_amount_and_target_separately() {
+        use super::{archive::space_budget::{DiskBudget, shortfall_error}, s};
+        use std::path::Path;
+        let m = 1 << 20;
+        let dest = Path::new("/test-volume/library");
+        let sf = StorageNotice::from_error(&shortfall_error(12*m, 4*m), SpaceTarget::Library).unwrap();
+        let msg = sf.message(Some(dest));
+        assert!(msg.contains(s().cloud_archive.space_release("4.0 MB", "8.0 MB").as_str()));
+        assert!(msg.contains(&*dest.to_string_lossy()));
+        let budget = Arc::new(DiskBudget::default());
+        let _hold = budget.try_reserve(1, Uuid::new_v4(), 9*m, 32*m).unwrap();
+        let busy = budget.preflight_check(1, 9*m, || Ok(32*m)).unwrap_err();
+        let msg = StorageNotice::from_error(&busy, SpaceTarget::Cache).unwrap().message(None);
+        assert!(msg.contains(s().cloud_archive.space_reserved("32.0 MB", "2.0 MB").as_str()));
+        assert!(msg.contains("CloudArchives-v1"));
+        let unknown = StorageNotice::from_error(&std::io::Error::from(std::io::ErrorKind::StorageFull), SpaceTarget::Library).unwrap();
+        assert!(unknown.shortfall.is_none());
+    }
 
     #[test]
     fn import_status_prioritizes_cleanup_and_specific_activity_over_resume() {
@@ -177,7 +197,7 @@ mod tests {
             ), OpenOutcome::Opened);
         }).unwrap();
         crate::saves::await_save_worker(cx, w, |app| app.cloud_archive_view.as_ref().unwrap().busy());
-        for notice in [Notice::VolumeBusy, Notice::LowSpace, Notice::OpenOutside] {
+        for notice in [Notice::Space(StorageNotice { target: SpaceTarget::Cache, reserved: true, shortfall: None }), Notice::Space(StorageNotice { target: SpaceTarget::Library, reserved: false, shortfall: None }), Notice::OpenOutside] {
             w.update(cx, |app, _, cx| {
                 app.cloud_archive_view.as_mut().unwrap().result = Some(notice);
                 app.archive_prepare_job(cx, |_| Ok(()), |_, result, _| result.unwrap());
@@ -369,7 +389,7 @@ enum Notice {
     ManagedManifest, ManagedDecode, ManagedNoExe, ManagedAccess, ManagedLocation, ManagedCache,
     Failed,
     BeforeInstall,
-    LowSpace,
+    Space(StorageNotice),
     SignInAgain,
     ClientChanged,
     OpenOutside,
@@ -382,8 +402,48 @@ enum Notice {
     DestinationExists,
     SourceChanged,
     IncompleteVolumes,
-    VolumeBusy,
+
 }
+/// Errors remain numeric through the queue, decoder and staging layers. Paths
+/// are derived from the *local operation*, not supplied by a remote archive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpaceTarget { Cache, Library }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StorageNotice {
+    target: SpaceTarget,
+    reserved: bool,
+    shortfall: Option<archive::space_budget::SpaceShortfall>,
+}
+impl StorageNotice {
+    fn from_error(e: &io::Error, target: SpaceTarget) -> Option<Self> {
+        let reserved = archive::space_budget::stage_waiting_for_space(e)
+            || archive::space_budget::download_waiting_for_space(e).is_some();
+        (reserved || e.kind() == io::ErrorKind::StorageFull).then(|| Self {
+            target, reserved, shortfall: archive::space_budget::space_shortfall(e),
+        })
+    }
+    fn message(self, library: Option<&Path>) -> String {
+        let t = &s().cloud_archive;
+        let mut msg = match (self.shortfall, self.reserved) {
+            (Some(s), reserved) => {
+                use crate::translation::format_bytes_human as bytes;
+                let (available, missing) = (bytes(s.available), bytes(s.missing()));
+                if reserved { t.space_reserved(&available, &missing) }
+                else { t.space_release(&available, &missing) }
+            }
+            (None, true) => t.volume_busy.to_owned(),
+            (None, false) => s().global_saves.low_space.to_owned(),
+        };
+        let path = match self.target {
+            SpaceTarget::Cache => data_root_hint().ok(),
+            SpaceTarget::Library => library.map(Path::to_owned),
+        };
+        if let Some(path) = path { msg.push_str(" · "); msg.push_str(&path.display().to_string()); }
+        msg
+    }
+}
+
 #[derive(Default)]
 struct GroupReview {
     selected: Vec<usize>,
@@ -631,7 +691,7 @@ fn sweep_extractions_at(
     })
 }
 
-fn data_root() -> io::Result<PathBuf> {
+fn data_root_hint() -> io::Result<PathBuf> {
     #[cfg(not(test))]
     let saves = crate::saves::store_root()?;
     #[cfg(test)]
@@ -647,6 +707,12 @@ fn data_root() -> io::Result<PathBuf> {
         .parent()
         .and_then(Path::parent)
         .ok_or(io::ErrorKind::NotFound)?;
+    Ok(parent.join("CloudArchives-v1"))
+}
+
+fn data_root() -> io::Result<PathBuf> {
+    let hint = data_root_hint()?;
+    let parent = hint.parent().ok_or(io::ErrorKind::NotFound)?;
     fs::create_dir_all(parent)?;
     let root = fs::canonicalize(parent)?.join("CloudArchives-v1");
     use std::os::unix::fs::DirBuilderExt;
@@ -735,7 +801,7 @@ impl ArchiveView {
             && matches!(self.result, Some(Notice::ManagedInvalid | Notice::ManagedCancelled
                 | Notice::ManagedManifest | Notice::ManagedDecode | Notice::ManagedNoExe
                 | Notice::ManagedAccess | Notice::ManagedLocation | Notice::ManagedCache | Notice::IncompleteVolumes
-                | Notice::VolumeBusy | Notice::LowSpace))
+                | Notice::Space(_)))
     }
 
     fn local_busy(&self) -> bool {
@@ -1584,7 +1650,7 @@ impl WhiskyApp {
         // A new accepted preparation supersedes its previous capacity result.
         // Keep unrelated guidance (e.g. the external opener) and leave notices
         // alone when the busy guard rejected the action above.
-        if preparing && matches!(view.result, Some(Notice::VolumeBusy | Notice::LowSpace)) {
+        if preparing && matches!(view.result, Some(Notice::Space(_))) {
             view.result = None;
         }
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1838,13 +1904,11 @@ impl WhiskyApp {
                         v.prepared = Some(prepared);
                         v.result = Some(Notice::BeforeInstall);
                     }
-                    Err(e) if archive::space_budget::stage_waiting_for_space(&e) => {
-                        v.result = Some(Notice::VolumeBusy)
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::StorageFull => {
-                        v.result = Some(Notice::LowSpace)
-                    }
                     Err(e) => {
+                        if let Some(n) = StorageNotice::from_error(&e, SpaceTarget::Library) {
+                            v.result = Some(Notice::Space(n));
+                            return;
+                        }
                         let external = cloud_group.is_some_and(|index| {
                             v.batch_group() == Some(index)
                                 && v.batch.as_mut().is_some_and(|batch| batch.allow_external_zip(index, &e))
@@ -1959,10 +2023,10 @@ impl WhiskyApp {
                             ));
                             v.result = Some(Notice::DestinationExists);
                         }
-                        Err(_) if prepared.is_unpublished() => {
+                        Err(e) if prepared.is_unpublished() => {
                             v.mark_job(Phase::AwaitingReview);
                             v.prepared = Some(prepared);
-                            v.result = Some(Notice::Failed);
+                            v.result = Some(managed::io_notice(&e, Notice::Failed));
                         }
                         Err(_) => v.result = Some(Notice::Failed),
                     }
@@ -3648,7 +3712,13 @@ impl WhiskyApp {
                     && !installed
                     && !downloaded_ready
                 {
-                    action_card = action_card.child(muted(durable::phase_label(d.job.phase)));
+                    if d.job.phase == Phase::LowSpace {
+                        let n = StorageNotice { target: SpaceTarget::Cache, reserved: false, shortfall: d.job.space_shortfall };
+                        action_card = action_card.child(muted(n.message(None)))
+                            .child(transfer_panel::cache_button(&v.container, cx));
+                    } else {
+                        action_card = action_card.child(muted(durable::phase_label(d.job.phase)));
+                    }
                     if d.job.phase == Phase::Installing
                         && v.committed.is_none()
                         && v.recovered.is_empty()
@@ -3784,7 +3854,9 @@ impl WhiskyApp {
                                 .to_string(),
                         )));
                     }
-                    let label = if phase.is_some_and(Phase::explicit_retry) {
+                    let label = if phase == Some(Phase::LowSpace) {
+                        t.space_recheck
+                    } else if phase.is_some_and(Phase::explicit_retry) {
                         t.retry_download
                     } else if v.recovered_download {
                         s().cloud_library.resume
@@ -3894,6 +3966,13 @@ impl WhiskyApp {
                 {
                     let key = queued.key.clone();
                     let action = queued.id;
+                    if queued.stage == DownloadStage::WaitingForSpace {
+                        let recheck = key.clone();
+                        action_card = action_card.child(row().gap(px(theme::SPACE_SM))
+                            .child(transfer_panel::cache_button(&v.container, cx))
+                            .child(Button::new("archive-recheck-space").small().label(t.space_recheck)
+                                .on_click(cx.listener(move |this, _, _, cx| this.recheck_archive_space(&recheck, action, cx)))));
+                    }
                     action_card = action_card
                         .child(muted(transfer_panel::stage_label(&queued)))
                         .child(transfer_panel::render_snapshot_progress(
@@ -4130,7 +4209,7 @@ impl WhiskyApp {
                 Notice::Failed => (t.failed, true, false),
                 Notice::SignInAgain => (t.sign_in_again, true, false),
                 Notice::ClientChanged => (t.client_changed, true, false),
-                Notice::LowSpace => (s().global_saves.low_space, true, false),
+                Notice::Space(_) => ("", true, false),
                 Notice::BeforeInstall => (t.review, false, false),
                 Notice::OpenOutside => (t.open_hint, false, false),
                 Notice::Installed => (t.installed, false, true),
@@ -4142,7 +4221,7 @@ impl WhiskyApp {
                 Notice::DestinationExists => (t.destination_in_use, true, false),
                 Notice::SourceChanged => (t.source_changed, true, false),
                 Notice::IncompleteVolumes => (t.incomplete_volumes, true, false),
-                Notice::VolumeBusy => (t.volume_busy, true, false),
+
             };
             // Avoid duplicating `open_hint` when Step 2's action card already shows it.
             let skip_dup = matches!(notice, Notice::OpenOutside)
@@ -4158,6 +4237,10 @@ impl WhiskyApp {
                 } else {
                     crate::controls::CalloutTone::Info
                 };
+                let label: SharedString = match notice {
+                    Notice::Space(n) => n.message(v.install_root.as_deref()).into(),
+                    _ => label.into(),
+                };
                 let mut banner = crate::controls::AlertBanner::new("archive-notice-banner", tone, label)
                     .compact(true)
                     .motion(self.motion_enabled(cx));
@@ -4167,7 +4250,7 @@ impl WhiskyApp {
                         Button::new("archive-retry-extraction")
                             .small()
                             .primary()
-                            .label(t.managed_retry)
+                            .label(if matches!(notice, Notice::Space(_)) { t.space_recheck } else { t.managed_retry })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if this.cloud_archive_view.as_ref().is_some_and(|view|
                                     view.id == owner && view.can_retry_extraction()) {
@@ -4202,7 +4285,7 @@ impl WhiskyApp {
                             })),
                     );
                 }
-                if matches!(notice, Notice::LowSpace | Notice::ManagedLocation | Notice::VolumeBusy)
+                if matches!(notice, Notice::Space(StorageNotice { target: SpaceTarget::Library, .. }) | Notice::ManagedLocation)
                     && !busy
                 {
                     banner = banner.action(
@@ -4214,6 +4297,9 @@ impl WhiskyApp {
                                 this.archive_picker(Picker::LibraryFolder, cx);
                             })),
                     );
+                }
+                if matches!(notice, Notice::Space(_)) {
+                    banner = banner.action(transfer_panel::cache_button(&v.container, cx));
                 }
                 root = root.child(banner);
             }

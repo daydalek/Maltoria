@@ -1,5 +1,7 @@
 //! The last destination that worked, kept on this device without credentials.
 use super::*;
+use super::sync::setup;
+use maltoria_saves::remote::cloud::persist;
 use crate::cloud_archive::{atomic_json, read_json};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -63,7 +65,39 @@ impl Remembered {
         }
     }
     pub(crate) fn load(root: &Path) -> Option<Self> {
-        read_json(&root.join(FILE), 64 << 10).ok().flatten()
+        Self::try_load(root).ok().flatten()
+    }
+    pub(super) fn try_load(root: &Path) -> io::Result<Option<Self>> {
+        read_json(&root.join(FILE), 64 << 10)
+    }
+    pub(super) fn provider(&self) -> Option<Provider> {
+        match self {
+            Self::GoogleDrive { .. } => Some(Provider::GoogleDrive),
+            Self::OneDrive { .. } => Some(Provider::OneDrive),
+            _ => None,
+        }
+    }
+    /// Configuration and startup validate the same restartable target. An
+    /// existing live cloud session is never treated as proof of persistence.
+    pub(super) fn check_automatic(&self, offline: bool, consent: bool) -> io::Result<()> {
+        match self {
+            Self::Folder { path } => if path.is_dir() { Ok(()) } else { Err(setup::issue(setup::Issue::Target)) },
+            Self::Webdav {username:None,..} => Ok(()),
+            Self::Webdav {..} => Err(setup::issue(setup::Issue::Webdav)),
+            _ => {
+                if offline { return Err(setup::issue(setup::Issue::Offline)); }
+                if !crate::cloud_preferences::CloudPreferences::load().remember_login && !consent {
+                    return Err(setup::issue(setup::Issue::Consent));
+                }
+                let Destination::Cloud(session) = self.reconnect_with_policy(false,true)? else { unreachable!() };
+                if !session.remembered() {
+                    if !consent { return Err(persist::reauthorize()); }
+                    session.remember_on_device()?;
+                }
+                if !session.remembered() { return Err(persist::reauthorize()); }
+                Ok(())
+            }
+        }
     }
 
     pub(super) fn save_if_unset(&self, root: &Path) -> io::Result<()> {
@@ -73,12 +107,15 @@ impl Remembered {
         Ok(())
     }
     pub(super) fn reconnect(&self, offline: bool) -> io::Result<Destination> {
-        let missing = || io::Error::from(io::ErrorKind::NotConnected);
+        self.reconnect_with_policy(offline, crate::cloud_preferences::CloudPreferences::load().remember_login)
+    }
+    fn reconnect_with_policy(&self, offline:bool, remember:bool) -> io::Result<Destination> {
+        let missing = maltoria_saves::remote::cloud::persist::reauthorize;
         let (registration, account) = match self {
             Self::Folder { path } => return Ok(Destination::Folder(path.clone())),
-            _ if offline => return Err(missing()),
+            _ if offline => return Err(setup::issue(setup::Issue::Offline)),
             Self::GoogleDrive { account } => (
-                crate::google_byoc::load().ok().flatten().ok_or_else(missing)?.save_registration(),
+                crate::google_byoc::load().map_err(|_| io::Error::other(s().save_remote.credential_store_failed))?.ok_or_else(missing)?.save_registration(),
                 account,
             ),
             Self::OneDrive { account } => (Registration::configured(Provider::OneDrive)?, account),
@@ -88,13 +125,12 @@ impl Remembered {
             Self::Webdav { .. } => return Err(missing()),
         };
         let account = account.as_deref().ok_or_else(missing)?;
-        let remember = crate::cloud_preferences::CloudPreferences::load().remember_login;
         registration.restore(Some(account), remember)?.map(Destination::Cloud).ok_or_else(missing)
     }
     /// Never creates a repository just to remember where one was copied.
     pub(super) fn save(&self, root: &Path) -> io::Result<()> {
         if !root.join("header.json").is_file() {
-            return Ok(());
+            return Err(io::ErrorKind::NotFound.into());
         }
         atomic_json(&root.join(FILE), self)
     }
@@ -236,7 +272,7 @@ mod tests {
             },
             true,
         );
-        last.save(&root).unwrap();
+        assert_eq!(last.save(&root).unwrap_err().kind(),std::io::ErrorKind::NotFound);
         assert!(Remembered::load(&root).is_none(), "no repository, nothing written");
         std::fs::write(root.join("header.json"), b"{}").unwrap();
         last.save(&root).unwrap();

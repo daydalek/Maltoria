@@ -783,6 +783,7 @@ impl WhiskyApp {
                     state: policy.state.clone(),
                     can_override: policy.can_override,
                     feature: policy.feature.clone(),
+                    approvals: policy.approvals.clone(),
                 });
             }
             None
@@ -6025,249 +6026,130 @@ impl WhiskyApp {
         Some(bar.into_any_element())
     }
 
-    /// Post-run suggestion: the latest log recorded a rejected display-mode
-    /// change, so the dialog offers crisp 1-click actions without a redundant inner toggle.
-    pub(crate) fn legacy_fullscreen_dialog(
+    pub(crate) fn post_run_dialog(
         &self,
         width: f32,
         height: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(prompt) = &self.legacy_fullscreen_prompt else {
+        use crate::program_settings::{FixChoice, PostRunFix::*};
+        let Some(review) = &self.post_run_review else {
             return div().into_any_element();
         };
-        let detail = crate::i18n::s().dialogs.legacy_fullscreen_body(&prompt.program_name);
-        let pw = 480_f32.min(width - 48.);
-        let ph = 260_f32.min(height - 48.);
+        let d = &crate::i18n::s().dialogs;
+        let name = &review.settings.program_name;
+        let mut content = col()
+            .id("compatibility-fix-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(theme::SPACE_3XL))
+            .py(px(theme::SPACE_LG))
+            .gap(px(theme::SPACE_LG));
+        for (i, &(fix, choice)) in review.rows.iter().enumerate() {
+            let (title, detail) = match fix {
+                Fullscreen => (d.legacy_fs_title, d.legacy_fullscreen_body(name)),
+                DirectDraw => (d.direct_draw_gdi_title, d.direct_draw_gdi_body(name)),
+                NativeD3dx9 => (
+                    d.native_d3dx9_title,
+                    d.native_d3dx9_body(&review.settings.native_d3dx9_dlls.join(", "), name),
+                ),
+            };
+            content = content.child(
+                col()
+                    .gap(px(theme::SPACE_SM))
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(self.program_switch(
+                                format!("post-fix-{i}"),
+                                title,
+                                choice == FixChoice::Apply,
+                                false,
+                                move |this, on, _| {
+                                    if let Some(r) = &mut this.post_run_review {
+                                        r.rows[i].1 = if on {
+                                            FixChoice::Apply
+                                        } else {
+                                            FixChoice::Skip
+                                        }
+                                    }
+                                },
+                                cx,
+                            ))
+                            .child(
+                                Button::new(("post-ignore", i))
+                                    .small()
+                                    .ghost()
+                                    .icon(icon(
+                                        if choice == FixChoice::Ignore {
+                                            "check"
+                                        } else {
+                                            "bell-off"
+                                        },
+                                        theme::ICON_SM,
+                                    ))
+                                    .label(d.legacy_fs_dont_ask)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(r) = &mut this.post_run_review {
+                                            r.rows[i].1 = if r.rows[i].1 == FixChoice::Ignore {
+                                                FixChoice::Skip
+                                            } else {
+                                                FixChoice::Ignore
+                                            };
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(muted(detail)),
+            );
+        }
+        let changed = review.rows.iter().any(|(_, c)| *c != FixChoice::Skip);
+        let has_fix = review.rows.iter().any(|(_, c)| *c == FixChoice::Apply);
         dialog_frame(
-            "legacy-fullscreen-dialog-card",
-            "legacy-fullscreen-dismiss",
-            (pw, ph),
+            "post-fix-card",
+            "post-fix-dismiss",
+            (
+                530_f32.min(width - 48.),
+                (170. + 130. * review.rows.len() as f32).min(height - 48.),
+            ),
             (width, height),
             cx.listener(|this, _, window, cx| {
-                this.dismiss_legacy_fullscreen(cx);
+                this.post_run_review = None;
                 this.focus_handle.focus(window, cx);
+                cx.notify();
             }),
             |card| {
-                card.child(
-                    dialog_header(crate::i18n::s().dialogs.legacy_fs_title).child(
-                        dialog_close_button("legacy-fullscreen-close").on_click(cx.listener(
-                            |this, _, window, cx| {
-                                this.dismiss_legacy_fullscreen(cx);
-                                this.focus_handle.focus(window, cx);
-                            },
-                        )),
-                    ),
-                )
-                .child(
-                    col()
-                        .flex_1()
-                        .min_h_0()
-                        .px(px(theme::SPACE_3XL))
-                        .py(px(theme::SPACE_2XL))
-                        .gap(px(theme::SPACE_MD))
-                        .child(muted(detail).line_height(relative(1.5)).line_clamp(5)),
-                )
+                card.child(dialog_header(d.post_run_title).child(
+                    dialog_close_button("post-fix-close").on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.post_run_review = None;
+                            this.focus_handle.focus(window, cx);
+                            cx.notify();
+                        },
+                    )),
+                ))
+                .child(content)
                 .child(
                     dialog_footer()
                         .child(
-                            Button::new("legacy-fullscreen-never")
-                                .label(crate::i18n::s().dialogs.legacy_fs_dont_ask)
-                                .ghost()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.legacy_fullscreen_dismiss_forever(cx);
-                                    this.focus_handle.focus(window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("legacy-fullscreen-apply")
+                            Button::new("post-fix-apply")
                                 .label(crate::i18n::s().common.apply)
+                                .disabled(!changed)
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.legacy_fullscreen_set_enable(true);
-                                    this.legacy_fullscreen_apply(false, cx);
+                                    this.apply_post_run_review(false, cx);
                                     this.focus_handle.focus(window, cx);
                                 })),
                         )
                         .child(AutoFocusButton::new(
-                            "legacy-fullscreen-restart",
-                            Button::new("legacy-fullscreen-restart")
-                                .label(crate::i18n::s().dialogs.legacy_fs_apply_restart)
+                            "post-fix-restart",
+                            Button::new("post-fix-restart")
+                                .label(d.legacy_fs_apply_restart)
                                 .primary()
+                                .disabled(!has_fix)
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.legacy_fullscreen_set_enable(true);
-                                    this.legacy_fullscreen_apply(true, cx);
-                                    this.focus_handle.focus(window, cx);
-                                })),
-                        )),
-                )
-            },
-        )
-        .into_any_element()
-    }
-
-    /// Post-run suggestion: a 32-bit executable on Apple Silicon imports a
-    /// Microsoft-native `d3dx9_XX.dll` without a Wine builtin override, which
-    /// runs x87 floating-point instructions in Rosetta 2 software emulation.
-    pub(crate) fn native_d3dx9_dialog(
-        &self,
-        width: f32,
-        height: f32,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(prompt) = &self.native_d3dx9_prompt else {
-            return div().into_any_element();
-        };
-        let dlls = prompt
-            .dlls
-            .iter()
-            .map(|stem| format!("{stem}.dll"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let detail = crate::i18n::s()
-            .dialogs
-            .native_d3dx9_body(&dlls, &prompt.program_name);
-        let pw = 500_f32.min(width - 48.);
-        let ph = 270_f32.min(height - 48.);
-        dialog_frame(
-            "native-d3dx9-dialog-card",
-            "native-d3dx9-dismiss",
-            (pw, ph),
-            (width, height),
-            cx.listener(|this, _, window, cx| {
-                this.dismiss_native_d3dx9(cx);
-                this.focus_handle.focus(window, cx);
-            }),
-            |card| {
-                card.child(
-                    dialog_header(crate::i18n::s().dialogs.native_d3dx9_title).child(
-                        dialog_close_button("native-d3dx9-close").on_click(cx.listener(
-                            |this, _, window, cx| {
-                                this.dismiss_native_d3dx9(cx);
-                                this.focus_handle.focus(window, cx);
-                            },
-                        )),
-                    ),
-                )
-                .child(
-                    col()
-                        .flex_1()
-                        .min_h_0()
-                        .px(px(theme::SPACE_3XL))
-                        .py(px(theme::SPACE_2XL))
-                        .gap(px(theme::SPACE_MD))
-                        .child(muted(detail).line_height(relative(1.5)).line_clamp(6)),
-                )
-                .child(
-                    dialog_footer()
-                        .child(
-                            Button::new("native-d3dx9-never")
-                                .label(crate::i18n::s().dialogs.legacy_fs_dont_ask)
-                                .ghost()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.native_d3dx9_dismiss_forever(cx);
-                                    this.focus_handle.focus(window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("native-d3dx9-apply")
-                                .label(crate::i18n::s().common.apply)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.native_d3dx9_set_enable(true);
-                                    this.native_d3dx9_apply(false, cx);
-                                    this.focus_handle.focus(window, cx);
-                                })),
-                        )
-                        .child(AutoFocusButton::new(
-                            "native-d3dx9-restart",
-                            Button::new("native-d3dx9-restart")
-                                .label(crate::i18n::s().dialogs.legacy_fs_apply_restart)
-                                .primary()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.native_d3dx9_set_enable(true);
-                                    this.native_d3dx9_apply(true, cx);
-                                    this.focus_handle.focus(window, cx);
-                                })),
-                        )),
-                )
-            },
-        )
-        .into_any_element()
-    }
-
-    /// Post-run suggestion: a 32-bit DirectDraw-only executable on macOS ran
-    /// without an explicit `WINE_D3D_CONFIG` renderer. Switching WineD3D to GDI
-    /// avoids macOS OpenGL `GL_FRONT` black screens.
-    pub(crate) fn direct_draw_gdi_dialog(
-        &self,
-        width: f32,
-        height: f32,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(prompt) = &self.direct_draw_gdi_prompt else {
-            return div().into_any_element();
-        };
-        let detail = crate::i18n::s()
-            .dialogs
-            .direct_draw_gdi_body(&prompt.program_name);
-        let pw = 500_f32.min(width - 48.);
-        let ph = 270_f32.min(height - 48.);
-        dialog_frame(
-            "direct-draw-gdi-dialog-card",
-            "direct-draw-gdi-dismiss",
-            (pw, ph),
-            (width, height),
-            cx.listener(|this, _, window, cx| {
-                this.dismiss_direct_draw_gdi(cx);
-                this.focus_handle.focus(window, cx);
-            }),
-            |card| {
-                card.child(
-                    dialog_header(crate::i18n::s().dialogs.direct_draw_gdi_title).child(
-                        dialog_close_button("direct-draw-gdi-close").on_click(cx.listener(
-                            |this, _, window, cx| {
-                                this.dismiss_direct_draw_gdi(cx);
-                                this.focus_handle.focus(window, cx);
-                            },
-                        )),
-                    ),
-                )
-                .child(
-                    col()
-                        .flex_1()
-                        .min_h_0()
-                        .px(px(theme::SPACE_3XL))
-                        .py(px(theme::SPACE_2XL))
-                        .gap(px(theme::SPACE_MD))
-                        .child(muted(detail).line_height(relative(1.5)).line_clamp(6)),
-                )
-                .child(
-                    dialog_footer()
-                        .child(
-                            Button::new("direct-draw-gdi-never")
-                                .label(crate::i18n::s().dialogs.legacy_fs_dont_ask)
-                                .ghost()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.direct_draw_gdi_dismiss_forever(cx);
-                                    this.focus_handle.focus(window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("direct-draw-gdi-apply")
-                                .label(crate::i18n::s().common.apply)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.direct_draw_gdi_set_enable(true);
-                                    this.direct_draw_gdi_apply(false, cx);
-                                    this.focus_handle.focus(window, cx);
-                                })),
-                        )
-                        .child(AutoFocusButton::new(
-                            "direct-draw-gdi-restart",
-                            Button::new("direct-draw-gdi-restart")
-                                .label(crate::i18n::s().dialogs.legacy_fs_apply_restart)
-                                .primary()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.direct_draw_gdi_set_enable(true);
-                                    this.direct_draw_gdi_apply(true, cx);
+                                    this.apply_post_run_review(true, cx);
                                     this.focus_handle.focus(window, cx);
                                 })),
                         )),
@@ -7361,15 +7243,21 @@ impl WhiskyApp {
         };
         let d = &crate::i18n::s().dialogs;
         let (title, body): (&str, AnyElement) = match &dialog.kind {
-            crate::state::EngineDialogKind::Feature { feature, reason, .. } => (
+            crate::state::EngineDialogKind::Feature { features, reason, .. } => (
                 d.engine_confirm_feature_title,
                 col()
                     .gap(px(theme::SPACE_LG))
                     .child(
                         div()
                             .font_weight(FontWeight::MEDIUM)
-                            .child(crate::i18n::s().dialogs.engine_feature_confirm_question(feature)),
+                            .child(crate::i18n::s().dialogs.engine_feature_confirm_question(
+                                features.iter().map(|id| crate::i18n::config::engine_feature_label(id.as_str()))
+                                    .collect::<Vec<_>>().join(", ")
+                            )),
                     )
+                    .when_some(self.engine_selections.get(&dialog.container), |v, selection| {
+                        v.child(muted(format!("{} · {}", selection.engine.name, selection.engine.path)))
+                    })
                     .child(muted(reason.clone()))
                     .child(
                         muted(d.engine_confirm_feature_note)

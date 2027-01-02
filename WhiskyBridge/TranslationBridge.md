@@ -13,6 +13,7 @@ The portable `translation.*` service is available on macOS and Linux. It manages
 | `translation.credential.delete` | `{ "providerID": UUID }` | `{ "deleted": boolean }` |
 | `translation.models` | `{ "providerID": UUID }` | Array of `ModelDescriptor` |
 | `translation.modelInfo` | `{ "providerID": UUID, "modelID"?: string }` | `ModelDescriptor` |
+| `translation.draft.models`, `translation.draft.testConnection` | `{ "draft": provider configuration, "key"?: temporary key }` | Same results as the saved-provider probes. No profile or credential writes. A saved credential can be reused only for the same profile ID, kind and endpoint. |
 | `translation.testConnection` | `{ "providerID": UUID }` | `{ "translation": string }` |
 | `translation.settings/get` | none | Settings envelope |
 | `translation.settings/save` | `{ "settings": TranslationSettings, "remoteProvidersEnabled"?: boolean }` | Settings envelope |

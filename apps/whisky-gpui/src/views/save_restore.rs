@@ -229,6 +229,11 @@ impl SaveRestore {
     pub(crate) fn busy(&self) -> bool {
         self.busy
     }
+    #[cfg(test)]
+    pub(super) fn reviewed_imports(&self) -> (Vec<String>, Option<Vec<String>>) {
+        (self.versions.iter().map(|v| v.id.clone()).collect(),
+         self.selected_review.as_ref().map(ConflictDetails::target_paths))
+    }
     pub(super) fn has_queue(&self) -> bool {
         !self.queued.is_empty()
     }
@@ -426,7 +431,7 @@ impl WhiskyApp {
     }
     pub(super) fn restore_ids(&mut self,ids:Vec<String>,cx:&mut Context<Self>){self.restore_ids_for(ids,None,cx)}
     pub(super) fn restore_ids_for(&mut self, ids: Vec<String>, preferred:Option<maltoria_saves::identity::EntryKey>, cx: &mut Context<Self>) {
-        if self.demo || self.save_restore.busy || (self.global_saves.busy && preferred.is_none()) {
+        if self.demo || self.save_restore.busy || (self.global_saves.busy && ids.is_empty() && preferred.is_none()) {
             return;
         }
         let requested = ids.len() == 1;
@@ -440,7 +445,7 @@ impl WhiskyApp {
         let key=self.save_restore.preferred_key.clone();
         let context=key.as_ref().map(|k|self.bridge.save_context(&k.container,&k.entry));
         let known=self.bottles.iter().map(|b|PathBuf::from(&b.path)).collect::<Vec<_>>();
-        let mut probe=self.bridge.restore_probe();
+        let mut probe=self.bridge.game_restore_probe(key.clone());
         let root = self.global_store_root();
         self.save_restore.generation = self.save_restore.generation.wrapping_add(1);
         let generation = self.save_restore.generation;
@@ -565,7 +570,7 @@ impl WhiskyApp {
             let context=ctx.clone();let paths=w.paths.clone();let snap=w.versions[w.version.unwrap()].clone();
             w.busy=true;let generation=w.generation;
             let known=self.bottles.iter().map(|b|PathBuf::from(&b.path)).collect::<Vec<_>>();
-            let root=self.global_store_root();let probe=self.bridge.restore_probe();
+            let root=self.global_store_root();let probe=self.bridge.game_restore_probe(Some(context.key.clone()));
             let job=cx.background_executor().spawn(async move{
                 let repo=maltoria_saves::Repository::open(root?)?;
                 continuation::prepare_with_paths(&repo,&context,&snap,None,&known,probe,&paths)
@@ -586,7 +591,7 @@ impl WhiskyApp {
         let Some(review)=self.save_restore.selected_review.clone() else{return};
         let ctx=review.context().clone();
         let rx=self.bridge.save_context(&ctx.key.container,&ctx.key.entry);
-        let probe=self.bridge.restore_probe();
+        let probe=self.bridge.game_restore_probe(Some(ctx.key.clone()));
         let root=self.global_store_root();
         let state=&mut self.save_restore;
         state.busy=true;let generation=state.generation;
@@ -636,7 +641,7 @@ impl WhiskyApp {
             return;
         }
         let w = &mut self.save_restore;
-        let mut probe = self.bridge.restore_probe();
+        let mut scoped_probe = self.bridge.targeted_restore_probe();
         let request = match txn {
             Some(id) => w.recovery.iter().find(|(key, _, _)| *key == id)
                 .map(|(_, _, input)| input.clone()).ok_or_else(|| invalid("recovery no longer available")),
@@ -671,7 +676,7 @@ impl WhiskyApp {
             }
             let request = input.build(&known)?;
             if recover {
-                let ids = restore::recover(&request, &mut probe)?;
+                let ids = restore::recover(&request, |c| scoped_probe(c, input.registry.installations[input.install_index].key.as_ref(), &request.locations.iter().map(|l| l.target.clone()).collect::<Vec<_>>()))?;
                 if ids.is_empty() { return Err(invalid("no matching interrupted restore")); }
                 return Ok((None, Some(format!("{} · {}", s().common.done, ids.len()))));
             }
@@ -729,7 +734,7 @@ impl WhiskyApp {
         w.generation = w.generation.wrapping_add(1);
         w.busy = true;
         w.message = None;
-        let mut probe = self.bridge.restore_probe();
+        let mut scoped_probe = self.bridge.targeted_restore_probe();
         let known: Vec<_> = self
             .bottles
             .iter()
@@ -765,7 +770,8 @@ impl WhiskyApp {
             let mut applied = BTreeSet::new();
             for entry in queue {
                 let (r, v, a, _) = &entry;
-                let msg = match restore::apply(r, v, a, &mut probe) {
+                let paths: Vec<_> = r.locations.iter().map(|l|l.target.clone()).collect();
+                let msg = match restore::apply(r, v, a, |c| scoped_probe(c, entry.3.key.as_ref(), &paths)) {
                     Ok(id) => r
                         .repository
                         .join("restores")
@@ -1567,20 +1573,11 @@ impl WhiskyApp {
                     .flex_wrap()
                     .gap(px(theme::SPACE_SM))
                     .child(risk_summary)
-                    .child(
-                        Button::new("restore-details")
-                            .small()
-                            .ghost()
-                            .label(if w.expanded { c.collapse } else { c.details })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.save_restore.expanded = !this.save_restore.expanded;
-                                this.save_restore.page = 0;
-                                cx.notify()
-                            })),
-                    ),
+                    ,
             );
-            if w.expanded || p.changes().iter().any(|c| c.kind == Kind::Remove) {
-                let visible = p.changes().iter().enumerate().filter(|(_, c)| w.expanded || c.kind == Kind::Remove);
+            {
+                let mut details = col().gap(px(theme::SPACE_SM));
+                let visible = p.changes().iter().enumerate();
                 let visible_count = visible.clone().count();
                 for (idx, change) in visible.skip(w.page * 40).take(40) {
                     let (kind, k_bg, k_fg, k_border) = match change.kind {
@@ -1669,11 +1666,11 @@ impl WhiskyApp {
                             );
                         }
                     }
-                    diff_col = diff_col.child(change_box);
+                    details = details.child(change_box);
                 }
 
                 if visible_count > 40 {
-                    diff_col = diff_col.child(
+                    details = details.child(
                         row()
                             .gap(px(theme::SPACE_SM))
                             .justify_end()
@@ -1700,6 +1697,27 @@ impl WhiskyApp {
                             ),
                     );
                 }
+                // Destructive changes stay visible; ordinary details expand with the shared spring.
+                diff_col = if counts.remove > 0 { diff_col.child(details) } else {
+                    diff_col.child(crate::controls::AnimatedDisclosure::new("restore-diff-details", c.details, w.expanded)
+                        .motion(self.motion_enabled(cx)).body(details).on_toggle(cx.listener(|this, _, _, cx| {
+                            this.save_restore.expanded = !this.save_restore.expanded;
+                            this.save_restore.page = 0;
+                            cx.notify();
+                        })))
+                };
+            }
+            if counts.remove > 0 && !w.removals_approved() {
+                diff_col = diff_col.child(Button::new("review-listed-removals")
+                    .label(s().save_remote.approve_removals(counts.remove))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let state = &mut this.save_restore;
+                        if let Some((_, preview)) = &state.preview {
+                            state.approval.remove.extend(preview.changes().iter().filter(|c| c.kind == Kind::Remove)
+                                .map(|c| (c.location, c.path.clone())));
+                        }
+                        cx.notify()
+                    })));
             }
             diff_col = diff_col.child(divider_line());
 
@@ -1881,7 +1899,7 @@ mod tests {
             install_id: Uuid::new_v4().to_string(), set_id: Uuid::new_v4().to_string(), ..game.clone()
         };
         let capture = || repo.lock().unwrap().capture(&foreign, std::slice::from_ref(&source), Trigger::Manual, false, |_| Ok(())).unwrap().snapshot;
-        let apply = |snap: &maltoria_saves::Snapshot| super::resume_mapped(&repo, &ctx, snap, "fixture", std::slice::from_ref(&bottle), |_| Ok(())).and_then(|v|if v.is_none(){Ok(())}else{Err(std::io::Error::other("review needed"))});
+        let apply = |snap: &maltoria_saves::Snapshot| super::resume_mapped(&repo, &ctx, snap, "fixture", std::slice::from_ref(&bottle), |_, _| Ok(())).and_then(|v|if v.is_none(){Ok(())}else{Err(std::io::Error::other("review needed"))});
         fs::write(other.join("slot"), b"one").unwrap();
         apply(&capture()).unwrap();
         assert_eq!(fs::read(local.join("slot")).unwrap(), b"one");
@@ -1932,69 +1950,18 @@ mod tests {
         }
         let _cleanup = Cleanup(root.clone());
         let bottle = root.join("bottle");
-        let target = bottle.join("slotdir");
+        let installation = bottle.join("drive_c/Synthetic");
+        let target = installation.join("slotdir");
         fs::create_dir_all(&target).unwrap();
-        let repo = Repository::open(root.join("repo")).unwrap();
-        let game = GameIdentity {
-            install_id: Uuid::new_v4().to_string(),
-            set_id: Uuid::new_v4().to_string(),
-            title: "Synthetic".into(),
-            backend: "wine".into(),
-            ..Default::default()
-        };
-        let loc = maltoria_saves::Location {
-            single_file: false,
-            id: Uuid::new_v4().to_string(),
-            root: "game".into(),
-            label: "slot".into(),
-            relative: "slotdir".into(),
-        };
-        Registry::update(repo.root(), |r| {
-            r.remember_import(&game, std::slice::from_ref(&loc))?;
-            r.bind_catalog(
-                &game.set_id,
-                &maltoria_saves::identity::CatalogEntry {
-                    key: EntryKey {
-                        container: bottle.display().to_string(),
-                        entry: "synthetic".into(),
-                    },
-                    work: Default::default(),
-                    container_name: "fixture".into(),
-                    executable: None,
-                    profile_user: None, active_prefix: None, game_directory: None,
-                    backend: game.backend.clone(),
-                    scope_path: None,
-                    account: game.account.clone(),
-                },
-                None,
-            )?;
-            r.bind_folder(&game.set_id, &loc.id, &target, repo.root())
-        })
-        .unwrap();
-        fs::write(target.join("slot"), b"archived").unwrap();
-        let snap = repo
-            .lock()
-            .unwrap()
-            .capture(
-                &game,
-                &[Source {
-                    location: loc,
-                    physical: target.clone(),
-                }],
-                Trigger::Manual,
-                false,
-                |_| Ok(()),
-            )
-            .unwrap()
-            .snapshot;
-        fs::write(target.join("slot"), b"live").unwrap();
-        cx.update(|app| {
-            gpui_kit::init(app);
-            crate::bind_shortcuts(app);
-        });
-        let (_events, rx) = smol::channel::unbounded();
+        if real_helper {
+            fs::write(installation.join("game.exe"), b"MZ").unwrap(); // never executed
+            fs::write(bottle.join("Folder Games.json"), serde_json::to_vec(&serde_json::json!({
+                "assignedFolders": ["drive_c/Synthetic"],
+                "executables": {"drive_c/Synthetic": "drive_c/Synthetic/game.exe"}
+            })).unwrap()).unwrap();
+        }
         let fixture_probe = root.join("runtime/bin/wineserver.seen");
-        let bridge = if real_helper {
+        let (bridge, entry_id) = if real_helper {
             use std::os::unix::fs::{PermissionsExt, symlink};
             let helper = std::env::var_os("WHISKY_BRIDGE_HELPER")
                 .map(PathBuf::from)
@@ -2033,6 +2000,17 @@ mod tests {
                 "--wine-runtime".into(),
                 runtime.display().to_string(),
             ]);
+            // Fetch the same stable ID a real game detail page receives; the
+            // save registry alone does not create a Swift library entry.
+            let mut catalog = whisky_bridge::Client::spawn(
+                std::path::Path::new("/usr/bin/env"), &args, std::time::Duration::from_secs(8),
+            ).unwrap();
+            let entries = catalog.call("library.entries", serde_json::json!({"container": bottle})).unwrap();
+            let games: Vec<_> = entries.as_array().unwrap().iter()
+                .filter(|entry| entry["source"] == "folder").collect();
+            assert_eq!(games.len(), 1, "missing or ambiguous real fixture entry: {entries}");
+            let id = games[0]["id"].as_str().unwrap().to_owned();
+            drop(catalog);
             let (bridge, _events) =
                 crate::bridge::BridgeSupervisor::start_with_spawner(move || {
                     whisky_bridge::Client::spawn(
@@ -2042,10 +2020,69 @@ mod tests {
                     )
                     .map_err(|e| e.to_string())
                 });
-            bridge
+            (bridge, id)
         } else {
-            crate::bridge::BridgeSupervisor::disconnected_for_tests()
+            (crate::bridge::BridgeSupervisor::disconnected_for_tests(), "synthetic".into())
         };
+        let repo = Repository::open(root.join("repo")).unwrap();
+        let game = GameIdentity {
+            install_id: Uuid::new_v4().to_string(),
+            set_id: Uuid::new_v4().to_string(),
+            title: "Synthetic".into(),
+            backend: "wine".into(),
+            ..Default::default()
+        };
+        let loc = maltoria_saves::Location {
+            single_file: false,
+            id: Uuid::new_v4().to_string(),
+            root: "game".into(),
+            label: "slot".into(),
+            relative: "slotdir".into(),
+        };
+        Registry::update(repo.root(), |r| {
+            r.remember_import(&game, std::slice::from_ref(&loc))?;
+            r.bind_catalog(
+                &game.set_id,
+                &maltoria_saves::identity::CatalogEntry {
+                    key: EntryKey {
+                        container: bottle.display().to_string(),
+                        entry: entry_id,
+                    },
+                    work: Default::default(),
+                    container_name: "fixture".into(),
+                    executable: Some(installation.join("game.exe")),
+                    profile_user: None, active_prefix: Some(bottle.clone()), game_directory: Some(installation),
+                    backend: game.backend.clone(),
+                    scope_path: None,
+                    account: game.account.clone(),
+                },
+                None,
+            )?;
+            r.bind_folder(&game.set_id, &loc.id, &target, repo.root())
+        })
+        .unwrap();
+        fs::write(target.join("slot"), b"archived").unwrap();
+        let snap = repo
+            .lock()
+            .unwrap()
+            .capture(
+                &game,
+                &[Source {
+                    location: loc,
+                    physical: target.clone(),
+                }],
+                Trigger::Manual,
+                false,
+                |_| Ok(()),
+            )
+            .unwrap()
+            .snapshot;
+        fs::write(target.join("slot"), b"live").unwrap();
+        cx.update(|app| {
+            gpui_kit::init(app);
+            crate::bind_shortcuts(app);
+        });
+        let (_events, rx) = smol::channel::unbounded();
         let window =
             cx.add_window(|window, cx| WhiskyApp::new_with_bridge(window, cx, bridge, rx, false));
         window

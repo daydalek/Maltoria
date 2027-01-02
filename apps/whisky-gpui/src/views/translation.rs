@@ -901,9 +901,7 @@ impl WhiskyApp {
             cx,
         );
 
-        let test_tooltip = if !selected {
-            crate::i18n::s().translation.test_need_save
-        } else if capture_active {
+        let test_tooltip = if capture_active {
             crate::i18n::s().translation.test_stop_capture
         } else if self.translation_page.provider_probe_pending() {
             crate::i18n::s().translation.test_running
@@ -997,11 +995,10 @@ impl WhiskyApp {
                                     .label(crate::i18n::s().translation.test_connection)
                                     .tooltip(test_tooltip)
                                     .disabled(probes_blocked)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.translation_page.save_and_run_provider_action(
-                                            crate::translation::PostSaveAction::TestConnection,
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.translation_page.probe_provider_draft(
+                                            crate::translation::DraftProbe::TestConnection,
                                             &this.bridge,
-                                            window,
                                             cx,
                                         );
                                         cx.notify();
@@ -1401,8 +1398,6 @@ impl WhiskyApp {
             let t = &crate::i18n::s().translation;
             let discover_tip = if capture_active {
                 t.discover_stop_capture
-            } else if !selected {
-                t.discover_need_save
             } else if !model_discovery {
                 t.discover_unsupported
             } else {
@@ -1627,11 +1622,10 @@ impl WhiskyApp {
                                     .label(crate::i18n::s().translation.discover_models)
                                     .tooltip(discover_tip)
                                     .disabled(!model_discovery || probes_blocked)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.translation_page.save_and_run_provider_action(
-                                            crate::translation::PostSaveAction::DiscoverModels,
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.translation_page.probe_provider_draft(
+                                            crate::translation::DraftProbe::DiscoverModels,
                                             &this.bridge,
-                                            window,
                                             cx,
                                         );
                                         cx.notify();
@@ -1721,17 +1715,27 @@ impl WhiskyApp {
                             .label(crate::i18n::s().translation.test_connection)
                             .tooltip(test_tooltip)
                             .disabled(probes_blocked)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.translation_page.save_and_run_provider_action(
-                                    crate::translation::PostSaveAction::TestConnection,
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.translation_page.probe_provider_draft(
+                                    crate::translation::DraftProbe::TestConnection,
                                     &this.bridge,
-                                    window,
                                     cx,
                                 );
                                 cx.notify();
                             })),
                     ),
             )
+            .when(selected, |d| {
+                d.child(Button::new("translation-reset-draft")
+                    .label(crate::i18n::s().common.cancel)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let page = &mut this.translation_page;
+                        page.select(page.selected_id.clone());
+                        page.error = None;
+                        page.message = None;
+                        cx.notify();
+                    })))
+            })
             .when(!selected, |d| {
                 d.child(
                     pill_badge(crate::i18n::s().translation.draft_unsaved, accent_subtle_bg(), accent_fg(), None)

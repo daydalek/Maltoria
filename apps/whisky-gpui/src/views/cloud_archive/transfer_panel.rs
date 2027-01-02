@@ -339,12 +339,9 @@ pub(super) fn render_snapshot_progress(
             .child(Spinner::new().with_size(px(14.)))
             .when(matches!(task.stage, Stage::Activity(_)), |r| r.child(muted(stage_label(task)))));
     }
-    if task.stage == Stage::WaitingForSpace {
-        let mut msg = s().cloud_archive.volume_busy.to_owned();
-        if let Some(sf) = task.space_shortfall {
-            msg = format!("{msg} ({} / {})", bytes(sf.available), bytes(sf.required));
-        }
-        return progress.child(div().text_xs().text_color(rgb(theme::warning_fg())).child(msg));
+    if matches!(task.stage, Stage::WaitingForSpace | Stage::Failed(Phase::LowSpace)) {
+        let n = StorageNotice { target: SpaceTarget::Cache, reserved: task.stage == Stage::WaitingForSpace, shortfall: task.space_shortfall };
+        return progress.child(div().text_xs().text_color(rgb(theme::warning_fg())).child(n.message(None)));
     }
     if let Stage::Failed(phase) = task.stage {
         return progress.child(muted(super::durable::phase_label(phase)));
@@ -388,6 +385,16 @@ pub(super) fn stage_label(task: &DownloadJobUi) -> String {
     let bytes = verified_bytes(task);
     let percent = bytes.map(|(done, total)| ((u128::from(done) * 100) / u128::from(total)) as u8);
     task.stage.label(percent).to_string()
+}
+
+pub(super) fn cache_button(container: &str, cx: &Context<WhiskyApp>) -> Button {
+    let container = container.to_owned();
+    Button::new("archive-open-download-cache").small().outline().label(s().cloud_archive.space_cache)
+        .on_click(cx.listener(move |this, _, _, _| {
+            if let Ok(root) = data_root() && let Some(path) = root.join("downloads").to_str() {
+                this.bridge.open(&container, path);
+            }
+        }))
 }
 
 fn list_height_cap(height: f32) -> f32 {
@@ -451,6 +458,7 @@ fn download_panel(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CardAction {
     None,
+    Recheck,
     Pause,
     Resume,
     Cancel,
@@ -461,7 +469,8 @@ fn task_action(task: &DownloadJobUi) -> CardAction {
     match task.stage {
         Stage::Running if task.can_pause => CardAction::Pause,
         Stage::Paused if task.can_pause => CardAction::Resume,
-        Stage::Queued | Stage::WaitingForSpace if task.can_cancel => CardAction::Cancel,
+        Stage::WaitingForSpace => CardAction::Recheck,
+        Stage::Queued if task.can_cancel => CardAction::Cancel,
         Stage::Activity(_) | Stage::Pausing | Stage::Restoring | Stage::Stopping | Stage::Installing => CardAction::None,
         Stage::Review => CardAction::Import,
         _ => CardAction::Open,
@@ -477,6 +486,7 @@ fn task_card(app: &WhiskyApp, task: DownloadJobUi, cx: &Context<WhiskyApp>) -> A
     let mut actions = row().gap(px(6.)).flex_wrap();
     let primary = task_action(&task);
     let label = match primary {
+        CardAction::Recheck => s().cloud_archive.space_recheck,
         CardAction::Pause => t.pause,
         CardAction::Resume => t.resume,
         CardAction::Cancel => s().common.cancel,
@@ -498,6 +508,7 @@ fn task_card(app: &WhiskyApp, task: DownloadJobUi, cx: &Context<WhiskyApp>) -> A
                     CardAction::Pause | CardAction::Resume => {
                         this.toggle_archive_task_pause(&pause_key, id, cx)
                     }
+                    CardAction::Recheck => this.recheck_archive_space(&pause_key, id, cx),
                     CardAction::Cancel => this.cancel_archive_task(&pause_key, id, cx),
                     CardAction::Import | CardAction::Open => {
                         this.dismiss_archive_download_details(window, cx);
@@ -507,7 +518,7 @@ fn task_card(app: &WhiskyApp, task: DownloadJobUi, cx: &Context<WhiskyApp>) -> A
                 })),
         );
     }
-    if matches!(primary, CardAction::Pause | CardAction::Resume | CardAction::Cancel) {
+    if matches!(primary, CardAction::Pause | CardAction::Resume | CardAction::Cancel | CardAction::Recheck) {
         let open_key = task.key.clone();
         actions = actions.child(Button::new("queue-open-task").small().ghost()
             .label(t.download_open_task)
@@ -613,6 +624,7 @@ mod tests {
         for (stage, action) in [
             (Stage::Queued, CardAction::Cancel),
             (Stage::Running, CardAction::Pause),
+            (Stage::WaitingForSpace, CardAction::Recheck),
             (Stage::Pausing, CardAction::None),
             (Stage::Paused, CardAction::Resume),
             (Stage::Restoring, CardAction::None),

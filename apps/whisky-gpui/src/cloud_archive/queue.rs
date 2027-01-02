@@ -119,6 +119,9 @@ pub(crate) struct Job {
     pub binding: Binding,
     pub client: Option<String>,
     pub phase: Phase,
+    /// Last observed admission shortfall. Cleared on every new attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_shortfall: Option<super::space_budget::SpaceShortfall>,
     #[serde(default)]
     pub cleanup_pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -173,6 +176,7 @@ impl Job {
             binding,
             client,
             phase: Phase::Downloading,
+            space_shortfall: None,
             cleanup_pending: false,
             imported_output: None,
             action_epoch: None,
@@ -254,6 +258,7 @@ impl Job {
 
     fn set_phase(&mut self, phase: Phase) {
         self.phase = phase;
+        self.space_shortfall = None;
         self.action_epoch = Some(Uuid::new_v4());
     }
 

@@ -1165,8 +1165,9 @@ impl WhiskyApp {
                         (crate::controls::SyncPillTone::Syncing, h.cloud_syncing_short)
                     } else if self.offline() {
                         (crate::controls::SyncPillTone::Offline, crate::i18n::s().saves.title)
-                    } else if self.global_saves.remembered().is_some()
-                        && (self.save_sync.automatic || self.save_sync.restore_enabled())
+                    } else if self.save_sync.setup_problem().is_some() {
+                        (crate::controls::SyncPillTone::Attention,crate::i18n::s().save_remote.reconnect_action)
+                    } else if self.save_sync.checked_for(&sync_key)
                     {
                         (crate::controls::SyncPillTone::Synced, h.cloud_synced_short)
                     } else {
@@ -1177,7 +1178,7 @@ impl WhiskyApp {
                         .rotating_icon(launching_saves)
                         .motion(self.motion_enabled(cx))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_preview_sheet(PreviewSheet::Saves(sync_key.clone()), cx);
+                            if this.save_sync.setup_problem().is_some(){this.reconnect_save_automation(cx)}else{this.open_preview_sheet(PreviewSheet::Saves(sync_key.clone()),cx)}
                         }))
                 };
                 let utility = |id: &'static str, symbol: &'static str, tip: &'static str| {

@@ -176,10 +176,8 @@ impl Render for WhiskyApp {
         let has_modal_overlay = self.preview.sheet.is_some()
             || self.launch_chooser.is_some()
             || self.clipboard_prompt.is_some()
-            || self.legacy_fullscreen_prompt.is_some()
+            || self.post_run_review.is_some()
             || self.restore_failed()
-            || self.native_d3dx9_prompt.is_some()
-            || self.direct_draw_gdi_prompt.is_some()
             || self.bottle_dialog.is_some()
             || self.engine_dialog.is_some()
             || self.hitode_share_dialog.is_some()
@@ -286,10 +284,8 @@ impl Render for WhiskyApp {
                     || this.launch_chooser.is_some()
                     || this.clipboard_prompt.is_some()
                     || this.legacy_import_prompt
-                    || this.legacy_fullscreen_prompt.is_some()
+                    || this.post_run_review.is_some()
                     || this.restore_failed()
-                    || this.native_d3dx9_prompt.is_some()
-                    || this.direct_draw_gdi_prompt.is_some()
                     || this.import_bottles.is_some()
                 {
                     return;
@@ -389,12 +385,9 @@ impl Render for WhiskyApp {
                     this.decline_legacy_import_prompt(cx);
                 } else if this.restore_failed() {
                     this.finish_save_launch(false, cx);
-                } else if this.legacy_fullscreen_prompt.is_some() {
-                    this.dismiss_legacy_fullscreen(cx);
-                } else if this.native_d3dx9_prompt.is_some() {
-                    this.dismiss_native_d3dx9(cx);
-                } else if this.direct_draw_gdi_prompt.is_some() {
-                    this.dismiss_direct_draw_gdi(cx);
+                } else if this.post_run_review.is_some() {
+                    this.post_run_review = None;
+                    cx.notify();
                 } else if this.clipboard_prompt.is_some() {
                     this.dismiss_clipboard(cx);
                 } else if this.launch_chooser.is_some() {
@@ -553,19 +546,8 @@ impl Render for WhiskyApp {
         if self.clipboard_prompt.is_some() {
             modal_overlays.push(self.clipboard_dialog(ww, wh, cx).into_any_element());
         }
-        // Coalesce post-run compatibility prompts so at most one renders at a time.
-        if self.legacy_fullscreen_prompt.is_some() {
-            modal_overlays.push(
-                self.legacy_fullscreen_dialog(ww, wh, cx)
-                    .into_any_element(),
-            );
-        } else if self.native_d3dx9_prompt.is_some() {
-            modal_overlays.push(self.native_d3dx9_dialog(ww, wh, cx).into_any_element());
-        } else if self.direct_draw_gdi_prompt.is_some() {
-            modal_overlays.push(
-                self.direct_draw_gdi_dialog(ww, wh, cx)
-                    .into_any_element(),
-            );
+        if self.post_run_review.is_some() {
+            modal_overlays.push(self.post_run_dialog(ww, wh, cx));
         }
         if self.restore_failed() {
             modal_overlays.push(self.restore_failure_dialog(ww, wh, cx).into_any_element());

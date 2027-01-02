@@ -361,7 +361,6 @@ impl WhiskyApp {
         let automatic = matches!(action, Action::Exit);
         let deliver = automatic && self.save_sync.automatic;
         let offline = self.offline();
-        let mut delivery_probe = self.bridge.restore_probe();
         let discovery = matches!(action, Action::Discover);
         let manual_write = matches!(
             action,
@@ -384,8 +383,7 @@ impl WhiskyApp {
         let generation = self.preview_sheet_generation;
         let repo = key.repository();
         let context = self.bridge.save_context(&key.container, &key.id);
-        let container = std::path::PathBuf::from(&key.container);
-        let mut probe = self.bridge.restore_probe();
+        let mut probe = self.bridge.game_restore_probe(Some(maltoria_saves::identity::EntryKey{container:key.container.clone(),entry:key.id.clone()}));
         let job = cx.background_executor().spawn(async move {
             let response = smol::future::race(async { context.recv().await.ok() }, async {
                 smol::Timer::after(std::time::Duration::from_secs(15)).await;
@@ -401,6 +399,14 @@ impl WhiskyApp {
                 };
             };
             smol::unblock(move || {
+                let mut before_capture = || -> std::io::Result<()> {
+                    if let Ok(old) = &repo { saves::probe_capture(old, ctx.as_ref(), automatic && !deliver, &mut probe)?; }
+                    Ok(())
+                };
+                if (automatic || matches!(action, Action::Backup | Action::BackupConfirmedEmpty(_) | Action::BackupBeforeRemoval { .. }))
+                    && let Err(e) = before_capture() {
+                    return Report { state: Status::Failed(e.into()), ..Default::default() };
+                }
                 if automatic && let Ok(ref path) = repo {
                     return smol::block_on(saves::retry_contended_exit(
                         || {
@@ -409,36 +415,19 @@ impl WhiskyApp {
                             // local protection, then push the delta to cloud if enabled.
                             let mut local = saves::execute_for_game(
                                 Ok(path.clone()),
-                                Action::Exit,
+                                if deliver { Action::CloudExit } else { Action::Exit },
                                 ctx.as_ref(),
                             );
-                            if deliver
-                                && !offline
-                                && let Some(ctx) = &ctx
-                                && !matches!(
-                                    local.state,
-                                    Status::Failed(Failure::RepositoryBusy)
-                                        | Status::Empty
-                                        | Status::Unconfigured
-                                )
-                            {
-                                let cloud = super::save_remote::deliver_exit(
-                                    ctx,
-                                    offline,
-                                    &mut delivery_probe,
-                                );
-                                local.delivery = cloud.delivery;
-                                if matches!(cloud.state, Status::Failed(_)) {
-                                    local.state = cloud.state;
-                                } else if matches!(cloud.state, Status::Created)
-                                    && matches!(local.state, Status::Current)
-                                {
-                                    local.state = Status::Created;
+                            if deliver && let Some(id) = &local.captured {
+                                match super::save_remote::queue_exit_upload(id, offline) {
+                                    Ok(Some(stats)) => local.delivery = Some(stats),
+                                    Ok(None) => local.upload_notice = Some(s().save_remote.upload_waiting.into()),
+                                    Err(error) => local.upload_notice = Some(format!("{} · {}", s().save_remote.local_kept, saves::describe_error(&error))),
                                 }
                             }
                             local
                         },
-                        || probe(&container),
+                        before_capture,
                         async |delay| {
                             smol::Timer::after(delay).await;
                         },
@@ -456,8 +445,9 @@ impl WhiskyApp {
                 if automatic && matches!(report.state, Status::Unconfigured) {
                     return;
                 }
+                if let Some(notice) = &report.upload_notice { this.show_notice(notice.clone(), cx); }
                 if let Some(stats) = &report.delivery {
-                    this.show_notice(super::save_remote::delivery_notice(stats), cx);
+                    this.show_notice(format!("{} · {}", status_text(&report.state), super::save_remote::delivery_notice(stats)), cx);
                 }
                 if automatic
                     && matches!(
@@ -785,7 +775,7 @@ impl WhiskyApp {
             container: page.key.container.clone(),
             entry: page.key.id.clone(),
         };
-        let cloud_sync_controls = self.sync_controls(Some(entry_key), cx);
+        let cloud_sync_controls = self.sync_controls(Some(entry_key.clone()), cx);
 
         let mut overview_body = col()
             .gap(px(theme::SPACE_LG))
@@ -800,6 +790,12 @@ impl WhiskyApp {
             .when(!removal, |d| {
                 d.child(divider_line())
                     .child(auto_row)
+                    .child(Button::new("cloud-restore-to-game").primary().label(s().save_remote.restore_to_game)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_global_saves_for_game(&entry_key.container, &entry_key.entry, cx);
+                            this.navigate_saves(super::global_saves::Tab::Remote, cx);
+                            cx.notify();
+                        })))
                     .child(cloud_sync_controls)
             })
             .when(active, |d| {
@@ -1081,7 +1077,7 @@ impl WhiskyApp {
                         )
                         .child(
                             Button::new(("snapshot-restore", i))
-                                .small()
+                                .small().primary()
                                 .label(hub.restore)
                                 .disabled(
                                     busy || active

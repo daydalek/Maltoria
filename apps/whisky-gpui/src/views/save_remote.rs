@@ -1,7 +1,11 @@
 //! Selecting a cloud account restores the destination, not an operation.
 mod remembered;
+mod outbox;
+#[cfg(test)]
+mod import_flow_tests;
+pub(crate) use outbox::queue_exit_upload;
 mod sync;
-pub(crate) use sync::{SaveSync, PendingLaunch, Handoff, deliver_exit};
+pub(crate) use sync::{SaveSync, PendingLaunch, Handoff};
 pub(crate) use remembered::Remembered;
 use super::google_setup::{GoogleSurface, GoogleUse, google_auth_hint};
 use crate::{
@@ -38,6 +42,19 @@ use std::{
     },
     time::Duration,
 };
+
+/// Separate keys let completion enter even when it immediately replaces progress.
+#[derive(gpui_kit::IntoElement)]
+struct TransferPhase(&'static str, bool, AnyElement);
+
+impl RenderOnce for TransferPhase {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let phase = gpui_kit::base::Presence::new(self.0, true)
+            .transition(theme::transition_emphasized(theme::DURATION_SHORT_4, self.1))
+            .sample(window, cx);
+        div().w_full().opacity(phase.progress).child(self.2)
+    }
+}
 
 const IMPORT_REVIEW_PAGE_SIZE: usize = 20;
 
@@ -89,6 +106,7 @@ pub(crate) struct SaveRemote {
     limited: bool,
     busy: bool,
     transfer: Option<uuid::Uuid>,
+    after_import: AfterImport,
     sign_in: Option<SaveSignIn>,
     notice: Option<Notice>,
     history: Vec<Version>,
@@ -103,7 +121,7 @@ pub(crate) struct SaveRemote {
     gc_history_deleted: bool,
     privacy_open: bool,
     gc_open: bool,
-    auto_restore_after_import: bool,
+
 }
 
 #[derive(Clone, Debug)]
@@ -178,11 +196,19 @@ pub(super) enum Job {
     Publish(Vec<String>, Option<String>),
     List,
     Preview(Version),
-    Retrieve(Version, Option<String>),
+    Retrieve(Version, Option<String>, bool),
     Usage,
     GcPreview(usize),
     GcDeleteHistory(Vec<Version>),
     GcReclaim(GcPreview),
+}
+/// A download can finish after its initiating page is gone. Navigation is a
+/// view-scoped continuation; importing the bytes is not.
+#[derive(Default)]
+enum AfterImport {
+    #[default]
+    Stay,
+    Review(Option<maltoria_saves::identity::EntryKey>),
 }
 enum Answer {
     Published(Version, Option<TransferStats>),
@@ -208,6 +234,7 @@ impl WhiskyApp {
         self.global_saves.plan = None;
         self.dismiss_google_setup_saves();
         self.save_remote.pending = None;
+        self.save_remote.after_import = AfterImport::Stay;
         let migrating = self.global_saves.migration_versions.take().is_some();
         if self.cancel_cloud_sign_in() {
             return;
@@ -292,7 +319,12 @@ impl WhiskyApp {
         };
         let task = smol::unblock(move || {
             let remember = crate::cloud_preferences::CloudPreferences::load().remember_login;
-            let restored = registration.restore(None, remember);
+            let restored = registration.restore(None, remember).and_then(|restored| match restored {
+                Some(session) if remember && !session.remembered() => match session.remember_on_device(){
+                    Ok(())=>Ok(Some(session)),Err(e) if maltoria_saves::remote::cloud::persist::needs_reauthorization(&e)=>Ok(None), Err(e)=>Err(e),
+                },
+                value=>Ok(value),
+            });
             (registration, remember, restored)
         });
         cx.spawn(async move |this, cx| {
@@ -311,7 +343,7 @@ impl WhiskyApp {
                         return;
                     }
                     Ok(None) => remember,
-                    Err(e) if persist::store_unavailable(&e) => false,
+
                     Err(e) if persist::needs_reauthorization(&e) => remember,
                     Err(e) => {
                         this.finish_save_login(id, google, Err(e), cx);
@@ -353,10 +385,13 @@ impl WhiskyApp {
             Ok(session) => {
                 r.destination = Some(Destination::Cloud(session.clone()));
                 if !self.global_saves.exporting() && self.global_saves.migration_versions.is_none() {
+                    self.save_automation_reconnected(&session,cx);
                     self.discover_cloud_saves(session, cx);
                 }
             }
-            Err(error) => r.notice = Some(if google { Notice::GoogleAuth(google_auth_hint(&error)) } else { Notice::SignInFailed }),
+            Err(error) => r.notice = Some(if let Some(label)=sync::setup::specific(&error) {
+                Notice::Failure(label.to_owned())
+            } else if google { Notice::GoogleAuth(google_auth_hint(&error)) } else { Notice::Failure(remote_error_message(&error)) }),
         }
         cx.notify();
     }
@@ -451,7 +486,7 @@ impl WhiskyApp {
             .as_ref()
             .is_some_and(|review| &review.version == version && !review.games.is_empty())
         {
-            self.run_remote(Job::Retrieve(version.clone(), None), cx);
+            self.run_remote(Job::Retrieve(version.clone(), None, true), cx);
         }
     }
     pub(crate) fn remote_usage(&self) -> Option<RemoteUsage> {
@@ -487,10 +522,13 @@ impl WhiskyApp {
         let transfer = uuid::Uuid::new_v4();
         self.save_remote_in_flight = Some(transfer);
         self.save_remote.transfer = Some(transfer);
+        self.save_remote.after_import = if matches!(&job, Job::Retrieve(_, _, true)) {
+            AfterImport::Review(self.focused_restore_target())
+        } else { AfterImport::Stay };
         self.save_remote.busy = true;
         self.save_remote.notice = None;
         self.save_remote.pending = None;
-        if !matches!(&job, Job::Retrieve(v, Some(_)) if self.global_saves.migration_versions.is_some()
+        if !matches!(&job, Job::Retrieve(v, Some(_), _) if self.global_saves.migration_versions.is_some()
             && self.save_remote.preview.as_ref().is_some_and(|p| p.version == *v))
         {
             self.save_remote.preview = None;
@@ -610,7 +648,7 @@ impl WhiskyApp {
                     }
                     Answer::Preview(v, g)
                 }
-                Job::Retrieve(v, selection) => {
+                Job::Retrieve(v, selection, _) => {
                     let repo = maltoria_saves::Repository::open(root?)?;
                     if let Some((_, ids)) = scope {
                         if !selection.as_ref().is_some_and(|id| ids.contains(id)) {
@@ -720,10 +758,10 @@ impl WhiskyApp {
         {
             log_remote_error(error);
         }
-        if matches!(&answer, Ok(Answer::Imported(_))) {
+        if matches!(&answer, Ok(Answer::Imported(..))) {
             self.refresh_visible_save(cx);
         }
-        if matches!(&answer, Ok(Answer::Imported(_) | Answer::Published(..))) {
+        if matches!(&answer, Ok(Answer::Imported(..) | Answer::Published(..))) {
             self.refresh_global_saves(cx);
         }
         self.save_remote_in_flight = None;
@@ -830,11 +868,12 @@ impl WhiskyApp {
                 r.notice = Some(Notice::GcDone);
             }
             Ok(Answer::Imported(ids)) => {
-                let open_restore = std::mem::take(&mut r.auto_restore_after_import);
                 self.global_saves.imported_versions(ids.clone());
                 r.notice = Some(Notice::Imported);
-                if open_restore && !ids.is_empty() {
-                    self.show_imported_saves_for(ids, None, cx);
+                if let AfterImport::Review(target) = std::mem::take(&mut r.after_import)
+                    && self.global_saves_open() && self.global_saves.remote_tab_active() && !ids.is_empty()
+                {
+                    self.show_imported_saves_for(ids, target, cx);
                     return;
                 }
             }
@@ -866,7 +905,7 @@ impl WhiskyApp {
                 .typ_leading(theme::TypeRole::LabelLarge),
         );
 
-        let mut dest_body = col().gap(px(theme::SPACE_MD)).children(self.remembered_row(destination_busy, cx)).child(self.cloud_login_preference(cx)).child(
+        let mut dest_body = col().gap(px(theme::SPACE_MD)).children(self.sync_setup_controls(true,cx)).children(self.remembered_row(destination_busy, cx)).child(self.cloud_login_preference(cx)).child(
             row()
                 .flex_wrap()
                 .gap(px(theme::SPACE_SM))
@@ -1447,16 +1486,15 @@ impl WhiskyApp {
                             Button::new(("remote-import-one", index))
                                 .small()
                                 .ghost()
-                                .label(s().migration.get_saves)
+                                .label(t.download_only)
                                 .disabled(blocked || r.busy || transfer_active)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if this.save_remote.preview.as_ref().is_some_and(|p| {
                                         p.version == version
                                             && p.games.iter().any(|g| g.snapshot_id == snapshot)
                                     }) {
-                                        this.save_remote.auto_restore_after_import = false;
                                         this.run_remote(
-                                            Job::Retrieve(version.clone(), Some(snapshot.clone())),
+                                            Job::Retrieve(version.clone(), Some(snapshot.clone()), false),
                                             cx,
                                         );
                                     }
@@ -1476,11 +1514,10 @@ impl WhiskyApp {
                                                 .iter()
                                                 .any(|g| g.snapshot_id == snapshot_restore)
                                     }) {
-                                        this.save_remote.auto_restore_after_import = true;
                                         this.run_remote(
                                             Job::Retrieve(
                                                 version_restore.clone(),
-                                                Some(snapshot_restore.clone()),
+                                                Some(snapshot_restore.clone()), true,
                                             ),
                                             cx,
                                         );
@@ -1531,7 +1568,7 @@ impl WhiskyApp {
                         Button::new("remote-fetch")
                             .primary()
                             .icon(icon("download", theme::ICON_SM))
-                            .label(t.fetch_button(total))
+                            .label(t.restore_all(total))
                             .disabled(
                                 r.busy
                                     || total == 0
@@ -1546,7 +1583,7 @@ impl WhiskyApp {
         }
 
         if r.busy || transfer_active {
-            root = root.child(
+            root = root.child(TransferPhase("save-upload-working", motion,
                 row()
                     .gap(px(theme::SPACE_MD))
                     .px(px(theme::SPACE_LG))
@@ -1597,8 +1634,8 @@ impl WhiskyApp {
                                     })),
                             )
                         },
-                    ),
-            );
+                    ).into_any_element(),
+            ));
         }
         if let Some(n) = &r.notice {
             let (bg, border, fg, icon_name, text) = match n {
@@ -1659,7 +1696,7 @@ impl WhiskyApp {
                     t.empty_hint.to_owned(),
                 ),
             };
-            root = root.child(
+            root = root.child(TransferPhase("save-upload-result", motion,
                 row()
                     .gap(px(theme::SPACE_MD))
                     .px(px(theme::SPACE_LG))
@@ -1677,8 +1714,8 @@ impl WhiskyApp {
                             .typ_leading(theme::TypeRole::BodyMedium)
                             .text_color(rgb(fg))
                             .child(text),
-                    ),
-            );
+                    ).into_any_element(),
+            ));
         }
 
         root.into_any_element()
@@ -2048,6 +2085,7 @@ fn log_remote_error(error: &io::Error) {
 }
 
 fn remote_error_message(error: &io::Error) -> String {
+    if let Some(label)=sync::setup::specific(error){return label.to_owned()}
     let t = &s().save_remote;
     if maltoria_saves::remote::cloud::GoogleAuthIssue::from_io(error).is_some() {
         return google_auth_hint(error).to_owned();

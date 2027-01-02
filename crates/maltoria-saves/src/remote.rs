@@ -1312,7 +1312,7 @@ impl Remote {
         game: &crate::GameIdentity,
         since: i64,
     ) -> io::Result<Option<(Version, Snapshot)>> {
-        self.find_latest(device, game, since, None, false, false, false)
+        self.find_latest(device, game, since, None, false, false, false).map(|(found,_)|found)
     }
     pub fn latest_for_game_cached(
         &self,
@@ -1321,7 +1321,7 @@ impl Remote {
         game: &crate::GameIdentity,
         since: i64,
     ) -> io::Result<Option<(Version, Snapshot)>> {
-        self.find_latest(device, game, since, Some(repo), true, false, false)
+        self.find_latest(device, game, since, Some(repo), true, false, false).map(|(found,_)|found)
     }
     /// The launch UI can also display one plausible backup for review.
     /// When `since == 0` (fresh install / recreated bottle) or the game's bound
@@ -1334,6 +1334,11 @@ impl Remote {
         game: &crate::GameIdentity,
         since: i64,
     ) -> io::Result<Option<(Version, Snapshot)>> {
+        self.check_for_launch(repo,device,game,since).map(|(found,_)|found)
+    }
+    /// The second value distinguishes newer history for other works from no update.
+    pub fn check_for_launch(&self, repo:&Repository,device:&str, game:&crate::GameIdentity,since:i64)
+        -> io::Result<(Option<(Version, Snapshot)>, bool)> {
         let missing_or_empty = since == 0
             || (!game.set_id.is_empty() && local_bound_locations_missing_or_empty(repo, game));
         let effective_since = if missing_or_empty { 0 } else { since };
@@ -1355,7 +1360,7 @@ impl Remote {
         game: &crate::GameIdentity,
         since: i64,
     ) -> io::Result<Option<(Version, Snapshot)>> {
-        self.find_latest("", game, since, Some(repo), true, true, true)
+        self.find_latest("", game, since, Some(repo), true, true, true).map(|(found,_)|found)
     }
     #[allow(clippy::too_many_arguments)]
     fn find_latest(
@@ -1367,7 +1372,8 @@ impl Remote {
         include_unscoped: bool,
         candidates: bool,
         allow_same_device: bool,
-    ) -> io::Result<Option<(Version, Snapshot)>> {
+    ) -> io::Result<(Option<(Version, Snapshot)>,bool)> {
+        let mut unmatched=false;
         use crate::identity::work_match::{classify, compatible_histories};
         let mut latest: Option<(Version, Snapshot)> = None;
         let mut have_exact = false;
@@ -1389,22 +1395,25 @@ impl Remote {
                 };
                 if g.created_ms <= since
                     || crate::ordering_ms(g.created_ms, now).is_none()
-                    || g.identity.as_ref().is_some_and(|hint| {
+                    {continue;}
+                if g.identity.as_ref().is_some_and(|hint| {
                         let q = eligible(hint);
                         !q.automatic()
                             && !(candidates && q == crate::identity::work_match::WorkMatch::Candidate)
                     })
                 {
+                    unmatched=true;
                     continue;
                 }
                 let snap = self.load_manifest(&version, &g, repo)?;
                 let quality = eligible(&snap.game);
-                if snap.trigger == crate::Trigger::Safety
-                    || (!quality.automatic()
+                if snap.trigger==crate::Trigger::Safety {continue;}
+                if !quality.automatic()
                         && (have_exact
                             || !candidates
-                            || quality != crate::identity::work_match::WorkMatch::Candidate))
+                            || quality != crate::identity::work_match::WorkMatch::Candidate)
                 {
+                    unmatched=true;
                     continue;
                 }
                 if quality.automatic() && !have_exact {
@@ -1439,7 +1448,7 @@ impl Remote {
                 "conflicting provider IDs in cloud history; review the source game",
             ));
         }
-        Ok(latest)
+        Ok((latest,unmatched))
     }
     /// Imports complete verified snapshots to the repository only. No account, directory
     /// association, launch, overwrite, or deletion on the destination machine.

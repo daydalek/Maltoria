@@ -519,6 +519,35 @@ fn reattaching_two_jobs_keeps_each_approved_group_destination_and_cleanup(cx: &m
 }
 
 #[gpui_kit::test]
+fn physical_shortfall_survives_worker_exit_and_journal_reload(cx: &mut TestAppContext) {
+    physical_shortfall_survives_worker_exit_and_journal_reload_scenario(cx);
+}
+
+fn physical_shortfall_survives_worker_exit_and_journal_reload_scenario(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let w = test_app_window(cx);
+    let container = data_root().unwrap().join(format!("shortfall-{}", Uuid::new_v4()));
+    fs::create_dir(&container).unwrap();
+    let source = Source::new(Default::default());
+    let key = w.update(cx, |app, _, cx| {
+        app.download_registry.1 = Arc::new(archive::space_budget::DiskBudget::with_available_limit(128));
+        queue_test_work(app, "Low space", container, source.clone(), cx).0
+    }).unwrap();
+    crate::saves::await_save_worker(cx, w, |app| app.download_registry.is_active());
+    let job = queue::load(&data_root().unwrap(), &key).unwrap().unwrap();
+    assert_eq!(job.phase, queue::Phase::LowSpace);
+    let sf = job.space_shortfall.unwrap();
+    assert_eq!(sf.available, 128);
+    assert!(sf.missing() >= SAMPLE.len() as u64);
+    w.update(cx, |app, _, _| {
+        let row = app.archive_download_rows().into_iter().find(|r| r.key == key).unwrap();
+        assert_eq!(row.space_shortfall, Some(sf));
+        assert_eq!(row.stage, DownloadStage::Failed(queue::Phase::LowSpace));
+    }).unwrap();
+    assert_eq!(source.started.load(Ordering::Acquire), 0);
+}
+
+#[gpui_kit::test]
 fn download_waits_for_same_volume_promise_then_starts_after_release(cx: &mut TestAppContext) {
     use maltoria_saves::archive_install::StagingBudget;
     cx.executor().allow_parking();

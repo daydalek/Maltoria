@@ -38,6 +38,11 @@ public struct TranslationService: Sendable {
         self.credentialStore = credentialStore
     }
 
+    /// A probe may supply a one-request, in-memory key without mutating the saved store.
+    public func usingCredentialStore(_ store: any CredentialStore) -> Self {
+        Self(providers: providers, credentialStore: store)
+    }
+
     public static func platformCredentialStore() -> any CredentialStore {
         #if canImport(Security)
         KeychainCredentialStore()

@@ -1513,6 +1513,7 @@ fn external_selection() -> Box<WineEngineSelectionDto> {
             state: "unavailable".to_owned(),
             can_override: false,
             feature: Some("dxvk".to_owned()),
+            approvals: Vec::new(),
         },
     );
     choices.insert(
@@ -1523,6 +1524,7 @@ fn external_selection() -> Box<WineEngineSelectionDto> {
             state: "supported".to_owned(),
             can_override: false,
             feature: Some("dxmt".to_owned()),
+            approvals: Vec::new(),
         },
     );
     let mut field_policy = BTreeMap::new();
@@ -1541,6 +1543,7 @@ fn external_selection() -> Box<WineEngineSelectionDto> {
             state: "unverified".to_owned(),
             can_override: true,
             feature: Some("dxvkAsync".to_owned()),
+            approvals: Vec::new(),
             choices: BTreeMap::new(),
         },
     );
@@ -1552,6 +1555,7 @@ fn external_selection() -> Box<WineEngineSelectionDto> {
             state: "unavailable".to_owned(),
             can_override: false,
             feature: None,
+            approvals: Vec::new(),
             choices: BTreeMap::new(),
         },
     );
@@ -1717,12 +1721,12 @@ fn confirmable_engine_feature_opens_dialog_and_cancel_drops_it(
             let dialog = this.engine_dialog.as_ref().expect("confirmation dialog");
             match &dialog.kind {
                 crate::state::EngineDialogKind::Feature {
-                    feature,
+                    features,
                     apply,
                     fingerprint,
                     ..
                 } => {
-                    assert_eq!(feature, "dxvkAsync");
+                    assert_eq!(features.as_slice(), ["dxvkAsync"]);
                     match apply {
                         crate::state::PendingEngineApply::Config { field, value } => {
                             assert_eq!(field, "dxvkAsync");
@@ -1861,10 +1865,13 @@ fn confirming_engine_feature_applies_the_queued_write(cx: &mut gpui_kit::TestApp
                 loading: false,
                 error: None,
             });
-            this.engine_selections
-                .insert("/bottles/a".into(), *external_selection());
+            let mut selection = *external_selection();
+            selection.field_policy.get_mut("dxvkAsync").unwrap().approvals =
+                vec!["feature-a".into(), "feature-b".into(), "dxvkAsync".into()];
+            this.engine_selections.insert("/bottles/a".into(), selection);
             this.set_config_value("dxvkAsync", serde_json::json!(true), cx);
-            assert!(this.engine_dialog.is_some());
+            assert!(matches!(&this.engine_dialog.as_ref().unwrap().kind,
+                crate::state::EngineDialogKind::Feature { features, .. } if features == &["feature-a", "feature-b", "dxvkAsync"]));
 
             // Confirming sends only the approval: the queued write waits for
             // the matching `EngineSelection` reply, so nothing lands yet.
@@ -1909,6 +1916,7 @@ fn confirming_engine_feature_applies_the_queued_write(cx: &mut gpui_kit::TestApp
             // helper recomputes policy with the override) — applies the
             // queued write.
             let mut approved = *external_selection();
+            for id in ["feature-a", "feature-b"] { approved.feature_overrides.insert(id.into(), "fp-1".into()); }
             approved
                 .feature_overrides
                 .insert("dxvkAsync".to_owned(), "fp-1".to_owned());
@@ -2275,16 +2283,18 @@ fn legacy_fullscreen_prompt_auto_focuses_restart_button_and_executes_on_enter(
             });
             let generation = this.post_run_prompt_gen;
             this.apply_bridge_event(
-                crate::bridge::BridgeEvent::LegacyFullscreenPrompt {
-                    container: "/bottles/a".into(),
-                    executable: "C:\\game.exe".into(),
-                    program_name: "Game".into(),
-                    entry_id: "entry:fullscreen".into(),
-                    generation,
+                crate::bridge::BridgeEvent::PostRunReview {
+                    review: Box::new(crate::program_settings::PostRunReview::new("entry:fullscreen".into(),
+                        crate::program_settings::ProgramSettingsDto {
+                            container: "/bottles/a".into(), executable: "C:\\game.exe".into(), program_name: "Game".into(), display_mode_change_failed: true,
+                            direct_draw_gdi_suggested: true, native_d3dx9_dlls: vec!["d3dx9_43".into()],
+                            ..Default::default()
+                        }).unwrap()),
+                    generation: generation,
                 },
                 cx,
             );
-            assert!(this.legacy_fullscreen_prompt.is_some());
+            assert_eq!(this.post_run_review.as_ref().unwrap().rows.len(), 3);
         })
         .unwrap();
     cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
@@ -2318,11 +2328,17 @@ fn legacy_fullscreen_prompt_auto_focuses_restart_button_and_executes_on_enter(
 
     press_key(cx, window.into(), "enter");
     window
-        .update(cx, |this, window, _cx| {
+        .update(cx, |this, window, cx| {
             assert!(
-                this.legacy_fullscreen_prompt.is_none(),
+                this.post_run_review.is_none(),
                 "Enter must execute and close the legacy fullscreen prompt"
             );
+            assert_eq!(this.runtime.entry("entry:fullscreen").map(|e| e.state), Some(crate::runtime::RuntimeState::Idle),
+                "a failed or outstanding save must not restart the game");
+            this.apply_bridge_event(crate::bridge::BridgeEvent::RestartAfterFixes {
+                container: "/bottles/a".into(), executable: "C:\\game.exe".into(), entry_id: "entry:fullscreen".into(),
+                generation: this.post_run_prompt_gen,
+            }, cx);
             assert_eq!(
                 this.runtime.entry("entry:fullscreen").map(|entry| entry.state),
                 Some(crate::runtime::RuntimeState::Preparing),
@@ -2372,44 +2388,48 @@ fn native_d3dx9_prompt_ignores_stale_first_game_and_restarts_current_game(
 
             // Stale NativeD3dx9Prompt from Game 1 arrives late: must be dropped.
             this.apply_bridge_event(
-                crate::bridge::BridgeEvent::NativeD3dx9Prompt {
-                    container: "/bottles/a".into(),
-                    executable: "/bottles/a/drive_c/game1/game1.exe".into(),
-                    program_name: "Game 1".into(),
-                    entry_id: "entry:game1".into(),
-                    dlls: vec!["d3dx9_43".into()],
-                    existing_overrides: vec![],
+                crate::bridge::BridgeEvent::PostRunReview {
+                    review: Box::new(crate::program_settings::PostRunReview::new("entry:game1".into(),
+                        crate::program_settings::ProgramSettingsDto {
+                            container: "/bottles/a".into(), executable: "/bottles/a/drive_c/game1/game1.exe".into(), program_name: "Game 1".into(), native_d3dx9_dlls: vec!["d3dx9_43".into()],
+                            ..Default::default()
+                        }).unwrap()),
                     generation: gen1,
                 },
                 cx,
             );
             assert!(
-                this.native_d3dx9_prompt.is_none(),
+                this.post_run_review.is_none(),
                 "stale d3dx9 prompt from Game 1 must be ignored after switching to Game 2"
             );
 
             // Current Game 2 prompt arrives: must be accepted.
             this.apply_bridge_event(
-                crate::bridge::BridgeEvent::NativeD3dx9Prompt {
-                    container: "/bottles/a".into(),
-                    executable: "/bottles/a/drive_c/game2/game2.exe".into(),
-                    program_name: "Game 2".into(),
-                    entry_id: "entry:game2".into(),
-                    dlls: vec!["d3dx9_43".into()],
-                    existing_overrides: vec![],
+                crate::bridge::BridgeEvent::PostRunReview {
+                    review: Box::new(crate::program_settings::PostRunReview::new("entry:game2".into(),
+                        crate::program_settings::ProgramSettingsDto {
+                            container: "/bottles/a".into(), executable: "/bottles/a/drive_c/game2/game2.exe".into(), program_name: "Game 2".into(), native_d3dx9_dlls: vec!["d3dx9_43".into()],
+                            ..Default::default()
+                        }).unwrap()),
                     generation: gen2,
                 },
                 cx,
             );
             let prompt = this
-                .native_d3dx9_prompt
+                .post_run_review
                 .as_ref()
                 .expect("Game 2 prompt must be active");
             assert_eq!(prompt.entry_id, "entry:game2");
 
             // Clicking Restart must relaunch Game 2, not Game 1.
-            this.native_d3dx9_apply(true, cx);
-            assert!(this.native_d3dx9_prompt.is_none());
+            this.apply_post_run_review(true, cx);
+            assert!(this.post_run_review.is_none());
+            assert_eq!(this.runtime.entry("entry:game2").map(|e| e.state), Some(crate::runtime::RuntimeState::Idle),
+                "a failed or outstanding save must not restart the game");
+            this.apply_bridge_event(crate::bridge::BridgeEvent::RestartAfterFixes {
+                container: "/bottles/a".into(), executable: "/bottles/a/drive_c/game2/game2.exe".into(), entry_id: "entry:game2".into(),
+                generation: this.post_run_prompt_gen,
+            }, cx);
             assert_eq!(
                 this.runtime.entry("entry:game2").map(|e| e.state),
                 Some(crate::runtime::RuntimeState::Preparing),
@@ -2458,45 +2478,48 @@ fn direct_draw_gdi_prompt_ignores_stale_first_game_and_restarts_current_game(
 
             // Stale DirectDrawGdiPrompt from Game 1 arrives late: must be dropped.
             this.apply_bridge_event(
-                crate::bridge::BridgeEvent::DirectDrawGdiPrompt {
-                    container: "/bottles/a".into(),
-                    executable: "/bottles/a/drive_c/game1/Fate.exe".into(),
-                    program_name: "Fate.exe".into(),
-                    entry_id: "entry:game1".into(),
-                    existing_environment: std::collections::BTreeMap::new(),
+                crate::bridge::BridgeEvent::PostRunReview {
+                    review: Box::new(crate::program_settings::PostRunReview::new("entry:game1".into(),
+                        crate::program_settings::ProgramSettingsDto {
+                            container: "/bottles/a".into(), executable: "/bottles/a/drive_c/game1/Fate.exe".into(), program_name: "Fate.exe".into(), direct_draw_gdi_suggested: true,
+                            ..Default::default()
+                        }).unwrap()),
                     generation: gen1,
                 },
                 cx,
             );
             assert!(
-                this.direct_draw_gdi_prompt.is_none(),
+                this.post_run_review.is_none(),
                 "stale DirectDraw GDI prompt from Game 1 must be ignored after switching to Game 2"
             );
 
             // Current Game 2 prompt arrives: must be accepted.
             this.apply_bridge_event(
-                crate::bridge::BridgeEvent::DirectDrawGdiPrompt {
-                    container: "/bottles/a".into(),
-                    executable: "/bottles/a/drive_c/game2/Fate.exe".into(),
-                    program_name: "Fate.exe".into(),
-                    entry_id: "entry:game2".into(),
-                    existing_environment: std::collections::BTreeMap::from([(
-                        "LANG".to_owned(),
-                        "ja_JP.UTF-8".to_owned(),
-                    )]),
+                crate::bridge::BridgeEvent::PostRunReview {
+                    review: Box::new(crate::program_settings::PostRunReview::new("entry:game2".into(),
+                        crate::program_settings::ProgramSettingsDto {
+                            container: "/bottles/a".into(), executable: "/bottles/a/drive_c/game2/Fate.exe".into(), program_name: "Fate.exe".into(), direct_draw_gdi_suggested: true,
+                            ..Default::default()
+                        }).unwrap()),
                     generation: gen2,
                 },
                 cx,
             );
             let prompt = this
-                .direct_draw_gdi_prompt
+                .post_run_review
                 .as_ref()
                 .expect("Game 2 DirectDraw GDI prompt must be active");
             assert_eq!(prompt.entry_id, "entry:game2");
 
             // Clicking Restart must relaunch Game 2, not Game 1.
-            this.direct_draw_gdi_apply(true, cx);
-            assert!(this.direct_draw_gdi_prompt.is_none());
+            this.apply_post_run_review(true, cx);
+            assert!(this.post_run_review.is_none());
+            assert_eq!(this.runtime.entry("entry:game2").map(|e| e.state), Some(crate::runtime::RuntimeState::Idle),
+                "a failed or outstanding save must not restart the game");
+            this.apply_bridge_event(crate::bridge::BridgeEvent::RestartAfterFixes {
+                container: "/bottles/a".into(), executable: "/bottles/a/drive_c/game2/game2.exe".into(), entry_id: "entry:game2".into(),
+                generation: this.post_run_prompt_gen,
+            }, cx);
             assert_eq!(
                 this.runtime.entry("entry:game2").map(|e| e.state),
                 Some(crate::runtime::RuntimeState::Preparing),

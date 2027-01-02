@@ -40,6 +40,18 @@ impl Repository {
         .then_some((snap, target)))
     }
 
+    /// Upload immutable repository objects, never re-read a running game's files.
+    pub fn deliver_snapshot(&self, remote: &Remote, target: &str, id: &str) -> io::Result<TransferStats> {
+        let snap = self.read_snapshot(id)?;
+        if self.delivery(&snap.game)?.is_some_and(|(s, t)| s.id == id && t.as_deref() == Some(target)) {
+            return Ok(TransferStats::default());
+        }
+        let (_, stats) = remote.publish_selected(self, &device_id(self)?, &[id.to_owned()], None, None,
+            &AtomicBool::new(false), &mut |_| {})?;
+        self.record_delivery(&snap, target)?;
+        Ok(stats)
+    }
+
     pub fn last_delivery(&self, game: &GameIdentity) -> io::Result<Option<Snapshot>> {
         Ok(self.delivery(game)?.map(|(s, _)| s))
     }

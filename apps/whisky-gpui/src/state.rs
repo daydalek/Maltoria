@@ -421,7 +421,7 @@ pub(crate) enum EngineDialogKind {
     /// user asked for. `fingerprint` is bound at open time; the helper
     /// rejects it if the engine changed meanwhile.
     Feature {
-        feature: String,
+        features: Vec<String>,
         apply: PendingEngineApply,
         reason: String,
         fingerprint: String,
@@ -455,8 +455,6 @@ pub(crate) enum PendingEngineApply {
 enum PendingVerdict {
     /// Policy lets the requested value through — perform the write.
     Ready,
-    /// Another unverified prerequisite gates it — confirm that next.
-    NextApproval(String),
     /// A hard-unavailable prerequisite blocks it — drop the action.
     Blocked,
 }
@@ -468,7 +466,7 @@ enum PendingVerdict {
 pub(crate) struct PendingEngineAction {
     pub(crate) container: String,
     pub(crate) engine_id: String,
-    pub(crate) feature: String,
+    pub(crate) features: Vec<String>,
     pub(crate) fingerprint: String,
     pub(crate) apply: PendingEngineApply,
 }
@@ -1386,12 +1384,8 @@ pub(crate) struct WhiskyApp {
     pub(crate) active_executables: HashMap<String, String>,
     /// The clipboard preflight awaiting a decision, if any.
     pub(crate) clipboard_prompt: Option<ClipboardPrompt>,
-    /// The post-run legacy fullscreen suggestion awaiting a decision, if any.
-    pub(crate) legacy_fullscreen_prompt: Option<LegacyFullscreenPrompt>,
-    /// The post-run native 32-bit D3DX9 Rosetta x87 suggestion awaiting a decision, if any.
-    pub(crate) native_d3dx9_prompt: Option<NativeD3dx9Prompt>,
-    /// The post-run DirectDraw WineD3D GDI renderer suggestion awaiting a decision, if any.
-    pub(crate) direct_draw_gdi_prompt: Option<DirectDrawGdiPrompt>,
+    /// All applicable compatibility suggestions for the last finished run.
+    pub(crate) post_run_review: Option<crate::program_settings::PostRunReview>,
     /// Most recently launched `(container, entry_id)` so post-run prompts from
     /// an earlier game never hijack a newly switched/launched game.
     pub(crate) last_launched_entry: Option<(String, String)>,
@@ -1412,44 +1406,6 @@ pub(crate) struct CoverBatch {
     pub(crate) done: usize,
     pub(crate) total: usize,
     generation: u64,
-}
-
-/// The legacy fullscreen suggestion surfaced after a run logs a failed
-/// display-mode change. `enable` is the dialog switch draft — it only becomes
-/// the program override when the user applies it.
-#[derive(Clone, Debug)]
-pub(crate) struct LegacyFullscreenPrompt {
-    pub(crate) container: String,
-    pub(crate) executable: String,
-    pub(crate) program_name: String,
-    /// The library entry the finished run belongs to, for the restart button.
-    pub(crate) entry_id: String,
-    pub(crate) enable: bool,
-}
-
-/// Suggestion surfaced when a 32-bit executable on Apple Silicon imports a
-/// Microsoft-native `d3dx9_XX.dll` without a Wine builtin override.
-#[derive(Clone, Debug)]
-pub(crate) struct NativeD3dx9Prompt {
-    pub(crate) container: String,
-    pub(crate) executable: String,
-    pub(crate) program_name: String,
-    pub(crate) entry_id: String,
-    pub(crate) dlls: Vec<String>,
-    pub(crate) existing_overrides: Vec<crate::program_settings::DllOverrideDto>,
-    pub(crate) enable: bool,
-}
-
-/// Suggestion surfaced when a 32-bit DirectDraw-only executable on macOS ran
-/// without an explicit `WINE_D3D_CONFIG` renderer.
-#[derive(Clone, Debug)]
-pub(crate) struct DirectDrawGdiPrompt {
-    pub(crate) container: String,
-    pub(crate) executable: String,
-    pub(crate) program_name: String,
-    pub(crate) entry_id: String,
-    pub(crate) existing_environment: BTreeMap<String, String>,
-    pub(crate) enable: bool,
 }
 
 impl WhiskyApp {
@@ -1521,8 +1477,9 @@ impl WhiskyApp {
             }
         });
         if !demo && !cfg!(test) {
+            Self::start_save_upload_worker(cx);
             cx.spawn(async move |this,cx| {
-                let _=this.update(cx,|this,cx|this.restore_archive_startup(cx));
+                let _=this.update(cx,|this,cx|{this.restore_archive_startup(cx);this.check_sync_on_startup(cx);});
             }).detach();
         }
         cx.spawn(async move |this, cx| {
@@ -1793,9 +1750,7 @@ impl WhiskyApp {
             active_backends: HashMap::new(),
             active_executables: HashMap::new(),
             clipboard_prompt: None,
-            legacy_fullscreen_prompt: None,
-            native_d3dx9_prompt: None,
-            direct_draw_gdi_prompt: None,
+            post_run_review: None,
             last_launched_entry: None,
             post_run_prompt_gen: 0,
             bridge,
@@ -2463,61 +2418,17 @@ impl WhiskyApp {
                     self.clipboard_prompt = Some(prompt);
                 }
             }
-            BridgeEvent::LegacyFullscreenPrompt {
-                container,
-                executable,
-                program_name,
-                entry_id,
-                generation,
-            } => {
-                if self.should_accept_post_run_prompt(&container, &entry_id, generation) {
-                    self.legacy_fullscreen_prompt = Some(LegacyFullscreenPrompt {
-                        container,
-                        executable,
-                        program_name,
-                        entry_id,
-                        enable: true,
-                    });
+            BridgeEvent::PostRunReview { review, generation } => {
+                if self.should_accept_post_run_prompt(&review.settings.container, &review.entry_id, generation) {
+                    self.post_run_review = Some(*review);
                 }
             }
-            BridgeEvent::NativeD3dx9Prompt {
-                container,
-                executable,
-                program_name,
-                entry_id,
-                dlls,
-                existing_overrides,
-                generation,
-            } => {
+            BridgeEvent::RestartAfterFixes { container, executable, entry_id, generation } => {
                 if self.should_accept_post_run_prompt(&container, &entry_id, generation) {
-                    self.native_d3dx9_prompt = Some(NativeD3dx9Prompt {
-                        container,
-                        executable,
-                        program_name,
-                        entry_id,
-                        dlls,
-                        existing_overrides,
-                        enable: true,
-                    });
-                }
-            }
-            BridgeEvent::DirectDrawGdiPrompt {
-                container,
-                executable,
-                program_name,
-                entry_id,
-                existing_environment,
-                generation,
-            } => {
-                if self.should_accept_post_run_prompt(&container, &entry_id, generation) {
-                    self.direct_draw_gdi_prompt = Some(DirectDrawGdiPrompt {
-                        container,
-                        executable,
-                        program_name,
-                        entry_id,
-                        existing_environment,
-                        enable: true,
-                    });
+                    self.note_game_launch(&container, &entry_id);
+                    self.active_executables.insert(entry_id.clone(), executable.clone());
+                    self.runtime.set_state(&entry_id, RuntimeState::Preparing);
+                    self.bridge.launch(&container, &entry_id, Some(&executable));
                 }
             }
             BridgeEvent::RuntimeFailed { reason } => {
@@ -3087,28 +2998,6 @@ impl WhiskyApp {
                     Some(PendingVerdict::Ready) => {
                         if let Some(pending) = self.pending_engine_action.take() {
                             self.apply_pending_engine_action(pending, cx);
-                        }
-                    }
-                    // One prerequisite approved but the value still needs
-                    // another: re-open the confirmation for the NEXT unmet
-                    // feature, the same apply stays queued behind it.
-                    Some(PendingVerdict::NextApproval(next_feature)) => {
-                        if let Some(pending) = self.pending_engine_action.take() {
-                            let fingerprint = self
-                                .engine_selections
-                                .get(&pending.container)
-                                .and_then(|selection| selection.engine.fingerprint.clone())
-                                .unwrap_or_default();
-                            self.engine_dialog = Some(EngineDialogState {
-                                kind: EngineDialogKind::Feature {
-                                    feature: next_feature.clone(),
-                                    apply: pending.apply,
-                                    reason: crate::i18n::s().state.engine_another_unverified.to_owned(),
-                                    fingerprint,
-                                },
-                                container: pending.container,
-                                engine_id: pending.engine_id,
-                            });
                         }
                     }
                     // Hard-missing prerequisite surfaced after approval —
@@ -6528,7 +6417,7 @@ impl WhiskyApp {
                 self.bridge.select_wine_engine(&dialog.container, &dialog.engine_id);
             }
             EngineDialogKind::Feature {
-                feature,
+                features,
                 apply,
                 fingerprint,
                 ..
@@ -6541,13 +6430,13 @@ impl WhiskyApp {
                 self.pending_engine_action = Some(PendingEngineAction {
                     container: dialog.container.clone(),
                     engine_id: dialog.engine_id.clone(),
-                    feature: feature.clone(),
+                    features: features.clone(),
                     fingerprint: fingerprint.clone(),
                     apply,
                 });
                 self.bridge.set_engine_feature_override(
                     &dialog.container,
-                    &feature,
+                    &features,
                     true,
                     true,
                     &fingerprint,
@@ -6565,18 +6454,13 @@ impl WhiskyApp {
         self.pending_engine_action.as_ref().is_some_and(|pending| {
             selection.engine_id == pending.engine_id
                 && selection.engine.fingerprint.as_deref() == Some(pending.fingerprint.as_str())
-                && selection
-                    .feature_overrides
-                    .get(&pending.feature)
-                    .is_some_and(|approved| approved == &pending.fingerprint)
+                && pending.features.iter().all(|f| selection.feature_overrides.get(f) == Some(&pending.fingerprint))
+
         })
     }
 
     /// What the fresh selection says about a queued apply: `Ready` when the
-    /// requested value now passes policy, `NextApproval` when another
-    /// prerequisite still wants its own confirmation, `Blocked` when a hard
-    /// prerequisite is missing — the write must not happen either way but
-    /// only `Blocked` drops the pending action for good.
+    /// requested value now passes policy, otherwise drop the obsolete proposal.
     fn pending_apply_verdict(
         &self,
         selection: &WineEngineSelectionDto,
@@ -6589,18 +6473,13 @@ impl WhiskyApp {
         let Some(field_policy) = selection.field_policy.get(field) else {
             return PendingVerdict::Ready;
         };
-        let Some((disabled, can_override, state, feature, _)) =
+        let Some((disabled, ..)) =
             Self::engine_policy_decision(field_policy, value)
         else {
             return PendingVerdict::Ready;
         };
         if !disabled {
             return PendingVerdict::Ready;
-        }
-        if can_override && state == "unverified" {
-            if let Some(feature) = feature {
-                return PendingVerdict::NextApproval(feature);
-            }
         }
         PendingVerdict::Blocked
     }
@@ -6693,7 +6572,7 @@ impl WhiskyApp {
             if let Some(feature) = feature {
                 self.engine_dialog = Some(EngineDialogState {
                     kind: EngineDialogKind::Feature {
-                        feature,
+                        features: Self::approval_group(Some(field_policy), next, &feature),
                         apply: PendingEngineApply::Config {
                             field: field.to_owned(),
                             value: next.clone(),
@@ -6767,6 +6646,24 @@ impl WhiskyApp {
         Some(decision)
     }
 
+    fn approval_group(
+        policy: Option<&crate::bridge::dto::EngineFieldPolicyDto>,
+        value: &serde_json::Value,
+        fallback: &str,
+    ) -> Vec<String> {
+        let features = policy.map(|p| {
+            value
+                .as_str()
+                .and_then(|v| p.choices.get(v))
+                .map(|c| &c.approvals)
+                .unwrap_or(&p.approvals)
+        });
+        features
+            .filter(|v| !v.is_empty())
+            .cloned()
+            .unwrap_or_else(|| vec![fallback.to_owned()])
+    }
+
     /// Same gate as `engine_gate_check` for the program-settings draft:
     /// the container is the page's own, and a confirmed write lands in the
     /// draft — never in the bottle configuration page.
@@ -6796,7 +6693,7 @@ impl WhiskyApp {
             if let Some(feature) = feature {
                 self.engine_dialog = Some(EngineDialogState {
                     kind: EngineDialogKind::Feature {
-                        feature,
+                        features: Self::approval_group(Some(field_policy), next, &feature),
                         apply: PendingEngineApply::ProgramDraft {
                             field: field.to_owned(),
                             value: next.clone(),
@@ -6843,7 +6740,7 @@ impl WhiskyApp {
             .unwrap_or_else(|| crate::i18n::s().state.engine_unverified_default.to_owned());
         self.engine_dialog = Some(EngineDialogState {
             kind: EngineDialogKind::Feature {
-                feature: feature.to_owned(),
+                features: Self::approval_group(selection.field_policy.get(field), &value, feature),
                 apply: PendingEngineApply::Config {
                     field: field.to_owned(),
                     value,
@@ -6877,7 +6774,7 @@ impl WhiskyApp {
             .unwrap_or_else(|| crate::i18n::s().state.engine_unverified_default.to_owned());
         self.engine_dialog = Some(EngineDialogState {
             kind: EngineDialogKind::Feature {
-                feature: feature.to_owned(),
+                features: Self::approval_group(selection.field_policy.get(field), &value, feature),
                 apply: PendingEngineApply::ProgramDraft {
                     field: field.to_owned(),
                     value,
@@ -6902,7 +6799,7 @@ impl WhiskyApp {
     /// share one feature.
     pub(crate) fn revoke_engine_feature(&mut self, container: &str, feature: &str) {
         self.bridge
-            .set_engine_feature_override(container, feature, false, false, "");
+            .set_engine_feature_override(container, &[feature.to_owned()], false, false, "");
     }
 
     /// Field-level policy for `field` under `container`'s bound engine.
@@ -11902,95 +11799,17 @@ impl WhiskyApp {
         self.clipboard_prompt = None;
         cx.notify();
     }
-
-    /// Apply the dialog's switch as the program override. The optional
-    /// relaunch targets the entry whose finished run raised the suggestion.
-    pub(crate) fn legacy_fullscreen_apply(&mut self, relaunch: bool, cx: &mut Context<Self>) {
-        let Some(prompt) = self.legacy_fullscreen_prompt.take() else {
-            return;
-        };
-        self.bridge.save_program_settings(
-            &prompt.container,
-            &prompt.executable,
-            json!({ "overrides": { "emulateModeset": prompt.enable } }),
-        );
-        if relaunch {
-            self.note_game_launch(&prompt.container, &prompt.entry_id);
-            self.active_executables
-                .insert(prompt.entry_id.clone(), prompt.executable.clone());
-            self.runtime
-                .set_state(&prompt.entry_id, RuntimeState::Preparing);
-            self.bridge.launch(
-                &prompt.container,
-                &prompt.entry_id,
-                Some(&prompt.executable),
-            );
-        }
-        cx.notify();
-    }
-
-    /// Permanently silence the suggestion for this program. The manual switch
-    /// in program settings stays reachable afterwards.
-    pub(crate) fn legacy_fullscreen_dismiss_forever(&mut self, cx: &mut Context<Self>) {
-        let Some(prompt) = self.legacy_fullscreen_prompt.take() else {
-            return;
-        };
-        self.bridge.save_program_settings(
-            &prompt.container,
-            &prompt.executable,
-            json!({ "legacyFullscreenDismissed": true }),
-        );
-        cx.notify();
-    }
-
-    pub(crate) fn dismiss_legacy_fullscreen(&mut self, cx: &mut Context<Self>) {
-        self.legacy_fullscreen_prompt = None;
-        cx.notify();
-    }
-
-    /// The dialog switch edits a draft; nothing is written until apply. The
-    /// caller (`program_switch`) notifies.
-    pub(crate) fn legacy_fullscreen_set_enable(&mut self, enable: bool) {
-        if let Some(prompt) = self.legacy_fullscreen_prompt.as_mut() {
-            prompt.enable = enable;
-        }
-    }
-
-    /// Apply the native D3DX9 builtin override for this program and optionally
-    /// relaunch the entry that triggered the prompt. Turning the switch off
-    /// permanently dismisses the suggestion (matching `direct_draw_gdi_apply`).
-    pub(crate) fn native_d3dx9_apply(&mut self, relaunch: bool, cx: &mut Context<Self>) {
-        let Some(prompt) = self.native_d3dx9_prompt.take() else {
-            return;
-        };
-        if prompt.enable {
-            let merged = crate::program_settings::ProgramSettingsDto::merge_builtin_dll_overrides(
-                &prompt.existing_overrides,
-                &prompt.dlls,
-            );
-            self.bridge.save_program_settings(
-                &prompt.container,
-                &prompt.executable,
-                json!({ "overrides": { "dllOverrides": merged } }),
-            );
-        } else {
-            self.bridge.save_program_settings(
-                &prompt.container,
-                &prompt.executable,
-                json!({ "nativeD3dx9Dismissed": true }),
-            );
-        }
-        if relaunch {
-            self.note_game_launch(&prompt.container, &prompt.entry_id);
-            self.active_executables
-                .insert(prompt.entry_id.clone(), prompt.executable.clone());
-            self.runtime
-                .set_state(&prompt.entry_id, RuntimeState::Preparing);
-            self.bridge.launch(
-                &prompt.container,
-                &prompt.entry_id,
-                Some(&prompt.executable),
-            );
+    pub(crate) fn apply_post_run_review(&mut self, relaunch: bool, cx: &mut Context<Self>) {
+        if let Some(review) = self.post_run_review.take() {
+            let patch = review.patch();
+            if patch != json!({}) {
+                self.bridge.save_program_settings_then_restart(
+                    &review.settings.container,
+                    &review.settings.executable,
+                    patch,
+                    relaunch.then_some((review.entry_id, self.post_run_prompt_gen)),
+                );
+            }
         }
         cx.notify();
     }
@@ -12002,9 +11821,7 @@ impl WhiskyApp {
 
     fn invalidate_post_run_prompts(&mut self) {
         self.post_run_prompt_gen = self.post_run_prompt_gen.wrapping_add(1);
-        self.legacy_fullscreen_prompt = None;
-        self.native_d3dx9_prompt = None;
-        self.direct_draw_gdi_prompt = None;
+        self.post_run_review = None;
     }
 
     fn should_accept_post_run_prompt(
@@ -12026,93 +11843,6 @@ impl WhiskyApp {
         !self.runtime.any_active_other_than(entry_id)
     }
 
-    /// Permanently silence the native D3DX9 suggestion for this program.
-    pub(crate) fn native_d3dx9_dismiss_forever(&mut self, cx: &mut Context<Self>) {
-        let Some(prompt) = self.native_d3dx9_prompt.take() else {
-            return;
-        };
-        self.bridge.save_program_settings(
-            &prompt.container,
-            &prompt.executable,
-            json!({ "nativeD3dx9Dismissed": true }),
-        );
-        cx.notify();
-    }
-
-    pub(crate) fn dismiss_native_d3dx9(&mut self, cx: &mut Context<Self>) {
-        self.native_d3dx9_prompt = None;
-        cx.notify();
-    }
-
-    pub(crate) fn native_d3dx9_set_enable(&mut self, enable: bool) {
-        if let Some(prompt) = self.native_d3dx9_prompt.as_mut() {
-            prompt.enable = enable;
-        }
-    }
-
-    /// Apply `WINE_D3D_CONFIG=renderer=gdi` to this program's environment and
-    /// optionally relaunch the entry that triggered the prompt. If the user
-    /// turned the dialog switch off before applying, permanently dismiss the
-    /// suggestion so it does not keep reappearing.
-    pub(crate) fn direct_draw_gdi_apply(&mut self, relaunch: bool, cx: &mut Context<Self>) {
-        let Some(prompt) = self.direct_draw_gdi_prompt.take() else {
-            return;
-        };
-        if prompt.enable {
-            let merged = crate::program_settings::ProgramSettingsDto::merge_wined3d_gdi_environment(
-                &prompt.existing_environment,
-            );
-            self.bridge.save_program_settings(
-                &prompt.container,
-                &prompt.executable,
-                json!({ "environment": merged }),
-            );
-        } else {
-            self.bridge.save_program_settings(
-                &prompt.container,
-                &prompt.executable,
-                json!({ "directDrawGdiDismissed": true }),
-            );
-        }
-        if relaunch {
-            self.note_game_launch(&prompt.container, &prompt.entry_id);
-            self.active_executables
-                .insert(prompt.entry_id.clone(), prompt.executable.clone());
-            self.runtime
-                .set_state(&prompt.entry_id, RuntimeState::Preparing);
-            self.bridge.launch(
-                &prompt.container,
-                &prompt.entry_id,
-                Some(&prompt.executable),
-            );
-        }
-        cx.notify();
-    }
-
-    /// Permanently silence the DirectDraw WineD3D GDI renderer suggestion for
-    /// this program.
-    pub(crate) fn direct_draw_gdi_dismiss_forever(&mut self, cx: &mut Context<Self>) {
-        let Some(prompt) = self.direct_draw_gdi_prompt.take() else {
-            return;
-        };
-        self.bridge.save_program_settings(
-            &prompt.container,
-            &prompt.executable,
-            json!({ "directDrawGdiDismissed": true }),
-        );
-        cx.notify();
-    }
-
-    pub(crate) fn dismiss_direct_draw_gdi(&mut self, cx: &mut Context<Self>) {
-        self.direct_draw_gdi_prompt = None;
-        cx.notify();
-    }
-
-    pub(crate) fn direct_draw_gdi_set_enable(&mut self, enable: bool) {
-        if let Some(prompt) = self.direct_draw_gdi_prompt.as_mut() {
-            prompt.enable = enable;
-        }
-    }
     fn dismiss_for_navigation_preserving_saves(&mut self, preserve_saves: bool) -> bool {
         if self.cloud_remove_running()
             || (self.preview.sheet == Some(PreviewSheet::CloudArchive) && !self.dismiss_archive_view())
@@ -12123,6 +11853,9 @@ impl WhiskyApp {
         self.cloud_archive_shelf = None;
         self.inline_confirm_key = None;
         self.pending_dirty_discard_confirm = false;
+        if !preserve_saves && self.global_saves_open() {
+            self.leave_remote_panel();
+        }
         if self.preview.sheet.is_some() && !preserve_saves {
             // Preserve save_remote destination/form/history across navigation;
             // only drop transient relink/idle-restore state.
@@ -12147,6 +11880,7 @@ impl WhiskyApp {
 
     /// Navigate to the full-width Cloud Saves / Save Center page.
     pub(crate) fn open_global_saves(&mut self, cx: &mut Context<Self>) {
+        self.global_saves_focus_entry = None;
         self.navigate(PreviewPage::Saves, cx);
     }
 
@@ -12296,6 +12030,7 @@ impl WhiskyApp {
         } else {
             self.preview.history.clear();
         }
+        if !to_saves { self.global_saves_focus_entry = None; }
         self.preview.page = page;
         if matches!(
             page,
@@ -12812,10 +12547,8 @@ impl WhiskyApp {
             || self.launch_chooser.is_some()
             || self.clipboard_prompt.is_some()
             || self.legacy_import_prompt
-            || self.legacy_fullscreen_prompt.is_some()
+            || self.post_run_review.is_some()
             || self.restore_failed()
-            || self.native_d3dx9_prompt.is_some()
-            || self.direct_draw_gdi_prompt.is_some()
             || (self.setup_dialog && !self.settings_window.is_active())
             || self.about
             || (self.onboarding.is_some() && !self.settings_window.is_active())

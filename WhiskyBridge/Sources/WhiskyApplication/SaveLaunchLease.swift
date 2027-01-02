@@ -17,6 +17,11 @@
 //
 
 import Foundation
+#if os(macOS)
+import Darwin
+#elseif os(Linux)
+import Glibc
+#endif
 import Synchronization
 import WhiskyBridgeProtocol
 import WhiskyCore
@@ -40,6 +45,25 @@ public final class SaveLaunchLease: Sendable {
         }
     }
 
+    /// Resolve paths on the host rather than trusting a client's "private" flag.
+    /// AppData, a shared install tree and unclassified paths use the prefix fence.
+    static func independentTargets(_ paths: [URL], game: LibraryEntry, entries: [LibraryEntry], container: URL) -> Bool {
+        guard !paths.isEmpty, let dir = game.gameDirectoryURL else { return false }
+        let root = dir.resolvingSymlinksInPath().standardizedFileURL.path
+        let bottle = container.resolvingSymlinksInPath().standardizedFileURL.path
+        guard root != "/", root != bottle, !bottle.hasPrefix(root + "/"),
+              !["drive_c", "drive_c/users", "drive_c/windows", "drive_c/program files",
+                "drive_c/program files (x86)"].contains(where: { root.lowercased() == bottle.lowercased() + "/" + $0 }),
+              paths.allSatisfy({ $0.resolvingSymlinksInPath().standardizedFileURL.path.hasPrefix(root + "/") }) else {
+            return false
+        }
+        return !entries.contains { other in
+            guard other.id != game.id, let ownDir = other.gameDirectoryURL else { return false }
+            let otherRoot = ownDir.resolvingSymlinksInPath().standardizedFileURL.path
+            return otherRoot == root || otherRoot.hasPrefix(root + "/") || root.hasPrefix(otherRoot + "/")
+        }
+    }
+
     /// Wine cannot observe Hitode. Only the supported managed distribution
     /// promises the game and its runtime are in the same host process. Scope
     /// native/Hitode checks to the targeted entry or container prefix so
@@ -48,7 +72,9 @@ public final class SaveLaunchLease: Sendable {
     @MainActor static func checkNativeBackends(
         entries: [LibraryEntry],
         container: URL,
-        targetEntryID: String? = nil
+        targetEntryID: String? = nil,
+        independent: Bool = false,
+        targets: [URL] = []
     ) async throws {
         let options = try LibraryLaunchOptions.load(bottleURL: container)
         let canonicalPrefix = container.resolvingSymlinksInPath().standardizedFileURL.path
@@ -85,16 +111,7 @@ public final class SaveLaunchLease: Sendable {
                             .resolvingSymlinksInPath().standardizedFileURL.path
                         let insideContainer = resolvedCustom == canonicalPrefix
                             || resolvedCustom.hasPrefix(canonicalPrefix + "/")
-                        if targetEntryID != nil {
-                            guard insideContainer else {
-                                throw BridgeFailure(
-                                    "capability_unavailable",
-                                    "Cannot verify that an independent Hitode save directory is stopped"
-                                )
-                            }
-                            needsHitode = true
-                            hitodeRoots.insert(resolvedCustom)
-                        } else if insideContainer {
+                        if targetEntryID != nil || insideContainer {
                             needsHitode = true
                             hitodeRoots.insert(resolvedCustom)
                         }
@@ -119,88 +136,158 @@ public final class SaveLaunchLease: Sendable {
                 }
             }
         }
-        guard needsHitode else {
-            return
+        if needsHitode {
+            try requireManagedHitode(AdvRunRuntimeLocator.locate(), environment: ProcessInfo.processInfo.environment)
         }
-        #if os(macOS)
-        try requireManagedHitode(AdvRunRuntimeLocator.locate(), environment: ProcessInfo.processInfo.environment)
-        try await ensureHitodeStopped(
-            containerPaths: Set([canonicalPrefix, rawPrefix]),
-            dataRoots: hitodeRoots
-        )
-        #else
-        throw BridgeFailure("capability_unavailable", "Hitode process status is unavailable")
-        #endif
+        // A shared-prefix target may be used by another Hitode entry even when
+        // this game's own backend is Wine. Game-directory-only targets do not
+        // inherit all the other entries' custom runtime policies.
+        if targetEntryID != nil, let target = scopedEntries.first {
+            // A previously launched Hitode game may still be running after its
+            // saved backend preference was changed to Wine.
+            hitodeRoots.insert(AdvRunCommandBuilder.defaultDataDirectory(containerURL: container, entryID: target.id)
+                .resolvingSymlinksInPath().standardizedFileURL.path)
+            if let game = target.gameDirectoryURL {
+                hitodeRoots.insert(game.resolvingSymlinksInPath().standardizedFileURL.path)
+            }
+        }
+        if needsHitode || targetEntryID != nil {
+            try await ensureHitodeStopped(containerPaths: independent ? [] : [canonicalPrefix, rawPrefix],
+                                         dataRoots: hitodeRoots, targets: targets, game: targetEntryID == nil ? nil : scopedEntries.first?.name)
+        }
     }
 
-    #if os(macOS)
-    /// Check only Hitode processes whose `--data-dir` targets this container or
-    /// one of its Hitode data roots. Fails closed if a Hitode process cannot be
-    /// inspected or lacks an identifiable `--data-dir`.
-    private static func ensureHitodeStopped(
-        containerPaths: Set<String>,
-        dataRoots: Set<String>
-    ) async throws {
-        let probe = try await HostCommand.run(
-            executable: URL(fileURLWithPath: "/usr/bin/pgrep"),
-            arguments: ["-x", "adv-run|adv-run64|hitode64"], environment: [:], timeout: 5
-        )
-        if !probe.signalled, probe.status == 1 {
-            return
+    static func hitodeConflict(arguments: [String], scopes: Set<String>, targets: [URL] = [], cwd: URL? = nil) -> Bool? {
+        func value(_ option: String) -> String? {
+            if let i = arguments.firstIndex(of: option), i + 1 < arguments.count { return arguments[i + 1] }
+            return arguments.first(where: { $0.hasPrefix(option + "=") }).map { String($0.dropFirst(option.count + 1)) }
         }
-        guard !probe.signalled, probe.status == 0,
-              let rawPids = String(data: probe.output, encoding: .utf8)
-        else {
-            throw BridgeFailure("container_busy", "Hitode is running or could not be checked")
+        func overlaps(_ path: String) -> Bool {
+            let actual = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+            return scopes.contains { root in actual == root || actual.hasPrefix(root + "/") || root.hasPrefix(actual + "/") }
         }
-        let pids = rawPids
-            .components(separatedBy: .whitespacesAndNewlines)
-            .filter { !$0.isEmpty && $0.allSatisfy(\.isNumber) }
-        guard !pids.isEmpty else {
-            throw BridgeFailure("container_busy", "Hitode is running or could not be checked")
+        // The executable's directory may be shared by two installations with
+        // different data roots (notably a BGI database next to the executable).
+        func resolved(_ raw: String) -> String? {
+            guard !raw.isEmpty else { return nil }
+            if raw.hasPrefix("/") { return raw }
+            return cwd?.appendingPathComponent(raw).standardizedFileURL.path
         }
-        let ps = try await HostCommand.run(
-            executable: URL(fileURLWithPath: "/bin/ps"),
-            arguments: ["-ww", "-o", "args=", "-p", pids.joined(separator: ",")],
-            environment: [:], timeout: 5
-        )
-        guard !ps.signalled, ps.status == 0,
-              let output = String(data: ps.output, encoding: .utf8)
-        else {
-            throw BridgeFailure("container_busy", "Hitode is running or could not be checked")
+        for option in ["--exe", "--wine-prefix"] {
+            if let value = value(option) {
+                guard let path = resolved(value) else { return nil }
+                if overlaps(path) { return true }
+            }
         }
+        let dir: String
+        if let rawDir = value("--data-dir"), let actual = resolved(rawDir) {
+            dir = actual
+        } else if value("--data-dir") == nil, let exe = value("--exe"), let cwd {
+            // Managed adv-shell Options::parse defaults to target/adv-data/<exe stem>,
+            // relative to the process working directory, not Maltoria's directory.
+            let stem = URL(fileURLWithPath: exe).deletingPathExtension().lastPathComponent
+            guard !stem.isEmpty && stem != "." && stem != ".." else { return nil }
+            dir = cwd.appendingPathComponent("target/adv-data").appendingPathComponent(stem).path
+        } else { return nil }
+        if overlaps(dir) { return true }
+        // Win32 Hitode uses dataDir.parent/wine while Win64 uses dataDir/wine64-prefix.
+        // Two external --data-dir siblings can therefore still share actual AppData.
+        let data = URL(fileURLWithPath: dir, isDirectory: true)
+        let prefixes = [data.deletingLastPathComponent().appendingPathComponent("wine"),
+                        data.appendingPathComponent("wine64-prefix")]
+        let paths = targets.map { $0.resolvingSymlinksInPath().standardizedFileURL.path }
+        return prefixes.contains { prefix in
+            ["", "drive_c/users/Player", "drive_c/users/Player/Documents",
+             "drive_c/users/Player/Saved Games", "drive_c/ProgramData"].contains { sub in
+                let root = prefix.appendingPathComponent(sub).resolvingSymlinksInPath().standardizedFileURL.path
+                return paths.contains { $0 == root || $0.hasPrefix(root + "/") }
+            }
+        }
+    }
+
+    private static func ensureHitodeStopped(containerPaths: Set<String>, dataRoots: Set<String>, targets: [URL], game: String?) async throws {
         let scopes = containerPaths.union(dataRoots)
-        for rawLine in output.components(separatedBy: .newlines) {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            if line.isEmpty { continue }
-            guard let dataDir = extractDataDirArgument(from: line) else {
-                // Unidentifiable Hitode invocation: fail closed.
-                throw BridgeFailure("container_busy", "Hitode is running or could not be checked")
+        guard !scopes.isEmpty else { return }
+        let probe = try await HostCommand.run(executable: URL(fileURLWithPath: "/usr/bin/pgrep"),
+            arguments: ["-u", String(geteuid()), "-x", "adv-run|adv-run64|hitode64"], environment: [:], timeout: 5)
+        if !probe.signalled && probe.status == 1 { return }
+        guard !probe.signalled, probe.status == 0, let raw = String(data: probe.output, encoding: .utf8) else {
+            throw BridgeFailure("save_probe_unavailable", "Hitode")
+        }
+        let pids = raw.split(whereSeparator: { $0.isWhitespace })
+        guard !pids.isEmpty, pids.count <= 256, pids.allSatisfy({ Int32($0).map { $0 > 0 } == true }) else {
+            throw BridgeFailure("save_probe_unavailable", "Hitode")
+        }
+        for pid in pids {
+            let description = "Hitode (PID " + pid + ")"
+            let args: [String]
+            #if os(Linux)
+            let proc = "/proc/" + pid
+            do {
+                let bytes = try Data(contentsOf: URL(fileURLWithPath: proc + "/cmdline"))
+                args = bytes.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
+            } catch {
+                if let id = Int32(pid), kill(id, 0) != 0 && errno == ESRCH { continue }
+                throw BridgeFailure("save_probe_unavailable", description)
             }
-            let resolved = URL(fileURLWithPath: dataDir).resolvingSymlinksInPath().standardizedFileURL.path
-            let standardized = URL(fileURLWithPath: dataDir).standardizedFileURL.path
-            let conflicts = scopes.contains { scope in
-                resolved == scope || resolved.hasPrefix(scope + "/") || scope.hasPrefix(resolved + "/")
-                    || standardized == scope || standardized.hasPrefix(scope + "/") || scope.hasPrefix(standardized + "/")
+            #else
+            // KERN_PROCARGS2 preserves argument boundaries (paths can contain spaces or " --").
+            var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, Int32(pid)!]
+            var size = 0
+            guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size >= MemoryLayout<Int32>.size, size <= 4 << 20 else {
+                if errno == ESRCH { continue }
+                throw BridgeFailure("save_probe_unavailable", description)
             }
-            if conflicts {
-                throw BridgeFailure("container_busy", "Hitode is running in this bottle")
+            var bytes = [UInt8](repeating: 0, count: size)
+            let count = bytes.withUnsafeMutableBytes { buf -> Int32 in
+                guard sysctl(&mib, 3, buf.baseAddress, &size, nil, 0) == 0 else { return -1 }
+                return buf.loadUnaligned(as: Int32.self)
+            }
+            if count == -1 && errno == ESRCH { continue }
+            guard count > 0, size > 4 else { throw BridgeFailure("save_probe_unavailable", description) }
+            var cursor = 4
+            while cursor < size && bytes[cursor] != 0 { cursor += 1 } // skip executable path
+            while cursor < size && bytes[cursor] == 0 { cursor += 1 } // skip alignment padding
+            var words: [String] = []
+            while words.count < Int(count) && cursor < size {
+                let start = cursor
+                while cursor < size && bytes[cursor] != 0 { cursor += 1 }
+                guard cursor < size else { throw BridgeFailure("save_probe_unavailable", description) }
+                words.append(String(decoding: bytes[start..<cursor], as: UTF8.self))
+                cursor += 1
+            }
+            guard words.count == Int(count) else { throw BridgeFailure("save_probe_unavailable", description) }
+            args = words
+            #endif
+            var verdict = hitodeConflict(arguments: args, scopes: scopes, targets: targets)
+            if verdict == nil {
+                // Only query this process's cwd if its arguments are relative
+                // or omit --data-dir. Do not enumerate unrelated open files.
+                #if os(Linux)
+                let raw = try? FileManager.default.destinationOfSymbolicLink(atPath: "/proc/" + pid + "/cwd")
+                #else
+                let result = try await HostCommand.run(executable: URL(fileURLWithPath: "/usr/sbin/lsof"),
+                    arguments: ["-a", "-p", String(pid), "-d", "cwd", "-F0n"], environment: [:], timeout: 5)
+                let raw: String? = if !result.signalled && result.status == 0 {
+                    result.output.split(separator: 0).compactMap { field -> String? in
+                        guard field.first == 110 else { return nil }
+                        return String(data: Data(field.dropFirst()), encoding: .utf8)
+                    }.first
+                } else { nil }
+                #endif
+                if let raw, raw.hasPrefix("/") {
+                    verdict = hitodeConflict(arguments: args, scopes: scopes, targets: targets, cwd: URL(fileURLWithPath: raw))
+                }
+                if verdict == nil, let id = Int32(pid), kill(id, 0) != 0 && errno == ESRCH { continue }
+            }
+            guard let conflict = verdict else {
+                throw BridgeFailure("save_probe_unavailable", description)
+            }
+            if conflict {
+                throw BridgeFailure("save_scope_busy", [game, description].compactMap { $0 }.joined(separator: " · "))
             }
         }
     }
-
-    private static func extractDataDirArgument(from commandLine: String) -> String? {
-        guard let marker = commandLine.range(of: "--data-dir ") else { return nil }
-        let rest = commandLine[marker.upperBound...]
-        let value: Substring = if let nextFlag = rest.range(of: " --") {
-            rest[..<nextFlag.lowerBound]
-        } else {
-            rest
-        }
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
-    }
-    #endif
 
     static func requireManagedHitode(_ installation: AdvRunInstallation?, environment: [String: String]) throws {
         guard let installation, ["bundle", "application-support"].contains(installation.source),

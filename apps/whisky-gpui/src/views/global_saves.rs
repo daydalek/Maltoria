@@ -314,9 +314,9 @@ impl GlobalSaves {
     }
 }
 enum ResultPage {
-    Prepared(maltoria_saves::remote::StagedBackup, HashSet<String>),
+    Prepared(maltoria_saves::remote::StagedBackup, HashSet<String>, Vec<String>),
     Data(Inventory),
-    Completed(Inventory, Batch, BTreeMap<String, batch::WarningReview>),
+    Completed(Inventory, Batch, BTreeMap<String, batch::WarningReview>, Vec<String>),
     Reviewed(Review),
     Audited(maltoria_saves::Inventory),
 }
@@ -413,7 +413,8 @@ impl WhiskyApp {
                 }
                 let mut check = false;
                 match result {
-                    Ok(ResultPage::Prepared(plan, ids)) => {
+                    Ok(ResultPage::Prepared(plan, ids, details)) => {
+                        if !details.is_empty() {g.error=Some(details.join("\n"));}
                         if this.preview.sheet == Some(crate::state::PreviewSheet::GlobalSaves)
                             && g.tab == Tab::Library
                         {
@@ -457,7 +458,8 @@ impl WhiskyApp {
                             g.note_input = None;
                         }
                     }
-                    Ok(ResultPage::Completed(data, b, warnings)) => {
+                    Ok(ResultPage::Completed(data, b, warnings, details)) => {
+                        if !details.is_empty() {g.error=Some(details.join("\n"));}
                         g.last_warnings = Some((b.id.clone(), warnings));
                         g.data = data;
                         g.apply_batch_checks(&b);
@@ -563,7 +565,7 @@ impl WhiskyApp {
                 });
             }
         }
-        let mut probe = self.bridge.restore_probe();
+        let mut probe = self.bridge.targeted_restore_probe();
         let cancel = Arc::new(AtomicBool::new(false));
         self.global_saves.cancel = Some(cancel.clone());
         let progress = self.global_saves.progress.clone();
@@ -641,8 +643,10 @@ impl WhiskyApp {
                 if running.contains(id) {
                     target.sources = Err(Reason::Running)
                 }
+                let paths = target.sources.as_ref().ok().map(|v| v.iter().map(|s|s.physical.clone()).collect::<Vec<_>>()).unwrap_or_default();
+                let owner = row.container.as_ref().zip(row.entry.as_ref()).map(|(c,e)| maltoria_saves::identity::EntryKey { container:c.to_string_lossy().into_owned(),entry:e.clone() });
                 targets.push(target);
-                containers.insert(id.clone(), row.container.clone());
+                containers.insert(id.clone(), (row.container.clone(), owner, paths));
             }
             let opts = Options {
                 confirm_large: confirmation
@@ -650,6 +654,7 @@ impl WhiskyApp {
                     .map(|ticket| (ticket.set_id().to_owned(), ticket))
                     .collect(),
             };
+            let mut details = BTreeMap::<String,String>::new();
             let mut checked: Option<(String, Instant)> = None;
             let ready = |g: &GameIdentity| {
                 if checked.as_ref().is_some_and(|(id, t)| {
@@ -657,11 +662,12 @@ impl WhiskyApp {
                 }) {
                     return Ok(());
                 }
-                let p = containers
-                    .get(&g.set_id)
-                    .and_then(Option::as_ref)
-                    .ok_or(Reason::Unbound)?;
-                probe(p).map_err(|_| Reason::Unknown)?;
+                let (p, owner, paths) = containers.get(&g.set_id).ok_or(Reason::Unbound)?;
+                let path = p.as_ref().ok_or(Reason::Unbound)?;
+                if let Err(e) = probe(path, owner.as_ref(), paths) {
+                    details.insert(g.set_id.clone(), format!("{}: {}", g.title, e));
+                    return Err(Reason::Unknown);
+                }
                 checked = Some((g.set_id.clone(), Instant::now()));
                 Ok(())
             };
@@ -671,12 +677,18 @@ impl WhiskyApp {
                 }
             };
             if guided {
-                return maltoria_saves::remote::StagedBackup::prepare(
+                let staged = maltoria_saves::remote::StagedBackup::prepare(
                     &repo, &targets, &cancel, ready, observe,
-                ).map(|plan| ResultPage::Prepared(plan, ids));
+                );
+                let problems = details.into_values().collect::<Vec<_>>();
+                return match staged {
+                    Ok(plan) => Ok(ResultPage::Prepared(plan, ids, problems)),
+                    Err(_) if !problems.is_empty() => Err(io::Error::other(problems.join("\n"))),
+                    Err(e) => Err(e),
+                };
             }
             let (b, warnings) = batch::run_reviewed(&repo, &targets, &opts, &cancel, ready, observe)?;
-            Ok(ResultPage::Completed(inventory(&repo)?, b, warnings))
+            Ok(ResultPage::Completed(inventory(&repo)?, b, warnings, details.into_values().collect()))
         })
     }
     fn mark_global_version(&mut self, id: String, mark: Mark, cx: &mut Context<Self>) {
@@ -2106,12 +2118,20 @@ impl WhiskyApp {
             }
         }
 
+        let motion = self.motion_enabled(cx);
+        let page = gpui_kit::base::Presence::new(ElementId::from(("save-task-enter", self.global_saves.tab as usize)), true)
+            .transition(self.timing(theme::DURATION_SHORT_4, cx)).sample(window, cx);
+        let progress = gpui_kit::base::Presence::new("save-progress", busy)
+            .transition(self.timing(theme::DURATION_SHORT_4, cx)).sample(window,cx);
+        let task_body = if motion && page.progress < 1.0 {
+            gpui_kit::base::MotionReveal::new("save-task-mask", page.progress, body.opacity(page.progress).into_any_element()).into_any_element()
+        } else { body.into_any_element() };
         col()
             .size_full()
             .min_h_0()
             .child(header_band)
-            .children(banners)
-            .child(self.flex_scroll(self.global_saves.tab.scroll_id(), body, cx))
+            .child(div().when(busy, |b| b.opacity(progress.progress)).children(banners))
+            .child(self.flex_scroll(self.global_saves.tab.scroll_id(), task_body, cx))
             .into_any_element()
     }
     fn save_pager(&self, section: Pager, count: usize, cx: &Context<Self>) -> AnyElement {

@@ -28,6 +28,7 @@ public final class ApplicationTranslationService {
     public static let methods = [
         "translation.providers/list", "translation.providers/save", "translation.providers/delete",
         "translation.credential.set", "translation.credential.delete",
+        "translation.draft.models", "translation.draft.testConnection",
         "translation.models", "translation.modelInfo", "translation.testConnection",
         "translation.settings/get", "translation.settings/save",
         "translation.cache/list", "translation.cache/delete",
@@ -192,12 +193,32 @@ public final class ApplicationTranslationService {
             return try await setCredential(params)
         case "translation.credential.delete":
             return try await deleteCredential(params)
+        case "translation.draft.models", "translation.draft.testConnection":
+            guard let value = params["draft"] else { throw BridgeFailure("invalid_params", "Missing draft") }
+            var draft = try value.decoded(ProviderConfiguration.self)
+            draft.credentialReference = nil // Never accept a reference supplied by a draft.
+            try draft.validate()
+            var probe = translator
+            if let key = params["key"]?.string, !key.isEmpty {
+                let temporary = SessionOnlyCredentialStore()
+                let reference = UUID().uuidString
+                try await temporary.store(key, for: reference)
+                draft.credentialReference = reference
+                probe = translator.usingCredentialStore(temporary)
+            } else if let saved = try await catalog.providers().first(where: { $0.id == draft.id }),
+                      saved.kind == draft.kind, saved.baseURL == draft.baseURL {
+                draft.credentialReference = saved.credentialReference
+            }
+            if method == "translation.draft.models" {
+                return try await discoverModels(draft, using: probe)
+            }
+            return try await testConnection(draft, using: probe)
         case "translation.models":
-            return try await discoverModels(params)
+            return try await discoverModels(provider(providerID(params)), using: translator)
         case "translation.modelInfo":
             return try await modelInfo(params)
         case "translation.testConnection":
-            return try await testConnection(params)
+            return try await testConnection(provider(providerID(params)), using: translator)
         case "translation.settings/get":
             return try await getSettings()
         case "translation.settings/save":
@@ -314,8 +335,7 @@ public final class ApplicationTranslationService {
         return .object(["deleted": .bool(true)])
     }
 
-    private func discoverModels(_ params: [String: JSONValue]) async throws -> JSONValue {
-        let profile = try await provider(providerID(params))
+    private func discoverModels(_ profile: ProviderConfiguration, using translator: TranslationService) async throws -> JSONValue {
         try await requireRemoteAccess(for: profile)
         let models = try await translator.discoverModels(for: profile)
         return try .encoded(models)
@@ -329,8 +349,7 @@ public final class ApplicationTranslationService {
         return try await .encoded(translator.modelInfo(id: model, for: profile))
     }
 
-    private func testConnection(_ params: [String: JSONValue]) async throws -> JSONValue {
-        let profile = try await provider(providerID(params))
+    private func testConnection(_ profile: ProviderConfiguration, using translator: TranslationService) async throws -> JSONValue {
         try await requireRemoteAccess(for: profile)
         let translation: String
         if profile.kind == .localBuiltIn {

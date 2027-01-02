@@ -379,6 +379,7 @@ impl WhiskyApp {
                     }
                     Err(message) => this.cloud_accounts.notice = Some(message),
                 }
+                if login {this.check_sync_on_startup(cx);}
                 this.cloud_accounts.load = None;
                 this.refresh_cloud_accounts(cx);
                 cx.notify();
@@ -480,6 +481,7 @@ impl WhiskyApp {
         self.cloud_accounts.operation = None;
         self.cloud_accounts.notice = notice;
         self.cloud_accounts.load = None;
+        self.check_sync_on_startup(cx);
         self.refresh_cloud_accounts(cx);
         cx.notify();
     }

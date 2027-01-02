@@ -99,3 +99,11 @@ extension ApplicationService {
             ? try ContainerRegistry.acquireShared(workspace) : nil
     }
 }
+
+/// Old clients send one feature; new clients approve all prerequisites of one operation.
+public func requestedWineFeatures(_ params: [String: JSONValue]) throws -> [String] {
+    guard let batch = params["features"] else { return [try params.text("feature")] }
+    let ids = try batch.decoded([String].self)
+    guard !ids.isEmpty else { throw BridgeFailure("invalid_params", "Expected non-empty features") }
+    return ids
+}
