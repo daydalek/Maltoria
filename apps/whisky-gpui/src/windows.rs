@@ -393,7 +393,6 @@ impl Render for SettingsWindow {
                         format!("settings-nav:{}", section.id()),
                         section.label(),
                         section.icon(),
-                        if selected { ACCENT } else { muted_color() },
                         badge_count,
                         selected,
                     )

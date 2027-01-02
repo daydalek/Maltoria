@@ -120,7 +120,7 @@ impl WhiskyApp {
         let mode = picked;
         Button::new("library-view-menu")
             .label(format!("{current}  ⌄"))
-            .rounded_full()
+            .rounded(px(RADIUS_SM))
             .h(px(34.))
             .tooltip(strings.settings.view_picker_menu_tip)
             .dropdown_menu(move |mut menu, _, _| {

@@ -1,10 +1,8 @@
 //! Visual tokens shared by every surface, with dynamic Light / Dark / System
 //! appearance adaptation.
 //!
-//! Combines Material Design 3 tonal surface elevation and unified expressive
-//! contours with the Google AI Era "Energy" color language (hand-tuned
-//! hue-shifted pairings and "1 + 1 = 3" chromatic intersections) anchored to
-//! Maltoria's indigo-violet and warm malt-gold identity.
+//! A gallery canvas in paper or graphite, with a single malt accent. Artwork
+//! and its sampled palette belong to the work; chrome is intentionally neutral.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -26,16 +24,24 @@ const FROSTED_DARK_TEXTURE_JPG: &[u8] = include_bytes!("../resources/backgrounds
 
 // MARK: - Core brand & M3 tonal baseline constants
 
-/// Muted lavender-gray secondary label tone (M3 dark `onSurfaceVariant`).
-pub(crate) const MUTED: u32 = 0x9b96a6;
+/// Muted warm-gray secondary label tone (M3 dark `onSurfaceVariant`).
+pub(crate) const MUTED: u32 = 0xb0ada7;
 /// Crisp off-white primary text (M3 dark `onSurface`).
-pub(crate) const TEXT: u32 = 0xf0edf6;
+pub(crate) const TEXT: u32 = 0xf1eeea;
 /// Signature Maltoria warm malt-amber accent.
-pub(crate) const ACCENT: u32 = 0xff891b;
-pub(crate) const ACCENT_HOVER: u32 = 0xffa03d;
+pub(crate) const ACCENT: u32 = 0xf3984f;
+/// Ink on a solid warm malt fill, including over dark artwork.
+pub(crate) const ON_MALT: u32 = 0x27180f;
+
+/// Equal-width numerals in the platform UI font; other glyphs stay proportional.
+pub(crate) fn tabular_figures() -> gpui_kit::FontFeatures {
+    static TABULAR: OnceLock<gpui_kit::FontFeatures> = OnceLock::new();
+    TABULAR.get_or_init(|| gpui_kit::FontFeatures(Arc::new(vec![("tnum".into(), 1)]))).clone()
+}
+pub(crate) const ACCENT_HOVER: u32 = 0xffad65;
 /// Light-mode accent: a deeper, less saturated amber so large filled
 /// controls stay warm instead of reading as safety orange on a pale page.
-pub(crate) const ACCENT_LIGHT: u32 = 0xdc6c12;
+pub(crate) const ACCENT_LIGHT: u32 = 0x994510;
 // Connection state. Added for the M1a status pill and failure dialog.
 pub(crate) const SUCCESS: u32 = 0x3ecf8e;
 pub(crate) const DANGER: u32 = 0xff5f57;
@@ -196,17 +202,17 @@ pub(crate) const DURATION_LONG_2: u64 = 500;
 // to change which frame an exit transition finishes on. Retune them together
 // with the visual-test capture, never on their own.
 /// Hover and other micro state changes.
-pub(crate) const HOVER_MS: u64 = 180;
+pub(crate) const HOVER_MS: u64 = 140;
 /// Card-focus transitions on the staggered timeline: opacity, node, connector.
 pub(crate) const FOCUS_MS: u64 = 220;
 /// Ambient backdrop crossfade.
-pub(crate) const BACKDROP_MS: u64 = 420;
+pub(crate) const BACKDROP_MS: u64 = 240;
 /// Detail panel presence.
 pub(crate) const DETAIL_MS: u64 = 240;
 /// Toast presence.
 pub(crate) const NOTICE_MS: u64 = 180;
 /// Sidebar width spring.
-pub(crate) const SIDEBAR_MS: u64 = 320;
+pub(crate) const SIDEBAR_MS: u64 = 210;
 /// Default spatial spring response.
 pub(crate) const SPRING_MS: u64 = 350;
 /// Spatial spring response when "lively" motion is enabled.
@@ -485,8 +491,8 @@ impl BaseTone {
     /// keeps each tone's character instead of greying every preset out.
     fn colors(self, dark: bool) -> (u32, u32) {
         match (self, dark) {
-            (Self::Warm, false) => (0xf4f1ea, 0x2b2620),
-            (Self::Warm, true) => (0x16151a, 0xcfcbf0),
+            (Self::Warm, false) => (0xf8f7f4, 0x24211f),
+            (Self::Warm, true) => (0x1a1918, 0xf0ede7),
             (Self::White, _) => (0xffffff, 0x000000),
             (Self::Gray, false) => (0xf2f2f4, 0x000000),
             (Self::Gray, true) => (0x1c1c1f, 0xffffff),
@@ -639,11 +645,11 @@ pub(crate) fn sync_theme(
     {
         Theme::change(kit_mode, None, cx);
         Theme::update(cx, |theme| {
-            let white: gpui_kit::Hsla = gpui_kit::rgb(0xffffff).into();
+            let on_primary: gpui_kit::Hsla = gpui_kit::rgb(if dark { ON_MALT } else { 0xffffff }).into();
             let (primary, primary_hover, primary_active) = if dark {
-                (ACCENT, ACCENT_HOVER, 0xe0740e)
+                (ACCENT, ACCENT_HOVER, 0xde8343)
             } else {
-                (ACCENT_LIGHT, 0xe87a1f, 0xc35f0c)
+                (ACCENT_LIGHT, 0x82390c, 0x73340b)
             };
             let primary: gpui_kit::Hsla = gpui_kit::rgb(primary).into();
             let primary_hover: gpui_kit::Hsla = gpui_kit::rgb(primary_hover).into();
@@ -665,11 +671,11 @@ pub(crate) fn sync_theme(
             theme.colors.primary = primary;
             theme.colors.primary_hover = primary_hover;
             theme.colors.primary_active = primary_active;
-            theme.colors.primary_foreground = white;
+            theme.colors.primary_foreground = on_primary;
             theme.colors.button_primary = primary;
             theme.colors.button_primary_hover = primary_hover;
             theme.colors.button_primary_active = primary_active;
-            theme.colors.button_primary_foreground = white;
+            theme.colors.button_primary_foreground = on_primary;
             theme.colors.progress_bar = primary;
             theme.colors.slider_bar = primary;
             theme.colors.caret = primary;
@@ -764,11 +770,11 @@ pub(crate) fn text() -> u32 {
 }
 
 pub(crate) fn subtext() -> u32 {
-    if is_dark() { 0xc9c4d4 } else { 0x535049 }
+    if is_dark() { 0xccc9c4 } else { 0x535049 }
 }
 
 pub(crate) fn muted_color() -> u32 {
-    if is_dark() { MUTED } else { 0x7a766e }
+    if is_dark() { MUTED } else { 0x625e58 }
 }
 
 pub(crate) fn hover() -> u32 {
@@ -896,84 +902,29 @@ pub(crate) fn code_bg() -> u32 {
 }
 
 pub(crate) fn pill_selected_text() -> u32 {
-    if is_dark() { 0xffffff } else { 0x262522 }
+    if is_dark() { ON_MALT } else { 0xffffff }
 }
 
-// MARK: - Google AI Era "Energy" Palette (Hue-Shifted + "1 + 1 = 3" Activation)
-
-/// Cosmic indigo anchor for AI reasoning / translation surfaces.
+// Translation and legacy navigation call sites share the gallery palette.
+// Keep the compatibility roles until their callers are migrated: they no
+// longer form a second, attention-seeking spectrum.
 #[allow(dead_code)]
-pub(crate) fn energy_indigo() -> u32 {
-    if is_dark() { 0x7c7eff } else { 0x4f46e5 }
-}
-
-/// Luminous violet midpoint for AI active states.
-pub(crate) fn energy_violet() -> u32 {
-    if is_dark() { 0xb490ff } else { 0x7c3aed }
-}
-
-/// Hue-shifted high-luminance electric cyan (blues bend toward cyan as luminance rises).
-pub(crate) fn energy_cyan() -> u32 {
-    if is_dark() { 0x38bdf8 } else { 0x0284c7 }
-}
-
-/// Hue-shifted luminous coral-pink (warm amber/red curves into coral-pink as luminance rises).
+pub(crate) fn energy_indigo() -> u32 { subtext() }
+pub(crate) fn energy_violet() -> u32 { accent_fg() }
+pub(crate) fn energy_cyan() -> u32 { subtext() }
 #[allow(dead_code)]
-pub(crate) fn energy_coral() -> u32 {
-    if is_dark() { 0xff7597 } else { 0xe11d48 }
-}
+pub(crate) fn energy_coral() -> u32 { subtext() }
+pub(crate) fn energy_spark() -> u32 { accent_fg() }
+pub(crate) fn energy_surface_bg() -> u32 { card_bg_subtle() }
+pub(crate) fn energy_surface_border() -> u32 { surface_border() }
 
-/// "1 + 1 = 3" chromatic intersection hue sparked where violet & warm/cyan energy layers overlap.
-pub(crate) fn energy_spark() -> u32 {
-    if is_dark() { 0xe879f9 } else { 0xc026d3 }
-}
-
-/// Subtle translucent surface container for active AI energy pills and banners.
-pub(crate) fn energy_surface_bg() -> u32 {
-    if is_dark() { 0x8b5cf624 } else { 0x7c3aed14 }
-}
-
-/// Translucent violet-spark border for active AI energy containers.
-pub(crate) fn energy_surface_border() -> u32 {
-    if is_dark() { 0xb490ff66 } else { 0x7c3aed4d }
-}
-
-/// One gradient colour stop: an `0xRRGGBBAA` value and its position in `0..=1`.
 pub(crate) type Stop = (u32, f32);
-
-/// Hue-shifted intelligence gradient (violet -> electric blue -> electric cyan).
-///
-/// The middle stop is hand-picked rather than interpolated. A straight
-/// violet-to-cyan blend passes through a flat periwinkle that reads as a
-/// washed-out midpoint; the electric-blue stop keeps the transition saturated
-/// and lets the hue drift toward cyan the way blue light does as luminance
-/// rises.
-pub(crate) fn energy_intelligence_gradient() -> [Stop; 3] {
-    if is_dark() {
-        [(0x9b6bffff, 0.), (0x6f8bffff, 0.5), (0x38bdf8ff, 1.)]
-    } else {
-        [(0x7c3aedff, 0.), (0x5b6cf0ff, 0.5), (0x0ea5e9ff, 1.)]
-    }
-}
-
-/// Hue-shifted Maltoria spark gradient (electric violet -> coral-pink -> malt amber).
-///
-/// The middle stop is the "1 + 1 = 3" intersection hue: where violet energy
-/// and warm malt light overlap, coral-pink blooms. Interpolating violet
-/// straight to amber instead passes through a dusty rose (`0xd98c8d`) that
-/// loses the luminosity the identity depends on.
 pub(crate) fn energy_malt_gradient() -> [Stop; 3] {
-    if is_dark() {
-        [(0xb490ffff, 0.), (0xff7597ff, 0.5), (0xff891bff, 1.)]
-    } else {
-        [(0x7c3aedff, 0.), (0xe11d48ff, 0.5), (0xe8770fff, 1.)]
-    }
+    // Used by legacy brand panels. Low-contrast material, never a neon spectrum.
+    [(bg() << 8 | 255, 0.), (surface_container_low() << 8 | 255, 0.5),
+     (surface_container() << 8 | 255, 1.)]
 }
-
-/// Single dominant hue for the Translation / LunaHook AI module.
-pub(crate) fn module_translation_fg() -> u32 {
-    energy_violet()
-}
+pub(crate) fn module_translation_fg() -> u32 { subtext() }
 
 // Frosted controls drawn over cover artwork (status badges, play circles,
 // hero navigation). Dark values match the M0 baseline verbatim.
@@ -1010,7 +961,7 @@ pub(crate) fn live_dot() -> u32 {
 }
 
 pub(crate) fn accent_fg() -> u32 {
-    if is_dark() { ACCENT } else { 0xd86b06 }
+    if is_dark() { ACCENT } else { 0x92440f }
 }
 
 pub(crate) fn accent_subtle_bg() -> u32 {
@@ -1282,6 +1233,31 @@ mod tests {
                 assert!(size.width.0 > 0 && size.height.0 > 0);
             }
         }
+    }
+
+    #[test]
+    fn gallery_default_small_type_and_primary_actions_meet_aa() {
+        fn luminance(color: u32) -> f64 {
+            let c = |shift: u32| {
+                let x = f64::from((color >> shift) & 255) / 255.;
+                if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * c(16) + 0.7152 * c(8) + 0.0722 * c(0)
+        }
+        let _guard = lock_palette();
+        set_base_tones(BaseTone::Warm, BaseTone::Warm);
+        for dark in [false, true] {
+            set_dark(dark);
+            for (fg, bg) in [
+                (text(), bg()), (muted_color(), bg()), (muted_color(), surface_container_low()),
+                (accent_fg(), bg()), (pill_selected_text(), accent_fg()),
+                (ON_MALT, ACCENT), (0xffffff, ACCENT_LIGHT),
+            ] {
+                let (a, b) = (luminance(fg), luminance(bg));
+                assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5, "{fg:06x} on {bg:06x}");
+            }
+        }
+        set_dark(true);
     }
 
     #[test]

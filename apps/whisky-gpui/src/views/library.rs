@@ -83,19 +83,7 @@ fn cover_level_index(levels: &[f32], current: f32) -> usize {
         .unwrap_or(0)
 }
 
-/// Single dominant hue per navigation domain (Google Design iconography guide:
-/// distinct tool hues improve recognition speed over monochrome lists).
-fn sidebar_symbol_color(symbol: &str) -> u32 {
-    match symbol {
-        "rows-3" => energy_cyan(),
-        "store" => energy_violet(),
-        "tag" | "tag-x" => energy_coral(),
-        _ => accent_fg(),
-    }
-}
-
-/// One Material 3 Navigation Drawer pill row. Active items receive a full-pill
-/// tonal indicator; each domain keeps a single dominant hue on its icon.
+/// Expanded and compact navigation share the same selection hierarchy.
 fn sidebar_row(
     id: impl Into<ElementId>,
     label: &str,
@@ -107,7 +95,6 @@ fn sidebar_row(
         id,
         label.to_owned(),
         symbol,
-        sidebar_symbol_color(symbol),
         Some(count),
         selected,
     )
@@ -115,7 +102,7 @@ fn sidebar_row(
 
 /// One Material 3 Navigation Rail pill indicator, mirroring a `sidebar_row` icon.
 fn sidebar_icon(id: impl Into<ElementId>, symbol: &str, selected: bool) -> Stateful<Div> {
-    let icon_color = sidebar_symbol_color(symbol);
+    let icon_color = if selected { accent_fg() } else { subtext() };
     row()
         .id(id)
         .w(px(44.))
@@ -492,7 +479,7 @@ impl WhiskyApp {
                 actions = actions.child(
                     Button::new("empty-clear-studio-filter")
                         .label(strings.library.clear_studio_filter)
-                        .primary()
+                        .when(query.is_empty(), |b| b.primary())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.clear_studio_filter(cx);
                         })),
@@ -502,7 +489,7 @@ impl WhiskyApp {
                 actions = actions.child(
                     Button::new("empty-clear-tag-filter")
                         .label(strings.library.clear_tag_filter)
-                        .primary()
+                        .when(query.is_empty() && !self.studio_filter.is_active(), |b| b.primary())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.clear_tag_filter(cx);
                         })),
@@ -531,22 +518,7 @@ impl WhiskyApp {
                     .items_center()
                     .gap(px(theme::SPACE_XL))
                     .p(px(theme::SPACE_4XL))
-                    .rounded(px(RADIUS_LG))
-                    .bg(rgb(surface_container_low()))
-                    .border_1()
-                    .border_color(rgba(card_border()))
-                    .child(
-                        div()
-                            .size(px(52.))
-                            .rounded(px(RADIUS_MD))
-                            .bg(rgba(accent_subtle_bg()))
-                            .border_1()
-                            .border_color(rgba(accent_subtle_border()))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon(symbol, theme::ICON_2XL).text_color(rgb(accent_fg()))),
-                    )
+                    .child(icon(symbol, theme::ICON_3XL).text_color(rgb(muted_color())))
                     .child(
                         div()
                             .typ(theme::TypeRole::HeadlineMedium)
@@ -1461,17 +1433,17 @@ impl WhiskyApp {
             .when(is_library, |d| {
                 d.child(
                     div()
-                        .w(px(210.))
+                        .w(px(if f32::from(window.viewport_size().width) < 1060. { 150. } else { 210. }))
                         .flex_shrink_0()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .rounded_full()
+                        .rounded(px(RADIUS_SM))
                         .overflow_hidden()
-                        .bg(rgb(surface_container_high()))
+                        .bg(rgb(surface_container_low()))
                         .border_1()
                         .border_color(rgba(surface_border()))
                         .child(
                             gpui_kit::component::input::Input::new(&self.search)
-                                .prefix(icon("search", theme::ICON_SM).text_color(rgb(accent_fg())))
+                                .prefix(icon("search", theme::ICON_SM).text_color(rgb(muted_color())))
                                 .cleanable(true),
                         ),
                 )
@@ -1674,7 +1646,7 @@ impl WhiskyApp {
         let mut keep = Vec::with_capacity(active.len());
         for &i in active.iter() {
             let target = if self.hovered.is_some() && self.ambient_index == i {
-                0.24_f32
+                0.12_f32
             } else {
                 0.0
             };
@@ -1722,8 +1694,8 @@ impl WhiskyApp {
             cx,
         );
         // Frame stays fixed; only artwork expands, avoiding shelf reflow.
-        let iw = width * (1. + amount * 0.045);
-        let ih = height * (1. + amount * 0.045);
+        let iw = width * (1. + amount * 0.018);
+        let ih = height * (1. + amount * 0.018);
         let artwork = self.artwork(index);
         let title = if title_overlay {
             self.game(index)
@@ -1747,7 +1719,7 @@ impl WhiskyApp {
                 } else {
                     surface_border()
                 }))
-                .when(hovering, |d| d.shadow_lg())
+
                 .cursor_pointer()
                 .on_hover(cx.listener(move |this, active, _, cx| {
                     let changed = if *active {
@@ -1792,7 +1764,7 @@ impl WhiskyApp {
                     div()
                         .absolute()
                         .inset_0()
-                        .bg(rgba(fade_rgb(0x000000, 0.28 * amount))),
+                        .bg(rgba(fade_rgb(0x000000, 0.12 * amount))),
                 )
             })
             // Overlay title is used by the classic card; the shelf draws its
@@ -1903,8 +1875,8 @@ impl WhiskyApp {
         let center_wide = self.flag("center-cover-text")
             && self.game(index).is_some_and(|game| game.landscape);
         // Frame stays fixed; artwork zooms inside overflow so the grid never reflows.
-        let iw = width * (1. + amount * 0.045);
-        let ih = art_h * (1. + amount * 0.045);
+        let iw = width * (1. + amount * 0.018);
+        let ih = art_h * (1. + amount * 0.018);
         let stage = div()
             .relative()
             .w(px(width))
@@ -1923,7 +1895,7 @@ impl WhiskyApp {
                     } else {
                         surface_border()
                     }))
-                    .map(|d| if hovering { d.shadow_lg() } else { d.shadow_sm() })
+
                     .child(match artwork {
                         Some(path) => self
                             .cover_image(path, cx)
@@ -1943,7 +1915,7 @@ impl WhiskyApp {
                             div()
                                 .absolute()
                                 .inset_0()
-                                .bg(rgba(fade_rgb(0x000000, 0.28 * amount))),
+                                .bg(rgba(fade_rgb(0x000000, 0.12 * amount))),
                         )
                     }),
             )
@@ -2017,19 +1989,16 @@ impl WhiskyApp {
                     .w_full()
                     .h(px(caption_h))
                     .flex_shrink_0()
-                    .pt(px(SPACE_LG))
+                    .pt(px(SPACE_MD))
                     .child(
                         div()
                             .w_full()
-                            .h(px(20.))
-                            .typ(theme::TypeRole::BodyLarge)
-                            .font_weight(if hovering {
-                                FontWeight::BOLD
-                            } else {
-                                FontWeight::SEMIBOLD
-                            })
+                            .max_h(px(38.))
+                            .typ(theme::TypeRole::TitleMedium)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .line_height(relative(1.25))
                             .text_color(rgb(text()))
-                            .truncate()
+                            .line_clamp(2)
                             .when(center_wide, |d| d.text_center())
                             .child(title),
                     )
@@ -2039,7 +2008,7 @@ impl WhiskyApp {
                             .h(px(16.))
                             .mt(px(SPACE_XXS))
                             .typ(theme::TypeRole::BodySmall)
-                            .text_color(rgb(if hovering { subtext() } else { muted_color() }))
+                            .text_color(rgb(muted_color()))
                             .truncate()
                             .when(center_wide, |d| d.text_center())
                             .child(subtitle),
@@ -2202,15 +2171,13 @@ impl WhiskyApp {
             .id(("studio-cluster-header", cluster_pos))
             .absolute()
             .top(px(top))
-            .left(px(18.))
-            .right(px(18.))
+            .left(px(crate::library_layout::SHELF_MARGIN))
+            .right(px(crate::library_layout::SHELF_MARGIN))
             .h(px(34.))
-            .px(px(theme::SPACE_2XL))
+            .px(px(theme::SPACE_XS))
             .gap(px(theme::SPACE_MD))
-            .rounded_full()
-            .bg(rgb(surface_container_low()))
-            .border_1()
-            .border_color(rgba(card_border()))
+            .border_b_1()
+            .border_color(rgba(divider()))
             .items_center()
             .child(
                 row()
@@ -2230,7 +2197,6 @@ impl WhiskyApp {
                         )
                         .text_color(rgb(muted_color())),
                     )
-                    .child(icon("building-2", theme::ICON_MD).text_color(rgb(accent_fg())))
                     .child(
                         div()
                             .truncate()

@@ -16,7 +16,7 @@ use crate::theme;
 use crate::controls::TypeExt;
 
 /// Hero slide crossfade.
-const SLIDE_MS: u64 = 500;
+const SLIDE_MS: u64 = 240;
 
 /// The first shelf's heading and a sliver of its covers are the scroll cue.
 const SHELF_PEEK: f32 = 56.;
@@ -90,7 +90,7 @@ impl WhiskyApp {
             if self.immersive_hero_hovered {
                 1_f32
             } else {
-                0.
+                0.78
             },
             self.timing(HOVER_MS, cx),
             window,
@@ -111,7 +111,6 @@ impl WhiskyApp {
                     cx.notify();
                 }
             }));
-        let mut alphas = Vec::with_capacity(count);
         for (position, &index) in featured.iter().enumerate() {
             let alpha = transition(
                 ElementId::from(("immersive-slide", position)),
@@ -120,112 +119,54 @@ impl WhiskyApp {
                 window,
                 cx,
             );
-            alphas.push(alpha);
             if alpha > 0.001 {
                 hero = hero.child(self.immersive_slide_art(index, alpha, cx));
             }
         }
-        // Scrims are shared across slides, so a crossfade never doubles the
-        // darkening. GPUI gradients take exactly two stops, so each falloff is
-        // stacked from two layers to approximate a smooth curve.
+        // Keep the illustration open at the top/right. Scrim only the two
+        // surfaces that carry text. Never fade toward a light page underneath
+        // white captions; the hero is an editorial plate in both appearances.
         hero = hero
-            .child(
-                div().absolute().size_full().bg(linear_gradient(
+            .child(div().absolute().size_full().bg(linear_gradient(
+                90.,
+                linear_color_stop(rgba(HERO_SCRIM), 0.),
+                linear_color_stop(rgba(0x00000000), 0.90),
+            )))
+            .child(div().absolute().bottom_0().left_0().w_full()
+                .h(relative(0.54))
+                .bg(linear_gradient(
                     180.,
-                    linear_color_stop(rgba(0x000000b0), 0.),
-                    linear_color_stop(rgba(0x00000000), 0.22),
-                )),
-            )
-            .child(
-                div().absolute().size_full().bg(linear_gradient(
-                    90.,
-                    linear_color_stop(rgba(HERO_SCRIM), 0.),
-                    linear_color_stop(rgba(0x00000000), 0.72),
-                )),
-            )
-            .child(
-                div().absolute().size_full().bg(linear_gradient(
-                    90.,
-                    linear_color_stop(rgba(0x00000066), 0.25),
-                    linear_color_stop(rgba(0x00000000), 0.95),
-                )),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .bottom_0()
-                    .left_0()
-                    .w_full()
-                    .h(px(300.))
-                    .bg(linear_gradient(
-                        180.,
-                        linear_color_stop(rgba(0x00000000), 0.),
-                        linear_color_stop(rgba(bg() << 8 | 0xff), 1.),
-                    )),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .bottom_0()
-                    .left_0()
-                    .w_full()
-                    .h(px(160.))
-                    .bg(linear_gradient(
-                        180.,
-                        linear_color_stop(rgba(0x00000000), 0.3),
-                        linear_color_stop(rgba(bg() << 8 | 0xff), 1.),
-                    )),
-            );
-        for (position, &index) in featured.iter().enumerate() {
-            if alphas[position] > 0.001 {
-                hero = hero.child(self.immersive_hero_content(
-                    index,
-                    width,
-                    hero_h,
-                    alphas[position],
-                    cx,
-                ));
-            }
-        }
+                    linear_color_stop(rgba(0x00000000), 0.),
+                    linear_color_stop(rgba(0x070708d9), 1.),
+                )));
+        // The image dissolves, the controls do not. Exactly one slide can own
+        // focus or receive clicks, including when the user changes slides twice.
+        hero = hero.child(self.immersive_hero_content(featured[current], width, hero_h, cx));
         if count > 1 {
-            let mut dots = row().items_center().gap(px(theme::SPACE_MD));
+            let mut dots = row().items_center();
             for position in 0..count {
                 let active = position == current;
                 dots = dots.child(
                     div()
                         .id(("immersive-dot", position))
-                        .h(px(6.))
-                        .w(px(if active { 18. } else { 6. }))
-                        .rounded_full()
-                        .bg(rgba(if active { 0xffffffe6 } else { 0xffffff66 }))
+                        .w(px(22.)).h(px(28.))
+                        .flex().items_center().justify_center()
+                        .child(div().w(px(if active { 18. } else { 6. })).h(px(4.))
+                            .rounded_full().bg(rgba(if active { 0xffffffe6 } else { 0xffffff88 })))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_immersive_slide(position, cx);
                         })),
                 );
             }
-            // The chevrons flank the dots rather than the corner, so they never
-            // sit on a portrait poster. An idle slot keeps the dots from
-            // shifting when the hero is hovered.
+            // The carousel remains navigable before the cursor reaches it.
             let mut slot = |left: bool| {
-                if nav_opacity > 0.001 {
-                    let slide = if left {
-                        (current + count - 1) % count
-                    } else {
-                        (current + 1) % count
-                    };
-                    self.immersive_hero_nav(
-                        if left { "immersive-prev" } else { "immersive-next" },
-                        if left { "chevron-left" } else { "chevron-right" },
-                        slide,
-                        left,
-                        cx,
-                    )
-                    .opacity(nav_opacity)
-                    .into_any_element()
-                } else {
-                    div().size(px(30.)).into_any_element()
-                }
+                let slide = if left { (current + count - 1) % count } else { (current + 1) % count };
+                self.immersive_hero_nav(
+                    if left { "immersive-prev" } else { "immersive-next" },
+                    if left { "chevron-left" } else { "chevron-right" },
+                    slide, left, cx,
+                ).opacity(nav_opacity)
             };
             hero = hero.child(
                 row()
@@ -244,7 +185,7 @@ impl WhiskyApp {
         hero.into_any_element()
     }
 
-    /// One compact carousel chevron shown while the hero is hovered.
+    /// Always available to mouse and keyboard, with a subdued rest state.
     fn immersive_hero_nav(
         &self,
         id: &'static str,
@@ -252,7 +193,7 @@ impl WhiskyApp {
         slide: usize,
         left: bool,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> FocusableControl {
         let lib = &crate::i18n::s().library;
         let tip: &'static str = if left { lib.prev_featured } else { lib.next_featured };
         row()
@@ -260,16 +201,17 @@ impl WhiskyApp {
             .justify_center()
             .size(px(30.))
             .rounded_full()
-            .bg(rgba(hero_nav_bg()))
+            .bg(rgba(0x101012b3))
             .border_1()
             .border_color(rgba(art_control_border()))
-            .text_color(rgb(art_control_fg()))
+            .text_color(rgb(0xffffff))
             .cursor_pointer()
             .tooltip(move |_, cx| cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(tip)).into())
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.set_immersive_slide(slide, cx);
             }))
             .child(icon(symbol, theme::ICON_MD))
+            .key_focus(id).light_ring()
     }
 
     /// The artwork layer of one slide. Landscape art fills the hero; portrait
@@ -315,22 +257,21 @@ impl WhiskyApp {
         index: usize,
         width: f32,
         hero_h: f32,
-        alpha: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(game) = self.game(index) else {
             return div().into_any_element();
         };
-        let text_w = 620_f32.min(width * 0.5);
+        let inset = if width < 840. { theme::SPACE_4XL } else { theme::SPACE_7XL };
+        let text_w = if game.landscape || self.artwork(index).is_none() { (width - inset * 2.).min(680.) } else { (width * 0.52).min(600.) };
         let mut block = col()
             .absolute()
-            .left(px(theme::SPACE_7XL))
+            .left(px(inset))
             .top(px(theme::SPACE_5XL))
             .bottom(px(theme::SPACE_6XL + theme::SPACE_4XL))
             .w(px(text_w))
             .justify_end()
-            .gap(px(theme::SPACE_LG))
-            .opacity(alpha);
+            .gap(px(theme::SPACE_LG));
         if let Some(state) = self.runtime_state(index) {
             if state == RuntimeState::Running {
                 block = block.child(live_badge(self.runtime_badge_label(index, crate::i18n::s().runtime.running)));
@@ -443,27 +384,27 @@ impl WhiskyApp {
             // The same gap above, below and to the right keeps the poster
             // optically centred in the hero instead of sinking to its bottom
             // edge.
-            let inset = theme::SPACE_7XL;
             // A tall window must not grow the poster over the title and actions.
             let room_w = (width - text_w - inset * 2. - theme::SPACE_2XL).max(0.);
-            let poster_h = (hero_h - inset * 2.).min(room_w * 1.5).max(0.);
+            let ratio = self.detail_cover_dimensions(index, cx)
+                .filter(|(w,h)| *w > 0 && *h > 0)
+                .map(|(w, h)| w as f32 / h as f32).unwrap_or(2. / 3.);
+            let poster_h = (hero_h - inset * 2.).min(room_w / ratio).max(0.);
             layer = layer.child(
                 div()
                     .absolute()
                     .right(px(inset))
                     .top(px((hero_h - poster_h) / 2.))
-                    .w(px(poster_h * 2. / 3.))
+                    .w(px(poster_h * ratio))
                     .h(px(poster_h))
                     .rounded(px(RADIUS_LG))
                     .overflow_hidden()
                     .border_1()
                     .border_color(rgba(0xffffff38))
-                    .shadow_2xl()
-                    .opacity(alpha)
                     .child(
                         self.cover_image(path, cx)
                             .size_full()
-                            .object_fit(ObjectFit::Cover),
+                            .object_fit(ObjectFit::Contain),
                     ),
             );
         }
@@ -500,7 +441,7 @@ impl WhiskyApp {
             .gap(px(theme::SPACE_MD))
             .px(px(theme::SPACE_4XL))
             .h(px(44.))
-            .rounded_full()
+            .rounded(px(RADIUS_MD))
             .typ(theme::TypeRole::TitleMedium)
             .font_weight(FontWeight::BOLD);
         if busy {
@@ -512,7 +453,7 @@ impl WhiskyApp {
         } else if enabled && matches!(action, None | Some(RuntimeAction::Launch)) {
             button = button
                 .bg(rgb(ACCENT))
-                .text_color(rgb(0xffffff))
+                .text_color(rgb(ON_MALT))
                 .cursor_pointer()
                 .hover(|s| s.bg(rgb(ACCENT_HOVER)))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -870,14 +811,11 @@ fn hero_chip_button(
         .flex_shrink_0()
         .justify_center()
         .gap(px(theme::SPACE_MD))
-        .px(px(theme::SPACE_3XL))
+        .px(px(theme::SPACE_XL))
         .h(px(44.))
-        .rounded_full()
-        .bg(rgba(HERO_CHIP))
-        .border_1()
-        .border_color(rgba(0xffffff33))
+        .rounded(px(RADIUS_SM))
         .typ(theme::TypeRole::TitleMedium)
-        .font_weight(FontWeight::BOLD)
+        .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(0xffffff))
         .cursor_pointer()
         .hover(|s| s.bg(rgba(HERO_CHIP_HOVER)))

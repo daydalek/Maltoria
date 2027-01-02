@@ -25,7 +25,7 @@ use crate::translation::{
     supports_thinking_level,
 };
 use crate::theme;
-use crate::controls::TypeExt;
+use crate::controls::{FocusableExt, InteractiveExt, TypeExt};
 
 fn language_presets() -> [(&'static str, &'static str); 6] {
     [
@@ -122,88 +122,45 @@ impl WhiskyApp {
     fn translation_header(&self, cx: &Context<Self>) -> AnyElement {
         let page = &self.translation_page;
         let context_badge = page.context.as_ref().map(|(container, game_id, title)| {
-            pill_badge(
-                format!("{title} · {game_id}（{container}）"),
-                badge_bg(),
-                badge_text(),
-                None,
-            )
+            let detail = format!("{title} · {game_id} · {container}");
+            div().id("translation-game-context").max_w(px(280.)).truncate().typ(theme::TypeRole::TitleSmall)
+                .child(title.clone()).tooltip(hover_tip(detail))
         });
         let tab = page.tab;
-
-        let mut summary_pills: Vec<AnyElement> = Vec::new();
-        if tab == TranslationTab::Providers {
-            for cat in ProviderCategory::ALL {
-                let count = page
-                    .providers
-                    .iter()
-                    .filter(|p| provider_category(&p.kind) == cat)
-                    .count();
-                let available = self.category_has_available_specs(cat);
-                let active_filter = page.sidebar_category_filter == Some(cat);
-                let (fg, bg, border) = cat.colors();
-                let tip = if !available && count == 0 {
-                    crate::i18n::s().translation.kind_not_enabled(cat.label())
-                } else {
-                    crate::i18n::s().translation.filter_toggle_tip(count, cat.label(), cat.tooltip())
-                };
-
-                summary_pills.push(
-                    row()
-                        .id(format!("translation-cat-filter:{}", cat.short_label()))
-                        .gap(px(theme::SPACE_SM))
-                        .px(px(theme::SPACE_LG))
-                        .py(px(theme::SPACE_XS))
-                        .rounded_full()
-                        .cursor_pointer()
-                        .bg(rgba(if active_filter { bg } else { card_bg() }))
-                        .border_1()
-                        .border_color(rgba(if active_filter {
-                            border
-                        } else {
-                            card_border()
-                        }))
-                        .when(!available && count == 0, |d| d.opacity(0.65))
-                        .hover(|s| s.bg(rgba(bg)))
-                        .tooltip(hover_tip(tip))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.translation_page.sidebar_category_filter == Some(cat) {
-                                this.translation_page.sidebar_category_filter = None;
-                            } else {
-                                this.translation_page.sidebar_category_filter = Some(cat);
-                            }
-                            cx.notify();
-                        }))
-                        .child(icon(cat.icon(), 12.).text_color(rgb(fg)))
-                        .child(
-                            div()
-                                .typ(theme::TypeRole::LabelLarge)
-                                .font_weight(if active_filter {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(rgb(if active_filter { fg } else { text() }))
-                                .child(format!("{} {count}", cat.short_label())),
-                        )
-                        .into_any_element(),
-                );
-            }
-        }
+        let filter = if tab == TranslationTab::Providers && !page.providers.is_empty() {
+            let chosen = page.sidebar_category_filter;
+            let categories: Vec<_> = ProviderCategory::ALL.into_iter().map(|cat| {
+                let count = page.providers.iter().filter(|p| provider_category(&p.kind)==cat).count();
+                (cat, count)
+            }).collect();
+            let weak = cx.entity().downgrade();
+            Some(Button::new("translation-category-filter").small().ghost().icon(icon("sliders-horizontal",theme::ICON_SM))
+                .label(chosen.map_or(crate::i18n::s().translation.filter_all, |c| c.label()))
+                .dropdown_menu(move |mut menu,_,_| {
+                    for (choice,label) in std::iter::once((None,crate::i18n::s().translation.filter_all.to_owned()))
+                        .chain(categories.iter().map(|(cat,n)|(Some(*cat),format!("{} · {n}",cat.label())))) {
+                        let weak=weak.clone();
+                        menu=menu.item(PopupMenuItem::new(label).checked(choice==chosen).on_click(move|_,_,cx|{
+                            let _=weak.update(cx,|app,cx| {app.translation_page.sidebar_category_filter=choice; cx.notify();});
+                        }));
+                    }
+                    menu
+                }).into_any_element())
+        } else { None };
 
         let providers_btn = segmented_item(
             "translation-tab-providers",
             crate::i18n::s().translation.tab_providers,
             tab == TranslationTab::Providers,
-            SegmentedStyle::Accent,
-            Some("layers"),
+            SegmentedStyle::Tonal,
+            None,
         );
         let settings_btn = segmented_item(
             "translation-tab-settings",
             crate::i18n::s().translation.tab_global,
             tab == TranslationTab::Settings,
-            SegmentedStyle::Accent,
-            Some("sliders-horizontal"),
+            SegmentedStyle::Tonal,
+            None,
         );
 
         row()
@@ -215,7 +172,7 @@ impl WhiskyApp {
                     .gap(px(theme::SPACE_MD))
                     .flex_wrap()
                     .when_some(context_badge, |d, badge| d.child(badge))
-                    .children(summary_pills)
+                    .when_some(filter, |d, el| d.child(el))
                     .when(tab == TranslationTab::Settings, |d| {
                         d.child(
                             row()
@@ -332,18 +289,20 @@ impl WhiskyApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let sidebar = self.translation_provider_sidebar(cx);
-        let editor = self.translation_provider_editor(window, cx);
-
-        row()
-            .items_start()
-            .gap(px(theme::SPACE_3XL))
-            .child(sidebar)
-            .child(div().flex_1().min_w_0().child(editor))
-            .into_any_element()
+        let content_width = f32::from(window.viewport_size().width)
+            - if self.inline_settings_active() { self.sidebar.width() } else { 196. };
+        let compact = content_width < 680.;
+        let sidebar = self.translation_provider_sidebar(compact,cx);
+        let editor = self.translation_provider_editor(window,cx);
+        if compact {
+            col().w_full().gap(px(theme::SPACE_3XL)).child(sidebar).child(editor).into_any_element()
+        } else {
+            row().items_start().gap(px(theme::SPACE_4XL)).child(sidebar)
+                .child(div().flex_1().min_w_0().child(editor)).into_any_element()
+        }
     }
 
-    fn translation_provider_sidebar(&self, cx: &Context<Self>) -> AnyElement {
+    fn translation_provider_sidebar(&self, compact:bool, cx: &Context<Self>) -> AnyElement {
         let page = &self.translation_page;
         let view = cx.entity().downgrade();
         let mut available_specs: Vec<&'static ProviderSpec> = Vec::new();
@@ -604,14 +563,10 @@ impl WhiskyApp {
         }
 
         col()
-            .w(px(264.))
-            .flex_shrink_0()
-            .gap(px(theme::SPACE_LG))
-            .p(px(theme::SPACE_XL))
-            .rounded(px(RADIUS_MD))
-            .bg(rgb(surface_container_low()))
-            .border_1()
-            .border_color(rgba(card_border()))
+            .when(compact, |d|d.w_full().pb(px(theme::SPACE_XL)).border_b_1())
+            .when(!compact, |d|d.w(px(222.)).pr(px(theme::SPACE_2XL)).border_r_1())
+            .border_color(rgba(divider()))
+            .flex_shrink_0().gap(px(theme::SPACE_MD))
             .child(
                 row()
                     .justify_between()
@@ -637,7 +592,7 @@ impl WhiskyApp {
                     )
                     .child(new_button),
             )
-            .child(col().gap(px(theme::SPACE_SM)).children(list_items))
+            .child(col().id("translation-provider-list").when(compact,|d|d.max_h(px(180.)).overflow_y_scroll()).gap(px(theme::SPACE_XS)).children(list_items))
             .into_any_element()
     }
 
@@ -1113,9 +1068,7 @@ impl WhiskyApp {
         };
 
         let basic_card = if local_built_in {
-            section_card_v2(
-                "hard-drive",
-                cat_fg,
+            editor_group(
                 crate::i18n::s().translation.section_basic,
                 Some("local-basic-tip"),
                 Some(spec_tip),
@@ -1212,9 +1165,7 @@ impl WhiskyApp {
                     .into_any_element()
             };
 
-            section_card_v2(
-                "terminal",
-                cat_fg,
+            editor_group(
                 crate::i18n::s().translation.section_local_conn,
                 Some("ollama-basic-tip"),
                 Some(spec_tip),
@@ -1260,9 +1211,7 @@ impl WhiskyApp {
             )
         } else {
             let default_ep = default_endpoint(&kind);
-            section_card_v2(
-                "key-round",
-                cat_fg,
+            editor_group(
                 crate::i18n::s().translation.section_api_auth,
                 Some("api-basic-tip"),
                 Some(spec_tip),
@@ -1370,9 +1319,7 @@ impl WhiskyApp {
                 }
             };
 
-            section_card_v2(
-                "cpu",
-                cat_fg,
+            editor_group(
                 crate::i18n::s().translation.section_local_engine,
                 Some("local-models-tip"),
                 Some(crate::i18n::s().translation.section_local_engine_desc),
@@ -1380,9 +1327,7 @@ impl WhiskyApp {
                 self.local_models_panel(&active_model_id, cx),
             )
         } else if deep_l {
-            section_card_v2(
-                "languages",
-                cat_fg,
+            editor_group(
                 crate::i18n::s().translation.section_model_config,
                 None,
                 None,
@@ -1606,9 +1551,7 @@ impl WhiskyApp {
                 None
             };
 
-            section_card_v2(
-                "sparkles",
-                cat_fg,
+            editor_group(
                 crate::i18n::s().translation.section_model_params,
                 Some("model-cfg-tip"),
                 Some(crate::i18n::s().translation.section_model_params_desc),
@@ -1677,9 +1620,7 @@ impl WhiskyApp {
         };
 
         // Card 3 — 默认语言
-        let lang_card = section_card_v2(
-            "languages",
-            cat_fg,
+        let lang_card = editor_group(
             crate::i18n::s().translation.default_languages,
             Some("provider-lang-tip"),
             Some(crate::i18n::s().translation.default_languages_desc),
@@ -2251,145 +2192,31 @@ impl WhiskyApp {
     }
 
     fn translation_empty_editor(&self, cx: &Context<Self>) -> AnyElement {
-        let oauth_available = self.category_has_available_specs(ProviderCategory::OAuth);
-        let cards = ProviderCategory::ALL.into_iter().map(|cat| {
-            let (fg, bg, border) = cat.colors();
-            let available = cat != ProviderCategory::OAuth || oauth_available;
-            let t = &crate::i18n::s().translation;
-            let (tags, action_label): (Vec<&'static str>, &'static str) = match cat {
-                ProviderCategory::Local => (vec![t.kind_local_builtin_short, "Ollama"], t.start_configure),
-                ProviderCategory::OAuth => {
-                    if available {
-                        (vec!["OAuth", "Browser"], t.start_configure)
-                    } else {
-                        (vec!["OAuth", "No API Key"], t.oauth_disabled_short)
-                    }
-                }
-                ProviderCategory::Api => (vec!["DeepSeek / OpenAI", "Claude / Gemini"], t.start_configure),
-            };
-
-            let card = col()
-                .id(format!("translation-empty-cat:{}", cat.short_label()))
-                .flex_1()
-                .min_w(px(170.))
-                .gap(px(theme::SPACE_XL))
-                .p(px(theme::SPACE_2XL))
-                .rounded(px(theme::RADIUS_MD))
-                .bg(rgba(card_bg()))
-                .border_1()
-                .border_color(rgba(if available { border } else { card_border() }))
-                .when(!available, |d| d.opacity(0.68))
-                .tooltip(hover_tip(if available {
-                    cat.tooltip()
-                } else {
-                    crate::i18n::s().translation.oauth_disabled_note
-                }))
-                .when(available, |d| {
-                    d.cursor_pointer()
-                        .hover(|s| s.bg(rgba(bg)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.translation_page.open_wizard(Some(cat));
-                            if cat == ProviderCategory::Local {
-                                this.translation_page
-                                    .refresh_local_status_silent(&this.bridge);
-                            }
-                            cx.notify();
-                        }))
-                })
-                .child(
-                    row()
-                        .justify_between()
-                        .child(category_icon_tile_raw(fg, bg, border, cat.icon(), 38., 18.))
-                        .when(available, |d| {
-                            d.child(icon("arrow-right", theme::ICON_MD).text_color(rgb(fg)))
-                        }),
-                )
-                .child(
-                    col()
-                        .gap(px(theme::SPACE_XS))
-                        .child(
-                            div()
-                                .typ(theme::TypeRole::TitleMedium)
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(text()))
-                                .child(cat.label()),
-                        )
-                        .child(muted(cat.tagline()).typ(theme::TypeRole::LabelLarge)),
-                )
-                .child(
-                    row()
-                        .gap(px(theme::SPACE_SM))
-                        .flex_wrap()
-                        .children(
-                            tags.into_iter()
-                                .map(|t| pill_badge(t, badge_bg(), badge_text(), None)),
-                        ),
-                )
-                .child(
-                    div()
-                        .pt(px(theme::SPACE_XXS))
-                        .typ(theme::TypeRole::LabelLarge)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(if available { fg } else { muted_color() }))
-                        .child(action_label),
-                );
-            card.into_any_element()
-        });
-
-        col()
-            .gap(px(theme::SPACE_2XL))
-            .p(px(theme::SPACE_3XL))
-            .rounded(px(RADIUS_LG))
-            .bg(rgb(surface_container_low()))
-            .border_1()
-            .border_color(rgba(energy_surface_border()))
-            .child(
-                row()
-                    .justify_between()
-                    .gap(px(theme::SPACE_XL))
-                    .flex_wrap()
-                    .child(
-                        row()
-                            .gap(px(theme::SPACE_MD))
-                            .child(icon("sparkles", theme::ICON_LG).text_color(rgb(accent_fg())))
-                            .child(
-                                div()
-                                    .typ(theme::TypeRole::TitleLarge)
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(text()))
-                                    .child(crate::i18n::s().translation.empty_welcome_title),
-                            ),
-                    )
-                    .child(muted(crate::i18n::s().translation.empty_welcome_sub).typ(theme::TypeRole::LabelLarge)),
-            )
-            .child(row().gap(px(theme::SPACE_XL)).items_stretch().flex_wrap().children(cards))
-            .child(
-                row()
-                    .gap(px(theme::SPACE_MD))
-                    .flex_wrap()
-                    .child(
-                        Button::new("translation-empty-wizard")
-                            .primary()
-                            .icon(icon("wand-sparkles", theme::ICON_MD))
-                            .label(crate::i18n::s().translation.open_wizard_full)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.translation_page.open_wizard(None);
-                                this.translation_page
-                                    .refresh_local_status_silent(&this.bridge);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("translation-empty-manual")
-                            .ghost()
-                            .icon(icon("plus", theme::ICON_MD))
-                            .label(crate::i18n::s().translation.enter_custom_api)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.translation_page.new_provider("openAIChat");
-                                cx.notify();
-                            })),
-                    ),
-            )
+        let t = &crate::i18n::s().translation;
+        let mut pane = col().w_full().gap(px(theme::SPACE_XL))
+            .child(div().typ(theme::TypeRole::TitleLarge).font_weight(FontWeight::SEMIBOLD).child(t.empty_welcome_title))
+            .child(muted(t.empty_welcome_sub));
+        for cat in ProviderCategory::ALL {
+            let available = self.category_has_available_specs(cat);
+            pane = pane.child(row().w_full().items_center().gap(px(theme::SPACE_MD))
+                .border_t_1().border_color(rgba(divider())).py(px(theme::SPACE_XL))
+                .child(col().flex_1().min_w_0().gap(px(theme::SPACE_XS))
+                    .child(div().typ(theme::TypeRole::BodyLarge).font_weight(FontWeight::MEDIUM).child(cat.label()))
+                    .child(muted(cat.tagline()).typ(theme::TypeRole::BodySmall)))
+                .child(Button::new(format!("translation-empty-cat:{}",cat.short_label())).ghost().small()
+                    .label(if available {t.start_configure}else{t.oauth_disabled_short}).disabled(!available)
+                    .tooltip(if available {cat.tooltip()}else{t.oauth_disabled_note})
+                    .on_click(cx.listener(move|this,_,_,cx| {
+                        this.translation_page.open_wizard(Some(cat));
+                        if cat == ProviderCategory::Local {this.translation_page.refresh_local_status_silent(&this.bridge);}
+                        cx.notify();
+                    }))));
+        }
+        pane.child(row().gap(px(theme::SPACE_MD)).flex_wrap()
+            .child(Button::new("translation-empty-wizard").small().outline().label(t.open_wizard_full)
+                .on_click(cx.listener(|this,_,_,cx|{this.translation_page.open_wizard(None);this.translation_page.refresh_local_status_silent(&this.bridge);cx.notify();})))
+            .child(Button::new("translation-empty-manual").small().ghost().label(t.enter_custom_api)
+                .on_click(cx.listener(|this,_,_,cx|{this.translation_page.new_provider("openAIChat");cx.notify();}))))
             .into_any_element()
     }
 
@@ -2593,9 +2420,7 @@ impl WhiskyApp {
             .textarea(&prompt_value, crate::i18n::s().translation.custom_prompt_placeholder, window, cx);
         let prompt_area = Textarea::new(&prompt_entity).h(px(120.));
 
-        let languages_card = section_card_v2(
-            "languages",
-            accent_fg(),
+        let languages_card = editor_group(
             crate::i18n::s().translation.section_default_langs,
             Some("settings-lang-tip"),
             Some(crate::i18n::s().translation.section_default_langs_desc),
@@ -2612,9 +2437,7 @@ impl WhiskyApp {
                 .child(div().flex_1().min_w_0().child(global_target_field)),
         );
 
-        let budget_card = section_card_v2(
-            "database",
-            accent_fg(),
+        let budget_card = editor_group(
             crate::i18n::s().translation.section_context_budget,
             Some("settings-budget-tip"),
             Some(crate::i18n::s().translation.section_context_budget_desc),
@@ -2654,9 +2477,7 @@ impl WhiskyApp {
                 )),
         );
 
-        let debounce_cache_card = section_card_v2(
-            "zap",
-            accent_fg(),
+        let debounce_cache_card = editor_group(
             crate::i18n::s().translation.section_debounce_cache,
             Some("settings-debounce-tip"),
             Some(crate::i18n::s().translation.section_debounce_cache_desc),
@@ -2704,9 +2525,7 @@ impl WhiskyApp {
                 ),
         );
 
-        let prompt_card = section_card_v2(
-            "sparkles",
-            accent_fg(),
+        let prompt_card = editor_group(
             crate::i18n::s().translation.section_custom_prompt,
             Some("settings-prompt-tip"),
             Some(crate::i18n::s().translation.section_custom_prompt_desc),
@@ -2754,9 +2573,7 @@ impl WhiskyApp {
                     .child(storage),
             );
 
-        let security_card = section_card_v2(
-            "shield-check",
-            accent_fg(),
+        let security_card = editor_group(
             crate::i18n::s().translation.section_network_creds,
             Some("settings-security-tip"),
             Some(crate::i18n::s().translation.section_network_creds_desc),
@@ -2796,9 +2613,7 @@ impl WhiskyApp {
         );
 
         let current_game_id = self.translation_page.cache.scope_game_id.clone();
-        let cache_management_card = section_card_v2(
-            "layers",
-            accent_fg(),
+        let cache_management_card = editor_group(
             crate::i18n::s().translation.section_cache_mgmt,
             Some("settings-cache-browser-tip"),
             Some(crate::i18n::s().translation.section_cache_mgmt_desc),
@@ -3578,8 +3393,7 @@ fn provider_sidebar_card(
     cx: &Context<WhiskyApp>,
 ) -> AnyElement {
     let id = provider.id.clone();
-    let cat = provider_category(&provider.kind);
-    let (cat_fg, cat_bg, cat_border) = cat.colors();
+    let cat_fg = muted_color();
     let short_kind = provider_short_label(&provider.kind).to_owned();
     let t = &crate::i18n::s().translation;
     let (dot_color, status_tip) = if provider.kind == "localBuiltIn" {
@@ -3606,42 +3420,19 @@ fn provider_sidebar_card(
         .overflow_hidden()
         .rounded(px(theme::RADIUS_SM))
         .cursor_pointer()
-        .bg(rgba(if selected {
-            accent_subtle_bg()
-        } else {
-            card_bg()
-        }))
-        .border_1()
-        .border_color(rgba(if selected {
-            accent_subtle_border()
-        } else {
-            card_border()
-        }))
-        .hover(|s| if selected { s } else { s.bg(rgba(hover())) })
+        .bg(if selected {rgba(accent_subtle_bg())}else{rgba(0)})
+        .interactive()
         .on_click(cx.listener(move |this, _, _, cx| {
             this.translation_page.select(Some(id.clone()));
             cx.notify();
         }))
-        .child(
-            div()
-                .w(px(3.))
-                .self_stretch()
-                .bg(rgb(if selected { accent_fg() } else { cat_fg })),
-        )
         .child(
             row()
                 .flex_1()
                 .min_w_0()
                 .gap(px(theme::SPACE_LG))
                 .p(px(theme::SPACE_LG))
-                .child(category_icon_tile_raw(
-                    cat_fg,
-                    cat_bg,
-                    cat_border,
-                    provider_icon(&provider.kind),
-                    28.,
-                    14.,
-                ))
+                .child(icon(provider_icon(&provider.kind),theme::ICON_MD).text_color(rgb(if selected {accent_fg()} else {muted_color()})))
                 .child(
                     col()
                         .flex_1()
@@ -3674,6 +3465,7 @@ fn provider_sidebar_card(
                         .child(muted(subtitle).typ(theme::TypeRole::LabelLarge).truncate()),
                 ),
         )
+        .key_focus(format!("translation-owner-focus:{}",provider.id))
         .into_any_element()
 }
 
@@ -3879,9 +3671,7 @@ fn category_pill(cat: ProviderCategory) -> Div {
         )
 }
 
-fn section_card_v2(
-    icon_name: &str,
-    icon_fg: u32,
+fn editor_group(
     title: &str,
     help_id: Option<&'static str>,
     help_text: Option<&'static str>,
@@ -3895,7 +3685,6 @@ fn section_card_v2(
         .child(
             row()
                 .gap(px(theme::SPACE_MD))
-                .child(icon(icon_name, theme::ICON_MD).text_color(rgb(icon_fg)))
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
@@ -3912,12 +3701,9 @@ fn section_card_v2(
     }
 
     col()
-        .p(px(theme::SPACE_3XL))
+        .w_full().pt(px(theme::SPACE_2XL))
         .gap(px(theme::SPACE_XL))
-        .rounded(px(RADIUS_MD))
-        .bg(rgb(surface_container_low()))
-        .border_1()
-        .border_color(rgba(section_border()))
+        .border_t_1().border_color(rgba(divider()))
         .child(header)
         .child(body)
 }

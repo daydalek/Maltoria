@@ -220,15 +220,7 @@ impl InteractiveExt for Stateful<Div> {
 /// halo spread outside it, so focus never reads as a border change on the
 /// component itself.
 fn focus_ring_style(s: StyleRefinement, ring: u32) -> StyleRefinement {
-    s.border_2()
-        .border_color(rgb(ring))
-        .shadow(vec![gpui_kit::base::box_shadow(
-            px(0.),
-            px(0.),
-            px(0.),
-            px(3.),
-            rgba(theme::focus_halo()).into(),
-        )])
+    s.border_2().border_color(rgb(ring))
 }
 
 pub(crate) fn icon(name: &str, size: f32) -> Icon {
@@ -356,192 +348,40 @@ pub(crate) enum EnergyState {
     Ready,
 }
 
-/// Luminous hue-shifted accent ribbon placed at the top edge of AI surfaces
-/// while active, receding cleanly when idle so content stays primary.
-pub(crate) fn energy_ribbon(height: f32, intelligence_spectrum: bool) -> Div {
-    let stops = if intelligence_spectrum {
-        theme::energy_intelligence_gradient()
-    } else {
-        theme::energy_malt_gradient()
-    };
-    div()
-        .relative()
-        .w_full()
-        .h(px(height))
-        .rounded_full()
-        .overflow_hidden()
-        .child(energy_gradient_fill(90., &stops))
+/// Hairline separating processing status from the content it describes.
+pub(crate) fn energy_ribbon(_height: f32, _legacy_spectrum: bool) -> Div {
+    divider_line()
 }
 
-/// How long one breath of an active energy surface takes.
-const ENERGY_PULSE_PERIOD: Duration = Duration::from_millis(2400);
-
-/// Breathing phase for an active surface, in `0..=1`.
-///
-/// The Google AI-era cadence is "motion illuminates the surface": a listening,
-/// reasoning, or syncing surface reads as alive without animating for decoration.
-/// Returns a steady `1.0` when `motion` is `false` or the OS asks for reduced
-/// motion.
-pub(crate) fn energy_pulse_if(
-    id: impl Into<ElementId>,
-    motion: bool,
-    window: &mut Window,
-    cx: &mut App,
-) -> f32 {
-    if !motion || cx.reduce_motion() {
-        return 1.0;
-    }
-    let started = *window
-        .use_keyed_state((id.into(), "energy-pulse"), cx, |_, cx| {
-            cx.background_executor().now()
-        })
-        .read(cx);
-    window.request_animation_frame();
-    let elapsed = cx
-        .background_executor()
-        .now()
-        .saturating_duration_since(started);
-    let phase = elapsed.as_secs_f32() / ENERGY_PULSE_PERIOD.as_secs_f32();
-    0.5 + 0.5 * (phase * std::f32::consts::TAU).sin()
-}
-
-/// Breathing phase for an active AI energy surface, in `0..=1`.
-///
-/// Delegates to [`energy_pulse_if`] with `motion = true`; returns a steady
-/// `1.0` when the OS asks for reduced motion.
-pub(crate) fn energy_pulse(id: impl Into<ElementId>, window: &mut Window, cx: &mut App) -> f32 {
-    energy_pulse_if(id, true, window, cx)
-}
-
-/// Material 3 capsule conveying the current AI Energy cadence state.
-///
-/// `Idle` and `Ready` are the receded states: they hold still, because energy
-/// should step back once the assistant is no longer working. `Listening` and
-/// `Thinking` breathe — the former slowly, as presence gathering, the latter
-/// faster, as processing.
+/// A locally visible text status. Only an in-flight operation animates.
 pub(crate) fn energy_status_pill(
-    id: impl Into<ElementId>,
+    _id: impl Into<ElementId>,
     state: EnergyState,
     label: impl Into<SharedString>,
-    window: &mut Window,
-    cx: &mut App,
+    _window: &mut Window,
+    _cx: &mut App,
 ) -> Div {
-    let pulse = match state {
-        EnergyState::Idle | EnergyState::Ready => 1.0,
-        EnergyState::Listening | EnergyState::Thinking => energy_pulse(id, window, cx),
+    let state_ink = match state {
+        EnergyState::Idle => theme::muted_color(),
+        EnergyState::Ready => theme::installed_fg(),
+        _ => theme::text(),
     };
-    // `Thinking` breathes twice as fast as `Listening` by folding the phase.
-    let pulse = if state == EnergyState::Thinking {
-        0.5 + 0.5 * (pulse * 2. - 1.).abs()
-    } else {
-        pulse
+    let status = row().flex_shrink_0().gap(px(theme::SPACE_SM))
+        .py(px(theme::SPACE_XS)).text_color(rgb(state_ink));
+    let status = match state {
+        EnergyState::Thinking => status.child(Spinner::new().with_size(px(theme::ICON_SM))),
+        EnergyState::Ready => status.child(icon("check", theme::ICON_SM)),
+        EnergyState::Listening => status.child(icon("audio-lines", theme::ICON_SM)),
+        EnergyState::Idle => status,
     };
-    let breath = 0.55 + 0.45 * pulse;
-    match state {
-        EnergyState::Idle => row()
-            .flex_shrink_0()
-            .gap(px(theme::SPACE_SM))
-            .px(px(theme::SPACE_LG))
-            .py(px(theme::SPACE_XS))
-            .rounded_full()
-            .bg(rgba(theme::badge_bg()))
-            .child(icon("sparkles", theme::ICON_XS).text_color(rgb(theme::muted_color())))
-            .child(
-                div()
-                    .typ(theme::TypeRole::LabelLarge)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(theme::badge_text()))
-                    .child(label.into()),
-            ),
-        EnergyState::Listening => row()
-            .flex_shrink_0()
-            .gap(px(theme::SPACE_SM))
-            .px(px(theme::SPACE_LG))
-            .py(px(theme::SPACE_XS))
-            .rounded_full()
-            .bg(rgba(theme::energy_surface_bg()))
-            .border_1()
-            .border_color(rgba(theme::energy_surface_border()))
-            .child(
-                div()
-                    .size(px(6.))
-                    .rounded_full()
-                    .bg(rgb(theme::energy_cyan()))
-                    .opacity(breath),
-            )
-            .child(
-                div()
-                    .typ(theme::TypeRole::LabelLarge)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::energy_violet()))
-                    .child(label.into()),
-            ),
-        EnergyState::Thinking => row()
-            .flex_shrink_0()
-            .gap(px(theme::SPACE_SM))
-            .px(px(theme::SPACE_LG))
-            .py(px(theme::SPACE_XS))
-            .rounded_full()
-            .bg(rgba(theme::energy_surface_bg()))
-            .border_1()
-            .border_color(rgba(theme::energy_surface_border()))
-            .child(
-                icon("sparkles", theme::ICON_XS)
-                    .text_color(rgb(theme::energy_spark()))
-                    .opacity(breath),
-            )
-            .child(Spinner::new().with_size(px(10.)))
-            .child(
-                div()
-                    .typ(theme::TypeRole::LabelLarge)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::energy_violet()))
-                    .child(label.into()),
-            ),
-        EnergyState::Ready => row()
-            .flex_shrink_0()
-            .gap(px(theme::SPACE_SM))
-            .px(px(theme::SPACE_LG))
-            .py(px(theme::SPACE_XS))
-            .rounded_full()
-            .bg(rgba(theme::installed_bg()))
-            .child(icon("check", theme::ICON_XS).text_color(rgb(theme::installed_fg())))
-            .child(
-                div()
-                    .typ(theme::TypeRole::LabelLarge)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::installed_fg()))
-                    .child(label.into()),
-            ),
-    }
+    status.child(div().typ(theme::TypeRole::LabelLarge).child(label.into()))
 }
 
-/// Active AI processing banner: muted M3 tonal container crowned by a luminous
-/// hue-shifted energy ribbon, clearly distinguishing AI intelligence work from
-/// generic IO/runtime loading.
+/// A single inline progress message; the spinner already conveys activity.
 pub(crate) fn energy_banner(label: impl Into<SharedString>) -> Div {
-    col()
-        .overflow_hidden()
-        .rounded(px(theme::RADIUS_SM))
-        .bg(rgba(theme::energy_surface_bg()))
-        .border_1()
-        .border_color(rgba(theme::energy_surface_border()))
-        .child(energy_ribbon(2.5, true))
-        .child(
-            row()
-                .gap(px(theme::SPACE_MD))
-                .px(px(theme::SPACE_XL))
-                .py(px(theme::SPACE_MD))
-                .child(icon("sparkles", theme::ICON_SM).text_color(rgb(theme::energy_spark())))
-                .child(Spinner::new().with_size(px(12.)))
-                .child(
-                    div()
-                        .typ(theme::TypeRole::BodyMedium)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(theme::text()))
-                        .child(label.into()),
-                ),
-        )
+    row().gap(px(theme::SPACE_MD)).py(px(theme::SPACE_MD))
+        .child(Spinner::new().with_size(px(theme::ICON_SM)))
+        .child(muted(label))
 }
 
 pub(crate) fn text_tip(
@@ -629,7 +469,7 @@ pub(crate) fn selectable_pill(
         .gap(px(theme::SPACE_SM))
         .px(px(theme::SPACE_XL))
         .py(px(theme::SPACE_SM))
-        .rounded_full()
+        .rounded(px(theme::RADIUS_SM))
         .bg(rgba(if active {
             theme::accent_subtle_bg()
         } else {
@@ -750,82 +590,35 @@ pub(crate) fn tag_chip(
 
 // MARK: - Material Design 3 navigation
 
-/// One Material 3 Navigation Drawer pill row.
-///
-/// The active item gets a full-pill tonal indicator with an accent border; every
-/// row carries the M3 hover and pressed state layers. `count` renders the
-/// trailing badge when present.
+/// Sidebar hierarchy is carried by weight, icon ink and a tonal selection;
+/// counts stay in one aligned trailing column rather than individual badges.
 pub(crate) fn nav_row(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     symbol: &str,
-    icon_color: u32,
     count: Option<usize>,
     selected: bool,
 ) -> Stateful<Div> {
     row()
         .id(id)
         .h(px(36.))
-        .px(px(theme::SPACE_2XL))
+        .px(px(theme::SPACE_XL))
         .gap(px(theme::SPACE_LG))
-        .rounded(px(theme::RADIUS_MD))
-        .bg(if selected {
-            rgba(theme::hover())
-        } else {
-            rgba(0x00000000)
-        })
-        .border_1()
-        .border_color(if selected {
-            rgba(theme::card_border())
-        } else {
-            rgba(0x00000000)
-        })
+        .rounded(px(theme::RADIUS_SM))
+        .bg(rgba(if selected { theme::selected_bg() } else { 0 }))
         .cursor_pointer()
         .interactive()
-        .child(icon(symbol, theme::ICON_LG).text_color(rgb(icon_color)))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .typ(theme::TypeRole::BodyLarge)
-                .font_weight(if selected {
-                    FontWeight::BOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(rgb(if selected {
-                    theme::text()
-                } else {
-                    theme::subtext()
-                }))
-                .child(label.into()),
-        )
-        .when_some(count, |d, count| {
-            d.child(
-                div()
-                    .px(px(theme::SPACE_MD))
-                    .py(px(theme::SPACE_XXS))
-                    .rounded_full()
-                    .bg(rgba(if selected {
-                        theme::badge_bg()
-                    } else {
-                        0x00000000
-                    }))
-                    .typ(theme::TypeRole::LabelLarge)
-                    .font_weight(if selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(rgb(if selected {
-                        theme::accent_fg()
-                    } else {
-                        theme::muted_color()
-                    }))
-                    .child(count.to_string()),
-            )
-        })
+        .child(icon(symbol, theme::ICON_LG).text_color(rgb(
+            if selected { theme::accent_fg() } else { theme::subtext() }
+        )))
+        .child(div().flex_1().min_w_0().truncate()
+            .typ(theme::TypeRole::BodyLarge)
+            .font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+            .text_color(rgb(theme::text())).child(label.into()))
+        .when_some(count, |r, n| r.child(
+            div().flex_shrink_0().text_right().font_features(theme::tabular_figures()).typ(theme::TypeRole::LabelLarge)
+                .text_color(rgb(theme::muted_color())).child(n.to_string())
+        ))
 }
 
 // MARK: - Material Design 3 dialog
@@ -978,12 +771,10 @@ pub(crate) fn section_card(
     body: impl IntoElement,
 ) -> Div {
     col()
-        .p(px(theme::SPACE_3XL))
+        .py(px(theme::SPACE_2XL))
         .gap(px(theme::SPACE_XL))
-        .rounded(px(theme::RADIUS_MD))
-        .bg(rgb(theme::surface_container_low()))
-        .border_1()
-        .border_color(rgba(theme::card_border()))
+        .border_b_1()
+        .border_color(rgba(theme::divider()))
         .child(
             col()
                 .gap(px(theme::SPACE_XS))
@@ -1013,7 +804,7 @@ pub(crate) fn pill_badge(
         .flex_shrink_0()
         .px(px(theme::SPACE_LG))
         .py(px(theme::SPACE_XS))
-        .rounded_full()
+        .rounded(px(theme::RADIUS_SM))
         .bg(rgba(bg_rgba))
         .typ(theme::TypeRole::LabelLarge)
         .font_weight(FontWeight::MEDIUM)
@@ -1041,7 +832,7 @@ pub(crate) fn chip_base(id: impl Into<ElementId>) -> Stateful<Div> {
         .h(px(CHIP_HEIGHT))
         .px(px(theme::SPACE_XL))
         .gap(px(theme::SPACE_SM))
-        .rounded_full()
+        .rounded(px(theme::RADIUS_SM))
         .border_1()
         .cursor_pointer()
 }
@@ -1100,7 +891,7 @@ pub(crate) fn segmented_track() -> Div {
     row()
         .p(px(theme::SPACE_XS))
         .gap(px(theme::SPACE_XXS))
-        .rounded_full()
+        .rounded(px(theme::RADIUS_SM))
         .bg(rgb(theme::surface_container_high()))
 }
 
@@ -1132,7 +923,7 @@ pub(crate) fn segmented_item(
         .h(px(theme::SPACE_5XL - theme::SPACE_XS))
         .px(px(theme::SPACE_2XL))
         .gap(px(theme::SPACE_SM))
-        .rounded_full()
+        .rounded(px(theme::RADIUS_SM))
         .cursor_pointer()
         .typ(theme::TypeRole::LabelLarge)
         .font_weight(if selected {
@@ -1527,14 +1318,9 @@ impl SyncStatusPill {
 }
 
 impl RenderOnce for SyncStatusPill {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (bg, border, fg) = self.tone.colors();
         let animate = self.motion && !cx.reduce_motion();
-        let breath = if matches!(self.tone, SyncPillTone::Pending | SyncPillTone::Syncing) {
-            0.55 + 0.45 * energy_pulse_if((self.id.clone(), "sync-pulse"), self.motion, window, cx)
-        } else {
-            1.0
-        };
         let indicator: AnyElement = match self.tone {
             SyncPillTone::Synced => icon("circle-check", theme::ICON_XS)
                 .text_color(rgb(fg))
@@ -1550,7 +1336,6 @@ impl RenderOnce for SyncStatusPill {
                 .rounded_full()
                 .flex_shrink_0()
                 .bg(rgb(fg))
-                .opacity(breath)
                 .into_any_element(),
             SyncPillTone::Syncing => {
                 let mut group = row().gap(px(theme::SPACE_XS)).items_center().child(
@@ -1558,8 +1343,7 @@ impl RenderOnce for SyncStatusPill {
                         .size(px(6.))
                         .rounded_full()
                         .flex_shrink_0()
-                        .bg(rgb(fg))
-                        .opacity(breath),
+                        .bg(rgb(fg)),
                 );
                 if self.rotating_icon {
                     let glyph = icon("refresh-cw", theme::ICON_XS).text_color(rgb(fg));

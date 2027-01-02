@@ -151,10 +151,10 @@ pub const SHELF_COVER_RATIO: f32 = 4. / 3.;
 /// for the bookshelf-aligned grid presentation. Gutter and row gap are equal so
 /// the grid keeps one rhythm in both directions.
 pub const SHELF_MARGIN: f32 = 32.;
-const SHELF_GAP: f32 = 28.;
-const SHELF_ROW_GAP: f32 = 28.;
+const SHELF_GAP: f32 = 24.;
+const SHELF_ROW_GAP: f32 = 20.;
 /// Room for the two caption lines (title plus studio/year meta) under a cover.
-pub const SHELF_CAPTION_HEIGHT: f32 = 52.;
+pub const SHELF_CAPTION_HEIGHT: f32 = 64.;
 
 /// `None` means the row is filled, `Some` is the desired cover width.
 ///

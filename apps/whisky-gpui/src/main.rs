@@ -142,11 +142,7 @@ impl Render for WhiskyApp {
         let body = if self.inline_capture_active() {
             self.capture_panel(window, cx)
         } else if self.inline_settings_active() {
-            if self.translation_page.active {
-                self.translation_settings(window, cx)
-            } else {
-                self.application_settings(window, cx)
-            }
+            self.application_settings(window, cx)
         } else if self.preview.page == PreviewPage::Statistics {
             self.statistics_page(width, cx)
         } else if self.preview.page == PreviewPage::Launchers {

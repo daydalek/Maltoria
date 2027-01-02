@@ -1,7 +1,7 @@
 //! Full-window immersive game detail view with adaptive cover-art palette,
 //! fixed non-scrolling hero/action rail, and tabbed editorial canvas.
 
-use gpui_kit::base::{FocusTrapElement as _, Presence, box_shadow};
+use gpui_kit::base::{FocusTrapElement as _, Presence};
 use gpui_kit::component::{
     Disableable, Sizable,
     button::{Button, ButtonVariants},
@@ -161,7 +161,7 @@ fn detail_tab_button(
         .px(px(theme::SPACE_XL))
         .gap(px(theme::SPACE_SM))
         .items_center()
-        .rounded_full()
+        .rounded(px(RADIUS_SM))
         .bg(rgba(if active {
             tokens.tab_active_bg
         } else {
@@ -207,7 +207,7 @@ fn detail_tab_button(
                 div()
                     .px(px(theme::SPACE_SM))
                     .py(px(1.))
-                    .rounded_full()
+                    .rounded(px(RADIUS_SM))
                     .bg(rgba(tokens.badge_bg))
                     .typ(theme::TypeRole::LabelMedium)
                     .font_weight(FontWeight::SEMIBOLD)
@@ -338,7 +338,6 @@ struct DetailLayout {
     left_total_h: f32,
     content_h: f32,
     left_scrolls: bool,
-    optical_lift: f32,
     right_prose_max_w: f32,
     right_chars_max_w: f32,
     prose_text_max_w: f32,
@@ -350,7 +349,7 @@ fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
 
 /// Computes continuous responsive geometry for the immersive detail view.
 /// Every left-column frame parameter (`stage_w`, `stage_h`, `stage_gap`,
-/// `action_w`, `actions_h`, `left_total_h`, `optical_lift`) depends strictly on
+/// `action_w`, `actions_h`, `left_total_h`) depends strictly on
 /// window dimensions and `demo` mode — never on cover dimensions or load state —
 /// so the Play button stays mathematically invariant across cover changes.
 fn compute_detail_layout(
@@ -405,11 +404,6 @@ fn compute_detail_layout(
 
     let left_total_h = stage_h + art_to_title_gap + identity_h + stage_gap + actions_h;
     let left_scrolls = left_total_h > content_h + 1.0;
-    let optical_lift = if !left_scrolls && content_h > left_total_h + 40.0 {
-        ((content_h - left_total_h) * 0.14).min(18.0)
-    } else {
-        0.0
-    };
     let action_w = (stage_w * 0.76).clamp(236.0, 304.0).min(stage_w);
 
     // Equal-area cover sizing inside the transparent cover stage.
@@ -456,7 +450,6 @@ fn compute_detail_layout(
         left_total_h,
         content_h,
         left_scrolls,
-        optical_lift,
         right_prose_max_w: 748.0,
         right_chars_max_w: 748.0,
         prose_text_max_w: 640.0,
@@ -550,7 +543,7 @@ fn detail_pill_button(
         .px(px(theme::SPACE_LG))
         .gap(px(theme::SPACE_XS))
         .items_center()
-        .rounded_full()
+        .rounded(px(RADIUS_SM))
         .bg(rgba(bg))
         .border_1()
         .border_color(rgba(border))
@@ -654,7 +647,7 @@ impl WhiskyApp {
             .justify_center()
             .gap(px(theme::SPACE_SM))
             .px(px(theme::SPACE_2XL))
-            .rounded_full()
+            .rounded(px(RADIUS_SM))
             .typ(theme::TypeRole::BodyMedium)
             .font_weight(FontWeight::BOLD)
             .border_1();
@@ -717,7 +710,7 @@ impl WhiskyApp {
         let task = self.cloud_detail_progress(work);
         let binding = self.cloud_detail_bound(work);
         let pill = row().relative().overflow_hidden().w_full().h(px(height))
-            .justify_center().items_center().rounded_full().gap(px(theme::SPACE_SM))
+            .justify_center().items_center().rounded(px(RADIUS_SM)).gap(px(theme::SPACE_SM))
             .px(px(theme::SPACE_LG)).typ(theme::TypeRole::BodyMedium).font_weight(FontWeight::BOLD);
         let idle = task.is_none_or(|(phase, _, _)| phase == Phase::Cancelled);
         let (id, control) = if idle && let Some(bound) = binding {
@@ -735,7 +728,7 @@ impl WhiskyApp {
             ("detail-cloud-task", pill.id("detail-cloud-task").debug_selector(|| "detail-cloud-task".into()).bg(rgba(tokens.control_bg))
                 .child(div().absolute().left_0().top_0().bottom_0()
                     .w(relative(f32::from(progress) / 100.)).bg(rgb(ACCENT)))
-                .child(div().relative().px(px(theme::SPACE_SM)).rounded_full()
+                .child(div().relative().px(px(theme::SPACE_SM)).rounded(px(RADIUS_SM))
                     .bg(rgba(tokens.control_bg)).text_color(rgb(tokens.text)).child(label)))
         };
         control.cursor_pointer()
@@ -915,7 +908,7 @@ impl WhiskyApp {
                                     .typ(theme::TypeRole::LabelLarge)
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(tokens.muted))
-                                    .child(format!("{} / {}", pos + 1, total)),
+                                    .font_features(theme::tabular_figures()).child(format!("{} / {}", pos + 1, total)),
                             )
                             .child(
                                 div()
@@ -971,7 +964,7 @@ impl WhiskyApp {
                     ),
             ));
 
-        // Cover image box with corners and layered shadow strictly on actual image bounds.
+        // The image edge, rather than a halo, defines the poster against its extracted palette.
         let cover_radius = if layout.stage_w < 300.0 {
             RADIUS_LG
         } else {
@@ -985,22 +978,6 @@ impl WhiskyApp {
             .rounded(px(cover_radius))
             .border_1()
             .border_color(rgba(tokens.cover_border))
-            .shadow(vec![
-                box_shadow(
-                    px(0.),
-                    px(18.),
-                    px(42.),
-                    px(-6.),
-                    rgba(0x00000080).into(),
-                ),
-                box_shadow(
-                    px(0.),
-                    px(6.),
-                    px(16.),
-                    px(-2.),
-                    rgba(0x00000052).into(),
-                ),
-            ])
             .child(
                 div()
                     .size_full()
@@ -1046,9 +1023,9 @@ impl WhiskyApp {
                 )
         };
 
-        // Center the visible art and identity together. Unused height from a
-        // wide cover is shared above and below the pair, not all above the art.
-        // Controls occupy the next, independent slot whichever cover is loaded.
+        // Let the complete cover and title form one plate. Align its base
+        // with the actions: a short/wide cover must not detach Play from the
+        // title. The slot itself never moves while cover dimensions resolve.
         let identity = col()
             .debug_selector(|| "detail-hero-identity".into())
             .w_full()
@@ -1097,7 +1074,7 @@ impl WhiskyApp {
             .h(px(layout.stage_h + layout.identity_h + layout.art_to_title_gap))
             .flex_shrink_0()
             .items_center()
-            .justify_center()
+            .justify_end()
             .gap(px(layout.art_to_title_gap))
             .child(cover_box)
             .child(identity);
@@ -1114,8 +1091,6 @@ impl WhiskyApp {
                 tokens,
                 cx,
             )
-            .when(tokens.warm_cta_contrast, |b| b.shadow_xl())
-            .when(!tokens.warm_cta_contrast, |b| b.shadow_lg())
             .when(self.detail_open, |b| {
                 b.auto_focus_key(("detail-play-autofocus", self.detail_open_generation))
             })
@@ -1300,6 +1275,10 @@ impl WhiskyApp {
             .child(hero)
             .child(actions_block);
 
+        // Share the upper inset across the artwork and reading columns. On
+        // a tall, sparsely populated page they should not appear to belong
+        // to two unrelated screens; on compact windows, give the space back.
+        let page_inset = (layout.content_h - layout.left_total_h).clamp(0., 96.) * 0.25;
         let left_rail = if layout.left_scrolls {
             col()
                 .id("detail-left-scroll")
@@ -1318,8 +1297,8 @@ impl WhiskyApp {
                 .h_full()
                 .flex_shrink_0()
                 .items_center()
-                .justify_center()
-                .pb(px(layout.optical_lift))
+                .justify_start()
+                .pt(px(page_inset))
                 .child(left_inner)
                 .into_any_element()
         };
@@ -1392,7 +1371,7 @@ impl WhiskyApp {
         let right_col_w = (avail_w - layout.stage_w - layout.split_gap)
             .min(layout.right_prose_max_w)
             .max(240.0);
-        let prose_w = (right_col_w - 2.0 * theme::SPACE_3XL)
+        let prose_w = right_col_w
             .min(layout.prose_text_max_w)
             .max(180.0);
 
@@ -1418,7 +1397,7 @@ impl WhiskyApp {
             .flex_1()
             .min_w_0()
             .h_full()
-            .pt(px(layout.art_to_title_gap + (1. - progress) * 24.))
+            .pt(px(page_inset + layout.art_to_title_gap + (1. - progress) * 16.))
             .gap(px(if height < 680. {
                 theme::SPACE_XL
             } else {
@@ -1829,19 +1808,19 @@ impl WhiskyApp {
                 d.child(
                     col()
                         .flex_shrink_0()
-                        .rounded(px(RADIUS_LG))
-                        .bg(rgba(tokens.glass_bg))
+                        .border_t_1()
+                        .border_color(rgba(tokens.hairline))
                         .w_full()
                         .max_w(px(layout.right_prose_max_w))
                         .gap(px(theme::SPACE_LG))
-                        .p(px(theme::SPACE_3XL))
+                        .py(px(theme::SPACE_3XL))
                         .child(
                             row()
                                 .justify_between()
                                 .items_center()
                                 .child(
                                     div()
-                                        .typ(theme::TypeRole::TitleMedium)
+                                        .typ(theme::TypeRole::HeadlineMedium)
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(tokens.text))
                                         .child(lib.summary),
@@ -1853,8 +1832,7 @@ impl WhiskyApp {
                                             div()
                                                 .px(px(theme::SPACE_MD))
                                                 .py(px(theme::SPACE_XXS))
-                                                .rounded_full()
-                                                .bg(rgba(tokens.badge_bg))
+
                                                 .typ(theme::TypeRole::LabelMedium)
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(rgb(tokens.muted))
@@ -1867,7 +1845,7 @@ impl WhiskyApp {
                             div()
                                 .w_full()
                                 .max_w(px(layout.prose_text_max_w))
-                                .typ(theme::TypeRole::BodyLarge)
+                                .typ(theme::TypeRole::TitleMedium)
                                 .text_color(rgb(tokens.body))
                                 .line_height(relative(1.7))
                                 .child(display_text),
@@ -3036,7 +3014,7 @@ impl WhiskyApp {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(muted_c))
                                 .px(px(theme::SPACE_MD))
-                                .child(format!("{} / {}", pos + 1, total)),
+                                .font_features(theme::tabular_figures()).child(format!("{} / {}", pos + 1, total)),
                         )
                         .child(div().w(px(1.)).h(px(14.)).bg(rgba(divider_c)))
                         .child(
@@ -3949,7 +3927,6 @@ mod detail_layout_tests {
                 assert_eq!(l.action_w, baseline.action_w);
                 assert_eq!(l.actions_h, baseline.actions_h);
                 assert_eq!(l.left_total_h, baseline.left_total_h);
-                assert_eq!(l.optical_lift, baseline.optical_lift);
             }
         }
     }

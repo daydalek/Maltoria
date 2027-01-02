@@ -451,28 +451,60 @@ impl WhiskyApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let metadata = self.metadata_section(window, cx);
-        let network = self.network_section(cx);
-        let native_engines = self.native_engines_section(window, cx);
-        let mut sections = vec![
-                self.general_section(cx),
-                self.library_prefs_section(cx),
-                self.translation_entry_section(cx),
-                metadata,
-                self.default_backend_section(cx),
-                self.runtime_section(cx),
-                #[cfg(target_os = "macos")]
-                self.hitode_section(cx),
-                #[cfg(target_os = "linux")]
-                self.hitode_local_section(cx),
-                network,
-                #[cfg(not(target_os = "linux"))]
-                self.gptk_section(cx),
-                self.engines_section(cx),
-                native_engines,
-            ];
-        sections.extend(self.cloud_accounts_section(cx));
-        self.form("app-settings-scroll", sections, cx)
+        // Linux uses the existing main window. Keep destinations at hand rather
+        // than rendering every preferences screen in a single long document.
+        let active = self.settings_section;
+        let width = f32::from(window.viewport_size().width) - self.sidebar.width();
+        let nav = if width >= 920. {
+            let mut bar = row().gap(px(theme::SPACE_XS)).items_center().flex_wrap();
+            for section in SettingsSection::ALL {
+                let selected = section == active;
+                bar = bar.child(
+                    div().border_b_2().border_color(if selected { rgb(theme::accent_fg()).into() } else { rgba(0) })
+                    .child(Button::new(format!("prefs-tab-{}", section.id()))
+                        .small().ghost().label(section.label())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_settings_section(section, Some(window), cx)
+                        }))),
+                );
+            }
+            bar.into_any_element()
+        } else {
+            let view = cx.entity().downgrade();
+            Button::new("prefs-destination").small().outline().label(active.label())
+                .icon(icon("chevron-down",theme::ICON_SM))
+                .dropdown_menu(move |mut menu, _, _| {
+                    for section in SettingsSection::ALL {
+                        let weak = view.clone();
+                        menu = menu.item(PopupMenuItem::new(section.label()).checked(section == active)
+                            .on_click(move |_,window,cx| {
+                                let _ = weak.update(cx,|app,cx| app.open_settings_section(section,Some(window),cx));
+                            }));
+                    }
+                    menu
+                }).into_any_element()
+        };
+        let page = if self.translation_page.active {
+            self.translation_settings(window, cx)
+        } else {
+            self.settings_section_page(active, window, cx)
+        };
+        col().size_full().child(row().w_full().flex_shrink_0().px(px(theme::SPACE_4XL))
+            .py(px(theme::SPACE_SM)).border_b_1().border_color(rgba(theme::divider())).child(nav))
+            .child(div().w_full().flex_1().min_h_0().child(page)).into_any_element()
+    }
+
+    pub(super) fn preference_group(&self, key: &'static str, title: &'static str,
+        rows: Vec<AnyElement>, cx: &Context<Self>) -> AnyElement {
+        let open = !self.preview.collapsed.contains(key);
+        crate::controls::AnimatedDisclosure::new(SharedString::from(format!("section-{key}")), title, open)
+            .motion(self.motion_enabled(cx))
+            .on_toggle(cx.listener(move |this,_,_,cx| {
+                if !this.preview.collapsed.remove(key) {this.preview.collapsed.insert(key);}
+                cx.notify();
+            }))
+            .body(col().w_full().border_t_1().border_color(rgba(theme::divider())).children(rows))
+            .into_any_element()
     }
 
     pub(crate) fn settings_section_page(
@@ -501,7 +533,9 @@ impl WhiskyApp {
             SettingsSection::Network => vec![self.network_section(cx)],
             SettingsSection::Cloud => self.cloud_accounts_section(cx),
         };
-        self.form(section.scroll_id(), sections, cx)
+        self.preview_scroll(section.scroll_id(), col().w_full().items_center()
+            .px(px(theme::SPACE_4XL)).py(px(theme::SPACE_3XL))
+            .child(col().w_full().max_w(px(960.)).gap(px(theme::SPACE_5XL)).children(sections)), cx)
     }
 
     fn general_section(&self, cx: &Context<Self>) -> AnyElement {
@@ -518,20 +552,10 @@ impl WhiskyApp {
             .child(terminal)
             .child(self.desktop_preferences(cx))
             .into_any_element();
-        self.section(
+        self.preference_group(
             "general",
             s.general_title,
             vec![
-                self.toggle(
-                    "kill",
-                    s.kill_on_terminate_title,
-                    if self.toggle_available("kill") {
-                        s.kill_on_terminate_desc
-                    } else {
-                        s.kill_on_terminate_unavailable
-                    },
-                    cx,
-                ),
                 // "Show Whisky in Menu Bar" is deliberately absent: the
                 // GPUI toolkit has no menu-bar/status-item API, so
                 // the toggle would write a shared default nothing
@@ -583,6 +607,16 @@ impl WhiskyApp {
                             })),
                     )
                     .into_any_element(),
+                self.toggle(
+                    "kill",
+                    s.kill_on_terminate_title,
+                    if self.toggle_available("kill") {
+                        s.kill_on_terminate_desc
+                    } else {
+                        s.kill_on_terminate_unavailable
+                    },
+                    cx,
+                ),
                 #[cfg(target_os = "linux")]
                 self.legacy_data_import_row(cx),
             ],
@@ -856,7 +890,7 @@ impl WhiskyApp {
             );
         }
 
-        self.section("app-icon", s.app_icon_title, rows, cx)
+        self.preference_group("app-icon", s.app_icon_title, rows, cx)
     }
 
     fn library_prefs_section(&self, cx: &Context<Self>) -> AnyElement {
@@ -986,12 +1020,12 @@ impl WhiskyApp {
                 cx,
             ),
         ]);
-        self.section("library-prefs", s.library_title, rows, cx)
+        self.preference_group("library-prefs", s.library_title, rows, cx)
     }
 
     fn translation_entry_section(&self, cx: &Context<Self>) -> AnyElement {
         let s = &crate::i18n::s().settings;
-        self.section(
+        self.preference_group(
             "translation-settings",
             s.translation_title,
             vec![
@@ -1298,7 +1332,7 @@ impl WhiskyApp {
                     .into_any_element(),
             );
         }
-        self.section("metadata-preferences", s.metadata_title, rows, cx)
+        self.preference_group("metadata-preferences", s.metadata_title, rows, cx)
     }
 
     fn default_backend_section(&self, cx: &Context<Self>) -> AnyElement {
@@ -1376,7 +1410,7 @@ impl WhiskyApp {
                     }),
             )
             .into_any_element();
-        self.section(
+        self.preference_group(
             "default-backend",
             s.default_backend_title,
             vec![
@@ -1392,7 +1426,7 @@ impl WhiskyApp {
     fn runtime_section(&self, cx: &Context<Self>) -> AnyElement {
         let strings = crate::i18n::s();
         let s = &strings.settings;
-        self.section(
+        self.preference_group(
             "runtime",
             s.runtime_title,
             if self.service_available("setup.status") {
@@ -1441,7 +1475,7 @@ impl WhiskyApp {
         let mut rows = Vec::new();
         if !cfg!(target_arch = "aarch64") || status.is_some_and(|status| !status.supported) {
             rows.push(self.info(strings.common.status, s.hitode_local_unsupported));
-            return self.section("hitode-runtime", s.hitode_runtime_title, rows, cx);
+            return self.preference_group("hitode-runtime", s.hitode_runtime_title, rows, cx);
         }
 
         let saved = status.and_then(|status| status.custom_directory.as_deref());
@@ -1513,7 +1547,7 @@ impl WhiskyApp {
                 )
                 .into_any_element()
         );
-        self.section("hitode-runtime", s.hitode_runtime_title, rows, cx)
+        self.preference_group("hitode-runtime", s.hitode_runtime_title, rows, cx)
     }
 
     #[cfg(target_os = "macos")]
@@ -1592,7 +1626,7 @@ impl WhiskyApp {
 
         if status.is_some_and(|status| !status.supported) {
             rows.push(self.info(strings.common.status, s.hitode_unsupported));
-            return self.section("hitode-runtime", s.hitode_runtime_title, rows, cx);
+            return self.preference_group("hitode-runtime", s.hitode_runtime_title, rows, cx);
         }
 
         let status_text = match status {
@@ -1745,7 +1779,7 @@ impl WhiskyApp {
             );
         }
 
-        self.section("hitode-runtime", s.hitode_runtime_title, rows, cx)
+        self.preference_group("hitode-runtime", s.hitode_runtime_title, rows, cx)
     }
 
     fn network_section(&mut self, cx: &Context<Self>) -> AnyElement {
@@ -1812,7 +1846,7 @@ impl WhiskyApp {
         if self.installed_app.is_none() {
             content.push(self.info(s.app_update_title, s.app_update_unsupported));
         }
-        self.section("network", s.network_title, content, cx)
+        self.preference_group("network", s.network_title, content, cx)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -1891,7 +1925,7 @@ impl WhiskyApp {
         };
         rows.push(muted(footer_text).typ(theme::TypeRole::LabelLarge).into_any_element());
 
-        self.section("gptk", "Game Porting Toolkit", rows, cx)
+        self.preference_group("gptk", "Game Porting Toolkit", rows, cx)
     }
 }
 
@@ -1997,7 +2031,7 @@ impl WhiskyApp {
             rows.push(self.info(s.current_service, s.engines_service_unavailable));
         }
 
-        self.section("wine-engines", s.engines_title, rows, cx)
+        self.preference_group("wine-engines", s.engines_title, rows, cx)
     }
 
     /// User-registered native engine runtimes (engine-agnostic, never bundled
@@ -2207,7 +2241,7 @@ impl WhiskyApp {
             rows.push(self.info(s.current_service, s.native_engines_service_unavailable));
         }
 
-        self.section("native-engines", s.native_engines_title, rows, cx)
+        self.preference_group("native-engines", s.native_engines_title, rows, cx)
     }
 }
 

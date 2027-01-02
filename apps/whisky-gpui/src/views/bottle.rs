@@ -200,50 +200,25 @@ impl WhiskyApp {
         let pins_empty = pins.is_empty();
         let strings = crate::i18n::s();
         let nav_items = [
-            ("app-window", theme::accent_fg(), strings.bottle.installed_programs, strings.bottle.installed_programs_sub, PreviewPage::Programs),
-            ("sliders-horizontal", theme::energy_cyan(), strings.bottle.configure_bottle, strings.bottle.configure_bottle_sub, PreviewPage::ConfigureBottle),
-            ("activity", theme::energy_coral(), strings.bottle.running_processes, strings.bottle.running_processes_sub, PreviewPage::Processes),
-            ("sparkles", theme::energy_violet(), strings.bottle.game_configs, strings.bottle.game_configs_sub, PreviewPage::GameConfigs),
+            ("sliders-horizontal", strings.bottle.configure_bottle, strings.bottle.configure_bottle_sub, PreviewPage::ConfigureBottle),
+            ("app-window", strings.bottle.installed_programs, strings.bottle.installed_programs_sub, PreviewPage::Programs),
+            ("activity", strings.bottle.running_processes, strings.bottle.running_processes_sub, PreviewPage::Processes),
+            ("sparkles", strings.bottle.game_configs, strings.bottle.game_configs_sub, PreviewPage::GameConfigs),
         ];
-        let mut links = col()
-            .rounded(px(theme::RADIUS_LG))
-            .overflow_hidden()
-            .bg(rgb(theme::surface_container_low()))
-            .border_1()
-            .border_color(rgba(theme::card_border()));
-        for (i, (symbol, hue, label, subtitle, page)) in nav_items.into_iter().enumerate() {
-            if i > 0 {
-                links = links.child(div().h(px(1.)).mx(px(theme::SPACE_3XL)).bg(rgba(theme::divider())));
-            }
+        let mut links = col().w_full().border_t_1().border_color(rgba(theme::divider()));
+        for (i, (symbol, label, subtitle, page)) in nav_items.into_iter().enumerate() {
             links = links.child(
-                row()
-                    .id(("bottle-link", i))
-                    .px(px(theme::SPACE_3XL))
-                    .py(px(theme::SPACE_2XL))
-                    .gap(px(theme::SPACE_2XL))
-                    .cursor_pointer()
-                    .hover(|d| d.bg(rgb(theme::surface_container_high())))
+                row().id(("bottle-link", i)).w_full().items_center()
+                    .px(px(theme::SPACE_MD)).py(px(theme::SPACE_XL)).gap(px(theme::SPACE_2XL))
+                    .border_b_1().border_color(rgba(theme::divider()))
+                    .cursor_pointer().interactive()
                     .on_click(cx.listener(move |this, _, _, cx| this.navigate(page, cx)))
-                    .child(
-                        div()
-                            .size(px(34.))
-                            .rounded_full()
-                            .bg(rgb(hue).opacity(0.16))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .flex_shrink_0()
-                            .child(icon(symbol, theme::ICON_LG).text_color(rgb(hue))),
-                    )
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(theme::SPACE_XXS))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
-                            .child(muted(subtitle).typ(theme::TypeRole::LabelLarge).truncate()),
-                    )
-                    .child(icon("chevron-right", theme::ICON_MD).text_color(rgb(theme::muted_color()))),
+                    .child(icon(symbol, theme::ICON_LG).text_color(rgb(theme::muted_color())))
+                    .child(col().flex_1().min_w_0().gap(px(theme::SPACE_XS))
+                        .child(div().typ(theme::TypeRole::BodyLarge).font_weight(FontWeight::MEDIUM).child(label))
+                        .child(muted(subtitle).typ(theme::TypeRole::BodySmall)))
+                    .child(icon("chevron-right", theme::ICON_SM).text_color(rgb(theme::muted_color())))
+                    .key_focus(("bottle-link-focus",i)),
             );
         }
 
@@ -347,9 +322,9 @@ impl WhiskyApp {
             col()
                 .p(px(theme::SPACE_4XL))
                 .gap(px(theme::SPACE_4XL))
+                .child(muted(summary_line).typ(theme::TypeRole::BodySmall).truncate())
                 .child(games_section)
-                .child(links)
-                .child(muted(summary_line).typ(theme::TypeRole::LabelLarge).truncate()), cx,
+                .child(links), cx,
         )
     }
     /// Configure Bottle. The demo keeps its static design snapshot; a live
@@ -363,7 +338,7 @@ impl WhiskyApp {
         let Some(container) = self.selected_container() else {
             return self.form(
                 "bottle-config-scroll",
-                vec![self.section(
+                vec![self.preference_group(
                     "config-empty",
                     strings.bottle.configure_bottle,
                     vec![muted(strings.bottle.select_bottle_first).into_any_element()],
@@ -404,7 +379,7 @@ impl WhiskyApp {
                 let has_coreml = page.capabilities.iter().any(|cap| cap == "gdi.coreml");
                 rows.push(self.config_row(&container, field, &value, enabled, has_coreml, window, cx));
             }
-            sections.push(self.section(group.spec.id, group.spec.display_title(), rows, cx));
+            sections.push(self.preference_group(group.spec.id, group.spec.display_title(), rows, cx));
         }
         if let Some(engine) = self.engine_section(&container, cx) {
             sections.insert(0, engine);
@@ -417,7 +392,7 @@ impl WhiskyApp {
         let strings = crate::i18n::s();
         self.form(
             "bottle-config-scroll",
-            vec![self.section(
+            vec![self.preference_group(
                 "config-loading",
                 strings.bottle.configure_bottle,
                 vec![
@@ -437,7 +412,7 @@ impl WhiskyApp {
         let strings = crate::i18n::s();
         self.form(
             "bottle-config-scroll",
-            vec![self.section(
+            vec![self.preference_group(
                 "config-error",
                 strings.bottle.configure_bottle,
                 vec![
@@ -906,14 +881,14 @@ impl WhiskyApp {
         if let Some(reason) = self.environment_error.get(container) {
             rows.push(muted(reason.clone()).into_any_element());
         }
-        self.section("environment", strings.bottle.env_section, rows, cx)
+        self.preference_group("environment", strings.bottle.env_section, rows, cx)
     }
 
     fn demo_bottle_config(&self, cx: &Context<Self>) -> AnyElement {
         self.form(
             "bottle-config-scroll",
             vec![
-                self.section(
+                self.preference_group(
                     "wine",
                     "Wine",
                     #[cfg(not(target_os = "linux"))]
@@ -943,7 +918,7 @@ impl WhiskyApp {
                     ],
                     cx,
                 ),
-                self.section(
+                self.preference_group(
                     "launcher",
                     crate::i18n::config::section_title("launcher"),
                     #[cfg(not(target_os = "linux"))]
@@ -969,7 +944,7 @@ impl WhiskyApp {
                     ],
                     cx,
                 ),
-                self.section(
+                self.preference_group(
                     "input",
                     crate::i18n::config::section_title("input"),
                     vec![
@@ -979,7 +954,7 @@ impl WhiskyApp {
                     ],
                     cx,
                 ),
-                self.section(
+                self.preference_group(
                     "graphics",
                     crate::i18n::config::section_title("graphics"),
                     #[cfg(not(target_os = "linux"))]
@@ -1033,7 +1008,7 @@ impl WhiskyApp {
                     ],
                     cx,
                 ),
-                self.section(
+                self.preference_group(
                     "audio",
                     crate::i18n::config::section_title("audio"),
                     #[cfg(not(target_os = "linux"))]
@@ -1078,7 +1053,7 @@ impl WhiskyApp {
                     ],
                     cx,
                 ),
-                self.section(
+                self.preference_group(
                     "resolution",
                     crate::i18n::config::section_title("display"),
                     vec![
@@ -1104,7 +1079,7 @@ impl WhiskyApp {
                     ],
                     cx,
                 ),
-                self.section(
+                self.preference_group(
                     "performance",
                     crate::i18n::config::section_title("performance"),
                     #[cfg(not(target_os = "linux"))]
@@ -1145,7 +1120,7 @@ impl WhiskyApp {
                     ],
                     cx,
                 ),
-                self.section(
+                self.preference_group(
                     "dll",
                     crate::i18n::s().dialogs.sheet_dll,
                     vec![
@@ -1159,7 +1134,7 @@ impl WhiskyApp {
                     ],
                     cx,
                 ),
-                self.section(
+                self.preference_group(
                     "dependencies",
                     crate::i18n::s().bottle.dependencies,
                     vec![
@@ -1173,7 +1148,7 @@ impl WhiskyApp {
                     ],
                     cx,
                 ),
-                self.section(
+                self.preference_group(
                     "diagnostics",
                     crate::i18n::s().dialogs.diagnostics,
                     #[cfg(not(target_os = "linux"))]
@@ -1193,7 +1168,7 @@ impl WhiskyApp {
                     ],
                     cx,
                 ),
-                self.section(
+                self.preference_group(
                     "cleanup",
                     crate::i18n::s().bottle.storage_cleanup,
                     #[cfg(not(target_os = "linux"))]
