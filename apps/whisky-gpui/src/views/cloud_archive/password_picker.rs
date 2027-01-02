@@ -415,8 +415,11 @@ mod tests {
         picker.submit(0, "first");
         assert_eq!(picker.opt_ins.get(&0).map(String::as_str), Some("first"));
         picker.submit(1, "second");
-        assert_eq!(picker.opt_ins.len(), 1);
+        assert_eq!(picker.opt_ins.len(), 2);
         picker.discard_rejected(0);
+        assert_eq!(picker.opt_ins.len(), 1);
+        assert_eq!(picker.opt_ins.get(&1).map(String::as_str), Some("second"));
+        picker.discard_rejected(1);
         assert!(picker.opt_ins.is_empty());
     }
 }

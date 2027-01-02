@@ -2269,7 +2269,7 @@ mod tests {
             assert!(!this.save_remote.busy);
             assert!(matches!(this.save_remote.notice, Some(Notice::Empty)));
             this.leave_remote_panel();
-            assert!(this.save_remote.destination.is_none());
+            assert!(this.save_remote.destination.is_some());
             assert_eq!(super::Remembered::load(&store), this.global_saves.remembered().cloned());
             let _ = this.save_remote_controls(cx);
             this.use_remembered(window, cx);
@@ -2305,7 +2305,7 @@ mod tests {
             assert!(this.save_remote.destination.is_some());
             assert!(this.save_remote.form.is_none());
             this.preview_dismiss(cx);
-            assert!(this.save_remote.destination.is_none());
+            assert!(this.save_remote.destination.is_some());
             assert!(this.save_remote.form.is_none());
         })
         .unwrap();

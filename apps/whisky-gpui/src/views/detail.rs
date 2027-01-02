@@ -1198,7 +1198,6 @@ impl WhiskyApp {
                         .motion(self.motion_enabled(cx)),
                     )
                 })
-                .child(row().w_full().items_center().justify_between().child(save_pill))
                 .child(row().w_full().gap(px(theme::SPACE_XS)).child(
                     row()
                         .id("detail-translation").debug_selector(|| "detail-translation".into())
@@ -1243,6 +1242,7 @@ impl WhiskyApp {
                         .on_click(cx.listener(move |this, _, _, cx| this.open_cloud_archive(index, cx)))
                         .key_focus("detail-cloud-archive").tab_stop(self.detail_open)
                 )))
+                .child(row().w_full().items_center().justify_between().child(save_pill))
                 .child(
                     glass_card(tokens)
                         .w_full()
